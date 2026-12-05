@@ -108,6 +108,7 @@ def settings(tmp_path):
         fetch_timeout=30,
         cookie_secure=False,
         session_max_age=3600,
+        repo_root=tmp_path,
     )
 
 

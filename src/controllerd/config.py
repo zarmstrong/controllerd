@@ -50,10 +50,14 @@ class Settings:
     session_max_age: int
     # Git remote whose main/master is tracked.
     remote: str = "origin"
+    # Only checkouts under this directory are managed (build contexts elsewhere
+    # are skipped), so actions can never target a repo outside it.
+    repo_root: Path = Path("/opt")
 
     @classmethod
     def from_env(cls) -> "Settings":
         return cls(
+            repo_root=Path(os.environ.get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(os.environ.get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
             data_dir=Path(os.environ.get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
             self_service=os.environ.get("CONTROLLERD_SELF_SERVICE", "controllerd"),

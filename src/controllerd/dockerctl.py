@@ -100,7 +100,8 @@ class Docker:
         return {name: created[img] for name, img in images.items() if img in created}
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
-        cmd = ["docker", "compose", "up", "-d", "--build", *services]
+        # "--" keeps a service name from ever being read as an option.
+        cmd = ["docker", "compose", "up", "-d", "--build", "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 

@@ -9,7 +9,7 @@ from controllerd.store import Store
 
 
 def status(settings, docker, built=None):
-    repos, skipped = discover(docker)
+    repos, skipped = discover(docker, str(settings.repo_root))
     assert len(repos) == 1
     st, assume = inspect_repo(settings, repos[0], built or {}, fetch=True)
     return st, assume, repos[0]
@@ -125,7 +125,7 @@ def test_discover_groups_by_repo_and_skips_non_git(settings, docker_for, tmp_pat
     plain.mkdir()
     docker = docker_for(extra={"bot": {"context": str(plain), "dockerfile": "Dockerfile"}, "stopped": {"context": str(plain), "dockerfile": "Dockerfile"}})
     docker.running_map.pop("stopped")
-    repos, skipped = discover(docker)
+    repos, skipped = discover(docker, str(tmp_path))
     assert [s.name for s in repos[0].services] == ["app", "web"]
     assert repos[0].services[0].paths == ["app"]
     assert [s.service for s in skipped] == ["bot"]

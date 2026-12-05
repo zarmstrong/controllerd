@@ -77,8 +77,13 @@ def _service_paths(top: str, context: str, dockerfile: str) -> List[str]:
     return paths
 
 
-def discover(docker: Docker) -> Tuple[List[RepoInfo], List[Skipped]]:
-    """Running services that are built from a local git checkout, grouped by repo."""
+def _within(path: str, root: str) -> bool:
+    real, base = os.path.realpath(path), os.path.realpath(root)
+    return real == base or real.startswith(base.rstrip("/") + "/")
+
+
+def discover(docker: Docker, root: str = "/opt") -> Tuple[List[RepoInfo], List[Skipped]]:
+    """Running services that are built from a git checkout under root, grouped by repo."""
     build = docker.build_services()
     running = docker.running()
     repos: Dict[str, RepoInfo] = {}
@@ -88,11 +93,17 @@ def discover(docker: Docker) -> Tuple[List[RepoInfo], List[Skipped]]:
         if name not in running:
             continue
         ctx = build[name]["context"]
+        if not _within(ctx, root):
+            skipped.append(Skipped(name, ctx, f"build context is outside {root}"))
+            continue
         if ctx not in tops:
             tops[ctx] = Git.toplevel(ctx) if os.path.isdir(ctx) else None
         top = tops[ctx]
         if not top:
             skipped.append(Skipped(name, ctx, "build context is not a git checkout"))
+            continue
+        if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
+            skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
         svc = ServiceInfo(name, running[name], ctx, _service_paths(top, ctx, build[name]["dockerfile"]))
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
@@ -163,6 +174,10 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     assume: Dict[str, str] = {}
     for svc in repo.services:
         rec = built.get(svc.name)
+        if rec and rec.get("repo") == repo.path and rec.get("dirty"):
+            # Built from uncommitted changes: what's running can't be tied to a commit.
+            stale.append(svc.name)
+            continue
         if rec and rec.get("repo") == repo.path and git.has_commit(rec.get("sha", "")):
             if rec["sha"] != head and git.changed(rec["sha"], head, svc.paths):
                 stale.append(svc.name)
@@ -234,16 +249,17 @@ def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = 
         st.blockers.append(f"{st.tracked_changes} tracked file(s) have uncommitted changes")
     if st.untracked:
         st.notes.append(f"{st.untracked} untracked file(s)")
-    if st.error and st.state == OK:
-        st.state = ERROR
-    elif st.error:
-        st.notes.append(st.error)
+    if st.error:
+        # Without a successful fetch the refs may be stale: never act on them.
+        st.blockers.append(st.error)
+        if st.state == OK:
+            st.state = ERROR
     return st, assume
 
 
 def check_all(settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6) -> dict:
     """Inspect every repo and return a JSON-able snapshot (also saved to the store)."""
-    repos, skipped = discover(docker)
+    repos, skipped = discover(docker, str(settings.repo_root))
     built = store.built()
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch), repos))

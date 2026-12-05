@@ -27,7 +27,7 @@
       {% if r.blockers or r.notes or r.error %}
       <ul class="repo-notes">
         {% for b in r.blockers %}<li class="note-block">{{ b }}</li>{% endfor %}
-        {% if r.error and r.state == 'error' %}<li class="note-block">{{ r.error }}</li>{% endif %}
+        {% if r.error and r.state == 'error' and r.error not in r.blockers %}<li class="note-block">{{ r.error }}</li>{% endif %}
         {% for n in r.notes %}<li>{{ n }}</li>{% endfor %}
       </ul>
       {% endif %}

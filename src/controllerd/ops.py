@@ -37,7 +37,7 @@ class Ops:
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
-            self._repos, _ = engine.discover(self.docker)
+            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root))
         return self._repos
 
     def find(self, ref: str) -> RepoInfo:
@@ -82,15 +82,16 @@ class Ops:
             return True
         git = Git(repo.path)
         head = git.rev("HEAD") or ""
+        dirty = git.changes()[0] > 0
         own = [n for n in names if n == self.settings.self_service and self.settings.in_container]
         others = [n for n in names if n not in own]
         ok = True
         if others:
-            self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}")
+            self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))
             code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
                 for n in others:
-                    self.store.record_build(n, repo.path, head)
+                    self.store.record_build(n, repo.path, head, dirty=dirty)
                 self.log(f"Built and restarted: {', '.join(others)}")
             else:
                 self.log(f"docker compose exited with {code}")
@@ -107,10 +108,8 @@ class Ops:
             return False
         stamp = time.strftime("%Y%m%d-%H%M%S")
         logfile = f"{self.settings.data_dir}/logs/self-update-{stamp}.log"
-        cmd = (
-            f"controllerd build {repo.path} --services {self.settings.self_service} "
-            f"--wait-lock 600 > {logfile} 2>&1"
-        )
+        # Values travel as positional arguments, never inside the script text.
+        script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
         args = [
             "--name", f"controllerd-self-update-{stamp}",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
@@ -119,9 +118,11 @@ class Ops:
             "-e", f"CONTROLLERD_DATA_DIR={self.settings.data_dir}",
             "-e", f"CONTROLLERD_COMPOSE_DIR={self.settings.compose_dir}",
             "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
+            "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
             "-e", "CONTROLLERD_IN_CONTAINER=0",
             "--entrypoint", "sh",
-            image, "-c", cmd,
+            image, "-c", script, "sh", logfile,
+            "controllerd", "build", f"--services={self.settings.self_service}", "--wait-lock=600", "--", repo.path,
         ]
         code = self.docker.run_detached(args, self.log)
         if code != 0:
@@ -178,9 +179,16 @@ class Ops:
             return self.update(repo)
         if st.tracked_changes:
             raise ActionError(f"{repo.name}: commit or stash the {st.tracked_changes} changed tracked file(s) on {st.branch} first")
+        if st.error:
+            raise ActionError(f"{repo.name}: {st.error}")
         if st.default_elsewhere:
             raise ActionError(f"{repo.name}: {st.default_branch} is checked out in {st.default_elsewhere}; remove that worktree or switch it first")
         git = Git(repo.path)
+        remote_ref = f"{self.settings.remote}/{st.default_branch}"
+        local = git.rev(f"refs/heads/{st.default_branch}")
+        if local and git.count(f"{remote_ref}..{local}"):
+            # Checked before switching, so a refusal leaves the checkout untouched.
+            raise ActionError(f"{repo.name}: local {st.default_branch} has commits that are not on {remote_ref}; resolve it by hand")
         self.log(f"{repo.name}: switching {st.branch or 'detached HEAD'} -> {st.default_branch}")
         self.log(f"$ git -C {repo.path} switch {st.default_branch}")
         try:
@@ -188,8 +196,6 @@ class Ops:
         except GitError as exc:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)
-        if st.ahead and st.behind:
-            raise ActionError(f"{repo.name}: local {st.default_branch} has diverged from {self.settings.remote}; resolve it by hand")
         if st.behind:
             self._fast_forward(git, st)
         self.cancel.check()

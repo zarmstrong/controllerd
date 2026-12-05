@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
@@ -34,7 +35,8 @@ class Git:
     @staticmethod
     def toplevel(path: str) -> Optional[str]:
         res = procs.run(["git", "-C", path, "rev-parse", "--show-toplevel"], timeout=30)
-        top = res.stdout.strip()
+        # Only drop git's line terminator: whitespace can be part of a path.
+        top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
 
     def fetch(self, remote: str, timeout: Optional[float] = None) -> None:
@@ -82,12 +84,12 @@ class Git:
         """branch -> path for branches checked out in *other* worktrees."""
         out = self.out("worktree", "list", "--porcelain")
         result: Dict[str, str] = {}
-        own = self.out("rev-parse", "--show-toplevel")
+        own = os.path.realpath(self.toplevel(self.path) or self.path)
         path = None
         for line in out.splitlines():
             if line.startswith("worktree "):
                 path = line[len("worktree "):]
-            elif line.startswith("branch ") and path and path != own:
+            elif line.startswith("branch ") and path and os.path.realpath(path) != own:
                 ref = line[len("branch "):]
                 if ref.startswith("refs/heads/"):
                     result[ref[len("refs/heads/"):]] = path

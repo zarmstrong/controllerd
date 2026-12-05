@@ -96,13 +96,14 @@ class Store:
     def built(self) -> dict:
         return self.read("state.json", {}).get("built", {})
 
-    def record_build(self, service: str, repo: str, sha: str, assumed: bool = False) -> None:
+    def record_build(self, service: str, repo: str, sha: str, assumed: bool = False, dirty: bool = False) -> None:
         def fn(state: dict) -> None:
             state.setdefault("built", {})[service] = {
                 "repo": repo,
                 "sha": sha,
                 "at": int(time.time()),
                 "assumed": assumed,
+                "dirty": dirty,
             }
 
         self.update("state.json", {}, fn)

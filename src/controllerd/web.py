@@ -20,9 +20,9 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, engine, notify
-from .auth import RateLimiter, Users
+from .auth import MAX_USERNAME, RateLimiter, Users
 from .config import Settings
-from .jobs import FINISHED, JobContext, JobManager
+from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
 from .store import Busy, Store
 
@@ -84,12 +84,14 @@ class Console:
         notify.notify(self.settings, self.store, snap, ctx.log)
         return f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
 
-    def job_update_all(self, ctx: JobContext) -> str:
+    def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
         results = ops.update_all()
         self._refresh(ops, {r.path for r in ops.repos()})
         built = sum(1 for _, r in results if r == "built")
-        return f"{built} of {len(results)} repo(s) built" if results else "nothing to update"
+        if not results:
+            return JobResult(True, "nothing to update")
+        return JobResult(built == len(results), f"{built} of {len(results)} repo(s) built")
 
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):
@@ -216,20 +218,24 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     def login(request: Request, username: str = Form(""), password: str = Form(""), csrf: str = Form("")):
         expected = request.session.pop("login_csrf", "")
         if not expected or not hmac.compare_digest(csrf, expected):
-            return login_page(request, "Your session expired. Try again.", 400, username)
-        ip_key, user_key = "ip:" + client_ip(request), "user:" + username.lower()
-        wait = max(console.ip_limiter.blocked(ip_key), console.user_limiter.blocked(user_key))
+            return login_page(request, "Your session expired. Try again.", 400, username[:MAX_USERNAME])
+        ip_key = "ip:" + client_ip(request)
+        # Reserve the attempt before checking the password: concurrent requests
+        # can't all pass the limit, and a blocked IP adds no per-user entries.
+        wait = console.ip_limiter.reserve(ip_key)
+        if not wait and len(username) <= MAX_USERNAME:
+            wait = console.user_limiter.reserve("user:" + username.lower())
         if wait:
-            return login_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
-        if not console.users.authenticate(username, password):
-            console.ip_limiter.fail(ip_key)
-            console.user_limiter.fail(user_key)
-            return login_page(request, "Wrong username or password.", 401, username)
+            return login_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username[:MAX_USERNAME])
+        fingerprint = console.users.authenticate(username, password)
+        if not fingerprint:
+            return login_page(request, "Wrong username or password.", 401, username[:MAX_USERNAME])
         console.ip_limiter.reset(ip_key)
+        console.user_limiter.reset("user:" + username.lower())
         request.session.clear()
         request.session.update({
             "u": username,
-            "fp": console.users.fingerprint(username),
+            "fp": fingerprint,
             "csrf": secrets.token_urlsafe(32),
         })
         return RedirectResponse("/", status_code=303)

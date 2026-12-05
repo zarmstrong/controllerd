@@ -52,14 +52,28 @@ class JobContext:
     def log(self, line: str) -> None:
         stamp = time.strftime("%H:%M:%S")
         with self._lock:
-            for part in str(line).splitlines() or [""]:
-                self._fh.write(f"{stamp} {part}\n")
+            try:
+                for part in str(line).splitlines() or [""]:
+                    self._fh.write(f"{stamp} {part}\n")
+            except (OSError, ValueError):
+                pass  # a full disk or closed log must not break the job itself
 
     def close(self) -> None:
-        self._fh.close()
+        try:
+            self._fh.close()
+        except OSError:
+            pass
 
 
-JobFn = Callable[[JobContext], Optional[str]]
+class JobResult:
+    """What a job function may return to set the outcome and summary explicitly."""
+
+    def __init__(self, ok: bool, summary: str = "") -> None:
+        self.ok = ok
+        self.summary = summary
+
+
+JobFn = Callable[[JobContext], object]
 
 
 class JobManager:
@@ -107,18 +121,29 @@ class JobManager:
             self._jobs[job.id] = job
             job.status = RUNNING
             job.started = time.time()
-            self._persist()
-        threading.Thread(target=self._run, args=(ctx, fn), name=f"job-{job.id}", daemon=True).start()
+            try:
+                self._persist()
+                threading.Thread(target=self._run, args=(ctx, fn), name=f"job-{job.id}", daemon=True).start()
+            except BaseException:
+                # Roll back, or every later submit would see a phantom running job.
+                self._current = None
+                self._jobs.pop(job.id, None)
+                ctx.close()
+                raise
         return job
 
     def _run(self, ctx: JobContext, fn: JobFn) -> None:
         job = ctx.job
-        ctx.log(f"== {job.title} (by {job.user})")
-        status, summary = SUCCEEDED, ""
+        status, summary = FAILED, ""
         try:
+            ctx.log(f"== {job.title} (by {job.user})")
+            status = SUCCEEDED
             with self.store.run_lock(timeout=0):
                 result = fn(ctx)
-            if isinstance(result, str):
+            if isinstance(result, JobResult):
+                status = SUCCEEDED if result.ok else FAILED
+                summary = result.summary
+            elif isinstance(result, str):
                 summary = result
             elif result is False:
                 status = FAILED
@@ -128,19 +153,23 @@ class JobManager:
         except Busy as exc:
             status, summary = FAILED, str(exc)
             ctx.log(f"Not started: {exc} (a CLI run may be holding the lock)")
-        except Exception as exc:  # noqa: BLE001 - report every failure in the job log
-            status, summary = FAILED, str(exc)
-            ctx.log(f"Failed: {exc}")
+        except BaseException as exc:  # noqa: BLE001 - report every failure in the job log
+            status, summary = FAILED, str(exc) or exc.__class__.__name__
+            ctx.log(f"Failed: {summary}")
             if not isinstance(exc, EXPECTED):
                 ctx.log(traceback.format_exc())
-        ctx.log(f"== {status}")
-        ctx.close()
-        with self._lock:
-            job.status = status
-            job.summary = summary or job.summary
-            job.finished = time.time()
-            self._current = None
-            self._persist()
+        finally:
+            ctx.log(f"== {status}")
+            ctx.close()
+            with self._lock:
+                job.status = status
+                job.summary = summary or job.summary
+                job.finished = time.time()
+                self._current = None
+                try:
+                    self._persist()
+                except OSError:
+                    pass
 
     def cancel(self, job_id: str) -> bool:
         with self._lock:

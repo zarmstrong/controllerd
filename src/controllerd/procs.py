@@ -48,10 +48,7 @@ class CancelToken:
 def _terminate(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        pass
+    _signal_group(proc, signal.SIGTERM)
 
 
 def base_env() -> dict:
@@ -111,9 +108,35 @@ def stream(
         assert proc.stdout is not None
         for line in proc.stdout:
             log(line.rstrip("\n"))
-        return proc.wait()
+        code = proc.wait()
+    except BaseException:
+        # Ctrl-C, a failing log sink, ...: never leave the command running
+        # after the caller (and the run lock) has gone.
+        stop_process(proc)
+        raise
     finally:
         if cancel is not None:
             cancel.attach(None)
-        if cancel is not None and cancel.cancelled:
-            raise Cancelled()
+    if cancel is not None and cancel.cancelled:
+        raise Cancelled()
+    return code
+
+
+def stop_process(proc: subprocess.Popen, grace: float = 10.0) -> None:
+    """SIGTERM the process group, then SIGKILL it if it outlives the grace period."""
+    if proc.poll() is None:
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, signal.SIGKILL)
+            proc.wait()
+    if proc.stdout is not None:
+        proc.stdout.close()
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
