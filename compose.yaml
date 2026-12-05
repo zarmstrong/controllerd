@@ -1,0 +1,28 @@
+# Included from /opt/docker/docker-compose.yml (project zachs_stack).
+#
+# The console has no published port: haproxy reaches it on the project's
+# default network as controllerd:8080 and only allows LAN/VPN clients
+# (controllerd.revolution.dyn.xenolax.com).
+#
+# It needs the Docker socket (to run `docker compose up --build`), /opt at the
+# same path (build contexts and /opt/docker/.env are absolute paths, and git
+# pulls happen in the checkouts in place) and root's SSH key for fetching.
+services:
+  controllerd:
+    container_name: controllerd
+    build:
+      context: .
+    image: controllerd:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      CONTROLLERD_PUBLIC_URL: ${CONTROLLERD_PUBLIC_URL:-https://controllerd.revolution.dyn.xenolax.com}
+      TZ: ${TZ:-America/Denver}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /opt:/opt
+      - /root/.ssh:/root/.ssh:ro
+    networks:
+      - default

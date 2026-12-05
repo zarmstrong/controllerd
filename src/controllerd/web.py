@@ -1,0 +1,371 @@
+"""The web console (FastAPI)."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import secrets
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Optional
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from starlette.middleware.sessions import SessionMiddleware
+
+from . import __version__, engine, notify
+from .auth import RateLimiter, Users
+from .config import Settings
+from .jobs import FINISHED, JobContext, JobManager
+from .ops import Ops
+from .store import Busy, Store
+
+HERE = Path(__file__).resolve().parent
+
+CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+def reltime(ts: Optional[float]) -> str:
+    if not ts:
+        return "never"
+    delta = max(0, int(time.time() - ts))
+    if delta < 60:
+        return "just now"
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
+        if delta >= size:
+            return f"{delta // size}{unit} ago"
+    return "just now"
+
+
+def clocktime(ts: Optional[float]) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+
+
+class Console:
+    """Everything the routes share."""
+
+    def __init__(self, settings: Settings, ops_factory=None) -> None:
+        self.settings = settings
+        self.store = Store(settings.data_dir)
+        self.users = Users(self.store)
+        self.jobs = JobManager(self.store)
+        self.ip_limiter = RateLimiter(limit=5, window=900)
+        self.user_limiter = RateLimiter(limit=10, window=900)
+        self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
+        self._stop = threading.Event()
+
+    # -- jobs ----------------------------------------------------------------
+    def _refresh(self, ops: Ops, paths) -> None:
+        """Re-inspect repos after an action so the dashboard shows the result."""
+        snap = self.store.snapshot()
+        if not snap:
+            ops.check(fetch=False)
+            return
+        built = self.store.built()
+        for repo in ops.repos(refresh=True):
+            if repo.path in paths:
+                st, _ = engine.inspect_repo(self.settings, repo, built, fetch=False)
+                snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
+        snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
+        self.store.save_snapshot(snap)
+
+    def job_check(self, ctx: JobContext) -> str:
+        ops = self.ops_factory(ctx)
+        snap = ops.check(fetch=True)
+        notify.notify(self.settings, self.store, snap, ctx.log)
+        return f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
+
+    def job_update_all(self, ctx: JobContext) -> str:
+        ops = self.ops_factory(ctx)
+        results = ops.update_all()
+        self._refresh(ops, {r.path for r in ops.repos()})
+        built = sum(1 for _, r in results if r == "built")
+        return f"{built} of {len(results)} repo(s) built" if results else "nothing to update"
+
+    def job_repo(self, action: str, path: str):
+        def fn(ctx: JobContext):
+            ops = self.ops_factory(ctx)
+            repo = ops.find(path)
+            try:
+                ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
+            finally:
+                self._refresh(ops, {repo.path})
+            return ok if not ok else None
+
+        return fn
+
+    # -- scheduler -------------------------------------------------------------
+    def scheduler(self) -> None:
+        interval = self.settings.check_interval
+        if self._stop.wait(min(60, interval)):
+            return
+        while not self._stop.is_set():
+            try:
+                self.jobs.submit("check", "Scheduled check", "scheduler", self.job_check)
+            except Busy:
+                pass
+            if self._stop.wait(interval):
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def client_ip(request: Request) -> str:
+    # The container has no published port: only haproxy reaches it, and haproxy
+    # replaces X-Real-IP with the real client address on the LAN frontend.
+    return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
+
+
+def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True) -> FastAPI:
+    settings = settings or Settings.from_env()
+    console = Console(settings, ops_factory)
+    templates = Jinja2Templates(directory=str(HERE / "templates"))
+    templates.env.filters["reltime"] = reltime
+    templates.env.filters["clocktime"] = clocktime
+    templates.env.globals["version"] = __version__
+    templates.env.globals["labels"] = engine.STATE_LABELS
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_scheduler and settings.check_interval > 0:
+            threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
+        yield
+        console.stop()
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.console = console
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=console.store.session_secret(),
+        session_cookie="controllerd_session",
+        max_age=settings.session_max_age,
+        same_site="strict",
+        https_only=settings.cookie_secure,
+    )
+    app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
+
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        if request.method == "POST":
+            origin = request.headers.get("origin")
+            if origin and origin != "null" and urlsplit(origin).netloc != request.headers.get("host", ""):
+                return PlainTextResponse("Cross-origin request refused", status_code=403)
+        response = await call_next(request)
+        response.headers.setdefault("Content-Security-Policy", CSP)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        if not request.url.path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    # -- auth helpers ----------------------------------------------------------
+    def current_user(request: Request) -> Optional[str]:
+        user = request.session.get("u")
+        if not user:
+            return None
+        fp = console.users.fingerprint(user)
+        if fp is None or not hmac.compare_digest(fp, request.session.get("fp", "")):
+            request.session.clear()
+            return None
+        return user
+
+    def require_user(request: Request) -> str:
+        user = current_user(request)
+        if not user:
+            raise HTTPException(status_code=401, detail="Sign in again")
+        return user
+
+    def require_csrf(request: Request) -> None:
+        token = request.headers.get("x-csrf-token", "")
+        expected = request.session.get("csrf", "")
+        if not expected or not hmac.compare_digest(token, expected):
+            raise HTTPException(status_code=403, detail="Invalid CSRF token; reload the page")
+
+    def login_page(request: Request, error: str = "", status: int = 200, username: str = ""):
+        request.session["login_csrf"] = secrets.token_urlsafe(24)
+        return templates.TemplateResponse(
+            request,
+            "login.html",
+            {"error": error, "csrf": request.session["login_csrf"], "configured": console.users.configured(), "username": username},
+            status_code=status,
+        )
+
+    # -- pages -------------------------------------------------------------------
+    @app.get("/healthz")
+    def healthz():
+        return PlainTextResponse("ok")
+
+    @app.get("/login")
+    def login_form(request: Request):
+        if current_user(request):
+            return RedirectResponse("/", status_code=303)
+        return login_page(request)
+
+    @app.post("/login")
+    def login(request: Request, username: str = Form(""), password: str = Form(""), csrf: str = Form("")):
+        expected = request.session.pop("login_csrf", "")
+        if not expected or not hmac.compare_digest(csrf, expected):
+            return login_page(request, "Your session expired. Try again.", 400, username)
+        ip_key, user_key = "ip:" + client_ip(request), "user:" + username.lower()
+        wait = max(console.ip_limiter.blocked(ip_key), console.user_limiter.blocked(user_key))
+        if wait:
+            return login_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
+        if not console.users.authenticate(username, password):
+            console.ip_limiter.fail(ip_key)
+            console.user_limiter.fail(user_key)
+            return login_page(request, "Wrong username or password.", 401, username)
+        console.ip_limiter.reset(ip_key)
+        request.session.clear()
+        request.session.update({
+            "u": username,
+            "fp": console.users.fingerprint(username),
+            "csrf": secrets.token_urlsafe(32),
+        })
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/logout")
+    def logout(request: Request, csrf: str = Form("")):
+        if hmac.compare_digest(csrf, request.session.get("csrf", "")):
+            request.session.clear()
+        return RedirectResponse("/login", status_code=303)
+
+    def page_context(request: Request, user: str) -> dict:
+        snap = console.store.snapshot()
+        repos = snap["repos"] if snap else []
+        counts = {
+            "updates": sum(1 for r in repos if r["state"] in (engine.UPDATE, engine.REBUILD)),
+            "off_main": sum(1 for r in repos if r["state"] == engine.OFF_DEFAULT_UPDATES),
+            "attention": sum(1 for r in repos if r["state"] in (engine.DIVERGED, engine.ERROR) or (r["blockers"] and r["state"] != engine.OK)),
+            "ok": sum(1 for r in repos if r["state"] in (engine.OK, engine.OFF_DEFAULT)),
+        }
+        current = console.jobs.current()
+        return {
+            "user": user,
+            "snap": snap,
+            "repos": repos,
+            "counts": counts,
+            "auto_count": sum(1 for r in repos if r["auto"]),
+            "jobs": console.jobs.list(),
+            "current": current,
+            "csrf": request.session.get("csrf", ""),
+            "self_service": settings.self_service,
+            "check_interval": settings.check_interval,
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard(request: Request):
+        user = current_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=303)
+        return templates.TemplateResponse(request, "dashboard.html", page_context(request, user))
+
+    @app.get("/partials/{name}", response_class=HTMLResponse)
+    def partial(request: Request, name: str):
+        user = require_user(request)
+        if name not in {"repos", "jobs", "summary"}:
+            raise HTTPException(status_code=404)
+        return templates.TemplateResponse(request, f"_{name}.html", page_context(request, user))
+
+    # -- API ---------------------------------------------------------------------
+    def start(request: Request, kind: str, title: str, fn, repo: str = ""):
+        user = require_user(request)
+        require_csrf(request)
+        try:
+            job = console.jobs.submit(kind, title, user, fn, repo=repo)
+        except Busy as exc:
+            return JSONResponse({"error": f"Busy: {exc}"}, status_code=409)
+        return JSONResponse({"job": job.to_dict()}, status_code=202)
+
+    @app.post("/api/check")
+    def api_check(request: Request):
+        return start(request, "check", "Check for updates", console.job_check)
+
+    @app.post("/api/update-all")
+    def api_update_all(request: Request):
+        return start(request, "update-all", "Update everything on main/master", console.job_update_all)
+
+    @app.post("/api/repo/{action}")
+    async def api_repo(request: Request, action: str):
+        if action not in {"build", "update", "switch"}:
+            raise HTTPException(status_code=404)
+        require_user(request)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            body = {}
+        path = str(body.get("repo", "")) if isinstance(body, dict) else ""
+        snap = console.store.snapshot() or {"repos": []}
+        repo = next((r for r in snap["repos"] if r["path"] == path), None)
+        if repo is None:
+            return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
+        verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
+        return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"])
+
+    @app.post("/api/jobs/{job_id}/cancel")
+    def api_cancel(request: Request, job_id: str):
+        require_user(request)
+        require_csrf(request)
+        if not console.jobs.cancel(job_id):
+            return JSONResponse({"error": "That job is not running"}, status_code=409)
+        return JSONResponse({"ok": True})
+
+    @app.get("/api/jobs/{job_id}")
+    def api_job(request: Request, job_id: str):
+        require_user(request)
+        job = console.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404)
+        return {"job": job.to_dict()}
+
+    @app.get("/api/jobs/{job_id}/log")
+    def api_job_log(request: Request, job_id: str):
+        require_user(request)
+        if console.jobs.get(job_id) is None:
+            raise HTTPException(status_code=404)
+        text, _ = console.jobs.read_log(job_id)
+        return PlainTextResponse(text)
+
+    @app.get("/api/jobs/{job_id}/stream")
+    async def api_stream(request: Request, job_id: str):
+        require_user(request)
+        if console.jobs.get(job_id) is None:
+            raise HTTPException(status_code=404)
+
+        async def events():
+            offset = 0
+            while True:
+                job = console.jobs.get(job_id)
+                finished = job is None or job.status in FINISHED
+                text, offset = console.jobs.read_log(job_id, offset)
+                for line in text.splitlines():
+                    yield f"data: {json.dumps(line)}\n\n"
+                if finished:
+                    payload = job.to_dict() if job else {}
+                    yield f"event: done\ndata: {json.dumps(payload)}\n\n"
+                    return
+                if await request.is_disconnected():
+                    return
+                await asyncio.sleep(0.5)
+
+        return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException):
+        if request.url.path.startswith(("/api/", "/partials/")):
+            return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
+        if exc.status_code == 401:
+            return RedirectResponse("/login", status_code=303)
+        return PlainTextResponse(str(exc.detail), status_code=exc.status_code)
+
+    return app

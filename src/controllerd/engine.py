@@ -1,0 +1,267 @@
+"""Discovery of source-built services and per-repo update status."""
+
+from __future__ import annotations
+
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from .config import Settings
+from .dockerctl import Docker
+from .gitrepo import Git, GitError
+
+# Repo states, in the order the dashboard lists them.
+UPDATE = "update"  # on main/master, origin has new commits: pull + build
+REBUILD = "rebuild"  # on main/master and current, but the running image is older than the code
+OFF_DEFAULT_UPDATES = "off-default-updates"  # on another branch while main/master moved
+DIVERGED = "diverged"  # local main/master has commits origin does not
+ERROR = "error"
+OFF_DEFAULT = "off-default"  # on another branch, nothing new on main/master
+OK = "ok"
+
+STATE_ORDER = [UPDATE, REBUILD, OFF_DEFAULT_UPDATES, DIVERGED, ERROR, OFF_DEFAULT, OK]
+STATE_LABELS = {
+    UPDATE: "Update available",
+    REBUILD: "Needs rebuild",
+    OFF_DEFAULT_UPDATES: "Not on main, updates waiting",
+    DIVERGED: "Diverged",
+    ERROR: "Error",
+    OFF_DEFAULT: "Not on main",
+    OK: "Up to date",
+}
+
+
+@dataclass
+class ServiceInfo:
+    name: str
+    container: str
+    context: str
+    paths: List[str]  # build inputs, relative to the repo root
+    image_created: Optional[float] = None
+
+
+@dataclass
+class RepoInfo:
+    path: str
+    services: List[ServiceInfo] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return repo_name(self.path)
+
+
+@dataclass
+class Skipped:
+    service: str
+    context: str
+    reason: str
+
+
+def repo_name(path: str) -> str:
+    if path.startswith("/opt/"):
+        return path[len("/opt/"):]
+    return path
+
+
+def _service_paths(top: str, context: str, dockerfile: str) -> List[str]:
+    ctx = os.path.relpath(os.path.realpath(context), os.path.realpath(top))
+    paths = [ctx]
+    df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
+    df_rel = os.path.relpath(os.path.realpath(df), os.path.realpath(top))
+    inside = ctx == "." or df_rel == ctx or df_rel.startswith(ctx.rstrip("/") + "/")
+    if not inside and not df_rel.startswith(".."):
+        paths.append(df_rel)
+    return paths
+
+
+def discover(docker: Docker) -> Tuple[List[RepoInfo], List[Skipped]]:
+    """Running services that are built from a local git checkout, grouped by repo."""
+    build = docker.build_services()
+    running = docker.running()
+    repos: Dict[str, RepoInfo] = {}
+    skipped: List[Skipped] = []
+    tops: Dict[str, Optional[str]] = {}
+    for name in sorted(build):
+        if name not in running:
+            continue
+        ctx = build[name]["context"]
+        if ctx not in tops:
+            tops[ctx] = Git.toplevel(ctx) if os.path.isdir(ctx) else None
+        top = tops[ctx]
+        if not top:
+            skipped.append(Skipped(name, ctx, "build context is not a git checkout"))
+            continue
+        svc = ServiceInfo(name, running[name], ctx, _service_paths(top, ctx, build[name]["dockerfile"]))
+        repos.setdefault(top, RepoInfo(top)).services.append(svc)
+    created = docker.image_created([s.container for r in repos.values() for s in r.services])
+    for repo in repos.values():
+        for svc in repo.services:
+            svc.image_created = created.get(svc.container)
+    return sorted(repos.values(), key=lambda r: r.name.lower()), skipped
+
+
+@dataclass
+class RepoStatus:
+    name: str
+    path: str
+    services: List[str]
+    state: str = OK
+    branch: Optional[str] = None
+    default_branch: Optional[str] = None
+    head: Optional[str] = None
+    head_subject: str = ""
+    remote_head: Optional[str] = None
+    behind: int = 0
+    ahead: int = 0
+    tracked_changes: int = 0
+    untracked: int = 0
+    default_elsewhere: Optional[str] = None
+    stale_services: List[str] = field(default_factory=list)
+    incoming: List[dict] = field(default_factory=list)
+    blockers: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    error: str = ""
+    web_url: str = ""
+
+    @property
+    def on_default(self) -> bool:
+        return bool(self.branch) and self.branch == self.default_branch
+
+    @property
+    def auto(self) -> bool:
+        """Safe to pull and build without asking."""
+        return self.state in (UPDATE, REBUILD) and not self.blockers
+
+    @property
+    def label(self) -> str:
+        return STATE_LABELS.get(self.state, self.state)
+
+    def to_dict(self) -> dict:
+        data = asdict(self)
+        data["on_default"] = self.on_default
+        data["auto"] = self.auto
+        data["label"] = self.label
+        return data
+
+
+def web_url(remote_url: str) -> str:
+    m = re.match(r"^(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)(.+?)(?:\.git)?/?$", remote_url)
+    return f"https://github.com/{m.group(1)}" if m else ""
+
+
+def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[List[str], Dict[str, str]]:
+    """Services whose running image predates the checked-out code.
+
+    Returns (stale service names, service -> sha to record as "assumed built").
+    With a build record the answer is a git diff of the service's build inputs;
+    without one it falls back to comparing commit time with the image's age.
+    """
+    stale: List[str] = []
+    assume: Dict[str, str] = {}
+    for svc in repo.services:
+        rec = built.get(svc.name)
+        if rec and rec.get("repo") == repo.path and git.has_commit(rec.get("sha", "")):
+            if rec["sha"] != head and git.changed(rec["sha"], head, svc.paths):
+                stale.append(svc.name)
+            continue
+        commit_time = git.last_commit_time(svc.paths)
+        if svc.image_created is None or commit_time is None:
+            continue
+        if commit_time > svc.image_created:
+            stale.append(svc.name)
+        else:
+            assume[svc.name] = head
+    return stale, assume
+
+
+def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = True) -> Tuple[RepoStatus, Dict[str, str]]:
+    git = Git(repo.path)
+    st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
+    assume: Dict[str, str] = {}
+    try:
+        st.web_url = web_url(git.remote_url(settings.remote))
+        if fetch:
+            try:
+                git.fetch(settings.remote, timeout=settings.fetch_timeout)
+            except GitError as exc:
+                st.error = f"fetch failed: {exc}"
+        st.default_branch = git.default_branch(settings.remote)
+        st.branch = git.current_branch()
+        st.head = git.rev("HEAD")
+        st.head_subject = git.subject("HEAD") if st.head else ""
+        st.tracked_changes, st.untracked = git.changes()
+        if not st.default_branch:
+            st.state = ERROR
+            st.error = st.error or f"{settings.remote} has no main or master branch"
+            return st, assume
+        remote_ref = f"{settings.remote}/{st.default_branch}"
+        st.remote_head = git.rev(remote_ref)
+        st.behind = git.count(f"HEAD..{remote_ref}")
+        st.ahead = git.count(f"{remote_ref}..HEAD")
+        if st.behind:
+            st.incoming = git.log(f"HEAD..{remote_ref}", limit=15)
+        stale, assume = stale_services(git, repo, st.head or "", built)
+        st.stale_services = stale
+        if not st.on_default:
+            st.default_elsewhere = git.worktree_branches().get(st.default_branch)
+    except GitError as exc:
+        st.state = ERROR
+        st.error = str(exc)
+        return st, {}
+
+    if st.on_default:
+        if st.behind and st.ahead:
+            st.state = DIVERGED
+            st.blockers.append(f"local {st.default_branch} has {st.ahead} commit(s) that are not on {remote_ref}")
+        elif st.behind:
+            st.state = UPDATE
+        elif st.stale_services:
+            st.state = REBUILD
+        else:
+            st.state = OK
+        if st.ahead and not st.behind:
+            st.notes.append(f"{st.ahead} local commit(s) not pushed to {remote_ref}")
+    else:
+        st.state = OFF_DEFAULT_UPDATES if st.behind else OFF_DEFAULT
+        if st.default_elsewhere:
+            st.blockers.append(f"{st.default_branch} is checked out in another worktree ({st.default_elsewhere})")
+        if not st.branch:
+            st.notes.append("HEAD is detached")
+    if st.tracked_changes:
+        st.blockers.append(f"{st.tracked_changes} tracked file(s) have uncommitted changes")
+    if st.untracked:
+        st.notes.append(f"{st.untracked} untracked file(s)")
+    if st.error and st.state == OK:
+        st.state = ERROR
+    elif st.error:
+        st.notes.append(st.error)
+    return st, assume
+
+
+def check_all(settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6) -> dict:
+    """Inspect every repo and return a JSON-able snapshot (also saved to the store)."""
+    repos, skipped = discover(docker)
+    built = store.built()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch), repos))
+    for repo, (st, assume) in zip(repos, results):
+        for service, sha in assume.items():
+            store.record_build(service, repo.path, sha, assumed=True)
+    statuses = [st for st, _ in results]
+    statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
+    snapshot = {
+        "checked_at": int(time.time()),
+        "fetched": fetch,
+        "repos": [s.to_dict() for s in statuses],
+        "skipped": [asdict(s) for s in skipped],
+    }
+    store.save_snapshot(snapshot)
+    return snapshot
+
+
+def status_from_dict(data: dict) -> RepoStatus:
+    fields = {k: v for k, v in data.items() if k in RepoStatus.__dataclass_fields__}
+    return RepoStatus(**fields)

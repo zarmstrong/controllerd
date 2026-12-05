@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block body %}
+<header class="topbar">
+  <div class="brand">
+    <img src="/static/favicon.svg" alt="" width="28" height="28">
+    <span class="brand-name">controllerd</span>
+  </div>
+  <div class="topbar-right">
+    <span class="whoami">{{ user }}</span>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="btn btn-ghost btn-sm" type="submit">Sign out</button>
+    </form>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="main-col">
+    <div class="toolbar">
+      <div>
+        <h1>Source-built services</h1>
+        <p class="muted" id="checked-at">
+          {% if snap %}Last check <time data-ts="{{ snap.checked_at }}" title="{{ snap.checked_at|clocktime }}">{{ snap.checked_at|reltime }}</time>{% else %}Not checked yet{% endif %}
+          {% if check_interval %}· checks every {{ (check_interval / 60)|round|int }} min{% endif %}
+        </p>
+      </div>
+      <div class="toolbar-actions">
+        <button class="btn btn-ghost" data-endpoint="/api/check">Check now</button>
+        <button class="btn btn-primary" data-endpoint="/api/update-all"
+                data-confirm="Pull and rebuild every repo that is on main/master and has updates?">
+          Update all on main
+        </button>
+      </div>
+    </div>
+
+    <div id="summary">{% include "_summary.html" %}</div>
+
+    <div class="filters" role="tablist">
+      <button class="chip active" data-filter="all">All</button>
+      <button class="chip" data-filter="attention">Needs action</button>
+      <button class="chip" data-filter="ok">Up to date</button>
+    </div>
+
+    <div id="repos">{% include "_repos.html" %}</div>
+  </section>
+
+  <aside class="side-col">
+    <section class="panel console" id="console" data-current="{{ current.id if current else '' }}">
+      <header class="panel-head">
+        <div>
+          <h2 id="console-title">Console</h2>
+          <p class="muted" id="console-sub">Pick a job to see its output</p>
+        </div>
+        <div class="console-actions">
+          <span class="status-dot" id="console-status" data-status="idle"></span>
+          <button class="btn btn-danger btn-sm" id="cancel-job" hidden>Cancel</button>
+        </div>
+      </header>
+      <pre class="log" id="log" aria-live="polite"></pre>
+    </section>
+
+    <section class="panel">
+      <header class="panel-head"><h2>Recent jobs</h2></header>
+      <div id="jobs">{% include "_jobs.html" %}</div>
+    </section>
+  </aside>
+</main>
+
+<div class="toast" id="toast" role="status" hidden></div>
+{% endblock %}
+{% block scripts %}<script src="/static/app.js?v={{ version }}" defer></script>{% endblock %}

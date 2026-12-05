@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Sign in · controllerd{% endblock %}
+{% block body_class %}login-page{% endblock %}
+{% block body %}
+<main class="login-shell">
+  <div class="login-glow" aria-hidden="true"></div>
+  <section class="login-card">
+    <div class="brand brand-lg">
+      <img src="/static/favicon.svg" alt="" width="40" height="40">
+      <div>
+        <h1>controllerd</h1>
+        <p>Build control for the zachs_stack containers</p>
+      </div>
+    </div>
+
+    {% if not configured %}
+    <div class="notice">
+      <strong>No users yet.</strong>
+      Create one on the host, then sign in:
+      <code>docker exec -it controllerd controllerd set-password</code>
+    </div>
+    {% endif %}
+
+    {% if error %}
+    <div class="alert" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login" class="login-form" autocomplete="on">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>
+        <span>Username</span>
+        <input name="username" value="{{ username }}" autocomplete="username" autocapitalize="none" spellcheck="false" required {% if not username %}autofocus{% endif %}>
+      </label>
+      <label>
+        <span>Password</span>
+        <input name="password" type="password" autocomplete="current-password" required {% if username %}autofocus{% endif %}>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Sign in</button>
+    </form>
+    <p class="login-foot">LAN only · v{{ version }}</p>
+  </section>
+</main>
+{% endblock %}

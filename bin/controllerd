@@ -1,0 +1,6 @@
+#!/bin/sh
+# Host entry point for the CLI. Only `serve` needs the Python dependencies;
+# every other command runs on the system python3 with the standard library.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+PYTHONPATH="$here/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m controllerd "$@"

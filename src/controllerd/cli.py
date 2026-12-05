@@ -1,0 +1,249 @@
+"""Command line interface. Everything except `serve` uses only the standard library."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+from typing import List, Optional
+
+from . import engine, notify
+from .config import Settings
+from .dockerctl import DockerError
+from .gitrepo import GitError
+from .ops import ActionError, Ops
+from .store import Busy, Store
+
+COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+STATE_COLORS = {
+    engine.UPDATE: "36", engine.REBUILD: "36", engine.OFF_DEFAULT_UPDATES: "33",
+    engine.DIVERGED: "31", engine.ERROR: "31", engine.OFF_DEFAULT: "2", engine.OK: "32",
+}
+
+
+def c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if COLOR else text
+
+
+def log(line: str) -> None:
+    print(line, flush=True)
+
+
+def ask(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
+
+
+def print_status(snap: dict) -> None:
+    repos = snap["repos"]
+    width = max([len(r["name"]) for r in repos] + [4])
+    for r in repos:
+        branch = r["branch"] or "(detached)"
+        if not r["on_default"]:
+            branch = c(branch, "33")
+        extra = []
+        if r["behind"]:
+            extra.append(f"{r['behind']} new on {r['default_branch']}")
+        if r["stale_services"] and r["state"] == engine.REBUILD:
+            extra.append("stale: " + ", ".join(r["stale_services"]))
+        extra += r["blockers"] + ([r["error"]] if r["error"] else [])
+        label = c(f"{r['label']:<29}", STATE_COLORS.get(r["state"], "0"))
+        print(f"{r['name']:<{width}}  {label} {branch:<12} {'; '.join(extra)}")
+    for s in snap["skipped"]:
+        print(c(f"skipped {s['service']}: {s['reason']}", "2"))
+
+
+def cmd_status(settings: Settings, store: Store, args) -> int:
+    ops = Ops(settings, store, log if not args.json else (lambda _l: None))
+    with store.run_lock(timeout=args.wait_lock):
+        snap = ops.check(fetch=not args.no_fetch) if not args.json else engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
+    if args.json:
+        print(json.dumps(snap, indent=2))
+    else:
+        print()
+        print_status(snap)
+    return 0
+
+
+def cmd_update(settings: Settings, store: Store, args) -> int:
+    """The original build.sh-style flow: build what's on main, then offer to switch the rest."""
+    ops = Ops(settings, store, log)
+    failures = 0
+    with store.run_lock(timeout=args.wait_lock):
+        snap = ops.check(fetch=True)
+        statuses = [engine.status_from_dict(r) for r in snap["repos"]]
+        auto = [s for s in statuses if s.auto]
+        print()
+        if not auto:
+            print("Nothing to build on main/master.")
+        for st in auto:
+            print(c(f"== {st.name}: {st.label.lower()}", "1"))
+            if args.dry_run:
+                what = f"pull {st.behind} commit(s) and rebuild" if st.behind else "rebuild " + ", ".join(st.stale_services)
+                print(f"   would {what}")
+                continue
+            try:
+                if not ops.update(ops.find(st.path)):
+                    failures += 1
+            except (ActionError, GitError) as exc:
+                print(c(f"   skipped: {exc}", "31"))
+                failures += 1
+
+        blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
+        attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]
+        off = [s for s in statuses if s.state == engine.OFF_DEFAULT_UPDATES]
+        if blocked or attention:
+            print()
+            print(c("Needs a look (not built):", "1"))
+            for s in blocked + attention:
+                print(f"  {s.name}: " + "; ".join(s.blockers + ([s.error] if s.error else [])))
+        if off:
+            print()
+            print(c("Updates waiting on main/master, but the checkout is on another branch:", "1"))
+            for s in off:
+                why = f" ({'; '.join(s.blockers)})" if s.blockers else ""
+                print(f"  {s.name}: on {s.branch or 'detached HEAD'}, {s.behind} new commit(s) on {s.default_branch}{why}")
+            interactive = sys.stdin.isatty() and not args.no_prompt and not args.dry_run
+            if not interactive:
+                print("Run interactively (without --no-prompt/--dry-run) to switch them, or use: controllerd switch <repo>")
+            for s in off if interactive else []:
+                if s.blockers:
+                    print(f"  {s.name}: can't switch: {'; '.join(s.blockers)}")
+                    continue
+                if not ask(f"Switch {s.name} from {s.branch or 'detached HEAD'} to {s.default_branch} and build?"):
+                    continue
+                try:
+                    if not ops.switch(ops.find(s.path)):
+                        failures += 1
+                except (ActionError, GitError) as exc:
+                    print(c(f"  {s.name}: {exc}", "31"))
+                    failures += 1
+    return 1 if failures else 0
+
+
+def cmd_build(settings: Settings, store: Store, args) -> int:
+    ops = Ops(settings, store, log)
+    with store.run_lock(timeout=args.wait_lock):
+        repo = ops.find(args.repo)
+        services = args.services.split(",") if args.services else None
+        return 0 if ops.build(repo, services) else 1
+
+
+def cmd_switch(settings: Settings, store: Store, args) -> int:
+    ops = Ops(settings, store, log)
+    with store.run_lock(timeout=args.wait_lock):
+        repo = ops.find(args.repo)
+        st = ops.status(repo)
+        if not args.yes and sys.stdin.isatty():
+            if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
+                return 1
+        return 0 if ops.switch(repo) else 1
+
+
+def cmd_check(settings: Settings, store: Store, args) -> int:
+    ops = Ops(settings, store, log)
+    with store.run_lock(timeout=args.wait_lock):
+        snap = ops.check(fetch=True)
+    if args.notify:
+        notify.notify(settings, store, snap, log)
+    return 0
+
+
+def cmd_set_password(settings: Settings, store: Store, args) -> int:
+    from .auth import MIN_PASSWORD, Users
+
+    username = args.username or input("Username: ").strip()
+    if not username:
+        print("A username is required.", file=sys.stderr)
+        return 2
+    password = getpass.getpass(f"New password for {username} (min {MIN_PASSWORD} chars): ")
+    if password != getpass.getpass("Repeat it: "):
+        print("The passwords don't match.", file=sys.stderr)
+        return 2
+    try:
+        Users(store).set_password(username, password)
+    except ValueError as exc:
+        print(f"Not saved: {exc}", file=sys.stderr)
+        return 2
+    print(f"Saved. Existing sessions for {username} are signed out.")
+    return 0
+
+
+def cmd_serve(settings: Settings, store: Store, args) -> int:
+    import uvicorn
+
+    from .web import create_app
+
+    uvicorn.run(create_app(settings), host=args.host, port=args.port, proxy_headers=False, access_log=False)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="controllerd", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name: str, help_: str, lock: bool = True):
+        sp = sub.add_parser(name, help=help_, description=help_)
+        if lock:
+            sp.add_argument("--wait-lock", type=float, default=0, metavar="SECONDS",
+                            help="wait this long if another run holds the lock (default: fail at once)")
+        return sp
+
+    sp = add("status", "Fetch every repo and show what needs building")
+    sp.add_argument("--no-fetch", action="store_true", help="use the refs already fetched")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(fn=cmd_status)
+
+    sp = add("update", "Build repos on main/master that have updates, then offer to switch the rest")
+    sp.add_argument("--dry-run", action="store_true", help="fetch and report, change nothing")
+    sp.add_argument("--no-prompt", action="store_true", help="never ask to switch branches")
+    sp.set_defaults(fn=cmd_update)
+
+    sp = add("build", "Rebuild a repo's running services from its current checkout")
+    sp.add_argument("repo", help="path, name under /opt, or directory name")
+    sp.add_argument("--services", help="comma-separated subset of the repo's services")
+    sp.set_defaults(fn=cmd_build)
+
+    sp = add("switch", "Check out main/master in a repo, fast-forward it and build")
+    sp.add_argument("repo")
+    sp.add_argument("--yes", "-y", action="store_true")
+    sp.set_defaults(fn=cmd_switch)
+
+    sp = add("check", "Fetch and save a snapshot for the console (and optionally notify Discord)")
+    sp.add_argument("--notify", action="store_true")
+    sp.set_defaults(fn=cmd_check)
+
+    sp = add("set-password", "Create a console user or change its password", lock=False)
+    sp.add_argument("--username")
+    sp.set_defaults(fn=cmd_set_password)
+
+    sp = add("serve", "Run the web console", lock=False)
+    sp.add_argument("--host", default="0.0.0.0")
+    sp.add_argument("--port", type=int, default=8080)
+    sp.set_defaults(fn=cmd_serve)
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    settings = Settings.from_env()
+    store = Store(settings.data_dir)
+    try:
+        return args.fn(settings, store, args)
+    except Busy as exc:
+        print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
+        return 75
+    except (ActionError, GitError, DockerError) as exc:
+        print(f"controllerd: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

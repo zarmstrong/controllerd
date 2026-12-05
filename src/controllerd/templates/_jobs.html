@@ -1,0 +1,15 @@
+{% if not jobs %}
+<p class="muted pad">No jobs yet.</p>
+{% else %}
+<ul class="job-list">
+  {% for j in jobs %}
+  <li>
+    <button class="job" data-job="{{ j.id }}" data-title="{{ j.title }}" data-status="{{ j.status }}">
+      <span class="status-dot" data-status="{{ j.status }}"></span>
+      <span class="job-title">{{ j.title }}</span>
+      <span class="job-meta muted">{{ j.user }} · <time data-ts="{{ j.created|int }}" title="{{ j.created|clocktime }}">{{ j.created|reltime }}</time>{% if j.summary %} · {{ j.summary }}{% endif %}</span>
+    </button>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}

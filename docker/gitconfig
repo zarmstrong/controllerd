@@ -1,0 +1,11 @@
+# System git config for the controllerd image.
+[safe]
+	# The /opt checkouts are owned by root on the host; the container also runs
+	# as root, but git checks ownership per path, so trust every mounted repo.
+	directory = *
+[url "git@github.com:"]
+	# Some checkouts use https remotes, which need gh's credential helper on the
+	# host. The container has root's SSH key instead, so fetch them over SSH.
+	insteadOf = https://github.com/
+[init]
+	defaultBranch = main

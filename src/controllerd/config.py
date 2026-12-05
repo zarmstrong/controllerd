@@ -1,0 +1,68 @@
+"""Runtime settings, read from CONTROLLERD_* environment variables."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+# src/controllerd/config.py -> the repository root
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return int(raw)
+
+
+@dataclass
+class Settings:
+    # Directory holding the Compose project (docker-compose.yml and .env).
+    compose_dir: Path
+    # State, logs, credentials and the session key. Shared by the CLI and the
+    # web console, so both must see the same path.
+    data_dir: Path
+    # Compose service name of the console itself. It is never rebuilt in place
+    # from inside its own container (that would kill the build half-way).
+    self_service: str
+    # True when running inside the controllerd container.
+    in_container: bool
+    # External URL of the console, used in notifications.
+    public_url: str
+    # Discord channel webhook for "updates available" notices; empty = off.
+    discord_webhook_url: str
+    # Seconds between scheduled checks; 0 disables the scheduler.
+    check_interval: int
+    # Per-repo git fetch timeout in seconds.
+    fetch_timeout: int
+    # Mark the session cookie Secure (the console is served over HTTPS).
+    cookie_secure: bool
+    # Session lifetime in seconds.
+    session_max_age: int
+    # Git remote whose main/master is tracked.
+    remote: str = "origin"
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            compose_dir=Path(os.environ.get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
+            data_dir=Path(os.environ.get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
+            self_service=os.environ.get("CONTROLLERD_SELF_SERVICE", "controllerd"),
+            in_container=_env_bool("CONTROLLERD_IN_CONTAINER", False),
+            public_url=os.environ.get("CONTROLLERD_PUBLIC_URL", "").rstrip("/"),
+            discord_webhook_url=os.environ.get("CONTROLLERD_DISCORD_WEBHOOK_URL", "").strip(),
+            check_interval=_env_int("CONTROLLERD_CHECK_INTERVAL", 3600),
+            fetch_timeout=_env_int("CONTROLLERD_FETCH_TIMEOUT", 120),
+            cookie_secure=_env_bool("CONTROLLERD_COOKIE_SECURE", True),
+            session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600),
+            remote=os.environ.get("CONTROLLERD_REMOTE", "origin"),
+        )
