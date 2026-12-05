@@ -168,5 +168,19 @@ def test_second_job_while_busy_is_refused(client, settings):
     assert "in progress" in job["summary"]
 
 
+def test_stream_resumes_from_last_event_id(client, upstream):
+    login(client)
+    token = page_csrf(client)
+    job = wait_job(client, client.post("/api/check", headers={"X-CSRF-Token": token}).json()["job"]["id"])
+    full = client.get(f"/api/jobs/{job['id']}/stream").text
+    ids = re.findall(r"^id: (\d+)$", full, re.M)
+    assert len(ids) >= 3
+    resumed = client.get(f"/api/jobs/{job['id']}/stream", headers={"Last-Event-ID": ids[1]}).text
+    first_lines = re.findall(r"^data: (.*)$", full, re.M)
+    resumed_lines = re.findall(r"^data: (.*)$", resumed, re.M)
+    assert resumed_lines == first_lines[2:]
+    assert "event: done" in resumed
+
+
 def test_healthz(client):
     assert client.get("/healthz").text == "ok"

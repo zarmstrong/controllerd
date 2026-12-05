@@ -341,21 +341,31 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         require_user(request)
         if console.jobs.get(job_id) is None:
             raise HTTPException(status_code=404)
+        # EventSource reconnects on its own (for example after a proxy timeout)
+        # and sends the last id it saw: the byte offset into the log.
+        last_id = request.headers.get("last-event-id", "")
+        start_offset = int(last_id) if last_id.isdigit() else 0
 
         async def events():
-            offset = 0
+            offset = start_offset
+            beat = time.monotonic()
+            yield "retry: 3000\n\n"
             while True:
                 job = console.jobs.get(job_id)
                 finished = job is None or job.status in FINISHED
-                text, offset = console.jobs.read_log(job_id, offset)
-                for line in text.splitlines():
-                    yield f"data: {json.dumps(line)}\n\n"
+                text, _ = console.jobs.read_log(job_id, offset)
+                for line in text.splitlines(keepends=True):
+                    offset += len(line.encode("utf-8"))
+                    yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"
                 if finished:
                     payload = job.to_dict() if job else {}
                     yield f"event: done\ndata: {json.dumps(payload)}\n\n"
                     return
                 if await request.is_disconnected():
                     return
+                if time.monotonic() - beat >= 15:
+                    beat = time.monotonic()
+                    yield ": keep-alive\n\n"
                 await asyncio.sleep(0.5)
 
         return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
