@@ -108,6 +108,8 @@ class Console:
                 # A fetch failure from the last check stays until a fetch succeeds.
                 old_error = (previous.get(repo.path) or {}).get("error") or ""
                 unresolved = old_error.startswith("fetch failed") and not ops.fetched_ok(repo.path)
+                if ops.fetch_error(repo.path):
+                    old_error, unresolved = ops.fetch_error(repo.path), True  # this action's fetch failed
                 st, _ = engine.inspect_repo(
                     self.settings, repo, built, fetch=False, cancel=ops.cancel,
                     # A new job's Ops hasn't fetched: use what the last check heard.

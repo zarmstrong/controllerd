@@ -43,6 +43,7 @@ class Ops:
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
+        self._fetch_errors: dict = {}  # repo path -> error of this Ops' failed fetch
         # Multi-repo runs (update all, CLI update) hand the console's own
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
@@ -87,8 +88,20 @@ class Ops:
         )
         if fetch and st.default_branch and not st.error:
             self._remote_defaults[repo.path] = st.default_branch
+        if fetch:
+            self._note_fetch(repo.path, st.error)
         self.cancel.check()
         return st
+
+    def _note_fetch(self, path: str, error: Optional[str]) -> None:
+        if (error or "").startswith("fetch failed"):
+            self._fetch_errors[path] = error
+        else:
+            self._fetch_errors.pop(path, None)
+
+    def fetch_error(self, path: str) -> str:
+        """The error of this Ops' last fetch of the repo, if it failed."""
+        return self._fetch_errors.get(path, "")
 
     def check(self, fetch: bool = True) -> dict:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
@@ -98,6 +111,7 @@ class Ops:
             for r in snap["repos"]:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
+                self._note_fetch(r["path"], r.get("error"))
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -162,7 +176,7 @@ class Ops:
             )
         return seen
 
-    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict) -> None:
+    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0) -> None:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
         matches neither state, so the record is made never to match."""
@@ -181,7 +195,10 @@ class Ops:
         for s in svcs:
             image = images.get(current[s.name], ("", None))[0]
             tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
-            if (tree, modes) != before.get(s.name):
+            touched = started and (git.newest_input_time(s.paths, s.ignores) or 0) > started
+            if (tree, modes) != before.get(s.name) or touched:
+                # Same fingerprints but touched: edited and put back (an undo)
+                # while docker read it, so the image may hold the other version.
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = "changed-during-build"
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
@@ -209,6 +226,7 @@ class Ops:
             deps = set()
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
+        started = time.time()
         before = {
             s.name: (git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths))
             for s in repo.services if s.name in others
@@ -236,7 +254,7 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                self._record(repo, others, head, before)
+                self._record(repo, others, head, before, started)
                 self.log(f"Built and restarted: {', '.join(others)}")
             else:
                 self.log(f"docker compose exited with {code}")

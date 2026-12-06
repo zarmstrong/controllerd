@@ -146,6 +146,22 @@ class Git:
                 raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
         return branch
 
+    def newest_input_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
+        """Newest mtime/ctime among every tracked and untracked input file:
+        a file edited and restored has unchanged content but a new ctime."""
+        names = set(self.zlist("ls-files", "-z", "--", *paths)) | set(self.context_files(paths, ignores))
+        newest: Optional[float] = None
+        for rel in names:
+            if self.cancel is not None:
+                self.cancel.check()
+            try:
+                st = os.lstat(os.path.join(self.path, rel))
+            except OSError:
+                continue
+            t = max(st.st_mtime, st.st_ctime)
+            newest = t if newest is None else max(newest, t)
+        return newest
+
     def local_change_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
         """When the uncommitted inputs last changed: the newest ctime among
         changed tracked files and untracked inputs (a deleted file counts by

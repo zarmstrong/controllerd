@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import socket
 from datetime import datetime
@@ -12,6 +13,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
 
+
+
+DETACHED_TIMEOUT = 45  # seconds for `docker run -d` of the self-update helper
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
     names = []
@@ -99,6 +103,11 @@ class Docker:
                 # Everything that shapes the image besides the files: args, target, ...
                 # The service-level platform picks the build platform too.
                 shaping = {"build": build, "platform": svc.get("platform")}
+                # Without one, compose builds for DOCKER_DEFAULT_PLATFORM.
+                # Only counted when set, so unset keeps earlier records valid.
+                default_platform = os.environ.get("DOCKER_DEFAULT_PLATFORM", "").strip()
+                if default_platform and not svc.get("platform") and not build.get("platforms"):
+                    shaping["default_platform"] = default_platform
                 entry["config_hash"] = hashlib.sha256(json.dumps(shaping, sort_keys=True).encode()).hexdigest()[:16]
             # compose config escapes "$" as "$$" in its output, paths included.
             context = _unescape((build or {}).get("context"))
@@ -188,7 +197,10 @@ class Docker:
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:
         cmd = ["docker", "run", "-d", "--rm", *args]
         log("$ " + " ".join(cmd))
-        res = procs.run(cmd, timeout=120)
+        # Not cancellable (a half-made launch is worse than a finished one),
+        # but bounded well inside the console's shutdown wait
+        # (jobs.SHUTDOWN_WAIT), so a stalled docker can't outlive shutdown.
+        res = procs.run(cmd, timeout=DETACHED_TIMEOUT)
         for line in (res.stdout + res.stderr).strip().splitlines():
             log(line)
         return res.returncode
