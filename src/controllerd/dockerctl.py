@@ -102,6 +102,9 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
         key, value = m.group(1), m.group(2)
         if key in (None, "path", "env_file"):
             found += _scalars(value)
+        elif key == "project_directory":
+            # The included project reads its default .env from there.
+            found += [os.path.join(d, ".env") for d in _scalars(value)]
     from .config import _interpolate
 
     found = [_interpolate(f, env or {}) for f in found]

@@ -27,6 +27,7 @@ from .auth import MAX_USERNAME, RateLimiter, Users
 from .config import Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
+from .procs import CancelToken
 from .store import Busy, Store
 
 HERE = Path(__file__).resolve().parent
@@ -96,6 +97,37 @@ class Console:
                 pass
 
     # -- jobs ----------------------------------------------------------------
+    def _refresh_after(self, ctx: JobContext, ops: Ops, paths) -> None:
+        """_refresh after an action, also when it was cancelled or failed: the
+        dashboard must not keep showing a state the action invalidated (say,
+        "Up to date" for a build cancelled half-way). A cancelled job gets
+        a short refresh of its own, unless the console is shutting down."""
+        try:
+            if not ctx.cancel.cancelled:
+                self._refresh(ops, paths if paths is not None else {r.path for r in ops.repos()})
+                return
+        except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
+            if not ctx.cancel.cancelled:
+                ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
+        if self._stop.is_set():
+            return
+
+        class _Fresh:
+            def __init__(self, ctx):
+                self.job, self.log, self.cancel = ctx.job, ctx.log, CancelToken()
+
+        fresh = _Fresh(ctx)
+        timer = threading.Timer(30, fresh.cancel.cancel)  # a bounded refresh
+        timer.daemon = True
+        timer.start()
+        try:
+            again = self.ops_factory(fresh)
+            self._refresh(again, paths if paths is not None else {r.path for r in again.repos()})
+        except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
+            ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
+        finally:
+            timer.cancel()
+
     def _refresh(self, ops: Ops, paths) -> None:
         """Re-inspect repos after an action so the dashboard shows the result."""
         snap = self.store.snapshot()
@@ -138,8 +170,11 @@ class Console:
 
     def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
-        results = ops.update_all()
-        self._refresh(ops, {r.path for r in ops.repos()})
+        try:
+            results = ops.update_all()
+        finally:
+            # Also after a failure part-way: earlier repos may be updated.
+            self._refresh_after(ctx, ops, None)
         if not results:
             return JobResult(True, "nothing to update")
         built = sum(1 for _, r in results if r == "built")
@@ -159,7 +194,7 @@ class Console:
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
             finally:
-                self._refresh(ops, {repo.path})
+                self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
 
         return fn

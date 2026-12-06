@@ -267,10 +267,12 @@ class Ops:
         state = {}
         for f in files:
             try:
-                st = os.stat(f)
+                st, link = os.stat(f), os.lstat(f)
             except OSError:
                 continue
-            state[f] = (st.st_mtime, st.st_ctime)
+            # Times, plus which file it is: a symlink retargeted at an
+            # older file changes no times but the identity (and the link's).
+            state[f] = (st.st_mtime, st.st_ctime, link.st_ctime, (st.st_dev, st.st_ino), (link.st_dev, link.st_ino))
         return state
 
     def _config_changed_since(self, started: float, before: Optional[dict] = None) -> bool:
@@ -280,7 +282,11 @@ class Ops:
         removed again entirely within the build can't be seen.)"""
         now = self._config_state()
         for f in sorted(set(now) | set(before or {})):
-            if f not in now or (before is not None and f not in before) or max(now[f]) > started:
+            if (
+                f not in now
+                or (before is not None and (f not in before or before[f][3:] != now[f][3:]))
+                or max(now[f][:3]) > started
+            ):
                 self.log(f"{f} changed during the build")
                 return True
         return False
