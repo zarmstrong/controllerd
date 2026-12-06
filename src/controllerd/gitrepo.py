@@ -492,11 +492,20 @@ class Git:
         CRLF<->LF edit, but COPY takes the raw bytes. (The reference is the
         checkout form, `git cat-file --filters`, since that's what an image
         built from a clean checkout contains.)"""
-        if not self.normalizes():
-            return False
+        normalizes = self.normalizes()
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             parts = meta.split()
+            if len(parts) > 1 and parts[0] == "160000":
+                # A submodule: its own attributes decide; check its files.
+                inner = os.path.join(self.path, rel)
+                if os.path.exists(os.path.join(inner, ".git")) and Git(
+                    inner, timeout=self.timeout, cancel=self.cancel
+                ).raw_changed_after(["."], when):
+                    return True
+                continue
+            if not normalizes:
+                continue
             if len(parts) < 2 or parts[0] not in ("100644", "100755"):
                 continue
             if self.cancel is not None:

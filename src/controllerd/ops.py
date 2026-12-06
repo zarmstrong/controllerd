@@ -199,6 +199,27 @@ class Ops:
             )
         return seen
 
+    def _check_unchanged_config(self, repo: RepoInfo, names: Sequence[str]) -> None:
+        """The compose config just read (by _check_dependencies) must still
+        describe the selected services as checked: the shared compose file
+        can change meanwhile, and compose builds what it says now."""
+        build = self.docker.build_services(self._services)
+        changed = []
+        for svc in repo.services:
+            if svc.name not in names:
+                continue
+            if svc.name not in build:
+                changed.append(f"{svc.name} (no longer built from a local checkout)")
+                continue
+            paths, external, config, _, _ = engine._build_inputs(repo.path, svc.name, build)
+            if (build[svc.name]["context"], paths, external, config) != (svc.context, svc.paths, svc.external, svc.config_hash):
+                changed.append(svc.name)
+        if changed:
+            raise ActionError(
+                f"{repo.name}: the compose configuration changed since the check ({', '.join(changed)}); "
+                "run a new check, then build"
+            )
+
     def _record(
         self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0,
         along: Sequence[str] = (),
@@ -261,6 +282,7 @@ class Ops:
         if others:
             # Only what compose runs here; the console's own build is checked by its helper.
             deps = self._check_dependencies(repo, others)
+            self._check_unchanged_config(repo, others)
         else:
             deps = set()
         head = git.rev("HEAD") or ""
