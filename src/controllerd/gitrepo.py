@@ -16,6 +16,10 @@ from .fsutil import open_regular
 MUTATE_TIMEOUT = 60
 
 
+# Paths are paths: a directory named ":(glob)x" or "a[1]" must not turn into
+# pathspec magic or a wildcard.
+GIT = ("git", "--literal-pathspecs")
+
 # Diffs as git computes them itself: no external diff programs or textconv
 # (they can print nothing for a real change) and submodule changes shown
 # whatever submodule.<name>.ignore / diff.ignoreSubmodules say.
@@ -52,7 +56,7 @@ class Git:
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
         return procs.run(
-            ["git", "-C", self.path, *args],
+            [*GIT, "-C", self.path, *args],
             timeout=timeout or self.timeout,
             cancel=self.cancel if cancellable else None,
             protect=not cancellable,
@@ -72,7 +76,7 @@ class Git:
     def zlist(self, *args: str) -> List[str]:
         """NUL-separated output (-z) as a list. Read as bytes and decoded with
         os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
-        res = procs.run(["git", "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
+        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -91,14 +95,14 @@ class Git:
     # -- queries ------------------------------------------------------------
     @staticmethod
     def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> Optional[str]:
-        res = procs.run(["git", "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
+        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
         # Only drop git's line terminator: whitespace can be part of a path.
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
 
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
         args = ["fetch", "--quiet", "--prune", remote]
-        res = procs.run(["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
+        res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -129,7 +133,7 @@ class Git:
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
         res = procs.run(
-            ["git", "-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
+            [*GIT, "-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
             timeout=timeout, cancel=cancel,
         )
         if res.returncode != 0:
@@ -153,7 +157,7 @@ class Git:
         have = self._run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"]).stdout.strip()
         if not wildcard or any(s.startswith("^") for s in specs) or have != tips.get(branch):
             args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
-            res = procs.run(["git", "-C", self.path, *args], timeout=timeout, cancel=cancel)
+            res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout, cancel=cancel)
             if res.returncode != 0:
                 msg = (res.stderr or "").strip().splitlines()
                 raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -268,8 +272,12 @@ class Git:
             if os.path.isfile(path):
                 return True
         # .gitattributes files take effect tracked, untracked or even ignored.
-        names = self.zlist("ls-files", "-z", "--cached", "--others", "--", ":(glob)**/.gitattributes")
-        return bool(names)
+        res = procs.run(
+            ["git", "--glob-pathspecs", "-C", self.path, "ls-files", "-z", "--cached", "--others",
+             "--", "**/.gitattributes"],
+            timeout=self.timeout, cancel=self.cancel,
+        )
+        return res.returncode == 0 and bool(res.stdout.strip("\0"))
 
     def mode_fingerprint(self, paths: Sequence[str]) -> str:
         """Hash of tracked inputs' metadata git doesn't see.
@@ -407,7 +415,7 @@ class Git:
         # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
         # U+FFFD, making different edits look the same.
         diff = procs.run(
-            ["git", "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
+            [*GIT, "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
             timeout=120, cancel=self.cancel, binary=True,
         )
         if diff.returncode != 0:
@@ -520,7 +528,7 @@ class Git:
             if st.st_size > RAW_COMPARE_MAX:
                 return True  # too big to compare in memory: can't vouch for it
             res = procs.run(
-                ["git", "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
+                [*GIT, "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
                 timeout=self.timeout, cancel=self.cancel, binary=True,
             )
             if res.returncode != 0 or len(res.stdout) != st.st_size:

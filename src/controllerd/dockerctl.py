@@ -59,7 +59,7 @@ def parse_docker_time(value: str) -> Optional[float]:
         return None
 
 
-def _includes(path: str) -> List[str]:
+def _includes(path: str, env: Optional[dict] = None) -> List[str]:
     """Files named in a compose file's top-level `include:` (short `- file`,
     long `path:`/`env_file:` with a value or a list, flow `[a, b]`, quoted
     or not), relative to that file. A small reader for this one key, not
@@ -85,6 +85,9 @@ def _includes(path: str) -> List[str]:
         key, value = m.group(1), m.group(2)
         if key in (None, "path", "env_file"):
             found += _scalars(value)
+    from .config import _interpolate
+
+    found = [_interpolate(f, env or {}) for f in found]
     return [f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f)) for f in found]
 
 
@@ -178,6 +181,7 @@ class Docker:
                 found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
                 todo += found[:1]
         files: List[str] = []
+        env = self._project_env()  # include paths may use ${VARS}
         main = {os.path.normpath(f) for f in todo}
         while todo:
             f = os.path.normpath(todo.pop(0))
@@ -187,7 +191,7 @@ class Docker:
             if f not in main and f.endswith((".yml", ".yaml")):
                 # An included project reads the .env next to it on its own.
                 files.append(os.path.join(os.path.dirname(f), ".env"))
-            todo += [i for i in _includes(f) if i not in files]
+            todo += [i for i in _includes(f, env) if i not in files]
         return list(dict.fromkeys(files + self.env_files()))
 
     def _compose(self, *args: str, timeout: float = 180):

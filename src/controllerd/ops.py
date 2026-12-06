@@ -528,7 +528,9 @@ class Ops:
             # remote guessing. Upstream is set by hand: --track refuses refs a
             # single-branch clone's fetch refspec doesn't map (fetch_default
             # fetches them anyway).
-            cmd = ["switch", "--quiet", "--no-guess", "--no-track", "-c", branch, remote_ref]
+            # From the commit that was inspected: another worktree's fetch can
+            # have moved the ref since.
+            cmd = ["switch", "--quiet", "--no-guess", "--no-track", "-c", branch, st.remote_head or remote_ref]
         self.log(f"$ git -C {repo.path} " + " ".join(cmd))
         self.cancel.check()
         try:
@@ -553,12 +555,13 @@ class Ops:
                 git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False, timeout=left())
         except GitError as exc:
             raise ActionError(str(exc)) from None
+        self._refuse_hook_changes(git, repo)  # the precise reason, if a hook made changes
         st = self.status(repo, fetch=False)
+        if st.blockers:
+            # Re-inspected after the switch: what was checked out, and what a
+            # fast-forward would bring in, must pass the same checks.
+            raise ActionError(f"{repo.name}: switched to {branch}, but not building: " + "; ".join(st.blockers))
         if st.behind:
-            if st.blockers:
-                # Re-inspected after the switch: what the fast-forward would
-                # bring in must pass the same checks (submodules, ...).
-                raise ActionError(f"{repo.name}: switched to {branch}, but not pulling: " + "; ".join(st.blockers))
             self._fast_forward(git, st)
         self._refuse_hook_changes(git, repo)
         self.cancel.check()
