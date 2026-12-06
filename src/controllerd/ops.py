@@ -264,13 +264,18 @@ class Ops:
         started = time.time()
         if not others:
             self._dep_inputs = {}
+        running = {s.name for s in repo.services}
+        # Running dependencies compose rebuilds along get a build record like
+        # the selected services (so a change during the build keeps them
+        # stale); the others are only watched for the job's result.
+        rebuilt_along = [d for d in self._dep_inputs if d in running and d not in others and d not in own]
         deps_before = {
             d: (git.tree_fingerprint(p, ign), git.mode_fingerprint(p))
-            for d, (p, ign) in self._dep_inputs.items() if d not in others
+            for d, (p, ign) in self._dep_inputs.items() if d not in others and d not in running
         }
         before = {
             s.name: (git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths))
-            for s in repo.services if s.name in others
+            for s in repo.services if s.name in others or s.name in rebuilt_along
         }
         ok = True
         if others:
@@ -302,7 +307,7 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                moved = self._record(repo, others, head, before, started)
+                moved = self._record(repo, [*others, *rebuilt_along], head, before, started)
                 for dep, (p, ign) in self._dep_inputs.items():
                     if dep in deps_before and (
                         (git.tree_fingerprint(p, ign), git.mode_fingerprint(p)) != deps_before[dep]

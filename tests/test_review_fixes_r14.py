@@ -76,21 +76,26 @@ def test_env_secret_services_build_without_cache(settings, checkout, monkeypatch
 def test_protected_interrupt_keeps_deadline():
     t0 = time.monotonic()
     real_communicate = subprocess.Popen.communicate
+    real_first_wait = procs._communicate
     calls = []
 
-    def communicate(self, input=None, timeout=None):
+    def first_wait(proc, timeout, partial):
         calls.append(timeout)
-        if len(calls) == 1:
-            time.sleep(0.6)
-            raise KeyboardInterrupt  # the interrupt, 0.6s into a 1s budget
+        time.sleep(0.6)
+        raise KeyboardInterrupt  # the interrupt, 0.6s into a 1s budget
+
+    def communicate(self, input=None, timeout=None):
+        calls.append(timeout)  # the protected wait for the command to finish
         return real_communicate(self, input, timeout)
 
+    procs._communicate = first_wait
     subprocess.Popen.communicate = communicate
     try:
         with pytest.raises(KeyboardInterrupt):
             procs.run(["sleep", "5"], timeout=1.0, protect=True)
     finally:
         subprocess.Popen.communicate = real_communicate
+        procs._communicate = real_first_wait
     assert calls[1] is not None and calls[1] <= 0.5
     assert time.monotonic() - t0 < 2.5
 

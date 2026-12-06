@@ -8,13 +8,15 @@ the caller (and the run lock) has gone.
 
 from __future__ import annotations
 
+import codecs
 import os
+import select
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Optional, Sequence
+from typing import Callable, Optional, Sequence, Tuple
 
 LogFn = Callable[[str], None]
 GRACE = 10.0
@@ -208,6 +210,7 @@ def run(
         cancel.check()
     proc: Optional[subprocess.Popen] = None
     started = time.monotonic()
+    partial = {"out": b"", "err": b""}  # what a timed-out command printed
     try:
         # Signals are deferred until proc is set, so cleanup below always
         # knows the child; the try covers every instruction after Popen.
@@ -230,7 +233,7 @@ def run(
         if proc is None:
             return missing
         started = time.monotonic()
-        out, err = proc.communicate(timeout=timeout)
+        out, err = _communicate(proc, timeout, partial)
         # Still inside the try: a signal arriving before the shield goes to
         # the cleanup below; inside it, it waits until leftovers are stopped.
         with _Shield():
@@ -242,8 +245,9 @@ def run(
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
         stop_group(proc)
-        out, err = proc.communicate()
-        return subprocess.CompletedProcess(list(cmd), 124, _out(out, binary), f"timed out after {timeout}s")
+        _close_pipes(proc)  # a child that left the group may still hold them
+        proc.wait()
+        return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
     except BaseException:
         if proc is None:
             raise
@@ -267,12 +271,97 @@ def run(
     return subprocess.CompletedProcess(list(cmd), proc.returncode, _out(out, binary), _text(err))
 
 
+DRAIN = 2.0  # seconds of output still read after a command exits
+
+
+def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict) -> Tuple[bytes, bytes]:
+    """Like proc.communicate(timeout), except that it returns once the command
+    has exited and DRAIN seconds have passed: a child that detached into its
+    own session (setsid) and kept the pipes open can't hold it up for ever,
+    and no stop_group reaches it. Raises TimeoutExpired; partial gets the
+    output read so far."""
+    bufs = {proc.stdout.fileno(): bytearray(), proc.stderr.fileno(): bytearray()}
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    open_fds = set(bufs)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    exited_at: Optional[float] = None
+    try:
+        while open_fds:
+            ready, _, _ = select.select(list(open_fds), [], [], 0.1)
+            for fd in ready:
+                chunk = os.read(fd, 65536)
+                if chunk:
+                    bufs[fd] += chunk
+                else:
+                    open_fds.discard(fd)
+            now = time.monotonic()
+            if exited_at is None and proc.poll() is not None:
+                exited_at = now
+            if exited_at is not None and now - exited_at >= DRAIN:
+                break
+            if deadline is not None and now >= deadline:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+        left = None if deadline is None else max(0.0, deadline - time.monotonic())
+        proc.wait(timeout=left)
+    finally:
+        partial["out"], partial["err"] = bytes(bufs[out_fd]), bytes(bufs[err_fd])
+    _close_pipes(proc)
+    return partial["out"], partial["err"]
+
+
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None and not pipe.closed:
+            pipe.close()
+
+
 def _text(data: Optional[bytes]) -> str:
     return (data or b"").decode("utf-8", "replace").replace("\r\n", "\n")
 
 
 def _out(data: Optional[bytes], binary: bool):
     return (data or b"") if binary else _text(data)
+
+
+def _stream_lines(proc: subprocess.Popen, log: LogFn) -> None:
+    """Send proc's output to log line by line until the pipe closes, or until
+    DRAIN seconds after the command exited (see _communicate). Line endings
+    as in text mode: \r\n and a lone \r end a line too."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    fd = proc.stdout.fileno()
+    pending = ""
+    exited_at: Optional[float] = None
+
+    def emit(text: str, final: bool) -> str:
+        """Log the complete lines of text; return the incomplete rest."""
+        text = text.replace("\r\n", "\n")
+        hold = ""
+        if not final and text.endswith("\r"):
+            text, hold = text[:-1], "\r"  # maybe the first half of \r\n
+        lines = text.replace("\r", "\n").split("\n")
+        rest = lines.pop()
+        for line in lines:
+            log(line)
+        if final:
+            if rest:
+                log(rest)
+            return ""
+        return rest + hold
+
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if ready:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            pending = emit(pending + decoder.decode(chunk), final=False)
+        if exited_at is None and proc.poll() is not None:
+            exited_at = time.monotonic()
+        if exited_at is not None and time.monotonic() - exited_at >= DRAIN:
+            break
+    pending += decoder.decode(b"", final=True)
+    if pending:
+        emit(pending, final=True)
 
 
 def stream(
@@ -294,17 +383,14 @@ def stream(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                errors="replace",
+                bufsize=0,
                 start_new_session=True,
             )
             if cancel is not None:
                 cancel.attach(proc)
         _Starting.armed()
         assert proc.stdout is not None
-        for line in proc.stdout:
-            log(line.rstrip("\n"))
+        _stream_lines(proc, log)
         code = proc.wait()
         if _group_alive(proc.pid):
             stop_group(proc)

@@ -158,7 +158,10 @@ class Git:
         directory's times behind. (Directories also move for ignored files
         created or removed in them, so this errs towards "changed".)"""
         files = set(self.zlist("ls-files", "-z", "--", *paths)) | set(self.context_files(paths, ignores))
-        names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | {"."}
+        # The repo root only when an input is the whole repo: unrelated files
+        # created there must not invalidate a build of a subdirectory.
+        root = {"."} if any(p in (".", "") for p in paths) else set()
+        names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | root
         newest: Optional[float] = None
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
