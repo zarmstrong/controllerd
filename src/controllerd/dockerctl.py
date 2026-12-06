@@ -137,7 +137,7 @@ class Docker:
 
     def own_image(self) -> Optional[str]:
         """Image ID of the container this process runs in (by its hostname)."""
-        res = procs.run(["docker", "inspect", "--format", "{{.Image}}", socket.gethostname()], timeout=30)
+        res = procs.run(["docker", "inspect", "--format", "{{.Image}}", socket.gethostname()], timeout=30, cancel=self.cancel)
         image = res.stdout.strip()
         return image if res.returncode == 0 and image else None
 

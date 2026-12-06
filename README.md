@@ -67,8 +67,10 @@ Limitations:
 Cancel (or stopping the console or CLI) stops the running job's commands:
 SIGTERM to each command's process group, SIGKILL 10 seconds later. The one
 exception is `git merge` / `git switch`, which always run to completion (or
-their timeout): killing git mid-checkout can leave a half-updated tree and a
-stale `index.lock`. Cancellation takes effect right after them.
+their 60-second timeout), even on Ctrl-C or SIGTERM: killing git mid-checkout
+can leave a half-updated tree and a stale `index.lock`. Cancellation takes
+effect right after them. The console's shutdown waits for that, which is why
+`compose.yaml` gives it a 120-second `stop_grace_period`.
 
 ## CLI
 

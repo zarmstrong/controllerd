@@ -54,13 +54,41 @@ def _line(repo: dict) -> str:
     return f"- {name}: {repo['error'] or 'check failed'}"
 
 
+MAX_MESSAGE = 1900  # Discord allows 2000 characters
+
+
+def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[dict]]]:
+    """Messages of at most MAX_MESSAGE characters, each with the repos it covers."""
+    header = "**controllerd: updates available**"
+    footer = f"Build from the console: <{public_url}>" if public_url else ""
+    room = MAX_MESSAGE - len(header) - len(footer) - 2
+    messages: List[Tuple[str, List[dict]]] = []
+    lines: List[str] = []
+    repos: List[dict] = []
+    size = 0
+
+    def flush() -> None:
+        if lines:
+            messages.append(("\n".join([header, *lines] + ([footer] if footer else [])), list(repos)))
+            lines.clear()
+            repos.clear()
+
+    for repo in items:
+        line = _line(repo)
+        if len(line) > room:
+            line = line[: room - 3] + "..."
+        if size + len(line) + 1 > room:
+            flush()
+            size = 0
+        lines.append(line)
+        repos.append(repo)
+        size += len(line) + 1
+    flush()
+    return messages
+
+
 def format_message(items: List[dict], public_url: str) -> str:
-    lines = ["**controllerd: updates available**"]
-    lines += [_line(r) for r in items]
-    if public_url:
-        lines.append(f"Build from the console: <{public_url}>")
-    text = "\n".join(lines)
-    return text if len(text) <= 1900 else text[:1880] + "\n... (truncated)"
+    return "\n\n".join(text for text, _ in format_messages(items, public_url))
 
 
 def send_discord(url: str, content: str) -> None:
@@ -91,11 +119,25 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         if not settings.discord_webhook_url:
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
             return 0
-        try:
-            sender(settings.discord_webhook_url, format_message(items, settings.public_url))
-        except Exception as exc:  # noqa: BLE001 - a failed notice must not fail the check
-            log(f"Discord notification failed: {exc}")
+        sent: List[dict] = []
+        for text, repos in format_messages(items, settings.public_url):
+            try:
+                sender(settings.discord_webhook_url, text)
+            except Exception as exc:  # noqa: BLE001 - a failed notice must not fail the check
+                log(f"Discord notification failed: {exc}")
+                break
+            sent += repos
+        unsent = {r["path"] for r in items} - {r["path"] for r in sent}
+        for path in unsent:
+            # Not announced: keep the old record so the next check tries again.
+            if path in notified:
+                record[path] = notified[path]
+            else:
+                record.pop(path, None)
+        if sent:
+            log(f"Notified Discord about {len(sent)} repo(s)")
+        if not sent:
             return 0
-        log(f"Notified Discord about {len(items)} repo(s)")
+        items = sent
     store.update("notified.json", {}, lambda _old: record)
     return len(items)

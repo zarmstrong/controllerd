@@ -136,7 +136,8 @@ def test_discover_groups_by_repo_and_skips_non_git(settings, docker_for, tmp_pat
 
 def test_dockerfile_outside_context_is_a_build_input(checkout):
     paths, external, _ = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
-    assert paths == ["app", "docker/app.Dockerfile"] and external == []
+    # The Dockerfile's own (future) .dockerignore counts too: docker would use it.
+    assert paths == ["app", "docker/app.Dockerfile", "docker/app.Dockerfile.dockerignore"] and external == []
     assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile")[:2] == (["."], [])
 
 

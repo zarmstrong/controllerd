@@ -114,9 +114,15 @@ def run(
     cwd: Optional[str] = None,
     timeout: Optional[float] = None,
     cancel: Optional[CancelToken] = None,
+    protect: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Never raises on a non-zero exit,
-    but raises Cancelled when cancel fires before or during the run."""
+    but raises Cancelled when cancel fires before or during the run.
+
+    protect: the command must not be killed half-way (it changes a checkout).
+    An interrupt of the caller (Ctrl-C, SIGTERM) then waits for it to finish
+    within its timeout before propagating.
+    """
     if cancel is not None:
         cancel.check()
     try:
@@ -142,7 +148,13 @@ def run(
         out, err = proc.communicate()
         return subprocess.CompletedProcess(list(cmd), 124, out or "", f"timed out after {timeout}s")
     except BaseException:
-        stop_group(proc)
+        if protect:
+            try:
+                proc.communicate(timeout=timeout)
+            except BaseException:  # noqa: BLE001 - out of time (or interrupted again)
+                stop_group(proc)
+        else:
+            stop_group(proc)
         raise
     finally:
         if cancel is not None:

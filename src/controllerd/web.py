@@ -152,7 +152,7 @@ class Console:
     def begin_shutdown(self) -> None:
         """Stop scheduling, end log streams and cancel the running job, without waiting."""
         self._stop.set()
-        self.jobs.cancel_current("Console is shutting down: cancelling.")
+        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
 
     @property
     def stopping(self) -> bool:

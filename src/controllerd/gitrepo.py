@@ -11,8 +11,8 @@ from . import procs
 from .dockerignore import DockerIgnore
 
 
-# Untracked files larger than this are fingerprinted by size and mtime only.
-FINGERPRINT_MAX_BYTES = 8 << 20
+# Merges and switches are never killed half-way; console shutdown waits this long.
+MUTATE_TIMEOUT = 60
 
 
 class GitError(Exception):
@@ -28,18 +28,30 @@ class Git:
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
         return procs.run(
-            ["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=self.cancel if cancellable else None
+            ["git", "-C", self.path, *args],
+            timeout=timeout or self.timeout,
+            cancel=self.cancel if cancellable else None,
+            protect=not cancellable,
         )
 
     def mutate(self, *args: str, timeout: Optional[float] = None) -> str:
         """Run a command that changes the checkout (merge, switch).
 
-        Never interrupted by cancellation: killing git mid-checkout can leave
-        a half-updated tree and a stale index.lock. Bounded by the timeout.
+        Never interrupted by cancellation or signals: killing git mid-checkout
+        can leave a half-updated tree and a stale index.lock. Bounded by
+        MUTATE_TIMEOUT, which console shutdown waits out.
         """
         if self.cancel is not None:
             self.cancel.check()
-        return self.out(*args, timeout=timeout, cancellable=False)
+        return self.out(*args, timeout=timeout or MUTATE_TIMEOUT, cancellable=False)
+
+    def zlist(self, *args: str) -> List[str]:
+        """NUL-separated output (-z) as a list, names kept byte-exact."""
+        res = self._run(args)
+        if res.returncode != 0:
+            msg = (res.stderr or "").strip().splitlines()
+            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+        return [p for p in res.stdout.split("\0") if p]
 
     def out(self, *args: str, timeout: Optional[float] = None, cancellable: bool = True) -> str:
         res = self._run(args, timeout, cancellable)
@@ -78,6 +90,37 @@ class Git:
     def has_commit(self, sha: str) -> bool:
         return bool(sha) and self.ok("cat-file", "-e", sha + "^{commit}")
 
+    def fetch_default(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
+        """Fetch main/master explicitly when the remote's fetch refspecs leave
+        it out (a clone made with --single-branch of a feature branch);
+        otherwise the default branch would never be seen, or go stale."""
+        specs = self._run(["config", "--get-all", f"remote.{remote}.fetch"]).stdout.split()
+        if any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs):
+            return  # the normal fetch already covers every branch
+        timeout = timeout or self.timeout
+        cancel = cancel or self.cancel
+        res = procs.run(
+            ["git", "-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
+            timeout=timeout, cancel=cancel,
+        )
+        if res.returncode != 0:
+            msg = (res.stderr or "").strip().splitlines()
+            raise GitError(f"git ls-remote {remote}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+        head, heads = None, set()
+        for line in res.stdout.splitlines():
+            if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+                head = line[len("ref: refs/heads/"):].split("\t", 1)[0]
+            elif "\trefs/heads/" in line:
+                heads.add(line.split("\trefs/heads/", 1)[1])
+        branch = head if head in {"main", "master"} and head in heads else next((b for b in ("main", "master") if b in heads), None)
+        if not branch:
+            return
+        args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
+        res = procs.run(["git", "-C", self.path, *args], timeout=timeout, cancel=cancel)
+        if res.returncode != 0:
+            msg = (res.stderr or "").strip().splitlines()
+            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+
     def default_branch(self, remote: str) -> Optional[str]:
         """main or master on the remote, preferring the remote's HEAD.
 
@@ -111,7 +154,7 @@ class Git:
         """
         if ignores is None:
             ignores = {p: os.path.join(self.path, p, ".dockerignore") for p in paths}
-        untracked = [p for p in self.out("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split("\0") if p]
+        untracked = self.zlist("ls-files", "-z", "--others", "--exclude-standard", "--", *paths)
         matchers = {p: (DockerIgnore.load_file(ignores[p]) if ignores.get(p) else None) for p in paths}
         found = []
         for rel in untracked:
@@ -155,8 +198,6 @@ class Git:
                 h.update(f"mode:{st.st_mode:o}:".encode())
                 if stat.S_ISLNK(st.st_mode):
                     h.update(b"link:" + os.readlink(full).encode("utf-8", "surrogateescape"))
-                elif st.st_size > FINGERPRINT_MAX_BYTES:
-                    h.update(f"big:{st.st_size}:{st.st_mtime_ns}".encode())
                 else:
                     with open(full, "rb") as fh:
                         for chunk in iter(lambda: fh.read(1 << 20), b""):

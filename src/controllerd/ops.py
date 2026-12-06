@@ -191,6 +191,7 @@ class Ops:
     def _self_update(self, repo: RepoInfo) -> bool:
         """Rebuild this console from a helper container that outlives it."""
         image = self.docker.own_image()
+        self.cancel.check()
         if not image:
             self.log("Cannot find this container's image; rebuild the console from the host: /opt/controllerd/build.sh")
             return False
@@ -215,6 +216,8 @@ class Ops:
             image, "-c", script, "sh", logfile,
             "controllerd", "build", f"--services={self.settings.self_service}", "--wait-lock=600", "--", repo.path,
         ]
+        # Last point to back out: once started, the helper outlives this job.
+        self.cancel.check()
         code = self.docker.run_detached(args, self.log)
         if code != 0:
             return False

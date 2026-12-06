@@ -13,7 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .config import Settings
 from .dockerctl import Docker
 from .procs import CancelToken
-from .dockerignore import ignore_file_for
+from .dockerignore import DockerIgnore, ignore_file_for
 from .gitrepo import Git, GitError
 
 # Repo states, in the order the dashboard lists them.
@@ -89,19 +89,27 @@ def _service_paths(
     base = os.path.realpath(top)
     ctx = os.path.relpath(os.path.realpath(context), base)
     df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
+    ignore_file = ignore_file_for(context, df)
     paths = [ctx]
-    ignores = {ctx: ignore_file_for(context, df)}
+    ignores = {ctx: ignore_file}
     external: List[str] = []
-    for p, is_dockerfile in [(df, True)] + [(e, False) for e in extra]:
+    matcher = DockerIgnore.load_file(ignore_file)
+    # The Dockerfile is always read, even when .dockerignore excludes it; its
+    # own <Dockerfile>.dockerignore (existing or not yet) decides what is sent.
+    candidates = [(df, "dockerfile"), (df + ".dockerignore", "ignore")] + [(e, "context") for e in extra]
+    for p, kind in candidates:
         rel = os.path.relpath(os.path.realpath(p), base)
         if rel == ".." or rel.startswith("../"):
-            external.append(p)
+            if kind != "ignore" or os.path.exists(p):
+                external.append(p)
             continue
         if rel in paths:
             continue
         covered = ctx == "." or rel.startswith(ctx.rstrip("/") + "/")
-        if is_dockerfile and covered:
-            continue  # inside the context: already an input
+        if covered and kind != "context":
+            inner = rel if ctx == "." else rel[len(ctx.rstrip("/")) + 1:]
+            if kind == "ignore" or not (matcher and matcher.excluded(inner)):
+                continue  # inside the context and sent with it (an ignore file is tracked by git as part of it)
         paths.append(rel)
         ignores[rel] = ""
     return paths, external, ignores
@@ -287,6 +295,7 @@ def inspect_repo(
         if fetch:
             try:
                 git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
         st.default_branch = git.default_branch(settings.remote)

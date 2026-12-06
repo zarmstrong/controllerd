@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
 from .dockerctl import DockerError
-from .gitrepo import GitError
+from .gitrepo import MUTATE_TIMEOUT, GitError
 from .ops import ActionError
 from .procs import GRACE, Cancelled, CancelToken
 from .store import Busy, Store
@@ -23,6 +23,10 @@ QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED = (
 )
 FINISHED = {SUCCEEDED, FAILED, CANCELLED, INTERRUPTED}
 MAX_HISTORY = 200
+# Long enough for a merge/switch that is never killed half-way, plus the
+# SIGTERM-to-SIGKILL grace of whatever runs after it. compose.yaml's
+# stop_grace_period must stay above this.
+SHUTDOWN_WAIT = MUTATE_TIMEOUT + GRACE + 10
 
 
 @dataclass
@@ -81,6 +85,7 @@ class JobManager:
         self.store = store
         self._lock = threading.Lock()
         self._current: Optional[JobContext] = None
+        self._closed = False
         self._jobs: Dict[str, Job] = {}
         for raw in store.read("jobs.json", []):
             job = Job(**raw)
@@ -119,6 +124,8 @@ class JobManager:
     def submit(self, kind: str, title: str, user: str, fn: JobFn, repo: str = "") -> Job:
         """Start fn in a thread. Raises Busy if a job is running."""
         with self._lock:
+            if self._closed:
+                raise Busy("the console is shutting down")
             if self._current is not None:
                 raise Busy(f"'{self._current.job.title}' is still running")
             job = Job(id=time.strftime("%Y%m%d%H%M%S-") + secrets.token_hex(3), kind=kind, title=title, user=user, repo=repo)
@@ -185,8 +192,10 @@ class JobManager:
         ctx.cancel.cancel()
         return True
 
-    def cancel_current(self, reason: str = "") -> Optional[JobContext]:
+    def cancel_current(self, reason: str = "", close: bool = False) -> Optional[JobContext]:
         with self._lock:
+            if close:
+                self._closed = True  # no job may start after shutdown began
             ctx = self._current
         if ctx is not None and not ctx.cancel.cancelled:
             if reason:
@@ -194,10 +203,11 @@ class JobManager:
             ctx.cancel.cancel()
         return ctx
 
-    def shutdown(self, timeout: float = GRACE + 15) -> None:
-        """Cancel the running job and wait for it, so its commands are stopped
-        before the process exits and releases the run lock."""
-        ctx = self.cancel_current("Console is shutting down: cancelling.")
+    def shutdown(self, timeout: float = SHUTDOWN_WAIT) -> None:
+        """Refuse new jobs, cancel the running one and wait for it, so its
+        commands are stopped (or, for a merge/switch, finished) before the
+        process exits and releases the run lock."""
+        ctx = self.cancel_current("Console is shutting down: cancelling.", close=True)
         if ctx is None:
             return
         deadline = time.monotonic() + timeout
