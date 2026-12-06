@@ -25,32 +25,55 @@ def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
     text = read_text(str(path))  # None for a FIFO: never block on one
     if text is None:
         return values
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or line.startswith("#"):
             continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        if key.startswith("export "):
-            key = key[len("export "):].strip()
-        value = value.strip()
+        # KEY=VALUE, or KEY: VALUE, optionally after "export".
+        m = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$", line)
+        if not m:
+            continue
+        key, value = m.group(1), m.group(2).strip()
         quote = value[:1] if value[:1] in ("'", '"') else ""
-        if quote == '"':
-            value = _double_quoted(value)
-        elif quote:
-            end = value.find(quote, 1)
-            value = value[1:end] if end > 0 else value[1:]  # anything after the closing quote is ignored
+        if quote:
+            # A quoted value may span lines, up to its closing quote.
+            while _closing_quote(value, quote) < 0 and i < len(lines):
+                value += "\n" + lines[i]
+                i += 1
+            value = _double_quoted(value) if quote == '"' else _single_quoted(value)
         else:
             # Unquoted: " #" starts a comment, as in compose's .env syntax.
-            for i, ch in enumerate(value):
-                if ch == "#" and i > 0 and value[i - 1] in " \t":
-                    value = value[:i].rstrip()
+            for j, ch in enumerate(value):
+                if ch == "#" and j > 0 and value[j - 1] in " \t":
+                    value = value[:j].rstrip()
                     break
         if quote != "'":  # single quotes are literal; otherwise compose interpolates
             value = _interpolate(value, values)
         values[key] = value
     return values
 
+
+def _closing_quote(value: str, quote: str) -> int:
+    """Index of the unescaped quote closing value[0], or -1."""
+    i = 1
+    while i < len(value):
+        if value[i] == "\\" and i + 1 < len(value) and (quote == '"' or value[i + 1] == "'"):
+            i += 2
+            continue
+        if value[i] == quote:
+            return i
+        i += 1
+    return -1
+
+
+def _single_quoted(value: str) -> str:
+    """The body of a '...' value: literal, except that \\' is a quote."""
+    end = _closing_quote(value, "'")
+    body = value[1:end] if end > 0 else value[1:]  # anything after the closing quote is ignored
+    return body.replace("\\'", "'")
 
 _ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "$": "$$"}
 

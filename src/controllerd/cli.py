@@ -75,83 +75,92 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     ops.defer_self_update = True
     failures = 0
-    with store.run_lock(timeout=args.wait_lock):
-        snap = ops.check(fetch=True)
-        statuses = [engine.status_from_dict(r) for r in snap["repos"]]
-        auto = [s for s in statuses if s.auto]
-        print()
-        if not auto:
-            print("Nothing to build on main/master.")
-        for st in auto:
-            print(c(f"== {st.name}: {st.label.lower()}", "1"))
-            if args.dry_run:
-                what = f"pull {st.behind} commit(s) and rebuild" if st.behind else "rebuild " + ", ".join(st.stale_services)
-                print(f"   would {what}")
-                continue
-            try:
-                if not ops.update(ops.find(st.path)):
-                    failures += 1
-            except (ActionError, GitError) as exc:
-                print(c(f"   skipped: {exc}", "31"))
-                failures += 1
-
-        blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
-        attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]
-        off = [s for s in statuses if s.state == engine.OFF_DEFAULT_UPDATES]
-        # Same policy as the console's "update all": a repo that should be on
-        # main/master but couldn't be checked is a failure, not a quiet skip.
-        failures += sum(
-            1 for s in statuses
-            if (s.error or s.state == engine.ERROR) and not (s.default_branch and not s.on_default)
-        )
-        if blocked or attention:
+    try:
+        with store.run_lock(timeout=args.wait_lock):
+            snap = ops.check(fetch=True)
+            statuses = [engine.status_from_dict(r) for r in snap["repos"]]
+            auto = [s for s in statuses if s.auto]
             print()
-            print(c("Needs a look (not built):", "1"))
-            for s in blocked + attention:
-                print(f"  {s.name}: " + "; ".join(s.blockers + ([s.error] if s.error and s.error not in s.blockers else [])))
-        if off:
-            print()
-            print(c("Updates waiting on main/master, but the checkout is on another branch:", "1"))
-            for s in off:
-                why = f" ({'; '.join(s.blockers)})" if s.blockers else ""
-                print(f"  {s.name}: on {s.branch or 'detached HEAD'}, {s.behind} new commit(s) on {s.default_branch}{why}")
-            interactive = sys.stdin.isatty() and not args.no_prompt and not args.dry_run
-            if not interactive:
-                print("Run interactively (without --no-prompt/--dry-run) to switch them, or use: controllerd switch <repo>")
-            for s in off if interactive else []:
-                if s.blockers:
-                    print(f"  {s.name}: can't switch: {'; '.join(s.blockers)}")
-                    continue
-                if not ask(f"Switch {s.name} from {s.branch or 'detached HEAD'} to {s.default_branch} and build?"):
+            if not auto:
+                print("Nothing to build on main/master.")
+            for st in auto:
+                print(c(f"== {st.name}: {st.label.lower()}", "1"))
+                if args.dry_run:
+                    what = f"pull {st.behind} commit(s) and rebuild" if st.behind else "rebuild " + ", ".join(st.stale_services)
+                    print(f"   would {what}")
                     continue
                 try:
-                    if not ops.switch(ops.find(s.path)):
+                    if not ops.update(ops.find(st.path)):
                         failures += 1
                 except (ActionError, GitError) as exc:
-                    print(c(f"  {s.name}: {exc}", "31"))
+                    print(c(f"   skipped: {exc}", "31"))
                     failures += 1
-        if ops.run_deferred_self_update() is False:
-            failures += 1
-    return 1 if failures else 0
+
+            blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
+            attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]
+            off = [s for s in statuses if s.state == engine.OFF_DEFAULT_UPDATES]
+            # Same policy as the console's "update all": a repo that should be on
+            # main/master but couldn't be checked is a failure, not a quiet skip.
+            failures += sum(
+                1 for s in statuses
+                if (s.error or s.state == engine.ERROR) and not (s.default_branch and not s.on_default)
+            )
+            if blocked or attention:
+                print()
+                print(c("Needs a look (not built):", "1"))
+                for s in blocked + attention:
+                    print(f"  {s.name}: " + "; ".join(s.blockers + ([s.error] if s.error and s.error not in s.blockers else [])))
+            if off:
+                print()
+                print(c("Updates waiting on main/master, but the checkout is on another branch:", "1"))
+                for s in off:
+                    why = f" ({'; '.join(s.blockers)})" if s.blockers else ""
+                    print(f"  {s.name}: on {s.branch or 'detached HEAD'}, {s.behind} new commit(s) on {s.default_branch}{why}")
+                interactive = sys.stdin.isatty() and not args.no_prompt and not args.dry_run
+                if not interactive:
+                    print("Run interactively (without --no-prompt/--dry-run) to switch them, or use: controllerd switch <repo>")
+                for s in off if interactive else []:
+                    if s.blockers:
+                        print(f"  {s.name}: can't switch: {'; '.join(s.blockers)}")
+                        continue
+                    if not ask(f"Switch {s.name} from {s.branch or 'detached HEAD'} to {s.default_branch} and build?"):
+                        continue
+                    try:
+                        if not ops.switch(ops.find(s.path)):
+                            failures += 1
+                    except (ActionError, GitError) as exc:
+                        print(c(f"  {s.name}: {exc}", "31"))
+                        failures += 1
+            if ops.run_deferred_self_update() is False:
+                failures += 1
+        return 1 if failures else 0
+    finally:
+        notify.outdate(store)  # an action may have resolved what older checks saw
 
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    with store.run_lock(timeout=args.wait_lock):
-        repo = ops.find(args.repo)
-        services = args.services.split(",") if args.services else None
-        return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
+    try:
+        with store.run_lock(timeout=args.wait_lock):
+            repo = ops.find(args.repo)
+            services = args.services.split(",") if args.services else None
+            return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
+    finally:
+        notify.outdate(store)  # an action may have resolved what older checks saw
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    with store.run_lock(timeout=args.wait_lock):
-        repo = ops.find(args.repo)
-        st = ops.status(repo)
-        if not args.yes and sys.stdin.isatty():
-            if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
-                return 1
-        return 0 if ops.switch(repo) else 1
+    try:
+        with store.run_lock(timeout=args.wait_lock):
+            repo = ops.find(args.repo)
+            st = ops.status(repo)
+            if not args.yes and sys.stdin.isatty():
+                if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
+                    return 1
+            return 0 if ops.switch(repo) else 1
+    finally:
+        notify.outdate(store)  # an action may have resolved what older checks saw
 
 
 def cmd_check(settings: Settings, store: Store, args) -> int:

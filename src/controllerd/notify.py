@@ -48,6 +48,19 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     return items, record
 
 
+def outdate(store: Store, cancel: Optional[CancelToken] = None) -> None:
+    """After an action: checks that started before it must not announce
+    what they saw (the action may have resolved it)."""
+    now = time.time()
+
+    def bump(notified: dict) -> dict:
+        notified[SEEN_AT] = max(notified.get(SEEN_AT, 0), now)
+        return notified
+
+    with store.lock("notify", cancel=cancel or CancelToken()):
+        store.update("notified.json", {}, bump)
+
+
 def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[CancelToken] = None) -> None:
     """Drop notice records of the given repos whose announced state (or
     check failure) is gone from the snapshot, as notify() does for a check."""

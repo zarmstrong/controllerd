@@ -15,6 +15,17 @@ from .procs import CancelToken, LogFn
 from .store import Store
 
 
+def _changed_after(files: Sequence[str], when: float) -> bool:
+    for f in files:
+        try:
+            st = os.stat(f)
+        except OSError:
+            return True  # gone
+        if max(st.st_mtime, st.st_ctime) > when:
+            return True
+    return False
+
+
 SELF_UPDATE_LOGS = 10
 INCOMPLETE = engine.INCOMPLETE
 # The console container's own variables, not the environment it was given.
@@ -58,6 +69,7 @@ class Ops:
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
         self._dep_inputs: dict = {}  # dependency service -> (paths, ignores), from _check_dependencies
+        self._dep_secrets: dict = {}  # dependency service -> its file-backed build secrets
         self._prior_records: dict = {}  # build records replaced by the incomplete marker
         self._fetch_errors: dict = {}  # repo path -> error of this Ops' failed fetch
         # Multi-repo runs (update all, CLI update) hand the console's own
@@ -192,6 +204,7 @@ class Ops:
             else:
                 # Compose rebuilds it too: its inputs are watched during the build.
                 self._dep_inputs[dep] = (dep_paths, dep_ignores)
+                self._dep_secrets[dep] = list(build.get("secret_files", []))
         if refused:
             raise ActionError(
                 f"{repo.name}: building {', '.join(names)} would also build dependencies it can't vouch for: "
@@ -220,20 +233,29 @@ class Ops:
                 "run a new check, then build"
             )
 
-    def _config_changed_since(self, started: float) -> bool:
-        """Whether a compose configuration file changed after `started`:
-        compose may have built with settings other than the checked ones,
-        even if the file is back as it was."""
+    def _config_state(self) -> dict:
+        """Compose configuration files that exist now: path -> (mtime, ctime)."""
         try:
             files = self.docker.config_files()
         except Exception:  # noqa: BLE001 - a fake or odd setup: nothing to watch
-            return False
+            return {}
+        state = {}
         for f in files:
             try:
                 st = os.stat(f)
             except OSError:
                 continue
-            if max(st.st_mtime, st.st_ctime) > started:
+            state[f] = (st.st_mtime, st.st_ctime)
+        return state
+
+    def _config_changed_since(self, started: float, before: Optional[dict] = None) -> bool:
+        """Whether the compose configuration changed after `started`: a file
+        edited (even if restored), created or deleted. Compose may have
+        built with settings other than the checked ones. (A file created and
+        removed again entirely within the build can't be seen.)"""
+        now = self._config_state()
+        for f in sorted(set(now) | set(before or {})):
+            if f not in now or (before is not None and f not in before) or max(now[f]) > started:
                 self.log(f"{f} changed during the build")
                 return True
         return False
@@ -305,6 +327,10 @@ class Ops:
         others = [n for n in names if n not in own]
         if others:
             # Only what compose runs here; the console's own build is checked by its helper.
+            # Watched from before validation: a compose change made while the
+            # checks below run must count too.
+            config_started = time.time()
+            config_before = self._config_state()
             deps = self._check_dependencies(repo, others)
             self._check_unchanged_config(repo, others)
         else:
@@ -362,6 +388,7 @@ class Ops:
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
             self.store.set_builds({n: dict(incomplete) for n in marked})
             selected_paths = [p for s in repo.services if s.name in marked for p in s.paths]
+            selected_paths += [p for d, (dp, _) in self._dep_inputs.items() if d not in marked for p in dp]
             if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
                 # Re-checked last, right before docker reads the files:
                 # edits made since the update's check were never vetted.
@@ -375,7 +402,7 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                config_moved = self._config_changed_since(started)
+                config_moved = self._config_changed_since(config_started, config_before)
                 moved = self._record(
                     repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along, config_moved=config_moved
                 )
@@ -383,6 +410,7 @@ class Ops:
                     if dep in deps_before and (
                         (git.tree_fingerprint(p, ign), git.mode_fingerprint(p)) != deps_before[dep]
                         or (git.newest_input_time(p, ign) or 0) > started
+                        or _changed_after(self._dep_secrets.get(dep, []), started)
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
                 self.log(f"Built and restarted: {', '.join(others)}")

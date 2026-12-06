@@ -150,7 +150,9 @@ def _service_paths(
             external.append(e)
         else:
             add(rel, os.path.join(e, ".dockerignore"))
-    for p in [context, *([df] if df else []), *extra]:
+    ignore_paths = [*([df + ".dockerignore"] if df else []), os.path.join(context, ".dockerignore"),
+                    *[os.path.join(e, ".dockerignore") for e in extra]]
+    for p in [context, *([df] if df else []), *extra, *ignore_paths]:
         for link in links_of(p):
             add(link, "")
     # Read by the builder no matter what .dockerignore excludes, and (for the
