@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -60,16 +61,39 @@ def parse_docker_time(value: str) -> Optional[float]:
 
 
 def _includes(path: str, env: Optional[dict] = None) -> List[str]:
-    """Files named in a compose file's top-level `include:` (short `- file`,
-    long `path:`/`env_file:` with a value or a list, flow `[a, b]`, quoted
-    or not), relative to that file. A small reader for this one key, not
-    YAML: compose YAML that it misreads only means a file isn't watched."""
+    """Every file named by a compose file's `include:` entries (their paths,
+    env files, and project directories' default .env) and `extends.file`,
+    relative to that file. See _references."""
+    entries, extends = _references(path, env)
+    out = list(extends)
+    for files, env_files in entries:
+        out += files + env_files
+    return out
+
+
+def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[str], List[str]]], List[str]]:
+    """What a compose file loads besides itself, interpolated with env:
+    ([(included files, the env files their project reads)], extends files).
+    Include entries are the short `- file` form, flow `[a, b]`, or long
+    form with path/env_file/project_directory (a value or a list). Compose
+    defaults: the project directory is the first file's, and its .env is
+    the env file. A small reader for these keys, not YAML: compose YAML
+    that it misreads only means a file isn't watched."""
+    from .config import _interpolate
     from .fsutil import read_text
 
     text = read_text(path) or ""
     base = os.path.dirname(path)
-    found: List[str] = []
+
+    def resolve(f: str) -> str:
+        f = _interpolate(f, env or {})
+        return f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f))
+
+    items: List[dict] = []  # raw include entries: key -> [values]
+    extends: List[str] = []
     inside = False
+    item_indent: Optional[int] = None
+    key_open: Optional[str] = None  # a key whose value continues as a list
     extends_indent: Optional[int] = None  # indent of an open `extends:` block
     for line in text.splitlines():
         bare = _strip_comment(line).rstrip()
@@ -77,44 +101,70 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
             continue
         if not line[0].isspace() and not bare.startswith("-"):
             inside = bare.startswith("include:")
+            item_indent, key_open = None, None
             if inside:
-                found += _scalars(bare[len("include:"):])
+                items += [{"path": [v]} for v in _scalars(bare[len("include:"):])]
             continue
+        indent = len(line) - len(line.lstrip())
         # extends: a service's settings (build ones included) can come from
         # another file: `extends: {file: ...}` or `file:` in an extends block.
-        indent = len(line) - len(line.lstrip())
-        if extends_indent is not None and (indent <= extends_indent):
+        if extends_indent is not None and indent <= extends_indent:
             extends_indent = None
         flow = re.search(r"\bextends:\s*\{(.*)\}", bare)
         if flow:
             m = re.search(r"\bfile:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)", flow.group(1))
             if m:
-                found += _scalars(m.group(1))
+                extends += _scalars(m.group(1))
         elif re.match(r"\s*extends:\s*$", bare):
             extends_indent = indent
         elif extends_indent is not None:
             m = re.match(r"\s*file:\s*(.+)$", bare)
             if m:
-                found += _scalars(m.group(1))
+                extends += _scalars(m.group(1))
         if not inside:
             continue
-        m = re.match(r"\s*(?:-\s*)?(?:([A-Za-z_]+):)?\s*(.*)$", bare)
+        stripped = bare.strip()
+        if stripped.startswith("-") and (item_indent is None or indent <= item_indent):
+            item_indent = indent  # a new include entry
+            items.append({})
+            key_open = None
+            stripped = stripped[1:].strip()
+            if not stripped:
+                continue
+        elif stripped.startswith("-") and key_open and items:
+            items[-1].setdefault(key_open, []).extend(_scalars(stripped[1:]))  # list value
+            continue
+        if not items:
+            continue
+        m = re.match(r"([A-Za-z_]+):\s*(.*)$", stripped)
+        if not m:
+            items[-1].setdefault("path", []).extend(_scalars(stripped))  # short form
+            continue
         key, value = m.group(1), m.group(2)
-        if key in (None, "path", "env_file"):
-            found += _scalars(value)
-        elif key == "project_directory":
-            # The included project reads its default .env from there.
-            found += [os.path.join(d, ".env") for d in _scalars(value)]
-    from .config import _interpolate
+        key_open = key if not value.strip() else None
+        if value.strip():
+            items[-1].setdefault(key, []).extend(_scalars(value))
+    entries = []
+    for item in items:
+        files = [resolve(f) for f in item.get("path", [])]
+        if not files:
+            continue
+        dirs = [resolve(d) for d in item.get("project_directory", [])]
+        project = dirs[0] if dirs else os.path.dirname(files[0])
+        env_files = [resolve(f) for f in item.get("env_file", [])] or [os.path.join(project, ".env")]
+        entries.append((files, env_files))
+    return entries, [resolve(f) for f in extends]
 
-    found = [_interpolate(f, env or {}) for f in found]
-    return [f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f)) for f in found]
 
-
-def _included_env(path: str) -> dict:
+def _included_env(env_files: Sequence[str], parent: dict) -> dict:
+    """An included project's interpolation environment: its env files,
+    under the including project's environment (which wins, as in compose)."""
     from .config import _load_env_file
 
-    return {**_load_env_file(Path(os.path.dirname(path)) / ".env", {}), **os.environ}
+    own: dict = {}
+    for f in env_files:
+        own = _load_env_file(Path(f), own)
+    return {**own, **parent}
 
 
 def _strip_comment(line: str) -> str:
@@ -204,26 +254,27 @@ class Docker:
             todo = [os.path.join(self.compose_dir, f) for f in listed]
         else:
             todo = []
-            for group in (("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"),
+            # compose-go's order (cli/options.go): .yml before .yaml for the
+            # docker-compose names.
+            for group in (("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"),
                           ("compose.override.yaml", "compose.override.yml",
-                           "docker-compose.override.yaml", "docker-compose.override.yml")):
+                           "docker-compose.override.yml", "docker-compose.override.yaml")):
                 found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
                 todo += found[:1]
         files: List[str] = []
-        env = self._project_env()  # include paths may use ${VARS}
-        main = {os.path.normpath(f) for f in todo}
-        while todo:
-            f = os.path.normpath(todo.pop(0))
+        # (file, the environment its ${VARS} resolve from)
+        queue = [(os.path.normpath(f), project_env) for f in todo]
+        while queue:
+            f, env = queue.pop(0)
             if f in files:
                 continue
             files.append(f)
-            if f not in main and f.endswith((".yml", ".yaml")):
-                # An included project reads the .env next to it on its own.
-                files.append(os.path.join(os.path.dirname(f), ".env"))
-            # An included file is interpolated with its own project's
-            # environment: the .env beside it, under the process environment.
-            own_env = env if f in main else _included_env(f)
-            todo += [i for i in _includes(f, own_env) if i not in files]
+            entries, extends = _references(f, env)
+            queue += [(x, env) for x in extends]  # same project
+            for included, env_files in entries:
+                files += [e for e in env_files if e not in files]
+                child = _included_env(env_files, env)
+                queue += [(x, child) for x in included]
         return list(dict.fromkeys(files + self.env_files()))
 
     def _compose(self, *args: str, timeout: float = 180):
@@ -362,4 +413,31 @@ class Docker:
         res = procs.run(cmd, timeout=DETACHED_TIMEOUT)
         for line in (res.stdout + res.stderr).strip().splitlines():
             log(line)
+        if res.returncode != 0 and "--name" in args:
+            return self._reconcile_detached(args[list(args).index("--name") + 1], log, res.returncode)
         return res.returncode
+
+    def _reconcile_detached(self, name: str, log: procs.LogFn, code: int, wait: float = 10) -> int:
+        """After a failed (say, timed-out) `docker run -d`: the daemon may
+        still have created or started the container. Started: it runs, so
+        report it as such (0). Created only: removed, so it never starts."""
+        deadline = time.monotonic() + wait
+        state = ""
+        while True:
+            res = procs.run(["docker", "inspect", "-f", "{{.State.Status}}", name], timeout=15)
+            state = res.stdout.strip() if res.returncode == 0 else ""
+            if state in ("running", "exited", "dead", "removing", "restarting", "paused"):
+                log(f"{name} started after all ({state})")
+                return 0
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(1)
+        if state == "created":
+            # Only then: a container inspect couldn't see (slow daemon) may be
+            # running a build, and killing it half-way is worse.
+            gone = procs.run(["docker", "rm", "-f", name], timeout=15)
+            if gone.returncode == 0:
+                log(f"Removed {name}, created but not started")
+        elif res.returncode != 0 and "no such" not in (res.stderr or "").lower():
+            log(f"Couldn't tell whether {name} started; check `docker ps -a --filter name={name}`")
+        return code
