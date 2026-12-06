@@ -406,9 +406,11 @@ class Ops:
 
     def _fast_forward(self, git: Git, st: RepoStatus) -> None:
         self.cancel.check()
-        remote_ref = self._remote_ref(st.default_branch or "")
-        self.log(f"$ git -C {git.path} merge --ff-only {remote_ref}")
-        out = git.mutate("merge", "--ff-only", "--quiet", remote_ref)
+        # The commit that was inspected, not the ref: a linked worktree's
+        # fetch can move the shared ref to a commit nobody checked.
+        target = st.remote_head or self._remote_ref(st.default_branch or "")
+        self.log(f"$ git -C {git.path} merge --ff-only {target}")
+        out = git.mutate("merge", "--ff-only", "--quiet", target)
         if out:
             self.log(out)
 
@@ -509,6 +511,10 @@ class Ops:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)
         if st.behind:
+            if st.blockers:
+                # Re-inspected after the switch: what the fast-forward would
+                # bring in must pass the same checks (submodules, ...).
+                raise ActionError(f"{repo.name}: switched to {branch}, but not pulling: " + "; ".join(st.blockers))
             self._fast_forward(git, st)
         self._refuse_hook_changes(git, repo)
         self.cancel.check()

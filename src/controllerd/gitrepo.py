@@ -16,6 +16,9 @@ from .fsutil import open_regular
 MUTATE_TIMEOUT = 60
 
 
+# Largest file raw_changed_after compares; bigger ones count as changed.
+RAW_COMPARE_MAX = 16 << 20
+
 def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     """Directories between each file and the input path containing it."""
     roots = [p.rstrip("/") for p in paths if p not in (".", "")]
@@ -481,17 +484,27 @@ class Git:
                 continue
             if not stat.S_ISREG(st.st_mode) or max(st.st_mtime, st.st_ctime) <= when:
                 continue
-            fd = open_regular(full)
-            if fd is None:
-                continue
-            with os.fdopen(fd, "rb") as fh:
-                data = fh.read()
+            if st.st_size > RAW_COMPARE_MAX:
+                return True  # too big to compare in memory: can't vouch for it
             res = procs.run(
                 ["git", "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
                 timeout=self.timeout, cancel=self.cancel, binary=True,
             )
-            if res.returncode != 0 or res.stdout != data:
+            if res.returncode != 0 or len(res.stdout) != st.st_size:
                 return True
+            fd = open_regular(full)
+            if fd is None:
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                offset = 0
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    if self.cancel is not None:
+                        self.cancel.check()
+                    if chunk != res.stdout[offset:offset + len(chunk)]:
+                        return True
+                    offset += len(chunk)
+                if offset != len(res.stdout):
+                    return True
         return False
 
     def hidden_changes(self, paths: Sequence[str] = ()) -> List[str]:

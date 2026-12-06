@@ -32,7 +32,9 @@ def _load_env_file(path: Path) -> dict:
             key = key[len("export "):].strip()
         value = value.strip()
         quote = value[:1] if value[:1] in ("'", '"') else ""
-        if quote:
+        if quote == '"':
+            value = _double_quoted(value)
+        elif quote:
             end = value.find(quote, 1)
             value = value[1:end] if end > 0 else value[1:]  # anything after the closing quote is ignored
         else:
@@ -45,6 +47,27 @@ def _load_env_file(path: Path) -> dict:
             value = _interpolate(value, values)
         values[key] = value
     return values
+
+
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "$": "$$"}
+
+
+def _double_quoted(value: str) -> str:
+    """The body of a "..." value: backslash escapes as compose reads them
+    (\\" does not end it); \\$ stays a literal $ through interpolation."""
+    out, i = [], 1
+    while i < len(value):
+        ch = value[i]
+        if ch == "\\" and i + 1 < len(value):
+            nxt = value[i + 1]
+            out.append(_ESCAPES.get(nxt, "\\" + nxt))
+            i += 2
+            continue
+        if ch == '"':
+            break  # anything after the closing quote is ignored
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _interpolate(value: str, earlier: dict) -> str:

@@ -333,6 +333,30 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
             pass
     if not inodes or not os.path.isdir("/proc"):
         return
+    with _Shield(unwinding):
+        # Rescanned after every round: a holder can start another process
+        # (say, from its SIGTERM handler) that inherits the pipe.
+        for attempt in range(HOLDER_ROUNDS):
+            holders = _pipe_holders(inodes)
+            if not holders:
+                return
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                for pid in holders:
+                    try:
+                        os.kill(pid, sig)
+                    except ProcessLookupError:
+                        pass
+                end = time.monotonic() + (grace if attempt == 0 else 1.0)
+                while time.monotonic() < end and any(_alive(pid) for pid in holders):
+                    time.sleep(0.05)
+                if not any(_alive(pid) for pid in holders):
+                    break
+
+
+HOLDER_ROUNDS = 5  # rescans for processes that took over a stopped holder's pipe
+
+
+def _pipe_holders(inodes: set) -> set:
     me = os.getpid()
     holders = set()
     for entry in os.listdir("/proc"):
@@ -341,24 +365,12 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
         try:
             for fd in os.listdir(f"/proc/{entry}/fd"):
                 if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes:
-                    holders.add(int(entry))
+                    if _alive(int(entry)):
+                        holders.add(int(entry))
                     break
         except OSError:
             continue  # gone, or not ours to inspect
-    if not holders:
-        return
-    with _Shield(unwinding):
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pid in holders:
-                try:
-                    os.kill(pid, sig)
-                except ProcessLookupError:
-                    pass
-            end = time.monotonic() + grace
-            while time.monotonic() < end and any(_alive(pid) for pid in holders):
-                time.sleep(0.05)
-            if not any(_alive(pid) for pid in holders):
-                return
+    return holders
 
 
 def _alive(pid: int) -> bool:
