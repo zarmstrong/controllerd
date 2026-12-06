@@ -168,7 +168,8 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
         if store.snapshot():
             # The dashboard shows what this action did (and notice records
             # of what it resolved are dropped), as after console actions.
-            ops.refresh_snapshot({r.path for r in repos})
+            # Every repo after update (rows of repos gone meanwhile dropped).
+            ops.refresh_snapshot(None if targets is None else {r.path for r in repos})
             notify.outdate(store)
             return
         rows = []

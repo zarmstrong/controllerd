@@ -104,7 +104,7 @@ class Console:
         a short refresh of its own, unless the console is shutting down."""
         try:
             if not ctx.cancel.cancelled:
-                self._refresh(ops, paths if paths is not None else {r.path for r in ops.repos()})
+                self._refresh(ops, paths)  # None: every repo
                 return
         except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
             if not ctx.cancel.cancelled:
@@ -122,7 +122,7 @@ class Console:
         timer.start()
         try:
             again = self.ops_factory(fresh)
-            self._refresh(again, paths if paths is not None else {r.path for r in again.repos()})
+            self._refresh(again, paths)
         except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
             ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
         finally:
@@ -148,13 +148,16 @@ class Console:
         if not results:
             return JobResult(True, "nothing to update")
         built = sum(1 for _, r in results if r == "built")
+        pulled = sum(1 for _, r in results if r == "pulled; nothing to rebuild")
         summary = f"{built} of {len(results)} repo(s) built"
+        if pulled:
+            summary += f", {pulled} pulled with nothing to rebuild"
         handoff = [r for _, r in results if r in ("console rebuild started", "failed: console rebuild not started")]
         if handoff:
             # Not counted as built: the helper builds once this job is over.
             started = handoff[0] == "console rebuild started"
             summary += "; console rebuild " + ("started in the background (see its log)" if started else "not started")
-        ok = all(r in ("built", "console rebuild started") for _, r in results)
+        ok = all(r in ("built", "pulled; nothing to rebuild", "console rebuild started") for _, r in results)
         return JobResult(ok, summary)
 
     def job_repo(self, action: str, path: str):

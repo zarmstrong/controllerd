@@ -68,6 +68,7 @@ class Ops:
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
+        self.nothing_built = False  # set by update() when nothing needed rebuilding
         self._dep_inputs: dict = {}  # dependency service -> (paths, ignores), from _check_dependencies
         self._dep_secrets: dict = {}  # dependency service -> its file-backed build secrets
         self._prior_records: dict = {}  # build records replaced by the incomplete marker
@@ -449,6 +450,14 @@ class Ops:
             # dependency at the inputs found for this build (not discovery's).
             selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
             selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
+            if (require_clean or expect_head) and (git.rev("HEAD") or "") != head:
+                # Re-checked last, with the edits below: a clean switch since
+                # HEAD was read would otherwise build another commit.
+                self.store.set_builds(self._prior_records)  # nothing was built
+                raise ActionError(
+                    f"{repo.name}: the checkout moved off {head[:10]} while the build was prepared; "
+                    "not building automatically"
+                )
             if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
                 # Re-checked last, right before docker reads the files:
                 # edits made since the update's check were never vetted.
@@ -495,9 +504,11 @@ class Ops:
                 ok = self._self_update(repo, require_clean, head)
         return ok
 
-    def refresh_snapshot(self, paths) -> None:
+    def refresh_snapshot(self, paths=None) -> None:
         """Re-inspect repos after an action (console or CLI) and save their
-        rows to the dashboard snapshot, so it shows the result."""
+        rows to the dashboard snapshot, so it shows the result. paths None:
+        every repo, those shown before included (one that left management
+        meanwhile loses its row)."""
         from . import notify
 
         snap = self.store.snapshot()
@@ -507,7 +518,10 @@ class Ops:
         built = self.store.built()
         found = set()
         previous = {r["path"]: r for r in snap["repos"]}
-        for repo in self.repos(refresh=True):
+        current = self.repos(refresh=True)
+        if paths is None:
+            paths = set(previous) | {r.path for r in current}
+        for repo in current:
             found.add(repo.path)
             if repo.path in paths:
                 # A fetch failure from the last check stays until a fetch succeeds.
@@ -672,6 +686,7 @@ class Ops:
         if not targets:
             # Existing records stay valid: their sha..HEAD diff touches no inputs.
             self.log(f"{repo.name}: no running service's build inputs changed; nothing to rebuild")
+            self.nothing_built = True
             return True
         # Built only if HEAD is still that commit where the build reads it (a
         # switch while compose's config is validated would build something else).
@@ -782,8 +797,9 @@ class Ops:
             self.log(f"== {st.name} ({st.label.lower()})")
             try:
                 queued = self._pending_self_update
+                self.nothing_built = False
                 ok = self.update(self.find(st.path))
-                result = "built" if ok else "failed"
+                result = ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
                 if ok and self._pending_self_update is not queued:
                     # Its console rebuild is only queued; settled below.
                     result = "console rebuild queued"
