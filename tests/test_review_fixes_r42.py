@@ -119,29 +119,3 @@ def test_interrupted_cli_skips_slow_cleanup(tmp_path):
             proc.kill()
             proc.wait()
 
-
-# 4. extends.file paths compose accepts: interpolated, spaced, extensionless
-def test_extends_file_forms(tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
-    monkeypatch.setenv("BASE_DIR", "shared")
-    (tmp_path / "docker-compose.yml").write_text(
-        "services:\n"
-        "  a:\n"
-        "    extends:\n"
-        "      file: \"${BASE_DIR}/common.yml\"\n"
-        "      service: base\n"
-        "  b:\n"
-        "    extends:\n"
-        "      service: base\n"
-        "      file: \"common/base file.yml\"\n"
-        "  c:\n"
-        "    extends: {service: base, file: common/base}\n"
-        "    env_file: not-this.yml\n"
-        "    build:\n"
-        "      dockerfile: not-this-either\n"
-    )
-    files = Docker(tmp_path).config_files()
-    for want in ("shared/common.yml", "common/base file.yml", "common/base"):
-        assert os.path.normpath(str(tmp_path / want)) in files, want
-    assert not any(f.endswith(("not-this.yml", "not-this-either")) for f in files)

@@ -60,17 +60,6 @@ def test_old_directory_of_ignored_files_is_not(checkout):
     assert changed is not None and changed < image_created
 
 
-# 3. quoted commas stay in the file name
-def test_quoted_comma_in_include(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES"):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "docker-compose.yml").write_text('include: ["child,one.yaml", {path: "a,b.yml"}]\n')
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "child,one.yaml")) in files
-    assert os.path.normpath(str(tmp_path / "a,b.yml")) in files
-    assert not any(f.endswith(("/child", "one.yaml\"")) for f in files)
-
-
 # 4. an automatic helper builds only the commit it was handed
 def test_automatic_helper_pins_the_commit(settings, checkout, monkeypatch):
     docker = Launch({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})

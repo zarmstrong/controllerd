@@ -93,25 +93,3 @@ def test_expect_head_checked_where_build_reads_head(settings, checkout):
         ops.build(repo, ["app"], require_clean=True, expect_head=approved)
     assert docker.builds == []
 
-
-# 4. a block-mapping alias used for extends
-def test_mapping_alias_extends(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES"):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "docker-compose.yml").write_text(
-        "x-template: &template\n"
-        "  file: shared/base.yml\n"
-        "  service: base\n"
-        "x-other: &other\n"
-        "  file: shared/other.yml\n"
-        "services:\n"
-        "  app:\n"
-        "    extends: *template\n"
-        "  b:\n"
-        "    extends:\n"
-        "      <<: *other\n"
-        "      service: x\n"
-    )
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "shared" / "base.yml")) in files
-    assert os.path.normpath(str(tmp_path / "shared" / "other.yml")) in files

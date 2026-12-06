@@ -82,9 +82,13 @@ Limitations:
   changed while docker was reading it. Files that a running service creates
   or deletes in a build input directory during a build (logs, say) therefore
   mark that service as needing a rebuild. Keep such files out of build
-  contexts. The same goes for the compose files themselves (the main file,
-  its `include:`s, the env files): editing one while a build runs marks the
-  services of that build as needing a rebuild.
+  contexts. The compose configuration is read the way compose reads it
+  (`docker compose config`, and `config --environment` for the variables it
+  interpolates with), so includes, `extends`, env files and
+  `COMPOSE_DISABLE_ENV_FILE` follow compose's own rules. If compose resolves
+  different build settings after a build than the ones checked before it,
+  the services of that build are marked as needing a rebuild. A compose
+  edit made and undone entirely while a build runs can't be seen this way.
 - If a git hook (post-merge, post-checkout) changes tracked files during an
   update or switch, controllerd stops before building and asks you to review.
 - Automatic updates build only committed code: tracked edits are refused

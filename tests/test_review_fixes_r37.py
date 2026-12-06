@@ -41,20 +41,6 @@ def test_switch_uses_inspected_commit_and_rechecks(settings, docker_for, upstrea
     assert moved and git(checkout, "rev-parse", "HEAD").strip() == inspected and docker.builds == []
 
 
-# 2. include paths with ${VARS} are resolved before watching
-def test_interpolated_include_is_watched(tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
-    monkeypatch.setenv("FRAGMENT", "parts")
-    (tmp_path / "parts").mkdir()
-    (tmp_path / "docker-compose.yml").write_text('include:\n  - "${FRAGMENT}/compose.yaml"\n')
-    (tmp_path / "parts" / "compose.yaml").write_text("services: {}\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "parts" / "compose.yaml")) in files
-    assert os.path.normpath(str(tmp_path / "parts" / ".env")) in files
-    assert not any("$" in f for f in files)
-
-
 # 3. a context directory whose name looks like pathspec magic is taken literally
 def test_pathspec_magic_names_are_literal(settings, checkout):
     odd = checkout / ":(literal)app"

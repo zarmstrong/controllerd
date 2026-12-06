@@ -227,13 +227,16 @@ class Ops:
         try:
             now = self.docker.running()
         except DockerError:
-            now = {}
+            return  # can't see what runs: the incomplete markers stand (rebuild to clear)
         build = self.docker.build_services(self._services)
         for name in names:
             found = now.get(name) or ""
             container = found if isinstance(found, str) else (found[0] if found else "")
-            image = self.docker.images([container]).get(container, ("", None))[0] if container else ""
-            if not image or name not in build:
+            try:
+                image = self.docker.images([container]).get(container, ("", None))[0] if container else ""
+            except DockerError:
+                continue  # its incomplete marker stands
+            if name not in build:
                 self.store.set_builds({name: self._prior_records.get(name)})
                 continue
             paths, _, config, ignores, secrets = engine._build_inputs(repo.path, name, build)
@@ -242,6 +245,11 @@ class Ops:
             touched = started and (
                 (git.newest_input_time(paths, ignores) or 0) > started or _changed_after(secrets, started)
             )
+            if not image:
+                if container or name in moved or config_moved or touched:
+                    continue  # running but not inspectable, or built unreliably: the marker stands
+                self.store.set_builds({name: self._prior_records.get(name)})  # not running: nothing to vouch for
+                continue
             tree = (engine.CHANGED_DURING_BUILD if (name in moved or config_moved or touched)
                     else git.tree_fingerprint(paths, ignores))
             self.store.record_build(name, repo.path, head, tree=tree, image=image, config=config,
@@ -272,37 +280,18 @@ class Ops:
                 "run a new check, then build"
             )
 
-    def _config_state(self) -> dict:
-        """Compose configuration files that exist now: path -> (mtime, ctime)."""
+    def _config_changed(self, before: str) -> bool:
+        """Whether compose's resolved build settings differ from `before` (the
+        snapshot validated for this build): compose may have built with other
+        settings. Unreadable now counts as changed."""
         try:
-            files = self.docker.config_files()
-        except Exception:  # noqa: BLE001 - a fake or odd setup: nothing to watch
-            return {}
-        state = {}
-        for f in files:
-            try:
-                st, link = os.stat(f), os.lstat(f)
-            except OSError:
-                continue
-            # Times, plus which file it is: a symlink retargeted at an
-            # older file changes no times but the identity (and the link's).
-            state[f] = (st.st_mtime, st.st_ctime, link.st_ctime, (st.st_dev, st.st_ino), (link.st_dev, link.st_ino))
-        return state
-
-    def _config_changed_since(self, started: float, before: Optional[dict] = None) -> bool:
-        """Whether the compose configuration changed after `started`: a file
-        edited (even if restored), created or deleted. Compose may have
-        built with settings other than the checked ones. (A file created and
-        removed again entirely within the build can't be seen.)"""
-        now = self._config_state()
-        for f in sorted(set(now) | set(before or {})):
-            if (
-                f not in now
-                or (before is not None and (f not in before or before[f][3:] != now[f][3:]))
-                or max(now[f][:3]) > started
-            ):
-                self.log(f"{f} changed during the build")
-                return True
+            now = self.docker.config_snapshot()
+        except Exception:  # noqa: BLE001 - can't tell: assume the worst
+            self.log("Couldn't read the compose configuration after the build; it will show as needing a rebuild")
+            return True
+        if now != before:
+            self.log("The compose configuration changed during the build")
+            return True
         return False
 
     def _record(
@@ -375,13 +364,12 @@ class Ops:
         others = [n for n in names if n not in own]
         if others:
             # Only what compose runs here; the console's own build is checked by its helper.
-            # Watched from before validation: a compose change made while the
-            # checks below run must count too.
-            config_started = time.time()
-            config_before = self._config_state()
             deps = self._check_dependencies(repo, others)
             # Running dependencies compose rebuilds along too: theirs as well.
             self._check_unchanged_config(repo, [*others, *[s.name for s in repo.services if s.name in deps]])
+            # What was just validated, as compose resolved it: compared again
+            # after the build (see _config_changed).
+            config_before = self.docker.config_snapshot(self._services)
         else:
             deps = set()
         # The watch starts before HEAD is read: a switch from here on rewrites
@@ -471,7 +459,7 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                config_moved = self._config_changed_since(config_started, config_before)
+                config_moved = self._config_changed(config_before)
                 moved = self._record(
                     repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along, config_moved=config_moved
                 )

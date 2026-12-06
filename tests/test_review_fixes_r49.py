@@ -14,21 +14,6 @@ from controllerd.ops import Ops
 from controllerd.store import Store
 
 
-# 1. quoted keys
-def test_quoted_include_keys(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES"):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "docker-compose.yml").write_text(
-        '"include":\n'
-        '  - {"path": a.yml, \'env_file\': b.env}\n'
-        "  - 'path': c.yml\n"
-        "services: {}\n"
-    )
-    files = Docker(tmp_path).config_files()
-    for want in ("a.yml", "b.env", "c.yml"):
-        assert os.path.normpath(str(tmp_path / want)) in files, want
-
-
 # 2. "**" and "(.*/)?" don't cross a newline, as in Go (and the old regex)
 def test_newline_names_follow_docker():
     ig = DockerIgnore(["x/**/y", "z/**"])

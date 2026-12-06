@@ -17,31 +17,6 @@ def make_ops(settings, docker, cancel=None):
     return Ops(settings, Store(settings.data_dir), lines.append, docker=docker, cancel=cancel), lines
 
 
-# 1. a compose change while the build validates counts too
-def test_config_changed_during_validation(settings, checkout, tmp_path):
-    compose_file = tmp_path / "docker-compose.yml"
-    compose_file.write_text("services: {}\n")
-
-    class Watched(FakeDocker):
-        armed = False
-
-        def config_files(self):
-            return [str(compose_file)]
-
-        def compose_services(self):
-            if self.armed:
-                time.sleep(0.05)
-                compose_file.write_text("services: {changed: {}}\n")  # edited during the checks
-            return super().compose_services()
-
-    docker = Watched({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
-    ops, _ = make_ops(settings, docker)
-    repo = ops.find("checkout")
-    docker.armed = True
-    assert ops.build(repo, ["app"])
-    assert ops.store.built()["app"]["tree"] == engine.CHANGED_DURING_BUILD
-
-
 def _two_services(checkout, **dep):
     return {"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"},
             "dep": {"context": str(checkout / "web"), "dockerfile": "Dockerfile", **dep}}
@@ -82,32 +57,6 @@ def test_stopped_dependency_secret_rotation_fails(settings, upstream, checkout, 
     ops, lines = make_ops(settings, docker)
     assert ops.update(ops.find("checkout")) is False
     assert any("dep" in line and "uncommitted" in line for line in lines)
-
-
-# 4. a compose file that appears (or disappears) during the build
-@pytest.mark.parametrize("change", ["create", "delete"])
-def test_config_file_created_or_deleted_during_build(settings, checkout, tmp_path, change):
-    override = tmp_path / "docker-compose.override.yml"
-    if change == "delete":
-        override.write_text("services: {}\n")
-
-    class Watched(FakeDocker):
-        def config_files(self):
-            return [str(override)]
-
-        def up_build(self, services, log, cancel=None):
-            if change == "create":
-                override.write_text("services: {app: {build: {target: other}}}\n")
-            else:
-                override.unlink()
-            return super().up_build(services, log, cancel)
-
-    docker = Watched({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
-    os.utime(override.parent, None)
-    time.sleep(0.02)
-    ops, _ = make_ops(settings, docker)
-    assert ops.build(ops.find("checkout"), ["app"])
-    assert ops.store.built()["app"]["tree"] == engine.CHANGED_DURING_BUILD
 
 
 # 5. .env syntax compose accepts

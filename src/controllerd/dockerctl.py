@@ -65,260 +65,6 @@ def parse_docker_time(value: str) -> Optional[float]:
         return None
 
 
-def _includes(path: str, env: Optional[dict] = None) -> List[str]:
-    """Every file named by a compose file's `include:` entries (their paths,
-    env files, and project directories' default .env) and `extends.file`,
-    relative to that file. See _references."""
-    entries, extends = _references(path, env)
-    out = list(extends)
-    for files, env_files, _ in entries:
-        out += files + env_files
-    return out
-
-
-def _references(
-    path: str, env: Optional[dict] = None, base: Optional[str] = None,
-) -> Tuple[List[Tuple[List[str], List[str], str]], List[str]]:
-    """What a compose file loads besides itself, interpolated with env:
-    ([(included files, the env files their project reads)], extends files).
-    Include entries are the short `- file` form, flow `[a, b]`, or long
-    form with path/env_file/project_directory (a value or a list). Compose
-    defaults: the project directory is the first file's, and its .env is
-    the env file. A small reader for these keys, not YAML: compose YAML
-    that it misreads only means a file isn't watched."""
-    from .config import _interpolate
-    from .fsutil import read_text
-
-    text = _resolve_aliases(read_text(path) or "")
-    # Relative paths resolve against the file's project directory (an
-    # include's project_directory applies to the files it loads, nested ones
-    # included); by default, the file's own directory.
-    here = os.path.dirname(path)
-    base = base or here
-
-    def resolve(f: str, against: Optional[str] = None) -> str:
-        f = _interpolate(f, env or {})
-        return f if os.path.isabs(f) else os.path.normpath(os.path.join(against or base, f))
-
-    items: List[dict] = []  # raw include entries: key -> [values]
-    extends: List[str] = []
-    inside = False
-    item_indent: Optional[int] = None
-    key_open: Optional[str] = None  # a key whose value continues as a list
-    extends_indent: Optional[int] = None  # indent of an open `extends:` block
-    for line in text.splitlines():
-        bare = _strip_comment(line).rstrip()
-        if not bare.strip():
-            continue
-        if not line[0].isspace() and not bare.startswith("-"):
-            inside = bare.startswith("include:")
-            item_indent, key_open = None, None
-            if inside:
-                items += [_include_item(v) for v in _flow_items(bare[len("include:"):])]
-            continue
-        indent = len(line) - len(line.lstrip())
-        # extends: a service's settings (build ones included) can come from
-        # another file: `extends: {file: ...}` or `file:` in an extends block.
-        if extends_indent is not None and indent <= extends_indent:
-            extends_indent = None
-        flow = re.search(r"\bextends:\s*\{(.*)\}", bare)
-        if flow:
-            m = re.search(r"\bfile:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)", flow.group(1))
-            if m:
-                extends += _scalars(m.group(1))
-        elif re.match(r"\s*extends:\s*$", bare):
-            extends_indent = indent
-        elif extends_indent is not None:
-            m = re.match(r"\s*file:\s*(.+)$", bare)
-            if m:
-                extends += _scalars(m.group(1))
-            else:
-                # a merged-in mapping: `<<: *template`, written inline above
-                inline = re.search(r"\{(.*)\}", bare)
-                fm = inline and re.search(r"\bfile:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)", inline.group(1))
-                if fm:
-                    extends += _scalars(fm.group(1))
-        if not inside:
-            continue
-        stripped = bare.strip()
-        if stripped.startswith("-") and (item_indent is None or indent <= item_indent):
-            item_indent = indent  # a new include entry
-            items.append({})
-            key_open = None
-            stripped = stripped[1:].strip()
-            if not stripped:
-                continue
-            if stripped.startswith("{"):
-                items[-1] = _include_item(stripped)  # - {path: x, env_file: y}
-                continue
-        elif stripped.startswith("-") and key_open and items:
-            items[-1].setdefault(key_open, []).extend(_scalars(stripped[1:]))  # list value
-            continue
-        if not items:
-            continue
-        m = re.match(r"([A-Za-z_]+):\s*(.*)$", stripped)
-        if not m:
-            items[-1].setdefault("path", []).extend(_scalars(stripped))  # short form
-            continue
-        key, value = m.group(1), m.group(2)
-        key_open = key if not value.strip() else None
-        if value.strip():
-            items[-1].setdefault(key, []).extend(_scalars(value))
-    entries = []
-    for item in items:
-        files = [resolve(f) for f in item.get("path", [])]
-        if not files:
-            continue
-        dirs = [resolve(d) for d in item.get("project_directory", [])]
-        project = dirs[0] if dirs else os.path.dirname(files[0])
-        env_files = [resolve(f) for f in item.get("env_file", [])] or [os.path.join(project, ".env")]
-        entries.append((files, env_files, project))
-    # extends.file: watched as resolved against both directories (compose
-    # versions differ; an extra watched path costs nothing).
-    return entries, list(dict.fromkeys(p for f in extends for p in (resolve(f), resolve(f, here))))
-
-
-_ANCHOR = r"[A-Za-z0-9_.-]+"
-
-
-def _resolve_aliases(text: str) -> str:
-    """text with YAML aliases (*name) of anchored scalars and lists replaced
-    by their values written inline, and the anchors (&name) dropped: enough
-    for the keys _references reads (include: *parts, - *one, path: *p).
-    An anchored block list becomes a flow list."""
-    # Quoted keys ("include": ..., {'path': x}) read like plain ones.
-    text = re.sub(r"""(^|\n)(\s*(?:-\s+)?)(["'])([A-Za-z_][\w.-]*)\3(\s*):""", r"\1\2\4\5:", text)
-    text = re.sub(r"""([{,]\s*)(["'])([A-Za-z_][\w.-]*)\2(\s*):""", r"\1\3\4:", text)
-    lines = text.splitlines()
-    anchors: dict = {}
-    for k, line in enumerate(lines):
-        bare = _strip_comment(line).rstrip()
-        m = re.search(r"&(" + _ANCHOR + r")(?:\s+(.*))?$", bare)
-        if not m:
-            continue
-        if m.group(2) and m.group(2).strip():
-            anchors[m.group(1)] = m.group(2).strip()
-            continue
-        # A block value below it: a list ("- x" items) or a mapping of
-        # scalars ("key: value"), written inline as a flow list or mapping.
-        indent = len(line) - len(line.lstrip())
-        items, pairs, child = [], [], None
-        for nxt in lines[k + 1:]:
-            nb = _strip_comment(nxt).rstrip()
-            if not nb.strip():
-                continue
-            ni = len(nxt) - len(nxt.lstrip())
-            stripped = nb.strip()
-            if stripped.startswith("-") and ni >= indent and not pairs:
-                items.append(stripped[1:].strip())
-                continue
-            if ni <= indent or items:
-                break
-            child = ni if child is None else child
-            if ni == child and re.match(r"[A-Za-z_<][\w.<-]*:\s*\S", stripped):
-                pairs.append(stripped)
-            elif ni == child:
-                break  # a nested block: beyond this reader
-        if items:
-            anchors[m.group(1)] = "[" + ", ".join(items) + "]"
-        elif pairs:
-            anchors[m.group(1)] = "{" + ", ".join(pairs) + "}"
-    if not anchors:
-        return text
-
-    def swap(m):
-        return m.group(1) + anchors.get(m.group(2), "*" + m.group(2))
-
-    out = []
-    for line in lines:
-        line = re.sub(r"&" + _ANCHOR + r"\s*", "", line)
-        out.append(re.sub(r"(^|[\s\[,{:])\*(" + _ANCHOR + r")", swap, line))
-    return "\n".join(out)
-
-
-def _included_env(env_files: Sequence[str], parent: dict) -> dict:
-    """An included project's interpolation environment: its env files,
-    under the including project's environment (which wins, as in compose)."""
-    from .config import _load_env_file
-
-    own: dict = dict(parent)  # visible to the env files' own ${VARS}
-    for f in env_files:
-        own = _load_env_file(Path(f), own)
-    return {**own, **parent}
-
-
-def _strip_comment(line: str) -> str:
-    """line without a trailing # comment (one outside quotes)."""
-    quote = ""
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote:
-                quote = ""
-        elif ch in "'\"":
-            quote = ch
-        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
-            return line[:i]
-    return line
-
-
-def _flow_items(value: str) -> List[str]:
-    """The items of a flow list "[a, {path: b, env_file: c}]", mappings kept
-    whole (commas inside braces don't split)."""
-    value = value.strip()
-    if not (value.startswith("[") and value.endswith("]")):
-        return [value] if value else []
-    items, depth, cur, quote = [], 0, "", ""
-    for ch in value[1:-1]:
-        if quote:
-            quote = "" if ch == quote else quote  # (no escapes: rare in paths)
-            cur += ch
-            continue
-        if ch in "\"'":
-            quote = ch
-        elif ch == "," and depth == 0:
-            items.append(cur.strip())
-            cur = ""
-            continue
-        depth += {"{": 1, "[": 1, "}": -1, "]": -1}.get(ch, 0)
-        cur += ch
-    if cur.strip():
-        items.append(cur.strip())
-    return items
-
-
-def _flow_mapping(value: str) -> Optional[dict]:
-    """A flow mapping "{path: a, env_file: [b, c]}" -> key -> [values]."""
-    value = value.strip()
-    if not (value.startswith("{") and value.endswith("}")):
-        return None
-    out: dict = {}
-    for part in _flow_items("[" + value[1:-1] + "]"):
-        m = re.match(r"([A-Za-z_]+)\s*:\s*(.*)$", part)
-        if m:
-            out.setdefault(m.group(1), []).extend(_scalars(m.group(2)))
-    return out
-
-
-def _include_item(value: str) -> dict:
-    """One include entry written inline: a file, or a flow mapping."""
-    mapping = _flow_mapping(value)
-    return mapping if mapping is not None else {"path": _scalars(value)}
-
-
-def _scalars(value: str) -> List[str]:
-    """The file names in a YAML value: a plain or quoted scalar, or a flow list."""
-    value = value.strip()
-    if not value:
-        return []
-    items = _flow_items(value)  # a flow list's items (quoted commas kept), or the value
-    out = []
-    for item in items:
-        item = item.strip().strip("'\"").strip()
-        if item and not item.endswith(":"):
-            out.append(item)
-    return out
-
-
 def _env_args(args) -> List[str]:
     """Build args whose value compose takes from the environment."""
     if isinstance(args, dict):
@@ -348,59 +94,32 @@ class Docker:
 
     cancel: Optional[procs.CancelToken] = None  # set by Ops: reads stop when its job is cancelled
 
-    def _project_env(self) -> dict:
-        """What compose resolves variables from: the project's .env file,
-        overridden by the process environment."""
-        from .config import _load_env_file
-
+    def compose_env(self) -> dict:
+        """The environment compose interpolates with, as compose itself reports
+        it (`config --environment`): its env files (.env, COMPOSE_ENV_FILES,
+        or none with COMPOSE_DISABLE_ENV_FILE) under the process environment."""
+        res = self._compose("config", "--environment")
+        if res.returncode != 0:
+            raise DockerError("docker compose config --environment failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         env: dict = {}
-        for f in self.env_files():
-            # Later files win, and see the earlier ones' values when they
-            # interpolate, as in compose.
-            env = _load_env_file(Path(f), env)
-        return {**env, **os.environ}
+        last = None
+        for line in res.stdout.split("\n"):
+            m = re.match(r"([A-Za-z_][A-Za-z0-9_.-]*)=(.*)$", line)
+            if m:
+                last = m.group(1)
+                env[last] = m.group(2)
+            elif last is not None and line:
+                env[last] += "\n" + line  # a value spanning lines
+        return env
 
-    def env_files(self) -> List[str]:
-        """The env files compose reads: COMPOSE_ENV_FILES if set, else .env."""
-        listed = [f.strip() for f in os.environ.get("COMPOSE_ENV_FILES", "").split(",") if f.strip()]
-        return [os.path.join(self.compose_dir, f) for f in (listed or [".env"])]
-
-    def config_files(self) -> List[str]:
-        """Files compose builds the project configuration from: the compose
-        files (COMPOSE_FILE, or the default names and override), what they
-        include (`include:` entries, recursively) and the env files. Used to
-        notice the configuration changing while a build runs."""
-        # COMPOSE_FILE may come from the shell or the project's env files.
-        project_env = self._project_env()
-        separator = project_env.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-        listed = [f for f in (project_env.get("COMPOSE_FILE") or "").split(separator) if f.strip()]
-        if listed:
-            todo = [os.path.join(self.compose_dir, f) for f in listed]
-        else:
-            todo = []
-            # compose-go's order (cli/options.go): .yml before .yaml for the
-            # docker-compose names.
-            for group in (("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"),
-                          ("compose.override.yaml", "compose.override.yml",
-                           "docker-compose.override.yml", "docker-compose.override.yaml")):
-                found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
-                todo += found[:1]
-        files: List[str] = []
-        # (file, the environment its ${VARS} resolve from, its project directory)
-        top = os.path.dirname(os.path.normpath(todo[0])) if todo else self.compose_dir
-        queue = [(os.path.normpath(f), project_env, top) for f in todo]
-        while queue:
-            f, env, base = queue.pop(0)
-            if f in files:
-                continue
-            files.append(f)
-            entries, extends = _references(f, env, base)
-            queue += [(x, env, base) for x in extends]  # same project
-            for included, env_files, project in entries:
-                files += [e for e in env_files if e not in files]
-                child = _included_env(env_files, env)
-                queue += [(x, child, project) for x in included]
-        return list(dict.fromkeys(files + self.env_files()))
+    def config_snapshot(self, services: Optional[Dict[str, dict]] = None) -> str:
+        """A digest of the build settings compose resolves now (every service's
+        build section, config hash, secrets and dependencies, from compose's own
+        reading of its files and environment). Compared before and after a
+        build: a difference means compose may have built with other settings.
+        (A change made and undone entirely within a build can't be seen.)"""
+        services = self.compose_services() if services is None else services
+        return hashlib.sha256(json.dumps(services, sort_keys=True).encode()).hexdigest()
 
     def _compose(self, *args: str, timeout: float = 180):
         return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
@@ -413,7 +132,7 @@ class Docker:
         data = json.loads(res.stdout)
         services = data.get("services", {})
         top_secrets = data.get("secrets") or {}
-        env = self._project_env()  # read once per call: .env edits count on the next one
+        env = self.compose_env()  # compose's own view: .env edits count on the next call
         result = {}
         for name, svc in services.items():
             deps = svc.get("depends_on") or {}

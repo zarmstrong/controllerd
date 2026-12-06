@@ -21,14 +21,3 @@ def test_older_snapshot_without_record_is_not_announced(settings):
     assert notify.notify(settings, store, older, lambda _l: None, lambda u, c: sent.append(c)) == 0
     assert not sent
 
-
-# 2. an included project's own .env is watched
-def test_included_project_env_is_watched(tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
-    (tmp_path / "other").mkdir()
-    (tmp_path / "docker-compose.yml").write_text("include:\n  - other/compose.yaml\n")
-    (tmp_path / "other" / "compose.yaml").write_text("services: {}\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "other" / ".env")) in files
-    assert files.count(os.path.normpath(str(tmp_path / ".env"))) == 1  # the main one, once

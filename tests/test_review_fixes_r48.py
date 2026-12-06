@@ -102,24 +102,6 @@ def test_stream_ends_when_old_session_lapses(settings, monkeypatch):
         assert "event: done" not in body
 
 
-# 4. YAML aliases in include
-def test_include_alias(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES"):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "docker-compose.yml").write_text(
-        "x-parts: &parts\n"
-        "  - child.yaml\n"
-        "x-one: &one 'solo.yaml'\n"
-        "include: *parts\n"
-        "services: {}\n"
-    )
-    (tmp_path / "child.yaml").write_text("include:\n  - *one\n  - path: *two\nx: &one a.yml\nx2: &two b.yml\n")
-    files = Docker(tmp_path).config_files()
-    for want in ("child.yaml", "a.yml", "b.yml"):
-        assert os.path.normpath(str(tmp_path / want)) in files, want
-    assert not any("*" in f for f in files)
-
-
 # 5. a CLI build's outcome reaches the dashboard snapshot
 def test_cli_build_updates_dashboard(settings, checkout, monkeypatch):
     docker = FakeDocker({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})

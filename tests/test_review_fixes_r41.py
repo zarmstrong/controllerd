@@ -12,26 +12,6 @@ from controllerd.ops import Ops
 from controllerd.store import Store
 
 
-# 1. files a service extends are watched
-def test_extends_file_is_watched(tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
-    (tmp_path / "docker-compose.yml").write_text(
-        "services:\n"
-        "  app:\n"
-        "    extends:\n"
-        "      file: common/base.yml\n"
-        "      service: base\n"
-        "  other:\n"
-        "    extends: {file: 'flow.yaml', service: x}\n"
-        "    env_file: not-this.yml\n"
-    )
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "common" / "base.yml")) in files
-    assert os.path.normpath(str(tmp_path / "flow.yaml")) in files
-    assert not any(f.endswith("not-this.yml") for f in files)
-
-
 def _cli(settings, checkout, monkeypatch):
     docker = FakeDocker({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
     monkeypatch.setattr(cli, "Ops", lambda s, st, log: Ops(s, st, log, docker=docker))

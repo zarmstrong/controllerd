@@ -84,6 +84,11 @@ class FakeDocker:
         services = self.compose_services() if services is None else services
         return {n: s["build"] for n, s in services.items() if s["build"]}
 
+    def config_snapshot(self, services=None):
+        from controllerd.dockerctl import Docker
+
+        return Docker.config_snapshot(self, services)  # the real digest of compose_services()
+
     def running(self):
         return dict(self.running_map)
 
@@ -148,3 +153,18 @@ def docker_for(checkout):
 
 
 __all__ = ["git", "commit", "FakeDocker", "Upstream", "os"]
+
+
+def fake_compose(cfg, env=None):
+    """A Docker._compose stand-in: `config --format json` gives cfg, and
+    `config --environment` reports env (what compose would interpolate with)."""
+    import json as _json
+    import subprocess as _subprocess
+
+    def run(*args, **kw):
+        if "--environment" in args:
+            text = "".join(f"{k}={v}\n" for k, v in (env or {}).items())
+            return _subprocess.CompletedProcess(args, 0, text, "")
+        return _subprocess.CompletedProcess(args, 0, _json.dumps(cfg), "")
+
+    return run

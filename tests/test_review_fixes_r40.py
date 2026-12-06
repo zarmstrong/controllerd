@@ -17,19 +17,6 @@ def make_ops(settings, docker, cancel=None):
     return Ops(settings, Store(settings.data_dir), lines.append, docker=docker, cancel=cancel), lines
 
 
-# 1. COMPOSE_FILE from the project's .env selects the watched files
-def test_compose_file_from_dotenv(tmp_path, monkeypatch):
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    monkeypatch.delenv("COMPOSE_ENV_FILES", raising=False)
-    (tmp_path / ".env").write_text("COMPOSE_FILE=production.yaml\n")
-    (tmp_path / "production.yaml").write_text("include:\n  - extra.yml\n")
-    (tmp_path / "docker-compose.yml").write_text("services: {}\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "production.yaml")) in files
-    assert os.path.normpath(str(tmp_path / "extra.yml")) in files
-    assert os.path.normpath(str(tmp_path / "docker-compose.yml")) not in files
-
-
 # 2. a process holding only the read end isn't a pipe holder
 def test_reader_is_not_stopped(tmp_path):
     r, w = os.pipe()

@@ -15,51 +15,6 @@ def clean_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-# 1a. the including project's values win over the included project's .env
-def test_parent_env_wins_in_nested_include(tmp_path, clean_env):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (tmp_path / ".env").write_text("PART=production\n")
-    (tmp_path / "docker-compose.yml").write_text("include:\n  - sub/compose.yaml\n")
-    (sub / "compose.yaml").write_text("include:\n  - ${PART}.yaml\n")
-    (sub / ".env").write_text("PART=development\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(sub / "production.yaml")) in files
-    assert os.path.normpath(str(sub / "development.yaml")) not in files
-
-
-# 1b. an include's env_file and project_directory set the included environment
-def test_include_env_file_sets_nested_env(tmp_path, clean_env):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (tmp_path / "docker-compose.yml").write_text(
-        "include:\n"
-        "  - path:\n"
-        "      - sub/compose.yaml\n"
-        "    env_file: settings/part.env\n"
-    )
-    (tmp_path / "settings").mkdir()
-    (tmp_path / "settings" / "part.env").write_text("PART=staging\n")
-    (sub / "compose.yaml").write_text("include:\n  - ${PART}.yaml\n")
-    (sub / ".env").write_text("PART=ignored\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "settings" / "part.env")) in files
-    assert os.path.normpath(str(sub / "staging.yaml")) in files
-    assert os.path.normpath(str(sub / "ignored.yaml")) not in files
-
-
-# 2. compose prefers docker-compose.yml over .yaml (and for overrides)
-def test_default_name_precedence(tmp_path, clean_env):
-    for name in ("docker-compose.yml", "docker-compose.yaml",
-                 "docker-compose.override.yml", "docker-compose.override.yaml"):
-        (tmp_path / name).write_text("services: {}\n")
-    files = Docker(tmp_path).config_files()
-    assert str(tmp_path / "docker-compose.yml") in files
-    assert str(tmp_path / "docker-compose.override.yml") in files
-    assert str(tmp_path / "docker-compose.yaml") not in files
-    assert str(tmp_path / "docker-compose.override.yaml") not in files
-
-
 # 3. a helper the daemon started after the client timed out counts as started
 @pytest.mark.parametrize("state, expected, removed", [("running", 0, False), ("created", 124, True)])
 def test_timed_out_launch_is_reconciled(tmp_path, monkeypatch, state, expected, removed):

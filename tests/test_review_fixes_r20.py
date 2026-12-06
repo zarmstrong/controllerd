@@ -69,12 +69,11 @@ def test_default_platform_env_changes_config_hash(monkeypatch):
     cfg = {"services": {"app": {"build": {"context": "/opt/x"}}}}
 
     def hash_with(value):
-        if value is None:
-            monkeypatch.delenv("DOCKER_DEFAULT_PLATFORM", raising=False)
-        else:
-            monkeypatch.setenv("DOCKER_DEFAULT_PLATFORM", value)
+        from conftest import fake_compose
+
         d = Docker("/tmp")
-        monkeypatch.setattr(d, "_compose", lambda *a: subprocess.CompletedProcess(a, 0, json.dumps(cfg), ""))
+        env = {} if value is None else {"DOCKER_DEFAULT_PLATFORM": value}  # as compose reports it
+        monkeypatch.setattr(d, "_compose", fake_compose(cfg, env))
         return d.compose_services()["app"]["config_hash"]
 
     unset = hash_with(None)

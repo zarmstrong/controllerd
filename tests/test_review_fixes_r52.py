@@ -41,20 +41,6 @@ def test_update_refuses_switch_during_validation(settings, upstream, checkout):
     assert docker.builds == []
 
 
-# 2. nested includes resolve against the include's project_directory
-def test_nested_include_uses_project_directory(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES"):
-        monkeypatch.delenv(name, raising=False)
-    (tmp_path / "fragments").mkdir()
-    (tmp_path / "runtime").mkdir()
-    (tmp_path / "docker-compose.yml").write_text(
-        "include:\n  - path: fragments/compose.yaml\n    project_directory: runtime\n"
-    )
-    (tmp_path / "fragments" / "compose.yaml").write_text("include:\n  - nested.yaml\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(tmp_path / "runtime" / "nested.yaml")) in files
-
-
 # 3. a BOM doesn't swallow the first assignment
 def test_env_file_bom(tmp_path):
     env = tmp_path / ".env"

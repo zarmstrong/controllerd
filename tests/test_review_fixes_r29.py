@@ -48,24 +48,22 @@ def test_successful_build_restores_untouched_dependency_record(settings, checkou
 
 
 # 2. build args compose takes from the environment are part of the settings
-def _hash(monkeypatch, tmp_path, cfg):
+def _hash(monkeypatch, tmp_path, cfg, env=None):
+    from conftest import fake_compose
+
     d = Docker(tmp_path)
-    monkeypatch.setattr(d, "_compose", lambda *a: subprocess.CompletedProcess(a, 0, json.dumps(cfg), ""))
+    monkeypatch.setattr(d, "_compose", fake_compose(cfg, env))
     return {n: s["config_hash"] for n, s in d.compose_services().items()}
 
 
 def test_env_resolved_build_args_change_config_hash(monkeypatch, tmp_path):
     cfg = {"services": {"app": {"build": {"context": "/opt/x", "args": {"FLAVOR": None}}},
                         "plain": {"build": {"context": "/opt/y", "args": {"FIXED": "1"}}}}}
-    monkeypatch.delenv("FLAVOR", raising=False)
-    (tmp_path / ".env").write_text("FLAVOR=from-dotenv\n")
-    first = _hash(monkeypatch, tmp_path, cfg)
-    monkeypatch.setenv("FLAVOR", "from-shell")  # the shell overrides .env
-    second = _hash(monkeypatch, tmp_path, cfg)
+    # The value compose reports for FLAVOR (from .env or the shell: compose's business).
+    first = _hash(monkeypatch, tmp_path, cfg, {"FLAVOR": "from-dotenv"})
+    second = _hash(monkeypatch, tmp_path, cfg, {"FLAVOR": "from-shell"})
     assert first["app"] != second["app"] and first["plain"] == second["plain"]
-    (tmp_path / ".env").write_text("FLAVOR=changed\n")
-    monkeypatch.delenv("FLAVOR")
-    assert _hash(monkeypatch, tmp_path, cfg)["app"] not in (first["app"], second["app"])
+    assert _hash(monkeypatch, tmp_path, cfg, {"FLAVOR": "changed"})["app"] not in (first["app"], second["app"])
 
 
 # 3. the clean-tree check comes after the record writes, right before docker

@@ -30,31 +30,6 @@ def test_service_moved_between_checkouts_is_stale(settings, checkout, tmp_path):
     assert "app" in ops.status(ops.find("checkout"), fetch=False).stale_services
 
 
-# 2. flow-style include mappings
-def test_flow_include_mappings(tmp_path, clean_env):
-    (tmp_path / "docker-compose.yml").write_text(
-        "include: [{path: child.yaml, env_file: [a.env, b.env]}, plain.yaml]\n"
-        "services: {}\n"
-    )
-    (tmp_path / "child.yaml").write_text("include:\n  - {path: 'deep.yaml', project_directory: other}\n")
-    files = Docker(tmp_path).config_files()
-    for want in ("child.yaml", "a.env", "b.env", "plain.yaml", "deep.yaml", "other/.env"):
-        assert os.path.normpath(str(tmp_path / want)) in files, want
-    assert not any("{" in f for f in files)
-
-
-# 3. an included .env can use the including project's variables
-def test_included_env_interpolates_parent_values(tmp_path, clean_env):
-    sub = tmp_path / "sub"
-    sub.mkdir()
-    (tmp_path / ".env").write_text("REGION=production\n")
-    (tmp_path / "docker-compose.yml").write_text("include:\n  - sub/compose.yaml\n")
-    (sub / ".env").write_text("PART=${REGION}-part\n")
-    (sub / "compose.yaml").write_text("include:\n  - ${PART}.yaml\n")
-    files = Docker(tmp_path).config_files()
-    assert os.path.normpath(str(sub / "production-part.yaml")) in files
-
-
 # 4. an interrupted launch removes the helper the daemon may still start
 def test_interrupted_launch_removes_helper(tmp_path, monkeypatch):
     calls = []
