@@ -16,6 +16,11 @@ from .fsutil import open_regular
 MUTATE_TIMEOUT = 60
 
 
+# Diffs as git computes them itself: no external diff programs or textconv
+# (they can print nothing for a real change) and submodule changes shown
+# whatever submodule.<name>.ignore / diff.ignoreSubmodules say.
+DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
+
 # Largest file raw_changed_after compares; bigger ones count as changed.
 RAW_COMPARE_MAX = 16 << 20
 
@@ -206,10 +211,11 @@ class Git:
         Directories don't count either: their ctime moves whenever anything
         inside is created or removed, ignored files included.
         """
-        names = set(self.zlist("diff", "--name-only", "-z", "HEAD", "--", *paths))
+        names = set(self.zlist("diff", *DIFF_FLAGS, "--name-only", "-z", "HEAD", "--", *paths))
         names |= set(self.context_files(paths, ignores))
         names |= set(self.hidden_changes(paths))  # edits git status doesn't show
         newest: Optional[float] = None
+        undated = False
         for rel in names:
             if self.cancel is not None:
                 self.cancel.check()
@@ -223,6 +229,11 @@ class Git:
                     if t is not None:
                         newest = t if newest is None else max(newest, t)
                 continue
+            if os.path.isdir(full) and not os.path.islink(full) and os.listdir(full):
+                # A directory's times move with files written inside, ignored
+                # ones too, so they say nothing about when it appeared.
+                undated = True
+                continue
             for candidate in (full, os.path.dirname(full)):
                 try:
                     st = os.lstat(candidate)
@@ -231,6 +242,8 @@ class Git:
                 t = max(st.st_mtime, st.st_ctime)
                 newest = t if newest is None else max(newest, t)
                 break
+        if newest is None and undated:
+            return 0.0  # only directories: nothing says they are newer than the image
         return newest
 
     def normalizes(self) -> bool:
@@ -354,24 +367,34 @@ class Git:
         matchers = {
             p: [DockerIgnore.load_file(f) if f else None for f in (ignores.get(p) or [""])] for p in paths
         }
-        found = []
-        for rel in untracked:
-            sent = False
+        def sent(rel: str) -> bool:
             for base, ways in matchers.items():
                 if base in (".", ""):
                     inner = rel
                 elif rel == base:
-                    sent = True  # an input that is a single file, like a Dockerfile
-                    break
+                    return True  # an input that is a single file, like a Dockerfile
                 elif rel.startswith(base.rstrip("/") + "/"):
                     inner = rel[len(base.rstrip("/")) + 1:]
                 else:
                     continue
                 if any(m is None or not m.excluded(inner) for m in ways):
-                    sent = True
-                    break
-            if sent:
-                found.append(rel)
+                    return True
+            return False
+
+        found = [rel for rel in untracked if sent(rel)]
+        # A directory docker doesn't exclude is sent (and created by COPY)
+        # even when every file in it is excluded: add those directories.
+        covered = _parent_dirs(found, paths) | set(found)
+        roots = {p.rstrip("/") for p in paths}
+        for rel in set(untracked) - set(found):
+            d = os.path.dirname(rel)
+            while d and d not in roots and d not in covered:
+                covered.add(d)
+                if os.path.isdir(os.path.join(self.path, d)) and any(
+                    d.startswith(r + "/") or r in (".", "") for r in roots
+                ) and sent(d):
+                    found.append(d)
+                d = os.path.dirname(d)
         return sorted(set(found))
 
     def tree_fingerprint(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> str:
@@ -384,7 +407,8 @@ class Git:
         # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
         # U+FFFD, making different edits look the same.
         diff = procs.run(
-            ["git", "-C", self.path, "diff", "HEAD", "--binary", "--", *paths], timeout=120, cancel=self.cancel, binary=True
+            ["git", "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
+            timeout=120, cancel=self.cancel, binary=True,
         )
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
@@ -447,7 +471,7 @@ class Git:
         """(tracked files with changes, untracked files). Tracked changes
         include edits git status hides because of assume-unchanged or
         skip-worktree flags."""
-        out = self.out("status", "--porcelain")
+        out = self.out("status", "--porcelain", "--ignore-submodules=none")
         tracked = untracked = 0
         for line in out.splitlines():
             if line.startswith("??"):
@@ -582,7 +606,7 @@ class Git:
 
     def changed(self, old: str, new: str, paths: Sequence[str]) -> bool:
         """True if anything under paths differs between two commits."""
-        res = self._run(["diff", "--quiet", old, new, "--", *paths])
+        res = self._run(["diff", *DIFF_FLAGS, "--quiet", old, new, "--", *paths])
         if res.returncode not in (0, 1):
             raise GitError((res.stderr or "").strip() or "git diff failed")
         return res.returncode == 1

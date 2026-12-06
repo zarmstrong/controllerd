@@ -374,6 +374,7 @@ class Ops:
         script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
         args = [
             "--name", f"controllerd-self-update-{stamp}",
+            "--init",  # reaps what the build's commands leave behind
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", "/opt:/opt",
             "-v", "/root/.ssh:/root/.ssh:ro",

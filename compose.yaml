@@ -14,6 +14,9 @@ services:
       context: .
     image: controllerd:local
     restart: unless-stopped
+    # tini as PID 1: reaps processes orphaned by git hooks and stopped
+    # commands, which the console would otherwise collect as zombies.
+    init: true
     # Shutdown cancels a running job (SIGTERM to its commands, SIGKILL after
     # 10s) but lets a git merge/switch finish (up to 60s): keep this above
     # jobs.SHUTDOWN_WAIT (80s) plus uvicorn's 15s graceful shutdown.
