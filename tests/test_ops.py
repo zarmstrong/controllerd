@@ -90,11 +90,11 @@ def test_switch_refuses_dirty_tree_and_busy_worktree(settings, docker_for, check
     git(checkout, "checkout", "-q", "-b", "feature")
     (checkout / "app" / "Dockerfile").write_text("dirty\n")
     ops, _ = make_ops(settings, docker_for())
-    with pytest.raises(ActionError, match="commit or stash"):
+    with pytest.raises(ActionError, match="uncommitted changes"):
         ops.switch(ops.find("checkout"))
     git(checkout, "checkout", "-q", "--", ".")
     git(checkout, "worktree", "add", "-q", str(tmp_path / "wt"), "main")
-    with pytest.raises(ActionError, match="checked out in"):
+    with pytest.raises(ActionError, match="checked out in another worktree"):
         ops.switch(ops.find("checkout"))
     assert git(checkout, "branch", "--show-current") == "feature"
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Callable, List, Optional, Sequence
 
@@ -12,6 +13,9 @@ from .engine import RepoInfo, RepoStatus
 from .gitrepo import Git, GitError
 from .procs import CancelToken, LogFn
 from .store import Store
+
+
+SELF_UPDATE_LOGS = 10
 
 
 class ActionError(Exception):
@@ -33,11 +37,13 @@ class Ops:
         self.docker = docker or Docker(settings.compose_dir)
         self.cancel = cancel or CancelToken()
         self._repos: Optional[List[RepoInfo]] = None
+        self._services: Optional[dict] = None
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
-            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root))
+            self._services = self.docker.compose_services()
+            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services)
         return self._repos
 
     def find(self, ref: str) -> RepoInfo:
@@ -71,6 +77,47 @@ class Ops:
         return snap
 
     # -- building -------------------------------------------------------------
+    def compose_services(self) -> dict:
+        if self._services is None:
+            self._services = self.docker.compose_services()
+        return self._services
+
+    def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> None:
+        """`up --build` also builds dependencies: refuse ones from other checkouts.
+
+        Those checkouts haven't passed this repo's checks (branch, clean tree,
+        /opt boundary), so building them here could deploy anything.
+        """
+        services = self.compose_services()
+        seen: set = set()
+        stack = list(names)
+        while stack:
+            for dep in services.get(stack.pop(), {}).get("depends_on", []):
+                if dep not in seen and dep not in names:
+                    seen.add(dep)
+                    stack.append(dep)
+        foreign = []
+        for dep in sorted(seen):
+            build = services.get(dep, {}).get("build")
+            if not build:
+                continue  # image-only: compose just starts it
+            top = Git.toplevel(build["context"]) if os.path.isdir(build["context"]) else None
+            if not top or os.path.realpath(top) != os.path.realpath(repo.path):
+                foreign.append(f"{dep} ({build['context']})")
+        if foreign:
+            raise ActionError(
+                f"{repo.name}: building {', '.join(names)} would also build dependencies from other checkouts: "
+                + ", ".join(foreign) + "; build those first, or by hand"
+            )
+
+    def _record(self, repo: RepoInfo, names: Sequence[str], head: str) -> None:
+        git = Git(repo.path)
+        svcs = [s for s in repo.services if s.name in names]
+        images = self.docker.images([s.container for s in svcs])
+        for s in svcs:
+            image = images.get(s.container, ("", None))[0]
+            self.store.record_build(s.name, repo.path, head, tree=git.tree_fingerprint(s.paths), image=image)
+
     def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset)."""
         names = list(services) if services is not None else [s.name for s in repo.services]
@@ -80,6 +127,7 @@ class Ops:
         if not names:
             self.log(f"{repo.name}: nothing to build")
             return True
+        self._check_dependencies(repo, names)
         git = Git(repo.path)
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
@@ -90,8 +138,7 @@ class Ops:
             self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))
             code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                for n in others:
-                    self.store.record_build(n, repo.path, head, dirty=dirty)
+                self._record(repo, others, head)
                 self.log(f"Built and restarted: {', '.join(others)}")
             else:
                 self.log(f"docker compose exited with {code}")
@@ -107,7 +154,10 @@ class Ops:
             self.log("Cannot find this container's image; rebuild the console from the host: /opt/controllerd/build.sh")
             return False
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        logfile = f"{self.settings.data_dir}/logs/self-update-{stamp}.log"
+        logs = self.settings.data_dir / "logs"
+        for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
+            old.unlink(missing_ok=True)
+        logfile = f"{logs}/self-update-{stamp}.log"
         # Values travel as positional arguments, never inside the script text.
         script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
         args = [
@@ -131,8 +181,12 @@ class Ops:
         return True
 
     # -- actions ----------------------------------------------------------------
+    def _remote_ref(self, branch: str) -> str:
+        # Fully qualified: a tag called "origin/main" must never be merged instead.
+        return f"refs/remotes/{self.settings.remote}/{branch}"
+
     def _fast_forward(self, git: Git, st: RepoStatus) -> None:
-        remote_ref = f"{self.settings.remote}/{st.default_branch}"
+        remote_ref = self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {remote_ref}")
         out = git.out("merge", "--ff-only", "--quiet", remote_ref)
         if out:
@@ -164,8 +218,7 @@ class Ops:
             targets = [s.name for s in repo.services if s.name in changed or s.name in stale]
         if not targets:
             self.log(f"{repo.name}: no running service's build inputs changed; nothing to rebuild")
-            for s in repo.services:
-                self.store.record_build(s.name, repo.path, new)
+            self._record(repo, [s.name for s in repo.services], new)
             return True
         return self.build(repo, targets)
 
@@ -177,22 +230,24 @@ class Ops:
         if st.on_default:
             self.log(f"{repo.name} is already on {st.default_branch}")
             return self.update(repo)
-        if st.tracked_changes:
-            raise ActionError(f"{repo.name}: commit or stash the {st.tracked_changes} changed tracked file(s) on {st.branch} first")
-        if st.error:
-            raise ActionError(f"{repo.name}: {st.error}")
-        if st.default_elsewhere:
-            raise ActionError(f"{repo.name}: {st.default_branch} is checked out in {st.default_elsewhere}; remove that worktree or switch it first")
+        if st.blockers:
+            raise ActionError(f"{repo.name}: " + "; ".join(st.blockers))
         git = Git(repo.path)
-        remote_ref = f"{self.settings.remote}/{st.default_branch}"
-        local = git.rev(f"refs/heads/{st.default_branch}")
+        branch = st.default_branch or ""
+        remote_ref = self._remote_ref(branch)
+        local = git.rev(f"refs/heads/{branch}")
         if local and git.count(f"{remote_ref}..{local}"):
             # Checked before switching, so a refusal leaves the checkout untouched.
-            raise ActionError(f"{repo.name}: local {st.default_branch} has commits that are not on {remote_ref}; resolve it by hand")
-        self.log(f"{repo.name}: switching {st.branch or 'detached HEAD'} -> {st.default_branch}")
-        self.log(f"$ git -C {repo.path} switch {st.default_branch}")
+            raise ActionError(f"{repo.name}: local {branch} has commits that are not on {self.settings.remote}/{branch}; resolve it by hand")
+        self.log(f"{repo.name}: switching {st.branch or 'detached HEAD'} -> {branch}")
+        if local:
+            cmd = ["switch", "--quiet", branch]
+        else:
+            # Create it from the configured remote explicitly, never by git's remote guessing.
+            cmd = ["switch", "--quiet", "--no-guess", "-c", branch, "--track", remote_ref]
+        self.log(f"$ git -C {repo.path} " + " ".join(cmd))
         try:
-            git.out("switch", "--quiet", st.default_branch)
+            git.out(*cmd)
         except GitError as exc:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)
@@ -202,11 +257,20 @@ class Ops:
         return self.build(repo)
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
-        """Pull and rebuild every repo that is on main/master and safe to update."""
+        """Pull and rebuild every repo that is on main/master and safe to update.
+
+        Repos on other branches are left alone on purpose; repos that couldn't
+        be checked (fetch or git errors) count as failures.
+        """
         snap = self.check(fetch=True)
         results = []
-        todo = [engine.status_from_dict(r) for r in snap["repos"]]
-        todo = [s for s in todo if s.auto]
+        statuses = [engine.status_from_dict(r) for r in snap["repos"]]
+        for st in statuses:
+            off_default = bool(st.default_branch) and not st.on_default
+            if (st.error or st.state == engine.ERROR) and not off_default:
+                results.append((st.name, f"failed: {st.error or 'check failed'}"))
+                self.log(f"{st.name}: not checked: {st.error or 'check failed'}")
+        todo = [s for s in statuses if s.auto]
         if not todo:
             self.log("Nothing to update on main/master.")
         for st in todo:

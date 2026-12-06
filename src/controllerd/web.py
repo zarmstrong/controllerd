@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import json
 import secrets
+import sys
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -115,6 +116,8 @@ class Console:
                 self.jobs.submit("check", "Scheduled check", "scheduler", self.job_check)
             except Busy:
                 pass
+            except Exception as exc:  # noqa: BLE001 - one bad interval must not end the schedule
+                print(f"controllerd: scheduled check not started: {exc}", file=sys.stderr, flush=True)
             if self._stop.wait(interval):
                 return
 

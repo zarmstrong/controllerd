@@ -59,23 +59,33 @@ class Upstream:
 
 
 class FakeDocker:
-    def __init__(self, services, running=None, created=None):
+    def __init__(self, services, running=None, created=None, deps=None, image_only=(), image_ids=None):
         self.services = services  # name -> {context, dockerfile}
         self.running_map = running if running is not None else {n: f"{n}_c" for n in services}
         self.created = created or {}
+        self.deps = deps or {}
+        self.image_only = list(image_only)
+        self.image_ids = image_ids if image_ids is not None else {}
         self.builds = []
         self.detached = []
         self.build_code = 0
         self.compose_dir = "/tmp"
 
-    def build_services(self):
-        return dict(self.services)
+    def compose_services(self):
+        result = {n: {"build": {"extra_contexts": [], **spec}, "depends_on": self.deps.get(n, [])} for n, spec in self.services.items()}
+        for n in self.image_only:
+            result[n] = {"build": None, "depends_on": self.deps.get(n, [])}
+        return result
+
+    def build_services(self, services=None):
+        services = self.compose_services() if services is None else services
+        return {n: s["build"] for n, s in services.items() if s["build"]}
 
     def running(self):
         return dict(self.running_map)
 
-    def image_created(self, containers):
-        return {c: self.created.get(c, time.time() + 3600) for c in containers}
+    def images(self, containers):
+        return {c: (self.image_ids.get(c, f"sha256:{c}"), self.created.get(c, time.time() + 3600)) for c in containers}
 
     def up_build(self, services, log, cancel=None):
         self.builds.append(list(services))

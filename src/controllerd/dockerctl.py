@@ -7,7 +7,7 @@ import re
 import socket
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
 
@@ -47,24 +47,35 @@ class Docker:
     def _compose(self, *args: str, timeout: float = 180):
         return procs.run(["docker", "compose", *args], cwd=self.compose_dir, timeout=timeout)
 
-    def build_services(self) -> Dict[str, dict]:
-        """Services with a build section: name -> {context, dockerfile}."""
+    def compose_services(self) -> Dict[str, dict]:
+        """Every service: name -> {build: {context, dockerfile, extra_contexts} | None, depends_on: [...]}."""
         res = self._compose("config", "--format", "json")
         if res.returncode != 0:
             raise DockerError("docker compose config failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         services = json.loads(res.stdout).get("services", {})
         result = {}
         for name, svc in services.items():
+            deps = svc.get("depends_on") or {}
+            entry = {"build": None, "depends_on": sorted(deps if isinstance(deps, (dict, list)) else [])}
             build = svc.get("build")
-            if not build:
-                continue
             if isinstance(build, str):
                 build = {"context": build}
-            context = build.get("context")
-            if not context or "://" in context:
-                continue  # remote contexts (git URLs) are not local checkouts
-            result[name] = {"context": context, "dockerfile": build.get("dockerfile") or "Dockerfile"}
+            context = (build or {}).get("context")
+            if context and "://" not in context:  # remote contexts (git URLs) are not local checkouts
+                extra = build.get("additional_contexts") or {}
+                extra = extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra]
+                entry["build"] = {
+                    "context": context,
+                    "dockerfile": build.get("dockerfile") or "Dockerfile",
+                    "extra_contexts": [c for c in extra if c and "://" not in c and ":" not in c.split("/", 1)[0]],
+                }
+            result[name] = entry
         return result
+
+    def build_services(self, services: Optional[Dict[str, dict]] = None) -> Dict[str, dict]:
+        """Services with a local build context: name -> {context, dockerfile, extra_contexts}."""
+        services = self.compose_services() if services is None else services
+        return {name: s["build"] for name, s in services.items() if s.get("build")}
 
     def running(self) -> Dict[str, str]:
         """Running services of the project: service -> container name."""
@@ -77,8 +88,8 @@ class Docker:
                 result.setdefault(row["Service"], row.get("Name") or row.get("Names") or "")
         return result
 
-    def image_created(self, containers: Sequence[str]) -> Dict[str, float]:
-        """container -> creation time of the image it is running."""
+    def images(self, containers: Sequence[str]) -> Dict[str, Tuple[str, Optional[float]]]:
+        """container -> (image ID, image creation time) of what it is running."""
         containers = [c for c in containers if c]
         if not containers:
             return {}
@@ -94,10 +105,8 @@ class Docker:
         res = procs.run(["docker", "image", "inspect", *ids], timeout=60)
         created = {}
         for item in json.loads(res.stdout or "[]"):
-            t = parse_docker_time(item.get("Created", ""))
-            if t is not None:
-                created[item.get("Id")] = t
-        return {name: created[img] for name, img in images.items() if img in created}
+            created[item.get("Id")] = parse_docker_time(item.get("Created", ""))
+        return {name: (img, created.get(img)) for name, img in images.items() if img}
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # "--" keeps a service name from ever being read as an option.

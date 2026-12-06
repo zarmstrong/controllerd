@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -55,16 +56,44 @@ class Git:
         return bool(sha) and self.ok("cat-file", "-e", sha + "^{commit}")
 
     def default_branch(self, remote: str) -> Optional[str]:
-        """main or master on the remote, preferring the remote's HEAD."""
-        res = self._run(["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"])
+        """main or master on the remote, preferring the remote's HEAD.
+
+        Refs are always fully qualified: a tag named "origin/main" must never
+        stand in for the remote branch.
+        """
+        res = self._run(["symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"])
         if res.returncode == 0:
-            name = res.stdout.strip().split("/", 1)[-1]
-            if name in {"main", "master"} and self.rev(f"{remote}/{name}"):
+            name = res.stdout.strip().rsplit("/", 1)[-1]
+            if name in {"main", "master"} and self.rev(f"refs/remotes/{remote}/{name}"):
                 return name
         for name in ("main", "master"):
-            if self.rev(f"{remote}/{name}"):
+            if self.rev(f"refs/remotes/{remote}/{name}"):
                 return name
         return None
+
+    def has_path(self, ref: str, path: str) -> bool:
+        return self.ok("cat-file", "-e", f"{ref}:{path}")
+
+    def tree_fingerprint(self, paths: Sequence[str]) -> str:
+        """Identifies uncommitted state under paths ("" when there is none).
+
+        Covers tracked changes (their diff against HEAD) and the set of
+        untracked, non-ignored files, since both end up in an image built from
+        the working tree. Untracked files count by name only: logs and notes
+        that change constantly would otherwise make the image look stale on
+        every check.
+        """
+        diff = self._run(["diff", "HEAD", "--binary", "--", *paths], timeout=120)
+        if diff.returncode != 0:
+            raise GitError((diff.stderr or "").strip() or "git diff failed")
+        untracked = self.out("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split("\0")
+        untracked = sorted(u for u in untracked if u)
+        if not diff.stdout and not untracked:
+            return ""
+        h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
+        for rel in untracked:
+            h.update(b"\0" + rel.encode("utf-8", "surrogateescape"))
+        return h.hexdigest()
 
     def count(self, rev_range: str) -> int:
         return int(self.out("rev-list", "--count", rev_range) or 0)

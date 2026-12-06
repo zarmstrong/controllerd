@@ -1,4 +1,10 @@
-"""Subprocess helpers: captured runs and streamed, cancellable runs."""
+"""Subprocess helpers: captured runs and streamed, cancellable runs.
+
+Every command runs in its own process group, and every way out of a run
+(timeout, cancel, Ctrl-C, an exception) stops the whole group: SIGTERM, then
+SIGKILL after a grace period. Nothing a command started may keep running once
+the caller (and the run lock) has gone.
+"""
 
 from __future__ import annotations
 
@@ -6,22 +12,63 @@ import os
 import signal
 import subprocess
 import threading
+import time
 from typing import Callable, Optional, Sequence
 
 LogFn = Callable[[str], None]
+GRACE = 10.0
 
 
 class Cancelled(Exception):
     """The running job was cancelled."""
 
 
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_group(proc: subprocess.Popen, grace: float = GRACE) -> None:
+    """Stop every process in proc's group, whether or not the leader is still alive."""
+    pgid = proc.pid  # start_new_session=True makes the leader's pid the group id
+    _signal_group(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _group_alive(pgid):
+            break
+        time.sleep(0.05)
+    else:
+        _signal_group(pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    # The leader may have exited first; descendants still holding the group
+    # get the same treatment.
+    if _group_alive(pgid):
+        _signal_group(pgid, signal.SIGKILL)
+
+
 class CancelToken:
     """Shared between a job and the commands it runs, so cancel() can stop them."""
 
-    def __init__(self) -> None:
+    def __init__(self, grace: float = GRACE) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self.grace = grace
 
     @property
     def cancelled(self) -> bool:
@@ -35,20 +82,19 @@ class CancelToken:
         with self._lock:
             self._proc = proc
         if proc is not None and self._event.is_set():
-            _terminate(proc)
+            self._stop(proc)
 
     def cancel(self) -> None:
         self._event.set()
         with self._lock:
             proc = self._proc
         if proc is not None:
-            _terminate(proc)
+            self._stop(proc)
 
-
-def _terminate(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    _signal_group(proc, signal.SIGTERM)
+    def _stop(self, proc: subprocess.Popen) -> None:
+        # Escalates to SIGKILL in the background, so a command that ignores
+        # SIGTERM still ends (and the reader loop with it).
+        threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True).start()
 
 
 def base_env() -> dict:
@@ -66,19 +112,31 @@ def run(
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Never raises on a non-zero exit."""
     try:
-        return subprocess.run(
+        proc = subprocess.Popen(
             list(cmd),
             cwd=cwd,
             env=base_env(),
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            errors="replace",
+            start_new_session=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        return subprocess.CompletedProcess(list(cmd), 124, exc.stdout or "", f"timed out after {timeout}s")
     except FileNotFoundError as exc:
         return subprocess.CompletedProcess(list(cmd), 127, "", str(exc))
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stop_group(proc)
+        out, err = proc.communicate()
+        return subprocess.CompletedProcess(list(cmd), 124, out or "", f"timed out after {timeout}s")
+    except BaseException:
+        stop_group(proc)
+        raise
+    if _group_alive(proc.pid):
+        stop_group(proc)  # leftovers that detached from the pipes
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 
 
 def stream(
@@ -109,34 +167,16 @@ def stream(
         for line in proc.stdout:
             log(line.rstrip("\n"))
         code = proc.wait()
+        if _group_alive(proc.pid):
+            stop_group(proc)
     except BaseException:
-        # Ctrl-C, a failing log sink, ...: never leave the command running
-        # after the caller (and the run lock) has gone.
-        stop_process(proc)
+        stop_group(proc)
         raise
     finally:
         if cancel is not None:
             cancel.attach(None)
+        if proc.stdout is not None:
+            proc.stdout.close()
     if cancel is not None and cancel.cancelled:
         raise Cancelled()
     return code
-
-
-def stop_process(proc: subprocess.Popen, grace: float = 10.0) -> None:
-    """SIGTERM the process group, then SIGKILL it if it outlives the grace period."""
-    if proc.poll() is None:
-        _signal_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=grace)
-        except subprocess.TimeoutExpired:
-            _signal_group(proc, signal.SIGKILL)
-            proc.wait()
-    if proc.stdout is not None:
-        proc.stdout.close()
-
-
-def _signal_group(proc: subprocess.Popen, sig: int) -> None:
-    try:
-        os.killpg(proc.pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass

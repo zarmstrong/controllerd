@@ -21,7 +21,10 @@ def test_up_to_date_repo_is_ok_and_assumed_built(settings, docker_for, checkout)
     assert st.branch == "main" and st.default_branch == "main"
     assert st.behind == 0 and not st.blockers
     # Images newer than the last commit: recorded as built from HEAD.
-    assert assume == {"app": st.head, "web": st.head}
+    assert assume == {
+        "app": {"sha": st.head, "tree": "", "image": "sha256:app_c"},
+        "web": {"sha": st.head, "tree": "", "image": "sha256:web_c"},
+    }
 
 
 def test_new_commits_on_origin_mean_update(settings, docker_for, upstream):

@@ -94,9 +94,15 @@ class JobManager:
         return self.store.logs / f"job-{job_id}.log"
 
     def _persist(self) -> None:
-        jobs = sorted(self._jobs.values(), key=lambda j: j.created)[-MAX_HISTORY:]
+        jobs = sorted(self._jobs.values(), key=lambda j: j.created)
+        dropped, jobs = jobs[:-MAX_HISTORY], jobs[-MAX_HISTORY:]
         self._jobs = {j.id: j for j in jobs}
         self.store.write("jobs.json", [j.to_dict() for j in jobs])
+        for job in dropped:
+            try:
+                self.log_path(job.id).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def list(self, limit: int = 30) -> List[Job]:
         with self._lock:
