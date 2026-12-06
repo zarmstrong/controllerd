@@ -13,7 +13,7 @@ from typing import List, Optional
 from . import engine, procs, notify
 from .config import Settings
 from .dockerctl import DockerError
-from .gitrepo import GitError
+from .gitrepo import Git, GitError
 from .ops import ActionError, Ops
 from .store import Busy, Store
 
@@ -193,6 +193,13 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
         try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
+            expected = getattr(args, "expect_head", "")
+            if expected:
+                head = Git(repo.path).rev("HEAD") or ""
+                if head != expected:
+                    print(f"{repo.name}: the checkout moved to {head[:10] or 'an unreadable commit'} since "
+                          f"{expected[:10]} was approved; not building automatically")
+                    return 1
             return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
@@ -323,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="refuse if tracked files have uncommitted changes (automatic self-updates use this)",
     )
     sp.add_argument("--helper", default="", help=argparse.SUPPRESS)  # the console's self-update helper's name
+    sp.add_argument("--expect-head", default="", help=argparse.SUPPRESS)  # build only if HEAD is still this commit
     sp.set_defaults(fn=cmd_build)
 
     sp = add("switch", "Check out main/master in a repo, fast-forward it and build")

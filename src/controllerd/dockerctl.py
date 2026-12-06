@@ -242,9 +242,15 @@ def _flow_items(value: str) -> List[str]:
     value = value.strip()
     if not (value.startswith("[") and value.endswith("]")):
         return [value] if value else []
-    items, depth, cur = [], 0, ""
+    items, depth, cur, quote = [], 0, "", ""
     for ch in value[1:-1]:
-        if ch == "," and depth == 0:
+        if quote:
+            quote = "" if ch == quote else quote  # (no escapes: rare in paths)
+            cur += ch
+            continue
+        if ch in "\"'":
+            quote = ch
+        elif ch == "," and depth == 0:
             items.append(cur.strip())
             cur = ""
             continue
@@ -279,7 +285,7 @@ def _scalars(value: str) -> List[str]:
     value = value.strip()
     if not value:
         return []
-    items = value[1:-1].split(",") if value.startswith("[") and value.endswith("]") else [value]
+    items = _flow_items(value)  # a flow list's items (quoted commas kept), or the value
     out = []
     for item in items:
         item = item.strip().strip("'\"").strip()

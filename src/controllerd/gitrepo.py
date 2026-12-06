@@ -219,7 +219,6 @@ class Git:
         names |= set(self.context_files(paths, ignores))
         names |= set(self.hidden_changes(paths))  # edits git status doesn't show
         newest: Optional[float] = None
-        undated = False
         for rel in names:
             if self.cancel is not None:
                 self.cancel.check()
@@ -234,9 +233,15 @@ class Git:
                         newest = t if newest is None else max(newest, t)
                 continue
             if os.path.isdir(full) and not os.path.islink(full) and os.listdir(full):
-                # A directory's times move with files written inside, ignored
-                # ones too, so they say nothing about when it appeared.
-                undated = True
+                # A directory docker sends (its files may all be ignored): its
+                # ctime moves with files written inside, so it only bounds
+                # when it appeared. Older than the image: it was there. Newer:
+                # nothing shows the image has it, so it counts as a change.
+                try:
+                    t = os.lstat(full).st_ctime
+                except OSError:
+                    continue
+                newest = t if newest is None else max(newest, t)
                 continue
             for candidate in (full, os.path.dirname(full)):
                 try:
@@ -246,8 +251,6 @@ class Git:
                 t = max(st.st_mtime, st.st_ctime)
                 newest = t if newest is None else max(newest, t)
                 break
-        if newest is None and undated:
-            return 0.0  # only directories: nothing says they are newer than the image
         return newest
 
     def normalizes(self) -> bool:

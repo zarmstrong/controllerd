@@ -544,6 +544,10 @@ class Ops:
         # Unique: a retry within the same second must not inherit the
         # called-off marker of the launch before it.
         name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
+        expected = Git(repo.path, cancel=self.cancel).rev("HEAD") if require_clean else ""
+        if require_clean and not expected:
+            self.log(f"{repo.name}: can't read the checked-out commit; not handing off the rebuild")
+            return False
         args = [
             "--name", name,
             "--init",  # reaps what the build's commands leave behind
@@ -562,7 +566,10 @@ class Ops:
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
-            f"--wait-lock={SELF_UPDATE_WAIT}", *(["--require-clean"] if require_clean else []), "--", repo.path,
+            f"--wait-lock={SELF_UPDATE_WAIT}",
+            # An automatic update approved this commit: the helper builds it
+            # only if the checkout is still there (and clean) when it runs.
+            *(["--require-clean", f"--expect-head={expected}"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
         self.cancel.check()
@@ -578,6 +585,12 @@ class Ops:
             # deploy behind that report.
             self.store.cancel_helper(name)
             return False
+        if self.cancel.cancelled:
+            # Cancelled while docker started it: it waits for this job's lock,
+            # so calling it off now means it never builds.
+            self.store.cancel_helper(name)
+            self.log(f"Cancelled: {name} was called off and won't rebuild the console")
+            self.cancel.check()
         self.log(f"The console rebuilds itself in a helper container once this job ends; it will restart in a minute or two. Log: {logfile}")
         return True
 
