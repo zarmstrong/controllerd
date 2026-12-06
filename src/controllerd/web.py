@@ -130,37 +130,7 @@ class Console:
 
     def _refresh(self, ops: Ops, paths) -> None:
         """Re-inspect repos after an action so the dashboard shows the result."""
-        snap = self.store.snapshot()
-        if not snap:
-            ops.check(fetch=False)
-            return
-        built = self.store.built()
-        found = set()
-        previous = {r["path"]: r for r in snap["repos"]}
-        for repo in ops.repos(refresh=True):
-            found.add(repo.path)
-            if repo.path in paths:
-                # A fetch failure from the last check stays until a fetch succeeds.
-                old_error = (previous.get(repo.path) or {}).get("error") or ""
-                unresolved = old_error.startswith("fetch failed") and not ops.fetched_ok(repo.path)
-                if ops.fetch_error(repo.path):
-                    old_error, unresolved = ops.fetch_error(repo.path), True  # this action's fetch failed
-                st, _ = engine.inspect_repo(
-                    self.settings, repo, built, fetch=False, cancel=ops.cancel,
-                    # A new job's Ops hasn't fetched: use what the last check heard.
-                    remote_default=ops.remote_default(repo.path) or (previous.get(repo.path) or {}).get("remote_default"),
-                    fetch_error=old_error if unresolved else "",
-                )
-                ops.cancel.check()
-                snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
-        # An action can take a repo out of management (its services moved or
-        # stopped): drop its row rather than keep stale actions on it.
-        snap["repos"] = [r for r in snap["repos"] if r["path"] not in paths or r["path"] in found]
-        snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
-        self.store.save_snapshot(snap)
-        # What an action resolved is no longer "announced": a relapse to the
-        # same state before the next scheduled check is news again.
-        notify.forget_resolved(self.store, snap, paths, cancel=ops.cancel)
+        ops.refresh_snapshot(paths)
 
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
@@ -287,6 +257,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         if fp is None or not hmac.compare_digest(fp, request.session.get("fp", "")):
             request.session.clear()
             return None
+        if not isinstance(request.session.get("t"), int):
+            request.session["t"] = int(time.time())  # older session: re-signed with this response
         return user
 
     def require_user(request: Request) -> str:
@@ -303,6 +275,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     def login_page(request: Request, error: str = "", status: int = 200, username: str = ""):
         request.session["login_csrf"] = secrets.token_urlsafe(24)
+        request.session["t"] = int(time.time())  # the cookie is re-signed now
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -349,6 +322,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "u": username,
             "fp": fingerprint,
             "csrf": secrets.token_urlsafe(32),
+            # When the cookie was (re)signed: it lapses session_max_age later.
+            # Set wherever the session changes (the cookie is only re-signed then).
+            "t": int(time.time()),
         })
         return RedirectResponse("/", status_code=303)
 
@@ -480,9 +456,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             fp = await asyncio.to_thread(console.users.fingerprint, user)
             return fp is not None and hmac.compare_digest(fp, fingerprint)
 
-        # The cookie (renewed with this response) lapses session_max_age from
-        # now: a stream must not outlive it. The reconnect then has to sign in.
-        expires = time.monotonic() + settings.session_max_age
+        # A stream must not outlive the cookie it was opened with, which
+        # lapses session_max_age after it was last signed (request.session
+        # "t"); the reconnect then has to sign in. (Reading the session
+        # doesn't renew the cookie.)
+        signed = request.session.get("t")
+        signed = signed if isinstance(signed, int) else 0
+        expires = time.monotonic() + (signed + settings.session_max_age - time.time())
 
         async def events():
             offset = start_offset

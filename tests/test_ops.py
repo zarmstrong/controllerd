@@ -137,7 +137,8 @@ def test_self_service_in_container_uses_detached_helper(settings, tmp_path):
     assert docker.builds == []
     args = docker.detached[0]
     assert "sha256:self" in args
-    assert args[-6:] == ["controllerd", "build", "--services=controllerd", "--wait-lock=600", "--", str(co)]
+    name = args[args.index("--name") + 1]
+    assert args[-7:] == ["controllerd", "build", "--services=controllerd", f"--helper={name}", "--wait-lock=600", "--", str(co)]
     assert any("helper container" in line for line in lines)
 
 

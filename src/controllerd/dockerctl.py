@@ -87,7 +87,7 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
     from .config import _interpolate
     from .fsutil import read_text
 
-    text = read_text(path) or ""
+    text = _resolve_aliases(read_text(path) or "")
     base = os.path.dirname(path)
 
     def resolve(f: str) -> str:
@@ -162,6 +162,50 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
         env_files = [resolve(f) for f in item.get("env_file", [])] or [os.path.join(project, ".env")]
         entries.append((files, env_files))
     return entries, [resolve(f) for f in extends]
+
+
+_ANCHOR = r"[A-Za-z0-9_.-]+"
+
+
+def _resolve_aliases(text: str) -> str:
+    """text with YAML aliases (*name) of anchored scalars and lists replaced
+    by their values written inline, and the anchors (&name) dropped: enough
+    for the keys _references reads (include: *parts, - *one, path: *p).
+    An anchored block list becomes a flow list."""
+    lines = text.splitlines()
+    anchors: dict = {}
+    for k, line in enumerate(lines):
+        bare = _strip_comment(line).rstrip()
+        m = re.search(r"&(" + _ANCHOR + r")(?:\s+(.*))?$", bare)
+        if not m:
+            continue
+        if m.group(2) and m.group(2).strip():
+            anchors[m.group(1)] = m.group(2).strip()
+            continue
+        # A block value: the list items indented below it.
+        indent = len(line) - len(line.lstrip())
+        items = []
+        for nxt in lines[k + 1:]:
+            nb = _strip_comment(nxt).rstrip()
+            if not nb.strip():
+                continue
+            ni = len(nxt) - len(nxt.lstrip())
+            if ni < indent or (ni == indent and not nb.strip().startswith("-")) or not nb.strip().startswith("-"):
+                break
+            items.append(nb.strip()[1:].strip())
+        if items:
+            anchors[m.group(1)] = "[" + ", ".join(items) + "]"
+    if not anchors:
+        return text
+
+    def swap(m):
+        return m.group(1) + anchors.get(m.group(2), "*" + m.group(2))
+
+    out = []
+    for line in lines:
+        line = re.sub(r"&" + _ANCHOR + r"\s*", "", line)
+        out.append(re.sub(r"(^|[\s\[,{:])\*(" + _ANCHOR + r")", swap, line))
+    return "\n".join(out)
 
 
 def _included_env(env_files: Sequence[str], parent: dict) -> dict:

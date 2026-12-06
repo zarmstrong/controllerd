@@ -165,6 +165,12 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
     try:
         repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
         previous = {r["path"]: r for r in (store.snapshot() or {}).get("repos", [])}
+        if store.snapshot():
+            # The dashboard shows what this action did (and notice records
+            # of what it resolved are dropped), as after console actions.
+            ops.refresh_snapshot({r.path for r in repos})
+            notify.outdate(store)
+            return
         rows = []
         for r in repos:
             row = ops.status(r, fetch=False).to_dict()
@@ -181,6 +187,9 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     interrupted = False
     with store.run_lock(timeout=args.wait_lock):
+        if getattr(args, "helper", "") and store.helper_cancelled(args.helper):
+            print("This self-update was called off by the console; not building.")
+            return 1
         try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
@@ -313,6 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-clean", action="store_true",
         help="refuse if tracked files have uncommitted changes (automatic self-updates use this)",
     )
+    sp.add_argument("--helper", default="", help=argparse.SUPPRESS)  # the console's self-update helper's name
     sp.set_defaults(fn=cmd_build)
 
     sp = add("switch", "Check out main/master in a repo, fast-forward it and build")

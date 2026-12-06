@@ -484,6 +484,47 @@ class Ops:
                 ok = self._self_update(repo, require_clean)
         return ok
 
+    def refresh_snapshot(self, paths) -> None:
+        """Re-inspect repos after an action (console or CLI) and save their
+        rows to the dashboard snapshot, so it shows the result."""
+        from . import notify
+
+        snap = self.store.snapshot()
+        if not snap:
+            self.check(fetch=False)
+            return
+        built = self.store.built()
+        found = set()
+        previous = {r["path"]: r for r in snap["repos"]}
+        for repo in self.repos(refresh=True):
+            found.add(repo.path)
+            if repo.path in paths:
+                # A fetch failure from the last check stays until a fetch succeeds.
+                old_error = (previous.get(repo.path) or {}).get("error") or ""
+                unresolved = old_error.startswith("fetch failed") and not self.fetched_ok(repo.path)
+                if self.fetch_error(repo.path):
+                    old_error, unresolved = self.fetch_error(repo.path), True  # this action's fetch failed
+                st, _ = engine.inspect_repo(
+                    self.settings, repo, built, fetch=False, cancel=self.cancel,
+                    # A new job's Ops hasn't fetched: use what the last check heard.
+                    remote_default=self.remote_default(repo.path) or (previous.get(repo.path) or {}).get("remote_default"),
+                    fetch_error=old_error if unresolved else "",
+                )
+                self.cancel.check()
+                row = st.to_dict()
+                if repo.path in previous:
+                    snap["repos"] = [row if r["path"] == repo.path else r for r in snap["repos"]]
+                else:
+                    snap["repos"].append(row)
+        # An action can take a repo out of management (its services moved or
+        # stopped): drop its row rather than keep stale actions on it.
+        snap["repos"] = [r for r in snap["repos"] if r["path"] not in paths or r["path"] in found]
+        snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
+        self.store.save_snapshot(snap)
+        # What an action resolved is no longer "announced": a relapse to the
+        # same state before the next scheduled check is news again.
+        notify.forget_resolved(self.store, snap, paths, cancel=self.cancel)
+
     def _self_update(self, repo: RepoInfo, require_clean: bool = False) -> bool:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
@@ -500,8 +541,9 @@ class Ops:
         logfile = f"{logs}/self-update-{stamp}.log"
         # Values travel as positional arguments, never inside the script text.
         script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
+        name = f"controllerd-self-update-{stamp}"
         args = [
-            "--name", f"controllerd-self-update-{stamp}",
+            "--name", name,
             "--init",  # reaps what the build's commands leave behind
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", "/opt:/opt",
@@ -517,13 +559,22 @@ class Ops:
             *[a for name in _helper_env_names() for a in ("-e", name)],
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
-            "controllerd", "build", f"--services={self.settings.self_service}",
+            "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
             f"--wait-lock={SELF_UPDATE_WAIT}", *(["--require-clean"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
         self.cancel.check()
-        code = self.docker.run_detached(args, self.log)
+        try:
+            code = self.docker.run_detached(args, self.log)
+        except BaseException:
+            # Interrupted: run_detached tries to remove the helper, but that
+            # can fail; the marker makes one that starts anyway stand down.
+            self.store.cancel_helper(name)
+            raise
         if code != 0:
+            # Reported as not started: one the daemon starts later must not
+            # deploy behind that report.
+            self.store.cancel_helper(name)
             return False
         self.log(f"The console rebuilds itself in a helper container once this job ends; it will restart in a minute or two. Log: {logfile}")
         return True

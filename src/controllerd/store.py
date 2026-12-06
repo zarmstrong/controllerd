@@ -69,6 +69,22 @@ class Store:
         """A named cross-process lock (waits by default; cancel ends the wait)."""
         return self._flock(f"{name}.lock", timeout, cancel)
 
+    # -- self-update helpers -----------------------------------------------------
+    def cancel_helper(self, name: str) -> None:
+        """Mark a self-update helper as called off (see helper_cancelled)."""
+        path = self.dir / "cancelled-helpers"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / os.path.basename(name)).touch()
+
+    def helper_cancelled(self, name: str) -> bool:
+        """Whether the console called this helper off (checked, and the
+        marker cleared, once the helper holds the run lock)."""
+        path = self.dir / "cancelled-helpers" / os.path.basename(name)
+        if path.exists():
+            path.unlink(missing_ok=True)
+            return True
+        return False
+
     def run_lock(self, timeout: Optional[float] = 0):
         """Serializes every git/compose operation across the CLI and the console."""
         return self._flock("run.lock", timeout)

@@ -95,6 +95,98 @@ def _posix_classes(reg: str) -> str:
     return "".join(out)
 
 
+# Matching runs the translated pattern as an NFA, in time linear in the
+# path: Python's backtracking regex takes exponential time on patterns like
+# "a*a*a*...b", which would stall the console (holding the GIL).
+_DIRS, _ALL, _STAR, _ONE, _LIT, _CLASS = range(6)
+
+
+def _tokens(reg: str) -> list:
+    """The pieces of a translated pattern ("^" + body, as _compile builds it)."""
+    out: list = []
+    i, n = 1, len(reg)  # past "^"
+    while i < n:
+        if reg.startswith("(.*/)?", i):
+            out.append((_DIRS, None))
+            i += 6
+        elif reg.startswith(".*", i):
+            out.append((_ALL, None))
+            i += 2
+        elif reg.startswith("[^/]*", i):
+            out.append((_STAR, None))
+            i += 5
+        elif reg.startswith("[^/]", i):
+            out.append((_ONE, None))
+            i += 4
+        elif reg[i] == "\\" and i + 1 < n:
+            esc = reg[i:i + 2]
+            out.append((_LIT, esc[1]) if not esc[1].isalnum() else (_CLASS, re.compile(esc)))
+            i += 2
+        elif reg[i] == "[":
+            j = i + 1
+            if j < n and reg[j] == "^":
+                j += 1
+            while j < n and reg[j] != "]":
+                j += 2 if reg[j] == "\\" else 1
+            if j >= n:
+                raise re.error("unterminated character class")
+            out.append((_CLASS, re.compile(reg[i:j + 1])))
+            i = j + 1
+        else:
+            out.append((_LIT, reg[i]))
+            i += 1
+    return out
+
+
+def _run(tokens: list, s: str) -> bool:
+    """Whether tokens match all of s (an NFA simulation, no backtracking)."""
+    end = len(tokens)
+
+    def close(states: set) -> set:
+        todo = list(states)
+        while todo:
+            st = todo.pop()
+            if isinstance(st, int) and st < end and tokens[st][0] in (_DIRS, _ALL, _STAR) and st + 1 not in states:
+                states.add(st + 1)  # these may match nothing
+                todo.append(st + 1)
+        return states
+
+    cur = close({0})
+    for ch in s:
+        nxt: set = set()
+        for st in cur:
+            if isinstance(st, tuple):  # inside "(.*/)?": any characters, then a "/"
+                nxt.add(st)
+                if ch == "/":
+                    nxt.add(st[1] + 1)
+                continue
+            if st == end:
+                continue
+            kind, arg = tokens[st]
+            if kind == _LIT:
+                if ch == arg:
+                    nxt.add(st + 1)
+            elif kind == _ONE:
+                if ch != "/":
+                    nxt.add(st + 1)
+            elif kind == _CLASS:
+                if arg.fullmatch(ch):
+                    nxt.add(st + 1)
+            elif kind == _STAR:
+                if ch != "/":
+                    nxt.add(st)
+            elif kind == _ALL:
+                nxt.add(st)
+            elif kind == _DIRS:
+                nxt.add(("d", st))
+                if ch == "/":
+                    nxt.add(st + 1)
+        if not nxt:
+            return False
+        cur = close(nxt)
+    return end in cur
+
+
 class _Pattern:
     def __init__(self, cleaned: str, exclusion: bool) -> None:
         self.cleaned = cleaned
@@ -148,7 +240,9 @@ class _Pattern:
                 reg += ch
             it += 1
         if kind == REGEXP:
-            return kind, re.compile(_posix_classes(reg) + "$")
+            body = _posix_classes(reg)
+            re.compile(body + "$")  # what docker rejects (re.error) is dropped as before
+            return kind, _tokens(body)
         return kind, None
 
     def match(self, path: str) -> bool:
@@ -161,7 +255,7 @@ class _Pattern:
             if path.endswith(suffix):
                 return True
             return suffix[:1] == "/" and path == suffix[1:]
-        return bool(self.regexp.fullmatch(path))
+        return _run(self.regexp, path)
 
 
 class DockerIgnore:
