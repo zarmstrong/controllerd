@@ -16,6 +16,17 @@ from .store import Store
 
 
 SELF_UPDATE_LOGS = 10
+# The console container's own variables, not the environment it was given.
+_CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
+_HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_SELF_SERVICE",
+               "CONTROLLERD_REPO_ROOT", "CONTROLLERD_IN_CONTAINER"}
+
+
+def _helper_env_names() -> List[str]:
+    return sorted(
+        n for n in os.environ
+        if n not in _CONTAINER_ENV and n not in _HELPER_SET and not n.startswith("PYTHON") and n.isidentifier()
+    )
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
 SELF_UPDATE_WAIT = 600
@@ -292,6 +303,10 @@ class Ops:
             "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
             "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
             "-e", "CONTROLLERD_IN_CONTAINER=0",
+            # Compose resolves build args, env-backed secrets and the default
+            # platform from its own environment: pass the console's on. "-e
+            # NAME" takes the value from this process, so none is on a command line.
+            *[a for name in _helper_env_names() for a in ("-e", name)],
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
             "controllerd", "build", f"--services={self.settings.self_service}",
@@ -318,6 +333,16 @@ class Ops:
         if out:
             self.log(out)
 
+    def _refuse_hook_changes(self, git: Git, repo: RepoInfo) -> None:
+        """The checkout was clean before the merge/switch (a blocker otherwise):
+        tracked changes now came from a git hook, and aren't deployed unseen."""
+        tracked, _ = git.changes()
+        if tracked:
+            raise ActionError(
+                f"{repo.name}: a git hook changed {tracked} tracked file(s) during the merge/switch; "
+                "not building. Review them, then build by hand"
+            )
+
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
         self.cancel.check()
@@ -335,6 +360,7 @@ class Ops:
             for c in st.incoming[:10]:
                 self.log(f"  {c['sha'][:8]} {c['subject']}")
             self._fast_forward(git, st)
+            self._refuse_hook_changes(git, repo)
         self.cancel.check()
         new = git.rev("HEAD") or ""
         if old != new:
@@ -405,6 +431,7 @@ class Ops:
         st = self.status(repo, fetch=False)
         if st.behind:
             self._fast_forward(git, st)
+        self._refuse_hook_changes(git, repo)
         self.cancel.check()
         return self.build(self._refind(repo))
 

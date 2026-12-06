@@ -72,6 +72,13 @@ Limitations:
   label images with the settings they were built with, and the shared compose
   file's timestamps would flag every service at once. After a build, the
   record catches setting changes.
+- A build counts as current only if no input, nor any input directory,
+  changed while docker was reading it. Files that a running service creates
+  or deletes in a build input directory during a build (logs, say) therefore
+  mark that service as needing a rebuild. Keep such files out of build
+  contexts.
+- If a git hook (post-merge, post-checkout) changes tracked files during an
+  update or switch, controllerd stops before building and asks you to review.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

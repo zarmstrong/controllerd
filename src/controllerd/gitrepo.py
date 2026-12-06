@@ -127,18 +127,23 @@ class Git:
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git ls-remote {remote}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
-        head, heads = None, set()
+        head, tips = None, {}
         for line in res.stdout.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
                 head = line[len("ref: refs/heads/"):].split("\t", 1)[0]
             elif "\trefs/heads/" in line:
-                heads.add(line.split("\trefs/heads/", 1)[1])
+                sha, name = line.split("\trefs/heads/", 1)
+                tips[name] = sha.strip()
+        heads = set(tips)
         branch = head if head in {"main", "master"} and head in heads else next((b for b in ("main", "master") if b in heads), None)
         if not branch:
             return None
         specs = self._run(["config", "--get-all", f"remote.{remote}.fetch"]).stdout.split()
         wildcard = any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs)
-        if not wildcard or any(s.startswith("^") for s in specs):
+        # Also when our ref is missing or behind what the remote just
+        # reported: the branch may have appeared (or moved) after the fetch.
+        have = self._run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"]).stdout.strip()
+        if not wildcard or any(s.startswith("^") for s in specs) or have != tips.get(branch):
             args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
             res = procs.run(["git", "-C", self.path, *args], timeout=timeout, cancel=cancel)
             if res.returncode != 0:
@@ -147,9 +152,13 @@ class Git:
         return branch
 
     def newest_input_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
-        """Newest mtime/ctime among every tracked and untracked input file:
-        a file edited and restored has unchanged content but a new ctime."""
-        names = set(self.zlist("ls-files", "-z", "--", *paths)) | set(self.context_files(paths, ignores))
+        """Newest mtime/ctime among every tracked and untracked input file and
+        their directories: a file edited and restored has unchanged content
+        but a new ctime, and a file created and removed again leaves only its
+        directory's times behind. (Directories also move for ignored files
+        created or removed in them, so this errs towards "changed".)"""
+        files = set(self.zlist("ls-files", "-z", "--", *paths)) | set(self.context_files(paths, ignores))
+        names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | {"."}
         newest: Optional[float] = None
         for rel in names:
             if self.cancel is not None:
