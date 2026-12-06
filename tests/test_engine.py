@@ -22,8 +22,8 @@ def test_up_to_date_repo_is_ok_and_assumed_built(settings, docker_for, checkout)
     assert st.behind == 0 and not st.blockers
     # Images newer than the last commit: recorded as built from HEAD.
     assert assume == {
-        "app": {"sha": st.head, "tree": "", "image": "sha256:app_c"},
-        "web": {"sha": st.head, "tree": "", "image": "sha256:web_c"},
+        "app": {"sha": st.head, "tree": "", "image": "sha256:app_c", "config": ""},
+        "web": {"sha": st.head, "tree": "", "image": "sha256:web_c", "config": ""},
     }
 
 
@@ -49,8 +49,8 @@ def test_build_record_decides_staleness_by_build_inputs(settings, docker_for, ch
     base = git(checkout, "rev-parse", "HEAD")
     commit(checkout, "app/x.txt", "x\n")
     built = {
-        "app": {"repo": str(checkout), "sha": base},
-        "web": {"repo": str(checkout), "sha": base},
+        "app": {"repo": str(checkout), "sha": base, "tree": "", "image": "sha256:app_c", "config": ""},
+        "web": {"repo": str(checkout), "sha": base, "tree": "", "image": "sha256:web_c", "config": ""},
     }
     st, assume, _ = status(settings, docker_for(), built)
     assert st.stale_services == ["app"]  # web's context did not change
@@ -135,9 +135,9 @@ def test_discover_groups_by_repo_and_skips_non_git(settings, docker_for, tmp_pat
 
 
 def test_dockerfile_outside_context_is_a_build_input(checkout):
-    paths = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
-    assert paths == ["app", "docker/app.Dockerfile"]
-    assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile") == ["."]
+    paths, external = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
+    assert paths == ["app", "docker/app.Dockerfile"] and external == []
+    assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile") == (["."], [])
 
 
 def test_check_all_saves_snapshot_sorted_by_state(settings, docker_for, upstream):

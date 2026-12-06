@@ -42,6 +42,8 @@ class ServiceInfo:
     paths: List[str]  # build inputs, relative to the repo root
     image_created: Optional[float] = None
     image_id: str = ""
+    config_hash: str = ""  # compose build settings (args, target, ...)
+    external: List[str] = field(default_factory=list)  # build inputs outside the checkout
 
 
 @dataclass
@@ -67,19 +69,26 @@ def repo_name(path: str) -> str:
     return path
 
 
-def _service_paths(top: str, context: str, dockerfile: str, extra: Sequence[str] = ()) -> List[str]:
+def _service_paths(top: str, context: str, dockerfile: str, extra: Sequence[str] = ()) -> Tuple[List[str], List[str]]:
     """Build inputs relative to the repo: the context, plus a Dockerfile or
-    additional contexts that live elsewhere in the same repo."""
+    additional contexts that live elsewhere in the same repo.
+
+    Returns (paths, external): inputs outside the checkout can't be checked or
+    tracked, so they are reported instead of silently ignored.
+    """
     base = os.path.realpath(top)
     ctx = os.path.relpath(os.path.realpath(context), base)
     paths = [ctx]
+    external: List[str] = []
     df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
     for p in [df, *extra]:
         rel = os.path.relpath(os.path.realpath(p), base)
-        covered = any(q == "." or rel == q or rel.startswith(q.rstrip("/") + "/") for q in paths)
-        if not covered and not rel.startswith(".."):
+        if rel == ".." or rel.startswith("../"):
+            external.append(p)
+            continue
+        if not any(q == "." or rel == q or rel.startswith(q.rstrip("/") + "/") for q in paths):
             paths.append(rel)
-    return paths
+    return paths, external
 
 
 def _within(path: str, root: str) -> bool:
@@ -110,8 +119,8 @@ def discover(docker: Docker, root: str = "/opt", services: Optional[dict] = None
         if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
-        paths = _service_paths(top, ctx, build[name]["dockerfile"], build[name].get("extra_contexts", ()))
-        svc = ServiceInfo(name, running[name], ctx, paths)
+        paths, external = _service_paths(top, ctx, build[name]["dockerfile"], build[name].get("extra_contexts", ()))
+        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=build[name].get("config_hash", ""), external=external)
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
     images = docker.images([s.container for r in repos.values() for s in r.services])
     for repo in repos.values():
@@ -181,14 +190,21 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     stale: List[str] = []
     assume: Dict[str, dict] = {}
     for svc in repo.services:
-        rec = built.get(svc.name)
-        usable = bool(rec) and rec.get("repo") == repo.path and git.has_commit(rec.get("sha", ""))
-        if usable and rec.get("image") and svc.image_id and rec["image"] != svc.image_id:
+        rec = built.get(svc.name) or {}
+        usable = (
+            rec.get("repo") == repo.path
+            # Records from before image/tree/config tracking can't be verified.
+            and all(k in rec for k in ("tree", "image", "config"))
+            and git.has_commit(rec.get("sha", ""))
+        )
+        if usable and rec["image"] and svc.image_id and rec["image"] != svc.image_id:
             usable = False  # the image was replaced outside controllerd
         if usable:
-            tree = git.tree_fingerprint(svc.paths)
-            tree_changed = rec["tree"] != tree if "tree" in rec else bool(rec.get("dirty"))
-            if tree_changed or (rec["sha"] != head and git.changed(rec["sha"], head, svc.paths)):
+            if (
+                rec["config"] != svc.config_hash
+                or rec["tree"] != git.tree_fingerprint(svc.paths)
+                or (rec["sha"] != head and git.changed(rec["sha"], head, svc.paths))
+            ):
                 stale.append(svc.name)
             continue
         commit_time = git.last_commit_time(svc.paths)
@@ -196,8 +212,11 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
             continue
         if commit_time > svc.image_created:
             stale.append(svc.name)
-        else:
-            assume[svc.name] = {"sha": head, "tree": git.tree_fingerprint(svc.paths), "image": svc.image_id}
+            continue
+        tree = git.tree_fingerprint(svc.paths)
+        if not tree:
+            # Only a clean tree can be tied to the image by age alone.
+            assume[svc.name] = {"sha": head, "tree": "", "image": svc.image_id, "config": svc.config_hash}
     return stale, assume
 
 
@@ -256,6 +275,9 @@ def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = 
             st.blockers.append(f"{st.default_branch} is checked out in another worktree ({st.default_elsewhere})")
         if not st.branch:
             st.notes.append("HEAD is detached")
+    for svc in repo.services:
+        if svc.external:
+            st.blockers.append(f"{svc.name} builds from files outside this checkout ({', '.join(svc.external)})")
     if has_submodules and st.state != OK:
         # merge/switch don't move submodule checkouts, so a build could ship old submodule code.
         st.blockers.append("uses git submodules, which controllerd doesn't update; pull and build by hand")
@@ -279,7 +301,7 @@ def check_all(settings: Settings, docker: Docker, store, fetch: bool = True, wor
         results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch), repos))
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():
-            store.record_build(service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"])
+            store.record_build(service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"], config=rec["config"])
     statuses = [st for st, _ in results]
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
     snapshot = {

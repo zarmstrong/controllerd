@@ -58,6 +58,11 @@ class Ops:
                 raise ActionError(f"{ref!r} is ambiguous: " + ", ".join(h.name for h in hits))
         raise ActionError(f"{ref!r} is not a repo with running source-built services")
 
+    def _refind(self, repo: RepoInfo) -> RepoInfo:
+        """Re-discover a repo after git changed its files (compose config included)."""
+        self.repos(refresh=True)
+        return self.find(repo.path)
+
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
         st, _ = engine.inspect_repo(self.settings, repo, self.store.built(), fetch=fetch)
         return st
@@ -77,18 +82,16 @@ class Ops:
         return snap
 
     # -- building -------------------------------------------------------------
-    def compose_services(self) -> dict:
-        if self._services is None:
-            self._services = self.docker.compose_services()
-        return self._services
-
     def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> None:
-        """`up --build` also builds dependencies: refuse ones from other checkouts.
+        """`up --build` also builds dependencies: refuse ones it shouldn't touch.
 
-        Those checkouts haven't passed this repo's checks (branch, clean tree,
-        /opt boundary), so building them here could deploy anything.
+        Dependencies from other checkouts haven't passed this repo's checks
+        (branch, clean tree, /opt boundary) and remote build contexts can't be
+        checked at all. The console itself must never be rebuilt in place.
+        Reads the compose config fresh, so a just-merged compose change counts.
         """
-        services = self.compose_services()
+        services = self.docker.compose_services()
+        self._services = services
         seen: set = set()
         stack = list(names)
         while stack:
@@ -96,18 +99,25 @@ class Ops:
                 if dep not in seen and dep not in names:
                     seen.add(dep)
                     stack.append(dep)
-        foreign = []
+        refused = []
         for dep in sorted(seen):
-            build = services.get(dep, {}).get("build")
+            entry = services.get(dep, {})
+            if dep == self.settings.self_service and self.settings.in_container:
+                refused.append(f"{dep} (this console; rebuild it with /opt/controllerd/build.sh)")
+                continue
+            if entry.get("remote_build"):
+                refused.append(f"{dep} (remote build context)")
+                continue
+            build = entry.get("build")
             if not build:
                 continue  # image-only: compose just starts it
             top = Git.toplevel(build["context"]) if os.path.isdir(build["context"]) else None
             if not top or os.path.realpath(top) != os.path.realpath(repo.path):
-                foreign.append(f"{dep} ({build['context']})")
-        if foreign:
+                refused.append(f"{dep} ({build['context']})")
+        if refused:
             raise ActionError(
-                f"{repo.name}: building {', '.join(names)} would also build dependencies from other checkouts: "
-                + ", ".join(foreign) + "; build those first, or by hand"
+                f"{repo.name}: building {', '.join(names)} would also build dependencies it can't vouch for: "
+                + ", ".join(refused) + "; build those first, or by hand"
             )
 
     def _record(self, repo: RepoInfo, names: Sequence[str], head: str) -> None:
@@ -116,7 +126,9 @@ class Ops:
         images = self.docker.images([s.container for s in svcs])
         for s in svcs:
             image = images.get(s.container, ("", None))[0]
-            self.store.record_build(s.name, repo.path, head, tree=git.tree_fingerprint(s.paths), image=image)
+            self.store.record_build(
+                s.name, repo.path, head, tree=git.tree_fingerprint(s.paths), image=image, config=s.config_hash
+            )
 
     def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset)."""
@@ -127,6 +139,10 @@ class Ops:
         if not names:
             self.log(f"{repo.name}: nothing to build")
             return True
+        self.cancel.check()
+        external = [f"{s.name}: {', '.join(s.external)}" for s in repo.services if s.name in names and s.external]
+        if external:
+            raise ActionError(f"{repo.name}: builds from files outside the checkout ({'; '.join(external)})")
         self._check_dependencies(repo, names)
         git = Git(repo.path)
         head = git.rev("HEAD") or ""
@@ -144,6 +160,7 @@ class Ops:
                 self.log(f"docker compose exited with {code}")
                 ok = False
         if own and ok:
+            self.cancel.check()
             ok = self._self_update(repo)
         return ok
 
@@ -186,6 +203,7 @@ class Ops:
         return f"refs/remotes/{self.settings.remote}/{branch}"
 
     def _fast_forward(self, git: Git, st: RepoStatus) -> None:
+        self.cancel.check()
         remote_ref = self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {remote_ref}")
         out = git.out("merge", "--ff-only", "--quiet", remote_ref)
@@ -194,6 +212,7 @@ class Ops:
 
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
+        self.cancel.check()
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -210,6 +229,8 @@ class Ops:
             self._fast_forward(git, st)
         self.cancel.check()
         new = git.rev("HEAD") or ""
+        if old != new:
+            repo = self._refind(repo)  # the merge may have changed the compose setup
         if force_build:
             targets = [s.name for s in repo.services]
         else:
@@ -224,6 +245,7 @@ class Ops:
 
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
+        self.cancel.check()
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -246,6 +268,7 @@ class Ops:
             # Create it from the configured remote explicitly, never by git's remote guessing.
             cmd = ["switch", "--quiet", "--no-guess", "-c", branch, "--track", remote_ref]
         self.log(f"$ git -C {repo.path} " + " ".join(cmd))
+        self.cancel.check()
         try:
             git.out(*cmd)
         except GitError as exc:
@@ -254,7 +277,7 @@ class Ops:
         if st.behind:
             self._fast_forward(git, st)
         self.cancel.check()
-        return self.build(repo)
+        return self.build(self._refind(repo))
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
         """Pull and rebuild every repo that is on main/master and safe to update.

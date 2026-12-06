@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import socket
@@ -56,18 +57,29 @@ class Docker:
         result = {}
         for name, svc in services.items():
             deps = svc.get("depends_on") or {}
-            entry = {"build": None, "depends_on": sorted(deps if isinstance(deps, (dict, list)) else [])}
+            entry = {
+                "build": None,
+                "remote_build": False,
+                "config_hash": "",
+                "depends_on": sorted(deps if isinstance(deps, (dict, list)) else []),
+            }
             build = svc.get("build")
             if isinstance(build, str):
                 build = {"context": build}
+            if build:
+                # Everything that shapes the image besides the files: args, target, ...
+                entry["config_hash"] = hashlib.sha256(json.dumps(build, sort_keys=True).encode()).hexdigest()[:16]
             context = (build or {}).get("context")
-            if context and "://" not in context:  # remote contexts (git URLs) are not local checkouts
+            if build and (not context or "://" in context):
+                entry["remote_build"] = True  # built, but not from a local checkout
+            elif context:
                 extra = build.get("additional_contexts") or {}
                 extra = extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra]
                 entry["build"] = {
                     "context": context,
                     "dockerfile": build.get("dockerfile") or "Dockerfile",
                     "extra_contexts": [c for c in extra if c and "://" not in c and ":" not in c.split("/", 1)[0]],
+                    "config_hash": entry["config_hash"],
                 }
             result[name] = entry
         return result

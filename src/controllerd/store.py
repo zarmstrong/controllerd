@@ -96,7 +96,9 @@ class Store:
     def built(self) -> dict:
         return self.read("state.json", {}).get("built", {})
 
-    def record_build(self, service: str, repo: str, sha: str, assumed: bool = False, tree: str = "", image: str = "") -> None:
+    def record_build(
+        self, service: str, repo: str, sha: str, assumed: bool = False, tree: str = "", image: str = "", config: str = ""
+    ) -> None:
         def fn(state: dict) -> None:
             state.setdefault("built", {})[service] = {
                 "repo": repo,
@@ -105,6 +107,7 @@ class Store:
                 "assumed": assumed,
                 "tree": tree,  # fingerprint of uncommitted build inputs ("" = clean)
                 "image": image,  # image ID the service ran right after the build
+                "config": config,  # hash of the compose build settings
             }
 
         self.update("state.json", {}, fn)

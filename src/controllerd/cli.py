@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import signal
 import sys
 from typing import List, Optional
 
@@ -96,11 +97,17 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
         blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
         attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]
         off = [s for s in statuses if s.state == engine.OFF_DEFAULT_UPDATES]
+        # Same policy as the console's "update all": a repo that should be on
+        # main/master but couldn't be checked is a failure, not a quiet skip.
+        failures += sum(
+            1 for s in statuses
+            if (s.error or s.state == engine.ERROR) and not (s.default_branch and not s.on_default)
+        )
         if blocked or attention:
             print()
             print(c("Needs a look (not built):", "1"))
             for s in blocked + attention:
-                print(f"  {s.name}: " + "; ".join(s.blockers + ([s.error] if s.error else [])))
+                print(f"  {s.name}: " + "; ".join(s.blockers + ([s.error] if s.error and s.error not in s.blockers else [])))
         if off:
             print()
             print(c("Updates waiting on main/master, but the checkout is on another branch:", "1"))
@@ -228,10 +235,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _on_sigterm(signum, _frame) -> None:
+    # Unwind like Ctrl-C, so running commands are stopped (procs.stop_group)
+    # before the run lock is released.
+    raise SystemExit(128 + signum)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     settings = Settings.from_env()
     store = Store(settings.data_dir)
+    if args.cmd != "serve":  # uvicorn installs its own handlers
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        signal.signal(signal.SIGHUP, _on_sigterm)
     try:
         return args.fn(settings, store, args)
     except Busy as exc:

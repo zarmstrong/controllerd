@@ -32,6 +32,16 @@ def _gone(pid):
         return True
 
 
+def _wait_gone(pid, timeout=3.0):
+    # SIGKILL is delivered asynchronously; give the kernel a moment.
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _gone(pid):
+            return True
+        time.sleep(0.05)
+    return _gone(pid)
+
+
 # 1. a tag named like the remote branch is never used
 def test_tag_cannot_shadow_remote_branch(settings, docker_for, upstream, checkout):
     evil = commit(checkout, "web/evil", "evil")  # local-only commit
@@ -58,7 +68,7 @@ def test_dependency_from_another_checkout_is_refused(settings, tmp_path):
         image_only=["db"],
     )
     ops, _ = make_ops(settings, docker)
-    with pytest.raises(ActionError, match="dependencies from other checkouts: other"):
+    with pytest.raises(ActionError, match="dependencies it can't vouch for: other"):
         ops.build(ops.find("a-co"))
     assert docker.builds == []
     docker.deps = {"web": ["migrate", "db"]}  # same-repo and image-only deps are fine
@@ -79,7 +89,7 @@ def test_stream_stops_descendants_after_leader_exits():
     with pytest.raises(KeyboardInterrupt):
         procs.stream(["sh", "-c", "(trap '' TERM; echo $(exec sh -c 'echo $PPID'); sleep 60) & wait"], log)
     time.sleep(0.2)
-    assert pids and _gone(pids[0])
+    assert pids and _wait_gone(pids[0])
 
 
 def test_run_timeout_stops_descendants(tmp_path):
@@ -90,7 +100,7 @@ def test_run_timeout_stops_descendants(tmp_path):
         if pidfile.exists() and pidfile.read_text().strip():
             break
         time.sleep(0.05)
-    assert _gone(int(pidfile.read_text()))
+    assert _wait_gone(int(pidfile.read_text()))
 
 
 def test_cancel_escalates_to_sigkill():
@@ -156,9 +166,9 @@ def test_replaced_image_invalidates_build_record(settings, checkout):
 
 # 10. additional build contexts in the repo are build inputs
 def test_additional_contexts_are_tracked(checkout):
-    paths = engine._service_paths(str(checkout), str(checkout / "app"), "Dockerfile", [str(checkout / "web")])
-    assert paths == ["app", "web"]
-    assert engine._service_paths(str(checkout), str(checkout), "Dockerfile", [str(checkout / "web")]) == ["."]
+    paths, external = engine._service_paths(str(checkout), str(checkout / "app"), "Dockerfile", [str(checkout / "web")])
+    assert paths == ["app", "web"] and external == []
+    assert engine._service_paths(str(checkout), str(checkout), "Dockerfile", [str(checkout / "web")]) == (["."], [])
 
 
 # 11. update-all fails when repos on main couldn't be checked
