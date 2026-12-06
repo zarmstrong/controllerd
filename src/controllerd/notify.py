@@ -142,9 +142,9 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                 record.pop(path, None)
         if sent:
             log(f"Notified Discord about {len(sent)} repo(s)")
-        if not sent:
-            cancel.check()
-            return 0
+        # Written even when nothing went out: other repos' recoveries (their
+        # keys dropping out) must be remembered, or a later relapse to the
+        # same state would match the stale key and go unannounced.
         items = sent
     store.update("notified.json", {}, lambda _old: record)
     cancel.check()  # what was sent is recorded either way

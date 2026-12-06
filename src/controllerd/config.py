@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,8 @@ def _load_env_file(path: Path) -> dict:
     """KEY=VALUE lines of a compose-style .env file (comments, quotes, export)."""
     values = {}
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return values  # never block on a FIFO
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return values

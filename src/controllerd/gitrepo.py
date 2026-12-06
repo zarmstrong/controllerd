@@ -174,22 +174,48 @@ class Git:
                 break
         return newest
 
-    def mode_fingerprint(self, paths: Sequence[str]) -> str:
-        """Hash of the full permission bits of tracked files under paths.
+    def normalizes(self) -> bool:
+        """Whether git may convert files (line endings, filters), so that its
+        diff can call files clean whose bytes differ from what was built."""
+        res = self._run(["config", "--get", "core.autocrlf"])
+        if res.returncode == 0 and res.stdout.strip().lower() not in ("", "false"):
+            return True
+        if self._run(["config", "--get", "core.attributesFile"]).returncode == 0:
+            return True
+        info = os.path.join(self.out("rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "attributes")
+        if os.path.isfile(info):
+            return True
+        return any(os.path.basename(p) == ".gitattributes" for p in self.zlist("ls-files", "-z"))
 
-        git records only the executable bit, but COPY keeps the file's mode,
-        so a chmod to 0600 changes the image without changing git's view.
+    def mode_fingerprint(self, paths: Sequence[str]) -> str:
+        """Hash of tracked inputs' metadata git doesn't see.
+
+        The full permission bits of files and directories (git records only
+        the executable bit, but COPY keeps the mode), and, where git converts
+        files (autocrlf, .gitattributes), their exact bytes: a CRLF -> LF fix
+        is "clean" to git but changes what COPY puts in the image.
         """
         files = self.zlist("ls-files", "-z", "--", *paths)
-        # Directories too: COPY keeps their permissions as well.
         entries = set(files) | _parent_dirs(files, paths) | {p for p in paths if p not in (".", "")}
+        raw = self.normalizes()
         h = hashlib.sha256()
         for rel in sorted(entries):
+            full = os.path.join(self.path, rel)
             try:
-                mode = os.lstat(os.path.join(self.path, rel)).st_mode
+                st = os.lstat(full)
+                mode = st.st_mode
             except OSError:
                 mode = 0  # deleted: the diff part of the fingerprint covers it
             h.update(rel.encode("utf-8", "surrogateescape") + f"\0{mode:o}\0".encode())
+            if raw and mode and stat.S_ISREG(mode):
+                try:
+                    with open(full, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            if self.cancel is not None:
+                                self.cancel.check()
+                            h.update(chunk)
+                except OSError:
+                    h.update(b"unreadable")
         return h.hexdigest()[:32]
 
     def common_dir(self) -> str:

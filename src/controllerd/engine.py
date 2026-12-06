@@ -202,7 +202,7 @@ def _secrets_signature(files: Sequence[str]) -> str:
     for f in files:
         try:
             st = os.stat(f)
-            parts.append(f"{f}:{st.st_size}:{st.st_mtime_ns}:{st.st_ino}")
+            parts.append(f"{f}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}")
         except OSError:
             parts.append(f"{f}:missing")
     return ":" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
@@ -360,19 +360,27 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
 
 
 def inspect_repo(
-    settings: Settings, repo: RepoInfo, built: dict, fetch: bool = True, cancel: Optional[CancelToken] = None
+    settings: Settings,
+    repo: RepoInfo,
+    built: dict,
+    fetch: bool = True,
+    cancel: Optional[CancelToken] = None,
+    remote_default: Optional[str] = None,
 ) -> Tuple[RepoStatus, Dict[str, str]]:
+    """remote_default: the default branch the remote reported earlier (used
+    when not fetching, so the answer doesn't fall back to a stale origin/HEAD)."""
     git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
-    remote_default: Optional[str] = None
     try:
         st.web_url = web_url(git.remote_url(settings.remote))
         if fetch:
             try:
                 with repo.fetch_lock or contextlib.nullcontext():
                     git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
-                    remote_default = git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                    remote_default = git.fetch_default(
+                        settings.remote, timeout=settings.fetch_timeout, cancel=cancel
+                    ) or remote_default
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
         st.default_branch = git.default_branch(settings.remote, prefer=remote_default)

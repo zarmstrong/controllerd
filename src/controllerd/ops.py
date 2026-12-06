@@ -39,6 +39,7 @@ class Ops:
         self.docker.cancel = self.cancel
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
+        self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
@@ -65,7 +66,12 @@ class Ops:
         return self.find(repo.path)
 
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
-        st, _ = engine.inspect_repo(self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel)
+        st, _ = engine.inspect_repo(
+            self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel,
+            remote_default=self._remote_defaults.get(repo.path),
+        )
+        if fetch and st.default_branch and not st.error:
+            self._remote_defaults[repo.path] = st.default_branch
         self.cancel.check()
         return st
 
@@ -85,7 +91,7 @@ class Ops:
         return snap
 
     # -- building -------------------------------------------------------------
-    def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> None:
+    def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> set:
         """`up --build` also builds what names depend on: refuse what it shouldn't touch.
 
         Walks depends_on and service build contexts. Refused: this console
@@ -135,6 +141,7 @@ class Ops:
                 f"{repo.name}: building {', '.join(names)} would also build dependencies it can't vouch for: "
                 + ", ".join(refused) + "; build those first, or by hand"
             )
+        return seen
 
     def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict) -> None:
         """Save what was built. before holds each service's fingerprint from
@@ -169,7 +176,9 @@ class Ops:
         others = [n for n in names if n not in own]
         if others:
             # Only what compose runs here; the console's own build is checked by its helper.
-            self._check_dependencies(repo, others)
+            deps = self._check_dependencies(repo, others)
+        else:
+            deps = set()
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
         before = {
@@ -183,7 +192,10 @@ class Ops:
             # a changed secret would be reused from cache, so those services
             # are built without the cache first.
             services = self._services or {}
-            with_secrets = [n for n in others if ((services.get(n) or {}).get("build") or {}).get("secret_files")]
+            # Including dependencies compose builds along (depends_on, service: contexts).
+            with_secrets = sorted(
+                n for n in set(others) | deps if ((services.get(n) or {}).get("build") or {}).get("secret_files")
+            )
             code = 0
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
