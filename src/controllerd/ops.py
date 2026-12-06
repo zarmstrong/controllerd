@@ -217,6 +217,10 @@ class Ops:
                 return bool(build.get("secret_files") or build.get("secret_envs"))
 
             with_secrets = sorted(n for n in set(others) | deps if uses_secrets(n))
+            if with_secrets and any(n in deps for n in with_secrets):
+                # A dependency's secret-derived layers flow into the selected
+                # services' builds, whose own cache keys don't see the change.
+                with_secrets = sorted(set(with_secrets) | set(others))
             code = 0
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)

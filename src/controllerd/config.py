@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import re
-import stat
 from dataclasses import dataclass
 from pathlib import Path
+
+from .fsutil import read_text
 
 # src/controllerd/config.py -> the repository root
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -18,11 +19,8 @@ _FILE_ENV: dict = {}
 def _load_env_file(path: Path) -> dict:
     """KEY=VALUE lines of a compose-style .env file (comments, quotes, export)."""
     values = {}
-    try:
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            return values  # never block on a FIFO
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    text = read_text(str(path))  # None for a FIFO: never block on one
+    if text is None:
         return values
     for raw in text.splitlines():
         line = raw.strip()

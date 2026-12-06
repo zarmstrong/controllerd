@@ -131,7 +131,7 @@ class Console:
         ops = self.ops_factory(ctx)
         results = ops.update_all()
         self._refresh(ops, {r.path for r in ops.repos()})
-        built = sum(1 for _, r in results if r == "built")
+        built = sum(1 for _, r in results if r in ("built", "console rebuild started"))
         if not results:
             return JobResult(True, "nothing to update")
         return JobResult(built == len(results), f"{built} of {len(results)} repo(s) built")

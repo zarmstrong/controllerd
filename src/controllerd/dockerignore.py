@@ -11,8 +11,9 @@ from __future__ import annotations
 import os
 import posixpath
 import re
-import stat
 from typing import List, Optional
+
+from .fsutil import read_text
 
 _ESCAPE = set(".+()|{}$")  # moby's shouldEscape: regexp-special, not filepath.Match-special
 
@@ -182,13 +183,8 @@ class DockerIgnore:
 
     @classmethod
     def load_file(cls, path: str) -> Optional["DockerIgnore"]:
-        try:
-            if not stat.S_ISREG(os.stat(path).st_mode):
-                return None  # a FIFO or device: opening it could block forever
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                return cls(fh.read().split("\n"))
-        except OSError:
-            return None
+        text = read_text(path)  # None for a FIFO or device: opening could block
+        return None if text is None else cls(text.split("\n"))
 
     @classmethod
     def load(cls, context_dir: str) -> Optional["DockerIgnore"]:

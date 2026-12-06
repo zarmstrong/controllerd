@@ -46,6 +46,14 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
 
 
 def _line(repo: dict) -> str:
+    line = _state_line(repo)
+    error = repo.get("error") or ""
+    if error and error not in line:
+        line += f" (check failed: {error})"
+    return line
+
+
+def _state_line(repo: dict) -> str:
     name = f"`{repo['name']}`"
     state = repo["state"]
     if state == engine.UPDATE:

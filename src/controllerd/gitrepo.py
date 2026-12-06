@@ -9,6 +9,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
 from .dockerignore import DockerIgnore
+from .fsutil import open_regular
 
 
 # Merges and switches are never killed half-way; console shutdown waits this long.
@@ -164,6 +165,15 @@ class Git:
             if self.cancel is not None:
                 self.cancel.check()
             full = os.path.join(self.path, rel)
+            if os.path.isdir(full) and os.path.exists(os.path.join(full, ".git")):
+                # A changed submodule: its directory's times say nothing about
+                # edits to files inside; ask the submodule itself.
+                inner = Git(full, timeout=self.timeout, cancel=self.cancel).local_change_time(["."], {".": [""]})
+                commit_t = Git(full, timeout=self.timeout, cancel=self.cancel).last_commit_time(["."])
+                for t in (inner, commit_t):
+                    if t is not None:
+                        newest = t if newest is None else max(newest, t)
+                continue
             for candidate in (full, os.path.dirname(full)):
                 try:
                     st = os.lstat(candidate)
@@ -195,9 +205,9 @@ class Git:
             path = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else fallback
             if os.path.isfile(path):
                 return True
-        # .gitattributes files take effect tracked or not.
-        names = self.zlist("ls-files", "-z", "--cached", "--others", "--exclude-standard")
-        return any(os.path.basename(p) == ".gitattributes" for p in names)
+        # .gitattributes files take effect tracked, untracked or even ignored.
+        names = self.zlist("ls-files", "-z", "--cached", "--others", "--", ":(glob)**/.gitattributes")
+        return bool(names)
 
     def mode_fingerprint(self, paths: Sequence[str]) -> str:
         """Hash of tracked inputs' metadata git doesn't see.
@@ -220,14 +230,7 @@ class Git:
                 mode = 0  # deleted: the diff part of the fingerprint covers it
             h.update(rel.encode("utf-8", "surrogateescape") + f"\0{mode:o}\0".encode())
             if raw and mode and stat.S_ISREG(mode):
-                try:
-                    with open(full, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(1 << 20), b""):
-                            if self.cancel is not None:
-                                self.cancel.check()
-                            h.update(chunk)
-                except OSError:
-                    h.update(b"unreadable")
+                self._hash_file(h, full)
         # Submodules: their own permission bits (and bytes, if they normalize).
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
@@ -368,14 +371,23 @@ class Git:
                 elif not stat.S_ISREG(st.st_mode):
                     h.update(b"special")  # FIFO, socket, device: opening could block forever
                 else:
-                    with open(full, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(1 << 20), b""):
-                            if self.cancel is not None:
-                                self.cancel.check()  # large files on slow disks
-                            h.update(chunk)
+                    self._hash_file(h, full)
             except OSError:
                 h.update(b"unreadable")
         return h.hexdigest()
+
+    def _hash_file(self, h, full: str) -> None:
+        """Feed a regular file's bytes into h. Opened so that a file replaced
+        by a FIFO after the caller's lstat can't block (see fsutil)."""
+        fd = open_regular(full)
+        if fd is None:
+            h.update(b"special-or-unreadable")
+            return
+        with os.fdopen(fd, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                if self.cancel is not None:
+                    self.cancel.check()  # large files on slow disks
+                h.update(chunk)
 
     def count(self, rev_range: str) -> int:
         return int(self.out("rev-list", "--count", rev_range) or 0)

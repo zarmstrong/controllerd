@@ -50,7 +50,8 @@ def test_secret_in_build_dependency_builds_without_cache(settings, checkout, tmp
     )
     ops, _ = make_ops(settings, docker)
     assert ops.build(ops.find("checkout"))
-    assert docker.no_cache_builds == [["base"]]
+    # the dependency and its consumer: base's secret-derived layers flow into app
+    assert docker.no_cache_builds == [["app", "base"]]
 
 
 # 3. where git normalizes line endings, byte changes still count
