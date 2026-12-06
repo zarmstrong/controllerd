@@ -41,14 +41,15 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
-def stop_group(proc: subprocess.Popen, grace: float = GRACE) -> None:
+def stop_group(proc: subprocess.Popen, grace: float = GRACE, unwinding: bool = False) -> None:
     """Stop every process in proc's group, whether or not the leader is still alive.
 
     Another Ctrl-C or SIGTERM during the grace period must not cut this short
     (the lock would be released with the command still running): signals are
-    deferred meanwhile and raised afterwards.
+    deferred meanwhile and raised afterwards, unless the caller is already
+    unwinding from an exception (then a further signal is redundant).
     """
-    with _Shield():
+    with _Shield(unwinding):
         _stop_group(proc, grace)
 
 
@@ -149,6 +150,9 @@ class _Shield:
     exception it is dropped, since the caller is already unwinding.
     """
 
+    def __init__(self, unwinding: bool = False) -> None:
+        self.unwinding = unwinding
+
     def __enter__(self) -> "_Shield":
         _window.depth = getattr(_window, "depth", 0) + 1
         return self
@@ -158,12 +162,8 @@ class _Shield:
         if _window.depth:
             return
         pending, _window.pending = getattr(_window, "pending", None), None
-        if pending is not None and exc_type is None and not _unwinding():
+        if pending is not None and exc_type is None and not self.unwinding:
             raise pending
-
-
-def _unwinding() -> bool:
-    return sys.exc_info()[0] is not None
 
 
 class _Starting:
@@ -232,6 +232,8 @@ def run(
         started = time.monotonic()
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        # Not unwinding: the run returns normally, so a signal that arrives
+        # during this cleanup is raised once it is done.
         stop_group(proc)
         out, err = proc.communicate()
         return subprocess.CompletedProcess(list(cmd), 124, _out(out, binary), f"timed out after {timeout}s")
@@ -240,7 +242,7 @@ def run(
             raise
         if protect:
             try:
-                with _Shield():
+                with _Shield(unwinding=True):
                     # The rest of its time, not a fresh timeout.
                     left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
                     proc.communicate(timeout=left)
@@ -248,7 +250,7 @@ def run(
                 pass
             # Hooks may leave background children: stop them too (the leader
             # has exited, so the checkout change itself is complete).
-        stop_group(proc)
+        stop_group(proc, unwinding=True)
         raise
     finally:
         if cancel is not None and proc is not None:
@@ -303,7 +305,7 @@ def stream(
             stop_group(proc)
     except BaseException:
         if proc is not None:
-            stop_group(proc)
+            stop_group(proc, unwinding=True)
         raise
     finally:
         if proc is not None:

@@ -101,12 +101,17 @@ class Console:
             return
         built = self.store.built()
         found = set()
+        previous = {r["path"]: r for r in snap["repos"]}
         for repo in ops.repos(refresh=True):
             found.add(repo.path)
             if repo.path in paths:
+                # A fetch failure from the last check stays until a fetch succeeds.
+                old_error = (previous.get(repo.path) or {}).get("error") or ""
+                unresolved = old_error.startswith("fetch failed") and not ops.fetched_ok(repo.path)
                 st, _ = engine.inspect_repo(
                     self.settings, repo, built, fetch=False, cancel=ops.cancel,
                     remote_default=ops.remote_default(repo.path),
+                    fetch_error=old_error if unresolved else "",
                 )
                 ops.cancel.check()
                 snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
@@ -356,18 +361,24 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     async def api_repo(request: Request, action: str):
         if action not in {"build", "update", "switch"}:
             raise HTTPException(status_code=404)
-        require_user(request)
         try:
             body = await request.json()
         except (json.JSONDecodeError, ValueError):
             body = {}
-        path = str(body.get("repo", "")) if isinstance(body, dict) else ""
-        snap = console.store.snapshot() or {"repos": []}
-        repo = next((r for r in snap["repos"] if r["path"] == path), None)
-        if repo is None:
-            return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
-        verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
-        return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"])
+
+        def act():
+            # Sync work (session lookup, snapshot read, jobs.json write) runs
+            # in a thread so a slow disk can't stall the event loop.
+            require_user(request)
+            path = str(body.get("repo", "")) if isinstance(body, dict) else ""
+            snap = console.store.snapshot() or {"repos": []}
+            repo = next((r for r in snap["repos"] if r["path"] == path), None)
+            if repo is None:
+                return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
+            verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
+            return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"])
+
+        return await asyncio.to_thread(act)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def api_cancel(request: Request, job_id: str):
@@ -395,8 +406,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     @app.get("/api/jobs/{job_id}/stream")
     async def api_stream(request: Request, job_id: str):
-        require_user(request)
-        if console.jobs.get(job_id) is None:
+        # Off the event loop like the reads below: both can touch the disk.
+        await asyncio.to_thread(require_user, request)
+        if await asyncio.to_thread(console.jobs.get, job_id) is None:
             raise HTTPException(status_code=404)
         # EventSource reconnects on its own (for example after a proxy timeout)
         # and sends the last id it saw: the byte offset into the log.
@@ -408,9 +420,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             beat = time.monotonic()
             yield "retry: 3000\n\n"
             while True:
-                job = console.jobs.get(job_id)
+                # Lock-taking and disk work run in a thread: a slow disk must
+                # not stall every other request (cancel, health check).
+                job = await asyncio.to_thread(console.jobs.get, job_id)
                 finished = job is None or job.status in FINISHED
-                text, _ = console.jobs.read_log(job_id, offset)
+                text, _ = await asyncio.to_thread(console.jobs.read_log, job_id, offset)
                 for line in text.splitlines(keepends=True):
                     offset += len(line.encode("utf-8"))
                     yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"

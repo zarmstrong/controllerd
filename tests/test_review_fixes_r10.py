@@ -47,7 +47,7 @@ def _wait_file(path, timeout=10):
 SECOND_SIGNAL = """
 import signal, sys
 from controllerd import cli, procs
-procs.stop_group.__defaults__ = (2.0,)  # short grace for the test
+procs.stop_group.__defaults__ = (2.0, False)  # short grace for the test
 signal.signal(signal.SIGTERM, cli._on_sigterm)
 procs.run(["sh", "-c", "trap '' TERM; echo $$ > " + sys.argv[1] + "; while :; do sleep 0.1; done"])
 """

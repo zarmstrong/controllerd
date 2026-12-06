@@ -180,6 +180,26 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     return 0
 
 
+def console_server(config):
+    """A uvicorn server that starts the console's shutdown on the first signal."""
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig, frame) -> None:
+            # Uvicorn waits for open responses (log streams follow the running
+            # job) before lifespan shutdown, so cancel the job right away. Runs
+            # in signal context: only poke the watcher thread, take no locks.
+            self.config.app.state.console.request_shutdown()
+            if self.should_exit:
+                # A repeat would make uvicorn force-exit, skipping the lifespan
+                # shutdown that waits for a merge/switch to finish. Docker's
+                # SIGKILL after stop_grace_period remains the hard stop.
+                return
+            super().handle_exit(sig, frame)
+
+    return Server(config)
+
+
 def cmd_serve(settings: Settings, store: Store, args) -> int:
     import uvicorn
 
@@ -187,19 +207,10 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
 
     app = create_app(settings)
     app.state.console.install_shutdown_watcher()
-
-    class Server(uvicorn.Server):
-        def handle_exit(self, sig, frame) -> None:
-            # Uvicorn waits for open responses (log streams follow the running
-            # job) before lifespan shutdown, so cancel the job right away. Runs
-            # in signal context: only poke the watcher thread, take no locks.
-            app.state.console.request_shutdown()
-            super().handle_exit(sig, frame)
-
     config = uvicorn.Config(
         app, host=args.host, port=args.port, proxy_headers=False, access_log=False, timeout_graceful_shutdown=15
     )
-    Server(config).run()
+    console_server(config).run()
     return 0
 
 

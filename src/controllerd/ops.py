@@ -60,6 +60,10 @@ class Ops:
                 raise ActionError(f"{ref!r} is ambiguous: " + ", ".join(h.name for h in hits))
         raise ActionError(f"{ref!r} is not a repo with running source-built services")
 
+    def fetched_ok(self, path: str) -> bool:
+        """Whether this Ops fetched the repo successfully."""
+        return path in self._remote_defaults
+
     def remote_default(self, path: str) -> Optional[str]:
         """The default branch the remote reported to this Ops' last fetch."""
         return self._remote_defaults.get(path)

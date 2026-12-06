@@ -51,6 +51,7 @@ class ServiceInfo:
     external: List[str] = field(default_factory=list)  # build inputs outside the checkout
     ignores: Optional[Dict[str, List[str]]] = None  # path -> ignore files of the ways it is sent ("" = none)
     containers: List[str] = field(default_factory=list)  # every replica
+    secret_files: List[str] = field(default_factory=list)  # file-backed build secrets
 
 
 @dataclass
@@ -159,7 +160,9 @@ def _service_paths(
     return paths, external, ignores
 
 
-def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str, Dict[str, List[str]]]:
+def _build_inputs(
+    top: str, name: str, build: Dict[str, dict]
+) -> Tuple[List[str], List[str], str, Dict[str, List[str]], List[str]]:
     """A service's inputs (paths, external inputs, config hash), including those
     of services it builds FROM via `additional_contexts: {x: "service:<name>"}`:
     a change to such a base must make its consumers stale too."""
@@ -167,6 +170,7 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
     external: List[str] = []
     configs: List[str] = []
     ignores: Dict[str, List[str]] = {}
+    secrets: List[str] = []
     todo, seen = [name], set()
     while todo:
         cur = todo.pop(0)
@@ -178,6 +182,7 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
             external.append(f"service:{cur} (not built from a local checkout)")
             continue
         configs.append(spec.get("config_hash", "") + _secrets_signature(spec.get("secret_files", [])))
+        secrets += [f for f in spec.get("secret_files", []) if f not in secrets]
         ctx = spec["context"]
         if cur != name and not _within(ctx, top):
             external.append(f"service:{cur} ({ctx})")
@@ -191,7 +196,18 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
         external += e + [f"remote context {c}" for c in spec.get("remote_contexts", [])]
         todo += spec.get("service_contexts", [])
     config = configs[0] if len(configs) == 1 else hashlib.sha256("\0".join(configs).encode()).hexdigest()[:16]
-    return paths, external, config, ignores
+    return paths, external, config, ignores, secrets
+
+
+def _changed_after(files: Sequence[str], when: float) -> bool:
+    for f in files:
+        try:
+            st = os.stat(f)
+        except OSError:
+            return True  # gone: whatever the image used, it isn't this
+        if max(st.st_mtime, st.st_ctime) > when:
+            return True
+    return False
 
 
 def _secrets_signature(files: Sequence[str]) -> str:
@@ -241,10 +257,11 @@ def discover(
         if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
-        paths, external, config, ignores = _build_inputs(top, name, build)
+        paths, external, config, ignores, secret_files = _build_inputs(top, name, build)
         containers = running[name] if isinstance(running[name], list) else [running[name]]
         svc = ServiceInfo(name, containers[0], ctx, paths, config_hash=config, external=external, ignores=ignores)
         svc.containers = list(containers)
+        svc.secret_files = secret_files
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
     images = docker.images([c for r in repos.values() for s in r.services for c in s.containers])
     for repo in repos.values():
@@ -345,6 +362,9 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         if commit_time is not None and commit_time > svc.image_created:
             stale.append(svc.name)
             continue
+        if _changed_after(svc.secret_files, svc.image_created):
+            stale.append(svc.name)  # a build secret was replaced since the image
+            continue
         # No record says what went into the image: it can only have the
         # local changes if they predate it.
         tree = git.tree_fingerprint(svc.paths, svc.ignores)
@@ -367,12 +387,15 @@ def inspect_repo(
     fetch: bool = True,
     cancel: Optional[CancelToken] = None,
     remote_default: Optional[str] = None,
+    fetch_error: str = "",
 ) -> Tuple[RepoStatus, Dict[str, str]]:
     """remote_default: the default branch the remote reported earlier (used
     when not fetching, so the answer doesn't fall back to a stale origin/HEAD)."""
     git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
+    if not fetch and fetch_error:
+        st.error = fetch_error  # still unresolved: upstream's state is unknown
     try:
         st.web_url = web_url(git.remote_url(settings.remote))
         if fetch:

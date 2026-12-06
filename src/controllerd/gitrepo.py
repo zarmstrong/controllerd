@@ -319,9 +319,21 @@ class Git:
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
         extra = self.context_files(paths, ignores)
-        if not diff.stdout and not extra:
+        # A dirty submodule shows in the parent's diff only as "<sha>-dirty":
+        # further edits inside it don't change that, so its own state counts.
+        subs = []
+        for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
+            meta, _, rel = entry.partition("\t")
+            if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
+                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
+                fp = inner.tree_fingerprint(["."], {".": [""]})
+                if fp:
+                    subs.append(f"{rel}\0{fp}".encode("utf-8", "surrogateescape"))
+        if not diff.stdout and not extra and not subs:
             return ""
         h = hashlib.sha256(diff.stdout)
+        for sub in subs:
+            h.update(b"\0sub:" + sub)
         for rel in sorted(_parent_dirs(extra, paths)):
             try:
                 h.update(f"\0dir:{rel}:{os.lstat(os.path.join(self.path, rel)).st_mode:o}".encode("utf-8", "surrogateescape"))
