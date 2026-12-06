@@ -197,7 +197,10 @@ class Ops:
             )
         return seen
 
-    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0) -> List[str]:
+    def _record(
+        self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0,
+        along: Sequence[str] = (),
+    ) -> List[str]:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
         matches neither state, so the record is made never to match."""
@@ -224,6 +227,10 @@ class Ops:
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = "changed-during-build"
                 moved.append(s.name)
+            if s.name in along and (not image or image == s.image_id):
+                # A dependency compose built (say, for a service: context) but
+                # didn't recreate: its container still runs the old image.
+                continue
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
         return moved
 
@@ -307,7 +314,7 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                moved = self._record(repo, [*others, *rebuilt_along], head, before, started)
+                moved = self._record(repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along)
                 for dep, (p, ign) in self._dep_inputs.items():
                     if dep in deps_before and (
                         (git.tree_fingerprint(p, ign), git.mode_fingerprint(p)) != deps_before[dep]

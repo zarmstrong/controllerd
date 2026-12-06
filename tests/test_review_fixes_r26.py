@@ -68,6 +68,7 @@ def test_running_dependency_changed_during_build_stays_stale(settings, checkout)
             time.sleep(0.05)
             with open(dep_file, "a") as fh:
                 fh.write("# saved while docker reads the dependency\n")
+            self.image_ids["dep_c"] = "sha256:dep-rebuilt"  # compose recreated it
             return super().up_build(services, log, cancel)
 
     docker = Editing(
@@ -78,6 +79,7 @@ def test_running_dependency_changed_during_build_stays_stale(settings, checkout)
     ops, _ = make_ops(settings, docker)
     assert ops.build(ops.find("checkout"), ["app"])
     assert ops.store.built()["dep"]["tree"] == "changed-during-build"
+    ops.repos(refresh=True)  # as the post-action refresh does: dep_c's new image
     assert "dep" in ops.status(ops.find("checkout"), fetch=False).stale_services
 
 

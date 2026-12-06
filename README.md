@@ -88,6 +88,10 @@ Limitations:
   so an edit saved while docker is reading the files can still reach the
   image. controllerd notices afterwards, marks the job failed and the service
   as needing a rebuild, but the restarted container is already running it.
+- Commands (git, hooks, docker) are stopped with everything they started.
+  A process that detaches into its own session is stopped too if it still
+  holds the command's output; one that detaches and closes its output can't
+  be traced and may outlive the job.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

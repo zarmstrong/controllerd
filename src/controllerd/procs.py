@@ -245,7 +245,9 @@ def run(
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
         stop_group(proc)
-        _close_pipes(proc)  # a child that left the group may still hold them
+        # A child that left the group (setsid) may still hold the pipes.
+        stop_pipe_holders([p.fileno() for p in (proc.stdout, proc.stderr) if p is not None and not p.closed])
+        _close_pipes(proc)
         proc.wait()
         return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
     except BaseException:
@@ -298,6 +300,7 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
             if exited_at is None and proc.poll() is not None:
                 exited_at = now
             if exited_at is not None and now - exited_at >= DRAIN:
+                stop_pipe_holders(open_fds)
                 break
             if deadline is not None and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
@@ -307,6 +310,55 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
         partial["out"], partial["err"] = bytes(bufs[out_fd]), bytes(bufs[err_fd])
     _close_pipes(proc)
     return partial["out"], partial["err"]
+
+
+def stop_pipe_holders(fds, grace: float = 5.0) -> None:
+    """Stop processes outside the command's group that still hold its output
+    pipes: a child that detached into its own session (setsid) is beyond
+    stop_group, but holding the pipe gives it away (Linux /proc). One that
+    detached and closed the pipes can't be traced; see the README."""
+    inodes = set()
+    for fd in fds:
+        try:
+            inodes.add(f"pipe:[{os.fstat(fd).st_ino}]")
+        except OSError:
+            pass
+    if not inodes or not os.path.isdir("/proc"):
+        return
+    me = os.getpid()
+    holders = set()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == me:
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{entry}/fd"):
+                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes:
+                    holders.add(int(entry))
+                    break
+        except OSError:
+            continue  # gone, or not ours to inspect
+    if not holders:
+        return
+    with _Shield():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for pid in holders:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+            end = time.monotonic() + grace
+            while time.monotonic() < end and any(_alive(pid) for pid in holders):
+                time.sleep(0.05)
+            if not any(_alive(pid) for pid in holders):
+                return
+
+
+def _alive(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
 
 
 def _close_pipes(proc: subprocess.Popen) -> None:
@@ -358,6 +410,7 @@ def _stream_lines(proc: subprocess.Popen, log: LogFn) -> None:
         if exited_at is None and proc.poll() is not None:
             exited_at = time.monotonic()
         if exited_at is not None and time.monotonic() - exited_at >= DRAIN:
+            stop_pipe_holders([fd])
             break
     pending += decoder.decode(b"", final=True)
     if pending:

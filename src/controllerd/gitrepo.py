@@ -161,7 +161,14 @@ class Git:
         # The repo root only when an input is the whole repo: unrelated files
         # created there must not invalidate a build of a subdirectory.
         root = {"."} if any(p in (".", "") for p in paths) else set()
-        names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | root
+        # Input paths that are files (a Dockerfile outside the context, its
+        # <Dockerfile>.dockerignore, which may not exist yet): a transient one
+        # shows only in its directory's times.
+        file_dirs = {
+            os.path.dirname(p) or "." for p in paths
+            if p not in (".", "") and not os.path.isdir(os.path.join(self.path, p))
+        }
+        names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | root | file_dirs
         newest: Optional[float] = None
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
