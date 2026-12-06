@@ -75,7 +75,9 @@ Limitations:
   the current compose build settings (args, target, platform): Compose doesn't
   label images with the settings they were built with, and the shared compose
   file's timestamps would flag every service at once. After a build, the
-  record catches setting changes.
+  record catches setting changes. The same goes for the files: an image
+  built by hand from uncommitted edits that were later undone looks like one
+  built from the clean checkout. Rebuild once through controllerd to be sure.
 - A build counts as current only if no input, nor any input directory,
   changed while docker was reading it. Files that a running service creates
   or deletes in a build input directory during a build (logs, say) therefore

@@ -244,11 +244,14 @@ def run(
     except subprocess.TimeoutExpired:
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
-        stop_group(proc)
-        # A child that left the group (setsid) may still hold the pipes.
-        stop_pipe_holders(_open_fds(proc))
-        _close_pipes(proc)
-        proc.wait()
+        # One shield for the whole cleanup: a signal arriving meanwhile is
+        # raised once everything is stopped, not between the two steps.
+        with _Shield():
+            stop_group(proc)
+            # A child that left the group (setsid) may still hold the pipes.
+            stop_pipe_holders(_open_fds(proc))
+            _close_pipes(proc)
+            proc.wait()
         return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
     except BaseException:
         if proc is None:

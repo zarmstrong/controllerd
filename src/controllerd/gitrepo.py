@@ -458,6 +458,42 @@ class Git:
         algo = self._run(["rev-parse", "--show-object-format"]).stdout.strip() or "sha1"
         return hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest()
 
+    def raw_changed_after(self, paths: Sequence[str], when: float) -> bool:
+        """Whether a tracked input touched after `when` has bytes other than
+        a fresh checkout would write, although git calls it unchanged: where
+        git converts line endings or runs filters, its diff can't see a
+        CRLF<->LF edit, but COPY takes the raw bytes. (The reference is the
+        checkout form, `git cat-file --filters`, since that's what an image
+        built from a clean checkout contains.)"""
+        if not self.normalizes():
+            return False
+        for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
+            meta, _, rel = entry.partition("\t")
+            parts = meta.split()
+            if len(parts) < 2 or parts[0] not in ("100644", "100755"):
+                continue
+            if self.cancel is not None:
+                self.cancel.check()
+            full = os.path.join(self.path, rel)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or max(st.st_mtime, st.st_ctime) <= when:
+                continue
+            fd = open_regular(full)
+            if fd is None:
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                data = fh.read()
+            res = procs.run(
+                ["git", "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
+                timeout=self.timeout, cancel=self.cancel, binary=True,
+            )
+            if res.returncode != 0 or res.stdout != data:
+                return True
+        return False
+
     def hidden_changes(self, paths: Sequence[str] = ()) -> List[str]:
         """Tracked files flagged assume-unchanged or skip-worktree whose
         working copy differs from the index (git status won't say so).

@@ -381,6 +381,9 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
             if changed_at is None or changed_at > svc.image_created:
                 stale.append(svc.name)
                 continue
+        if git.raw_changed_after(svc.paths, svc.image_created):
+            stale.append(svc.name)  # bytes git normalizes away changed after the image
+            continue
         assume[svc.name] = {
             "sha": head, "tree": tree, "image": svc.image_id, "config": svc.config_hash,
             "modes": git.mode_fingerprint(svc.paths),
