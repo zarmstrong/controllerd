@@ -29,7 +29,8 @@ def test_update_records_unchanged_services_without_building(settings, docker_for
     ops, _ = make_ops(settings, docker)
     assert ops.update(ops.find("checkout"))
     assert docker.builds == []
-    assert ops.store.built()["app"]["sha"] == new
+    assert git(checkout, "rev-parse", "HEAD") == new
+    assert ops.status(ops.find("checkout"), fetch=False).state == engine.OK
 
 
 def test_update_rebuilds_stale_service_when_nothing_to_pull(settings, docker_for, checkout):
@@ -39,8 +40,8 @@ def test_update_rebuilds_stale_service_when_nothing_to_pull(settings, docker_for
     commit(checkout, "app/x", "x")
     docker = docker_for()
     ops, _ = make_ops(settings, docker)
-    ops.store.record_build("app", str(checkout), base)
-    ops.store.record_build("web", str(checkout), base)
+    ops.store.record_build("app", str(checkout), base, image="sha256:app_c")
+    ops.store.record_build("web", str(checkout), base, image="sha256:web_c")
     assert ops.update(ops.find("checkout"))
     assert docker.builds == [["app"]]
 

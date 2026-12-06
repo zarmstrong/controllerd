@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional
 from .dockerctl import DockerError
 from .gitrepo import GitError
 from .ops import ActionError
-from .procs import Cancelled, CancelToken
+from .procs import GRACE, Cancelled, CancelToken
 from .store import Busy, Store
 
 # Failures with a clear message; anything else also logs its traceback.
@@ -184,6 +184,22 @@ class JobManager:
                 return False
         ctx.cancel.cancel()
         return True
+
+    def shutdown(self, timeout: float = GRACE + 15) -> None:
+        """Cancel the running job and wait for it, so its commands are stopped
+        before the process exits and releases the run lock."""
+        with self._lock:
+            ctx = self._current
+        if ctx is None:
+            return
+        ctx.log("Console is shutting down: cancelling.")
+        ctx.cancel.cancel()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._current is not ctx:
+                    return
+            time.sleep(0.1)
 
     def read_log(self, job_id: str, offset: int = 0) -> tuple:
         try:

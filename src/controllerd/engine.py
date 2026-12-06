@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import time
@@ -11,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from .config import Settings
 from .dockerctl import Docker
+from .procs import CancelToken
 from .gitrepo import Git, GitError
 
 # Repo states, in the order the dashboard lists them.
@@ -91,6 +93,38 @@ def _service_paths(top: str, context: str, dockerfile: str, extra: Sequence[str]
     return paths, external
 
 
+def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str]:
+    """A service's inputs (paths, external inputs, config hash), including those
+    of services it builds FROM via `additional_contexts: {x: "service:<name>"}`:
+    a change to such a base must make its consumers stale too."""
+    paths: List[str] = []
+    external: List[str] = []
+    configs: List[str] = []
+    todo, seen = [name], set()
+    while todo:
+        cur = todo.pop(0)
+        if cur in seen:
+            continue
+        seen.add(cur)
+        spec = build.get(cur)
+        if spec is None:
+            external.append(f"service:{cur} (not built from a local checkout)")
+            continue
+        configs.append(spec.get("config_hash", ""))
+        ctx = spec["context"]
+        if cur != name and not _within(ctx, top):
+            external.append(f"service:{cur} ({ctx})")
+            continue
+        p, e = _service_paths(top, ctx, spec["dockerfile"], spec.get("extra_contexts", ()))
+        for q in p:
+            if q not in paths:
+                paths.append(q)
+        external += e
+        todo += spec.get("service_contexts", [])
+    config = configs[0] if len(configs) == 1 else hashlib.sha256("\0".join(configs).encode()).hexdigest()[:16]
+    return paths, external, config
+
+
 def _within(path: str, root: str) -> bool:
     real, base = os.path.realpath(path), os.path.realpath(root)
     return real == base or real.startswith(base.rstrip("/") + "/")
@@ -119,8 +153,8 @@ def discover(docker: Docker, root: str = "/opt", services: Optional[dict] = None
         if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
-        paths, external = _service_paths(top, ctx, build[name]["dockerfile"], build[name].get("extra_contexts", ()))
-        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=build[name].get("config_hash", ""), external=external)
+        paths, external, config = _build_inputs(top, name, build)
+        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=config, external=external)
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
     images = docker.images([s.container for r in repos.values() for s in r.services])
     for repo in repos.values():
@@ -197,8 +231,8 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
             and all(k in rec for k in ("tree", "image", "config"))
             and git.has_commit(rec.get("sha", ""))
         )
-        if usable and rec["image"] and svc.image_id and rec["image"] != svc.image_id:
-            usable = False  # the image was replaced outside controllerd
+        if usable and not (rec["image"] and rec["image"] == svc.image_id):
+            usable = False  # unknown, or replaced outside controllerd
         if usable:
             if (
                 rec["config"] != svc.config_hash
@@ -220,7 +254,9 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     return stale, assume
 
 
-def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = True) -> Tuple[RepoStatus, Dict[str, str]]:
+def inspect_repo(
+    settings: Settings, repo: RepoInfo, built: dict, fetch: bool = True, cancel: Optional[CancelToken] = None
+) -> Tuple[RepoStatus, Dict[str, str]]:
     git = Git(repo.path)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
@@ -228,7 +264,7 @@ def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = 
         st.web_url = web_url(git.remote_url(settings.remote))
         if fetch:
             try:
-                git.fetch(settings.remote, timeout=settings.fetch_timeout)
+                git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
         st.default_branch = git.default_branch(settings.remote)
@@ -293,12 +329,20 @@ def inspect_repo(settings: Settings, repo: RepoInfo, built: dict, fetch: bool = 
     return st, assume
 
 
-def check_all(settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6) -> dict:
-    """Inspect every repo and return a JSON-able snapshot (also saved to the store)."""
+def check_all(
+    settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None
+) -> dict:
+    """Inspect every repo and return a JSON-able snapshot (also saved to the store).
+
+    A cancelled check raises Cancelled and saves nothing.
+    """
+    cancel = cancel or CancelToken()
+    cancel.check()
     repos, skipped = discover(docker, str(settings.repo_root))
     built = store.built()
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch), repos))
+        results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch, cancel), repos))
+    cancel.check()
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():
             store.record_build(service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"], config=rec["config"])

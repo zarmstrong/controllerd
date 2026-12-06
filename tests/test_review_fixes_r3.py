@@ -32,7 +32,7 @@ def _alive(pid):
     try:
         with open(f"/proc/{pid}/stat") as fh:
             return fh.read().split(")")[-1].split()[0] != "Z"
-    except FileNotFoundError:
+    except OSError:  # gone between the checks (ENOENT or ESRCH)
         return False
 
 

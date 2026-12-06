@@ -9,6 +9,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import procs
 
 
+# Untracked files larger than this are fingerprinted by size and mtime only.
+FINGERPRINT_MAX_BYTES = 8 << 20
+
+
 class GitError(Exception):
     pass
 
@@ -40,8 +44,12 @@ class Git:
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
 
-    def fetch(self, remote: str, timeout: Optional[float] = None) -> None:
-        self.out("fetch", "--quiet", "--prune", remote, timeout=timeout)
+    def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
+        args = ["fetch", "--quiet", "--prune", remote]
+        res = procs.run(["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel)
+        if res.returncode != 0:
+            msg = (res.stderr or res.stdout or "").strip().splitlines()
+            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
 
     def current_branch(self) -> Optional[str]:
         name = self.out("branch", "--show-current")
@@ -74,25 +82,56 @@ class Git:
     def has_path(self, ref: str, path: str) -> bool:
         return self.ok("cat-file", "-e", f"{ref}:{path}")
 
+    def build_untracked(self, paths: Sequence[str]) -> List[str]:
+        """Untracked files under paths that a docker build would send.
+
+        Skips what .gitignore (and git's other excludes) ignore, and what a
+        .dockerignore in the path's directories ignores. git applies
+        .dockerignore patterns the gitignore way, so an unanchored "*.log" also
+        matches in subdirectories where docker would still send the file; such
+        files are missed, which errs toward "up to date".
+        """
+        if not paths:
+            return []
+
+        def listing(*opts: str) -> set:
+            out = self.out("ls-files", "-z", "--others", *opts, "--", *paths)
+            return {p for p in out.split("\0") if p}
+
+        files = listing("--exclude-standard")
+        if files and any(os.path.exists(os.path.join(self.path, p, ".dockerignore")) for p in paths):
+            files &= listing("--exclude-per-directory=.dockerignore")
+        return sorted(files)
+
     def tree_fingerprint(self, paths: Sequence[str]) -> str:
         """Identifies uncommitted state under paths ("" when there is none).
 
-        Covers tracked changes (their diff against HEAD) and the set of
-        untracked, non-ignored files, since both end up in an image built from
-        the working tree. Untracked files count by name only: logs and notes
-        that change constantly would otherwise make the image look stale on
-        every check.
+        Covers tracked changes (their diff against HEAD) and the untracked
+        files a build would include (names and contents), since both end up
+        in an image built from the working tree.
         """
         diff = self._run(["diff", "HEAD", "--binary", "--", *paths], timeout=120)
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
-        untracked = self.out("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split("\0")
-        untracked = sorted(u for u in untracked if u)
+        untracked = self.build_untracked(paths)
         if not diff.stdout and not untracked:
             return ""
         h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
         for rel in untracked:
-            h.update(b"\0" + rel.encode("utf-8", "surrogateescape"))
+            h.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
+            full = os.path.join(self.path, rel)
+            try:
+                st = os.lstat(full)
+                if os.path.islink(full):
+                    h.update(b"link:" + os.readlink(full).encode("utf-8", "surrogateescape"))
+                elif st.st_size > FINGERPRINT_MAX_BYTES:
+                    h.update(f"big:{st.st_size}:{st.st_mtime_ns}".encode())
+                else:
+                    with open(full, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+            except OSError:
+                h.update(b"unreadable")
         return h.hexdigest()
 
     def count(self, rev_range: str) -> int:

@@ -70,7 +70,16 @@ def send_discord(url: str, content: str) -> None:
 
 
 def notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender=send_discord) -> int:
-    """Post repos with new updates. Returns how many were announced."""
+    """Post repos with new updates. Returns how many were announced.
+
+    Holds a lock from reading the notice record to writing it back, so two
+    concurrent checks can't both announce the same state.
+    """
+    with store.lock("notify"):
+        return _notify(settings, store, snapshot, log, sender)
+
+
+def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender) -> int:
     notified = store.read("notified.json", {})
     items, record = pending(snapshot, notified)
     if items:

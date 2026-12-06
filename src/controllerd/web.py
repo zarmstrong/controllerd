@@ -123,6 +123,7 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
+        self.jobs.shutdown()
 
 
 def client_ip(request: Request) -> str:

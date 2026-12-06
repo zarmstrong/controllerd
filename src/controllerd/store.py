@@ -62,6 +62,10 @@ class Store:
         finally:
             fh.close()
 
+    def lock(self, name: str, timeout: Optional[float] = None):
+        """A named cross-process lock (waits by default)."""
+        return self._flock(f"{name}.lock", timeout)
+
     def run_lock(self, timeout: Optional[float] = 0):
         """Serializes every git/compose operation across the CLI and the console."""
         return self._flock("run.lock", timeout)

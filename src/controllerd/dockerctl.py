@@ -74,11 +74,13 @@ class Docker:
                 entry["remote_build"] = True  # built, but not from a local checkout
             elif context:
                 extra = build.get("additional_contexts") or {}
-                extra = extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra]
+                extra = list(extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra])
                 entry["build"] = {
                     "context": context,
                     "dockerfile": build.get("dockerfile") or "Dockerfile",
                     "extra_contexts": [c for c in extra if c and "://" not in c and ":" not in c.split("/", 1)[0]],
+                    # "service:<name>": built from another service's image, so a build dependency.
+                    "service_contexts": sorted({c[len("service:"):] for c in extra if str(c).startswith("service:")}),
                     "config_hash": entry["config_hash"],
                 }
             result[name] = entry

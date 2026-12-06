@@ -69,7 +69,8 @@ class Ops:
 
     def check(self, fetch: bool = True) -> dict:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
-        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch)
+        self.cancel.check()
+        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel)
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -83,28 +84,36 @@ class Ops:
 
     # -- building -------------------------------------------------------------
     def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> None:
-        """`up --build` also builds dependencies: refuse ones it shouldn't touch.
+        """`up --build` also builds what names depend on: refuse what it shouldn't touch.
 
-        Dependencies from other checkouts haven't passed this repo's checks
-        (branch, clean tree, /opt boundary) and remote build contexts can't be
-        checked at all. The console itself must never be rebuilt in place.
-        Reads the compose config fresh, so a just-merged compose change counts.
+        Walks depends_on and service build contexts. Refused: this console
+        (it must never be rebuilt in place), remote build contexts, other
+        checkouts (they haven't passed this repo's checks) and same-repo
+        services that build from files outside the checkout. Reads the
+        compose config fresh, so a just-merged compose change counts.
         """
         services = self.docker.compose_services()
         self._services = services
+
+        def edges(svc: str) -> List[str]:
+            entry = services.get(svc, {})
+            return list(entry.get("depends_on", [])) + list((entry.get("build") or {}).get("service_contexts", []))
+
         seen: set = set()
         stack = list(names)
         while stack:
-            for dep in services.get(stack.pop(), {}).get("depends_on", []):
-                if dep not in seen and dep not in names:
+            for dep in edges(stack.pop()):
+                if dep not in seen:
                     seen.add(dep)
                     stack.append(dep)
         refused = []
         for dep in sorted(seen):
             entry = services.get(dep, {})
             if dep == self.settings.self_service and self.settings.in_container:
-                refused.append(f"{dep} (this console; rebuild it with /opt/controllerd/build.sh)")
+                refused.append(f"{dep} (this console; rebuild it on its own)")
                 continue
+            if dep in names:
+                continue  # selected: validated by the caller
             if entry.get("remote_build"):
                 refused.append(f"{dep} (remote build context)")
                 continue
@@ -114,21 +123,30 @@ class Ops:
             top = Git.toplevel(build["context"]) if os.path.isdir(build["context"]) else None
             if not top or os.path.realpath(top) != os.path.realpath(repo.path):
                 refused.append(f"{dep} ({build['context']})")
+                continue
+            _, external = engine._service_paths(top, build["context"], build["dockerfile"], build.get("extra_contexts", ()))
+            if external:
+                refused.append(f"{dep} (builds from {', '.join(external)})")
         if refused:
             raise ActionError(
                 f"{repo.name}: building {', '.join(names)} would also build dependencies it can't vouch for: "
                 + ", ".join(refused) + "; build those first, or by hand"
             )
 
-    def _record(self, repo: RepoInfo, names: Sequence[str], head: str) -> None:
+    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict) -> None:
+        """Save what was built. before holds each service's fingerprint from
+        before the build: if the tree changed while docker read it, the image
+        matches neither state, so the record is made never to match."""
         git = Git(repo.path)
         svcs = [s for s in repo.services if s.name in names]
         images = self.docker.images([s.container for s in svcs])
         for s in svcs:
             image = images.get(s.container, ("", None))[0]
-            self.store.record_build(
-                s.name, repo.path, head, tree=git.tree_fingerprint(s.paths), image=image, config=s.config_hash
-            )
+            tree = git.tree_fingerprint(s.paths)
+            if tree != before.get(s.name):
+                self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
+                tree = "changed-during-build"
+            self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash)
 
     def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset)."""
@@ -143,18 +161,21 @@ class Ops:
         external = [f"{s.name}: {', '.join(s.external)}" for s in repo.services if s.name in names and s.external]
         if external:
             raise ActionError(f"{repo.name}: builds from files outside the checkout ({'; '.join(external)})")
-        self._check_dependencies(repo, names)
         git = Git(repo.path)
-        head = git.rev("HEAD") or ""
-        dirty = git.changes()[0] > 0
         own = [n for n in names if n == self.settings.self_service and self.settings.in_container]
         others = [n for n in names if n not in own]
+        if others:
+            # Only what compose runs here; the console's own build is checked by its helper.
+            self._check_dependencies(repo, others)
+        head = git.rev("HEAD") or ""
+        dirty = git.changes()[0] > 0
+        before = {s.name: git.tree_fingerprint(s.paths) for s in repo.services if s.name in others}
         ok = True
         if others:
             self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))
             code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                self._record(repo, others, head)
+                self._record(repo, others, head, before)
                 self.log(f"Built and restarted: {', '.join(others)}")
             else:
                 self.log(f"docker compose exited with {code}")
@@ -238,8 +259,8 @@ class Ops:
             stale, _ = engine.stale_services(git, repo, new, self.store.built())
             targets = [s.name for s in repo.services if s.name in changed or s.name in stale]
         if not targets:
+            # Existing records stay valid: their sha..HEAD diff touches no inputs.
             self.log(f"{repo.name}: no running service's build inputs changed; nothing to rebuild")
-            self._record(repo, [s.name for s in repo.services], new)
             return True
         return self.build(repo, targets)
 

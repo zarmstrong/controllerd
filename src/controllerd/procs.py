@@ -67,7 +67,7 @@ class CancelToken:
     def __init__(self, grace: float = GRACE) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
-        self._proc: Optional[subprocess.Popen] = None
+        self._procs: set = set()
         self.grace = grace
 
     @property
@@ -78,17 +78,21 @@ class CancelToken:
         if self._event.is_set():
             raise Cancelled()
 
-    def attach(self, proc: Optional[subprocess.Popen]) -> None:
+    def attach(self, proc: subprocess.Popen) -> None:
         with self._lock:
-            self._proc = proc
-        if proc is not None and self._event.is_set():
+            self._procs.add(proc)
+        if self._event.is_set():
             self._stop(proc)
+
+    def detach(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs.discard(proc)
 
     def cancel(self) -> None:
         self._event.set()
         with self._lock:
-            proc = self._proc
-        if proc is not None:
+            running = list(self._procs)
+        for proc in running:
             self._stop(proc)
 
     def _stop(self, proc: subprocess.Popen) -> None:
@@ -109,8 +113,12 @@ def run(
     cmd: Sequence[str],
     cwd: Optional[str] = None,
     timeout: Optional[float] = None,
+    cancel: Optional[CancelToken] = None,
 ) -> subprocess.CompletedProcess:
-    """Run a command and capture its output. Never raises on a non-zero exit."""
+    """Run a command and capture its output. Never raises on a non-zero exit,
+    but raises Cancelled when cancel fires before or during the run."""
+    if cancel is not None:
+        cancel.check()
     try:
         proc = subprocess.Popen(
             list(cmd),
@@ -125,6 +133,8 @@ def run(
         )
     except FileNotFoundError as exc:
         return subprocess.CompletedProcess(list(cmd), 127, "", str(exc))
+    if cancel is not None:
+        cancel.attach(proc)
     try:
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -134,8 +144,13 @@ def run(
     except BaseException:
         stop_group(proc)
         raise
+    finally:
+        if cancel is not None:
+            cancel.detach(proc)
     if _group_alive(proc.pid):
         stop_group(proc)  # leftovers that detached from the pipes
+    if cancel is not None:
+        cancel.check()
     return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
 
 
@@ -174,7 +189,7 @@ def stream(
         raise
     finally:
         if cancel is not None:
-            cancel.attach(None)
+            cancel.detach(proc)
         if proc.stdout is not None:
             proc.stdout.close()
     if cancel is not None and cancel.cancelled:
