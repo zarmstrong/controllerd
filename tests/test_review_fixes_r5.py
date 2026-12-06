@@ -146,10 +146,24 @@ def test_nested_file_matching_unanchored_pattern_counts(settings, docker_for, ch
 
 # 3. local changes without a build record mean stale, not up to date
 def test_untracked_file_without_record_is_stale(settings, docker_for, checkout):
+    built_at = time.time()
+    time.sleep(1.1)  # the file comes after the image
     (checkout / "app" / "new.py").write_text("x\n")
-    ops, _ = make_ops(settings, docker_for())
+    ops, _ = make_ops(settings, docker_for(created={"app_c": built_at, "web_c": built_at}))
     st = ops.status(ops.find("checkout"), fetch=False)
     assert st.stale_services == ["app"] and st.state == engine.REBUILD
+
+
+def test_untracked_file_older_than_image_is_assumed_built(settings, docker_for, checkout):
+    (checkout / "app" / "old.py").write_text("x\n")
+    time.sleep(1.1)
+    built_at = time.time()  # the image was built after the file appeared
+    ops, _ = make_ops(settings, docker_for(created={"app_c": built_at, "web_c": built_at}))
+    assert ops.status(ops.find("checkout"), fetch=False).state == engine.OK
+    ops.check(fetch=False)
+    assert ops.store.built()["app"]["tree"]  # recorded with the local change
+    (checkout / "app" / "old.py").write_text("changed\n")
+    assert ops.status(ops.find("checkout"), fetch=False).stale_services == ["app"]
 
 
 # 4. cancelling update() stops its fetch

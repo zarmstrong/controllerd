@@ -44,7 +44,7 @@ class Ops:
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
             self._services = self.docker.compose_services()
-            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services)
+            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services, cancel=self.cancel)
         return self._repos
 
     def find(self, ref: str) -> RepoInfo:

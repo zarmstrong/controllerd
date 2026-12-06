@@ -13,6 +13,16 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import procs
 
 
+def _secret_files(build: dict, top: dict) -> List[str]:
+    files = []
+    for item in build.get("secrets") or []:
+        source = item.get("source") if isinstance(item, dict) else str(item)
+        spec = top.get(source) or {}
+        if isinstance(spec, dict) and spec.get("file"):
+            files.append(str(spec["file"]))
+    return sorted(set(files))
+
+
 class DockerError(Exception):
     pass
 
@@ -55,7 +65,9 @@ class Docker:
         res = self._compose("config", "--format", "json")
         if res.returncode != 0:
             raise DockerError("docker compose config failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
-        services = json.loads(res.stdout).get("services", {})
+        data = json.loads(res.stdout)
+        services = data.get("services", {})
+        top_secrets = data.get("secrets") or {}
         result = {}
         for name, svc in services.items():
             deps = svc.get("depends_on") or {}
@@ -89,6 +101,8 @@ class Docker:
                     # "service:<name>": built from another service's image, so a build dependency.
                     "service_contexts": sorted({c[len("service:"):] for c in extra if str(c).startswith("service:")}),
                     "config_hash": entry["config_hash"],
+                    # File-backed build secrets: inputs too, tracked by file metadata.
+                    "secret_files": _secret_files(build, top_secrets),
                 }
             result[name] = entry
         return result
@@ -98,16 +112,16 @@ class Docker:
         services = self.compose_services() if services is None else services
         return {name: s["build"] for name, s in services.items() if s.get("build")}
 
-    def running(self) -> Dict[str, str]:
-        """Running services of the project: service -> container name."""
+    def running(self) -> Dict[str, List[str]]:
+        """Running services of the project: service -> its containers (every replica)."""
         res = self._compose("ps", "--format", "json")
         if res.returncode != 0:
             raise DockerError("docker compose ps failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         result = {}
         for row in _json_lines(res.stdout):
             if str(row.get("State", "")).lower() == "running" and row.get("Service"):
-                result.setdefault(row["Service"], row.get("Name") or row.get("Names") or "")
-        return result
+                result.setdefault(row["Service"], []).append(row.get("Name") or row.get("Names") or "")
+        return {svc: sorted(names) for svc, names in result.items()}
 
     def images(self, containers: Sequence[str]) -> Dict[str, Tuple[str, Optional[float]]]:
         """container -> (image ID, image creation time) of what it is running."""

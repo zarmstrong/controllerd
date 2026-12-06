@@ -29,8 +29,15 @@ def _load_env_file(path: Path) -> dict:
         if key.startswith("export "):
             key = key[len("export "):].strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        if value[:1] in ("'", '"'):
+            end = value.find(value[0], 1)
+            value = value[1:end] if end > 0 else value[1:]  # anything after the closing quote is ignored
+        else:
+            # Unquoted: " #" starts a comment, as in compose's .env syntax.
+            for i, ch in enumerate(value):
+                if ch == "#" and i > 0 and value[i - 1] in " \t":
+                    value = value[:i].rstrip()
+                    break
         values[key] = value
     return values
 

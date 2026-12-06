@@ -47,9 +47,9 @@ to its inputs between the recorded commit and `HEAD`.
 
 Without a usable record (never built by controllerd, or its image was replaced
 by hand) it compares the last commit touching the inputs with the image's
-creation time. A clean tree with a newer image is recorded as built from
-`HEAD`; local changes make the service stale, since nothing says the image
-has them.
+creation time, and likewise when local changes were last made (by ctime, which
+copying tools can't set back): anything newer than the image makes the service
+stale; otherwise the current state is recorded as built.
 
 Limitations:
 

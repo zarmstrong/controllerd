@@ -15,6 +15,21 @@ from .dockerignore import DockerIgnore
 MUTATE_TIMEOUT = 60
 
 
+def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
+    """Directories between each file and the input path containing it."""
+    roots = [p.rstrip("/") for p in paths if p not in (".", "")]
+    whole_repo = any(p in (".", "") for p in paths)
+    dirs = set()
+    for f in files:
+        d = os.path.dirname(f)
+        while d and d not in dirs:
+            if not whole_repo and not any(d == r or d.startswith(r + "/") for r in roots):
+                break
+            dirs.add(d)
+            d = os.path.dirname(d)
+    return dirs
+
+
 class GitError(Exception):
     pass
 
@@ -123,14 +138,36 @@ class Git:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
 
+    def local_change_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
+        """When the uncommitted inputs last changed: the newest ctime among
+        changed tracked files and untracked inputs (a deleted file counts by
+        its directory). ctime, unlike mtime, can't be set back by cp -p or
+        tar, so a file copied in later never looks older than it is."""
+        names = self.zlist("diff", "--name-only", "-z", "HEAD", "--", *paths) + self.context_files(paths, ignores)
+        newest: Optional[float] = None
+        for rel in names:
+            full = os.path.join(self.path, rel)
+            for candidate in (full, os.path.dirname(full)):
+                try:
+                    st = os.lstat(candidate)
+                except OSError:
+                    continue
+                t = max(st.st_mtime, st.st_ctime)
+                newest = t if newest is None else max(newest, t)
+                break
+        return newest
+
     def mode_fingerprint(self, paths: Sequence[str]) -> str:
         """Hash of the full permission bits of tracked files under paths.
 
         git records only the executable bit, but COPY keeps the file's mode,
         so a chmod to 0600 changes the image without changing git's view.
         """
+        files = self.zlist("ls-files", "-z", "--", *paths)
+        # Directories too: COPY keeps their permissions as well.
+        entries = set(files) | _parent_dirs(files, paths) | {p for p in paths if p not in (".", "")}
         h = hashlib.sha256()
-        for rel in sorted(self.zlist("ls-files", "-z", "--", *paths)):
+        for rel in sorted(entries):
             try:
                 mode = os.lstat(os.path.join(self.path, rel)).st_mode
             except OSError:
@@ -186,6 +223,15 @@ class Git:
                 dirnames.sort()
                 for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
                     untracked.append(os.path.relpath(os.path.join(dirpath, f), self.path).replace(os.sep, "/"))
+        # Empty untracked directories (COPY creates them) are listed as "dir/".
+        for entry in self.zlist("ls-files", "-z", "--others", "--exclude-standard", "--directory", "--", *paths):
+            full = os.path.join(self.path, entry)
+            if entry.endswith("/") and os.path.isdir(full) and not os.path.islink(full.rstrip("/")):
+                try:
+                    if not os.listdir(full):
+                        untracked.append(entry.rstrip("/"))
+                except OSError:
+                    pass
         matchers = {
             p: [DockerIgnore.load_file(f) if f else None for f in (ignores.get(p) or [""])] for p in paths
         }
@@ -223,6 +269,11 @@ class Git:
         if not diff.stdout and not extra:
             return ""
         h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
+        for rel in sorted(_parent_dirs(extra, paths)):
+            try:
+                h.update(f"\0dir:{rel}:{os.lstat(os.path.join(self.path, rel)).st_mode:o}".encode("utf-8", "surrogateescape"))
+            except OSError:
+                pass
         for rel in extra:
             h.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
             full = os.path.join(self.path, rel)

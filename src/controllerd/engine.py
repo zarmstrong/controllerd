@@ -50,6 +50,7 @@ class ServiceInfo:
     config_hash: str = ""  # compose build settings (args, target, ...)
     external: List[str] = field(default_factory=list)  # build inputs outside the checkout
     ignores: Optional[Dict[str, List[str]]] = None  # path -> ignore files of the ways it is sent ("" = none)
+    containers: List[str] = field(default_factory=list)  # every replica
 
 
 @dataclass
@@ -175,7 +176,7 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
         if spec is None:
             external.append(f"service:{cur} (not built from a local checkout)")
             continue
-        configs.append(spec.get("config_hash", ""))
+        configs.append(spec.get("config_hash", "") + _secrets_signature(spec.get("secret_files", [])))
         ctx = spec["context"]
         if cur != name and not _within(ctx, top):
             external.append(f"service:{cur} ({ctx})")
@@ -190,6 +191,21 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
         todo += spec.get("service_contexts", [])
     config = configs[0] if len(configs) == 1 else hashlib.sha256("\0".join(configs).encode()).hexdigest()[:16]
     return paths, external, config, ignores
+
+
+def _secrets_signature(files: Sequence[str]) -> str:
+    """Build secrets by file metadata (never content, which would put a
+    guessable hash of the secret into state.json): replacing one changes it."""
+    if not files:
+        return ""
+    parts = []
+    for f in files:
+        try:
+            st = os.stat(f)
+            parts.append(f"{f}:{st.st_size}:{st.st_mtime_ns}:{st.st_ino}")
+        except OSError:
+            parts.append(f"{f}:missing")
+    return ":" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:16]
 
 
 def _within(path: str, root: str) -> bool:
@@ -225,12 +241,20 @@ def discover(
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
         paths, external, config, ignores = _build_inputs(top, name, build)
-        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=config, external=external, ignores=ignores)
+        containers = running[name] if isinstance(running[name], list) else [running[name]]
+        svc = ServiceInfo(name, containers[0], ctx, paths, config_hash=config, external=external, ignores=ignores)
+        svc.containers = list(containers)
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
-    images = docker.images([s.container for r in repos.values() for s in r.services])
+    images = docker.images([c for r in repos.values() for s in r.services for c in s.containers])
     for repo in repos.values():
         for svc in repo.services:
-            svc.image_id, svc.image_created = images.get(svc.container, ("", None))
+            seen = {images.get(c, ("", None)) for c in svc.containers}
+            if len(seen) == 1:
+                svc.image_id, svc.image_created = seen.pop()
+            else:
+                # Replicas run different images (a partly failed recreate):
+                # nothing vouches for all of them, so the service counts as stale.
+                svc.image_id, svc.image_created = "", None
     return sorted(repos.values(), key=lambda r: r.name.lower()), skipped
 
 
@@ -320,16 +344,18 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         if commit_time is not None and commit_time > svc.image_created:
             stale.append(svc.name)
             continue
-        if git.tree_fingerprint(svc.paths, svc.ignores):
-            # Local changes with no record of building them: whether the image
-            # has them is unknown, so a rebuild is the only way to be sure.
-            stale.append(svc.name)
-        else:
-            # Only a clean tree can be tied to the image by age alone.
-            assume[svc.name] = {
-                "sha": head, "tree": "", "image": svc.image_id, "config": svc.config_hash,
-                "modes": git.mode_fingerprint(svc.paths),
-            }
+        tree = git.tree_fingerprint(svc.paths, svc.ignores)
+        if tree:
+            # Local changes with no record of building them: the image can only
+            # have them if they predate it.
+            changed_at = git.local_change_time(svc.paths, svc.ignores)
+            if changed_at is None or changed_at > svc.image_created:
+                stale.append(svc.name)
+                continue
+        assume[svc.name] = {
+            "sha": head, "tree": tree, "image": svc.image_id, "config": svc.config_hash,
+            "modes": git.mode_fingerprint(svc.paths),
+        }
     return stale, assume
 
 

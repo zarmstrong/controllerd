@@ -106,8 +106,9 @@ def notify(
     Holds a lock from reading the notice record to writing it back, so two
     concurrent checks can't both announce the same state.
     """
-    with store.lock("notify"):
-        return _notify(settings, store, snapshot, log, sender, cancel or CancelToken())
+    cancel = cancel or CancelToken()
+    with store.lock("notify", cancel=cancel):
+        return _notify(settings, store, snapshot, log, sender, cancel)
 
 
 def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender, cancel: CancelToken) -> int:

@@ -43,8 +43,9 @@ class Store:
 
     # -- locks --------------------------------------------------------------
     @contextlib.contextmanager
-    def _flock(self, name: str, timeout: Optional[float]) -> Iterator[None]:
-        """timeout None = wait forever, 0 = fail at once."""
+    def _flock(self, name: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
+        """timeout None = wait forever, 0 = fail at once. cancel (a CancelToken)
+        ends the wait with Cancelled."""
         fh = open(self.dir / name, "a+")
         try:
             deadline = None if timeout is None else time.monotonic() + timeout
@@ -57,14 +58,16 @@ class Store:
                         raise
                     if deadline is not None and time.monotonic() >= deadline:
                         raise Busy("another controllerd run is in progress") from None
+                    if cancel is not None:
+                        cancel.check()
                     time.sleep(0.25)
             yield
         finally:
             fh.close()
 
-    def lock(self, name: str, timeout: Optional[float] = None):
-        """A named cross-process lock (waits by default)."""
-        return self._flock(f"{name}.lock", timeout)
+    def lock(self, name: str, timeout: Optional[float] = None, cancel=None):
+        """A named cross-process lock (waits by default; cancel ends the wait)."""
+        return self._flock(f"{name}.lock", timeout, cancel)
 
     def run_lock(self, timeout: Optional[float] = 0):
         """Serializes every git/compose operation across the CLI and the console."""

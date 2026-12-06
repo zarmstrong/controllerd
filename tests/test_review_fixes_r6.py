@@ -200,9 +200,12 @@ def test_uninspectable_image_is_stale(settings, checkout):
 
 
 def test_dirty_inputs_without_commits_are_stale(settings, checkout):
+    built_at = time.time()
+    time.sleep(1.1)
     (checkout / "fresh").mkdir()
-    (checkout / "fresh" / "Dockerfile").write_text("FROM scratch\n")  # never committed
-    docker = FakeDocker({"fresh": {"context": str(checkout / "fresh"), "dockerfile": "Dockerfile"}})
+    (checkout / "fresh" / "Dockerfile").write_text("FROM scratch\n")  # never committed, newer than the image
+    docker = FakeDocker({"fresh": {"context": str(checkout / "fresh"), "dockerfile": "Dockerfile"}},
+                        created={"fresh_c": built_at})
     ops, _ = make_ops(settings, docker)
     assert ops.status(ops.find("checkout"), fetch=False).stale_services == ["fresh"]
 

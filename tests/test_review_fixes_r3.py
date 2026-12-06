@@ -151,8 +151,10 @@ def test_legacy_record_is_not_trusted(settings, checkout):
 
 # 6. image age never vouches for untracked files
 def test_untracked_file_is_not_assumed_built(settings, docker_for, checkout):
+    built_at = time.time()
+    time.sleep(1.1)  # the file comes after the image
     (checkout / "app" / "new.py").write_text("x\n")
-    ops, _ = make_ops(settings, docker_for())
+    ops, _ = make_ops(settings, docker_for(created={"app_c": built_at, "web_c": built_at}))
     ops.check(fetch=False)
     assert "app" not in ops.store.built()
     assert "web" in ops.store.built()
@@ -189,13 +191,13 @@ def test_external_dockerfile_blocks(settings, checkout, tmp_path):
 # 9. a cancelled job changes nothing
 def test_cancelled_job_does_not_merge_or_hand_off(settings, docker_for, upstream, checkout):
     token = CancelToken()
-    token.cancel()
     before = git(checkout, "rev-parse", "HEAD")
     upstream.push("app/x", "x")
     docker = docker_for(extra={"controllerd": {"context": str(checkout / "web"), "dockerfile": "Dockerfile"}})
     settings.in_container = True
     ops, _ = make_ops(settings, docker, cancel=token)
     repo = ops.find("checkout")
+    token.cancel()  # cancelled after discovery (discovery itself stops on a cancelled token)
     from controllerd.procs import Cancelled
 
     with pytest.raises(Cancelled):
