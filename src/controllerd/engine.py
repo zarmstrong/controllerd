@@ -347,6 +347,12 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     assume: Dict[str, dict] = {}
     for svc in repo.services:
         rec = built.get(svc.name) or {}
+        if rec.get("repo") and rec["repo"] != repo.path and (not rec.get("image") or rec["image"] == svc.image_id):
+            # The running image was built (or a build started) from another
+            # checkout: the service has moved here since, so nothing runs
+            # this checkout's code. (The age fallback could "adopt" it.)
+            stale.append(svc.name)
+            continue
         if rec.get("repo") == repo.path and rec.get("tree") in (INCOMPLETE, CHANGED_DURING_BUILD):
             # A build that never finished, or whose inputs moved while docker
             # read them: nothing vouches for the image, whatever runs now.

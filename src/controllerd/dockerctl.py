@@ -7,6 +7,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,11 @@ from . import procs
 # Every profile: a service started with --profile keeps running whatever
 # profiles controllerd's own environment enables, and must stay managed.
 ALL_PROFILES = ("--profile", "*")
-DETACHED_TIMEOUT = 45  # seconds for `docker run -d` of the self-update helper
+# Seconds for `docker run -d` of the self-update helper, then at most for
+# finding out what the daemon did. With procs.GRACE for stopping a timed-out
+# client, all of it fits in the console's shutdown wait (jobs.SHUTDOWN_WAIT).
+DETACHED_TIMEOUT = 30
+RECONCILE_TIMEOUT = 20
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
     names = []
@@ -103,7 +108,7 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
             inside = bare.startswith("include:")
             item_indent, key_open = None, None
             if inside:
-                items += [{"path": [v]} for v in _scalars(bare[len("include:"):])]
+                items += [_include_item(v) for v in _flow_items(bare[len("include:"):])]
             continue
         indent = len(line) - len(line.lstrip())
         # extends: a service's settings (build ones included) can come from
@@ -130,6 +135,9 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
             key_open = None
             stripped = stripped[1:].strip()
             if not stripped:
+                continue
+            if stripped.startswith("{"):
+                items[-1] = _include_item(stripped)  # - {path: x, env_file: y}
                 continue
         elif stripped.startswith("-") and key_open and items:
             items[-1].setdefault(key_open, []).extend(_scalars(stripped[1:]))  # list value
@@ -161,7 +169,7 @@ def _included_env(env_files: Sequence[str], parent: dict) -> dict:
     under the including project's environment (which wins, as in compose)."""
     from .config import _load_env_file
 
-    own: dict = {}
+    own: dict = dict(parent)  # visible to the env files' own ${VARS}
     for f in env_files:
         own = _load_env_file(Path(f), own)
     return {**own, **parent}
@@ -179,6 +187,44 @@ def _strip_comment(line: str) -> str:
         elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
             return line[:i]
     return line
+
+
+def _flow_items(value: str) -> List[str]:
+    """The items of a flow list "[a, {path: b, env_file: c}]", mappings kept
+    whole (commas inside braces don't split)."""
+    value = value.strip()
+    if not (value.startswith("[") and value.endswith("]")):
+        return [value] if value else []
+    items, depth, cur = [], 0, ""
+    for ch in value[1:-1]:
+        if ch == "," and depth == 0:
+            items.append(cur.strip())
+            cur = ""
+            continue
+        depth += {"{": 1, "[": 1, "}": -1, "]": -1}.get(ch, 0)
+        cur += ch
+    if cur.strip():
+        items.append(cur.strip())
+    return items
+
+
+def _flow_mapping(value: str) -> Optional[dict]:
+    """A flow mapping "{path: a, env_file: [b, c]}" -> key -> [values]."""
+    value = value.strip()
+    if not (value.startswith("{") and value.endswith("}")):
+        return None
+    out: dict = {}
+    for part in _flow_items("[" + value[1:-1] + "]"):
+        m = re.match(r"([A-Za-z_]+)\s*:\s*(.*)$", part)
+        if m:
+            out.setdefault(m.group(1), []).extend(_scalars(m.group(2)))
+    return out
+
+
+def _include_item(value: str) -> dict:
+    """One include entry written inline: a file, or a flow mapping."""
+    mapping = _flow_mapping(value)
+    return mapping if mapping is not None else {"path": _scalars(value)}
 
 
 def _scalars(value: str) -> List[str]:
@@ -410,34 +456,52 @@ class Docker:
         # Not cancellable (a half-made launch is worse than a finished one),
         # but bounded well inside the console's shutdown wait
         # (jobs.SHUTDOWN_WAIT), so a stalled docker can't outlive shutdown.
-        res = procs.run(cmd, timeout=DETACHED_TIMEOUT)
+        name = args[list(args).index("--name") + 1] if "--name" in args else ""
+        try:
+            res = procs.run(cmd, timeout=DETACHED_TIMEOUT)
+        except (KeyboardInterrupt, SystemExit):
+            # Interrupted (CLI Ctrl-C/SIGTERM): the daemon may still start
+            # it. It can't have built anything yet (it waits for the run
+            # lock this process holds), so it is removed whatever its state.
+            if name:
+                procs.run(["docker", "rm", "-f", name], timeout=10)
+            raise
         for line in (res.stdout + res.stderr).strip().splitlines():
             log(line)
-        if res.returncode != 0 and "--name" in args:
-            return self._reconcile_detached(args[list(args).index("--name") + 1], log, res.returncode)
+        if res.returncode != 0 and name:
+            return self._reconcile_detached(name, log, res.returncode)
         return res.returncode
 
-    def _reconcile_detached(self, name: str, log: procs.LogFn, code: int, wait: float = 10) -> int:
+    def _reconcile_detached(self, name: str, log: procs.LogFn, code: int) -> int:
         """After a failed (say, timed-out) `docker run -d`: the daemon may
         still have created or started the container. Started: it runs, so
-        report it as such (0). Created only: removed, so it never starts."""
-        deadline = time.monotonic() + wait
+        report it as such (0). Created only: removed, so it never starts.
+        Bounded as a whole by RECONCILE_TIMEOUT (with the launch, inside
+        the console's shutdown wait)."""
+        deadline = time.monotonic() + RECONCILE_TIMEOUT
+
+        def left() -> float:
+            # Time a command may take: stopping one that times out takes
+            # up to procs.GRACE more, kept inside the deadline too.
+            return deadline - time.monotonic() - procs.GRACE
+
         state = ""
-        while True:
-            res = procs.run(["docker", "inspect", "-f", "{{.State.Status}}", name], timeout=15)
+        res = subprocess.CompletedProcess([], 1, "", "")
+        while left() >= 6:  # leaves room for the removal below
+            res = procs.run(["docker", "inspect", "-f", "{{.State.Status}}", name], timeout=min(5.0, left() - 5))
             state = res.stdout.strip() if res.returncode == 0 else ""
             if state in ("running", "exited", "dead", "removing", "restarting", "paused"):
                 log(f"{name} started after all ({state})")
                 return 0
-            if time.monotonic() >= deadline:
-                break
             time.sleep(1)
-        if state == "created":
+        if state == "created" and left() >= 1:
             # Only then: a container inspect couldn't see (slow daemon) may be
             # running a build, and killing it half-way is worse.
-            gone = procs.run(["docker", "rm", "-f", name], timeout=15)
+            gone = procs.run(["docker", "rm", "-f", name], timeout=min(10.0, left()))
             if gone.returncode == 0:
                 log(f"Removed {name}, created but not started")
+        elif state == "created":
+            log(f"{name} was created but not started; remove it: docker rm -f {name}")
         elif res.returncode != 0 and "no such" not in (res.stderr or "").lower():
             log(f"Couldn't tell whether {name} started; check `docker ps -a --filter name={name}`")
         return code
