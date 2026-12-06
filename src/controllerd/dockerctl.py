@@ -13,6 +13,16 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import procs
 
 
+def _secret_envs(build: dict, top: dict) -> List[str]:
+    names = []
+    for item in build.get("secrets") or []:
+        source = item.get("source") if isinstance(item, dict) else str(item)
+        spec = top.get(source) or {}
+        if isinstance(spec, dict) and spec.get("environment"):
+            names.append(str(spec["environment"]))
+    return sorted(set(names))
+
+
 def _secret_files(build: dict, top: dict) -> List[str]:
     files = []
     for item in build.get("secrets") or []:
@@ -103,6 +113,9 @@ class Docker:
                     "config_hash": entry["config_hash"],
                     # File-backed build secrets: inputs too, tracked by file metadata.
                     "secret_files": _secret_files(build, top_secrets),
+                    # Environment-backed build secrets: their values can't be
+                    # tracked, but the build still has to bypass the cache.
+                    "secret_envs": _secret_envs(build, top_secrets),
                 }
             result[name] = entry
         return result

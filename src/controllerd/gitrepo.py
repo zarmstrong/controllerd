@@ -311,13 +311,17 @@ class Git:
         the untracked files a docker build would send (see context_files), by
         name, permission bits and content, since COPY keeps all three.
         """
-        diff = self._run(["diff", "HEAD", "--binary", "--", *paths], timeout=120)
+        # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
+        # U+FFFD, making different edits look the same.
+        diff = procs.run(
+            ["git", "-C", self.path, "diff", "HEAD", "--binary", "--", *paths], timeout=120, cancel=self.cancel, binary=True
+        )
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
         extra = self.context_files(paths, ignores)
         if not diff.stdout and not extra:
             return ""
-        h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
+        h = hashlib.sha256(diff.stdout)
         for rel in sorted(_parent_dirs(extra, paths)):
             try:
                 h.update(f"\0dir:{rel}:{os.lstat(os.path.join(self.path, rel)).st_mode:o}".encode("utf-8", "surrogateescape"))

@@ -207,6 +207,7 @@ def run(
     if cancel is not None:
         cancel.check()
     proc: Optional[subprocess.Popen] = None
+    started = time.monotonic()
     try:
         # Signals are deferred until proc is set, so cleanup below always
         # knows the child; the try covers every instruction after Popen.
@@ -228,6 +229,7 @@ def run(
         _Starting.armed()
         if proc is None:
             return missing
+        started = time.monotonic()
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         stop_group(proc)
@@ -239,7 +241,9 @@ def run(
         if protect:
             try:
                 with _Shield():
-                    proc.communicate(timeout=timeout)
+                    # The rest of its time, not a fresh timeout.
+                    left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
+                    proc.communicate(timeout=left)
             except BaseException:  # noqa: BLE001 - out of time
                 pass
             # Hooks may leave background children: stop them too (the leader

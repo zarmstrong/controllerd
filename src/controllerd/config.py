@@ -49,31 +49,68 @@ def _load_env_file(path: Path) -> dict:
     return values
 
 
-_VAR = re.compile(r"\$(?:\$|\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
-
-
 def _interpolate(value: str, earlier: dict) -> str:
-    """${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:+alt}, ${VAR+alt}, $VAR
-    and $$, resolved from the environment, then earlier lines of the file."""
+    """Compose interpolation: ${VAR}, ${VAR:-default}, ${VAR-default},
+    ${VAR:+alt}, ${VAR+alt}, ${VAR:?err}, $VAR and $$, with defaults that
+    may nest further expressions. Resolved from the environment, then earlier
+    lines of the file."""
 
     def lookup(name: str):
         return os.environ.get(name, earlier.get(name))
 
-    def sub(m: "re.Match[str]") -> str:
-        if m.group(0) == "$$":
-            return "$"
-        name = m.group(1) or m.group(4)
-        op, arg = m.group(2), m.group(3) or ""
-        current = lookup(name)
-        if op in (":-", "-"):
-            unset = current is None or (op == ":-" and current == "")
-            return arg if unset else current
-        if op in (":+", "+"):
-            set_ = current is not None and (op == "+" or current != "")
-            return arg if set_ else ""
-        return current or ""  # plain, or ?/:? (compose would refuse; treat as empty)
+    def parse(s: str, i: int, stop: str):
+        """Expand s from i until an unmatched stop char; returns (text, end)."""
+        out = []
+        while i < len(s):
+            ch = s[i]
+            if stop and ch == stop:
+                return "".join(out), i
+            if ch != "$":
+                out.append(ch)
+                i += 1
+                continue
+            nxt = s[i + 1] if i + 1 < len(s) else ""
+            if nxt == "$":
+                out.append("$")
+                i += 2
+            elif nxt == "{":
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i + 2:])
+                if not m:
+                    out.append(ch)
+                    i += 1
+                    continue
+                name = m.group(0)
+                j = i + 2 + len(name)
+                op = ""
+                for candidate in (":-", ":+", ":?", "-", "+", "?"):
+                    if s.startswith(candidate, j):
+                        op = candidate
+                        j += len(candidate)
+                        break
+                arg, j = parse(s, j, "}") if op else ("", j)
+                if j >= len(s) or s[j] != "}":
+                    out.append(s[i:])  # unterminated: keep as written
+                    return "".join(out), len(s)
+                current = lookup(name)
+                if op in (":-", "-"):
+                    unset = current is None or (op == ":-" and current == "")
+                    out.append(arg if unset else current)
+                elif op in (":+", "+"):
+                    out.append(arg if current is not None and (op == "+" or current != "") else "")
+                else:
+                    out.append(current or "")  # plain, or ?/:? (compose would refuse; treat as empty)
+                i = j + 1
+            else:
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i + 1:])
+                if m:
+                    out.append(lookup(m.group(0)) or "")
+                    i += 1 + len(m.group(0))
+                else:
+                    out.append(ch)
+                    i += 1
+        return "".join(out), i
 
-    return _VAR.sub(sub, value)
+    return parse(value, 0, "")[0]
 
 
 def _get(name: str, default: str = "") -> str:

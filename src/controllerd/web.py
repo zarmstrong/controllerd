@@ -104,7 +104,10 @@ class Console:
         for repo in ops.repos(refresh=True):
             found.add(repo.path)
             if repo.path in paths:
-                st, _ = engine.inspect_repo(self.settings, repo, built, fetch=False, cancel=ops.cancel)
+                st, _ = engine.inspect_repo(
+                    self.settings, repo, built, fetch=False, cancel=ops.cancel,
+                    remote_default=ops.remote_default(repo.path),
+                )
                 ops.cancel.check()
                 snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
         # An action can take a repo out of management (its services moved or

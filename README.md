@@ -62,6 +62,11 @@ Limitations:
   or a directory isn't detected: checkouts and pulls rewrite files and
   directories change with their contents, so those times can't tell a real
   change from routine git activity. After a build, the record catches it.
+- Build secrets: file-backed ones count by file metadata (size, times, inode;
+  never content). A change to an environment-backed secret (`environment:`) is
+  not detected: compose reads it from its own environment, and keeping any
+  hash of the value would leak it. Services using build secrets are always
+  built with `--no-cache`, since BuildKit keeps secrets out of its cache keys.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

@@ -60,6 +60,10 @@ class Ops:
                 raise ActionError(f"{ref!r} is ambiguous: " + ", ".join(h.name for h in hits))
         raise ActionError(f"{ref!r} is not a repo with running source-built services")
 
+    def remote_default(self, path: str) -> Optional[str]:
+        """The default branch the remote reported to this Ops' last fetch."""
+        return self._remote_defaults.get(path)
+
     def _refind(self, repo: RepoInfo) -> RepoInfo:
         """Re-discover a repo after git changed its files (compose config included)."""
         self.repos(refresh=True)
@@ -79,6 +83,10 @@ class Ops:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel)
+        if fetch:
+            for r in snap["repos"]:
+                if r.get("default_branch") and not r.get("error"):
+                    self._remote_defaults[r["path"]] = r["default_branch"]
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -193,9 +201,11 @@ class Ops:
             # are built without the cache first.
             services = self._services or {}
             # Including dependencies compose builds along (depends_on, service: contexts).
-            with_secrets = sorted(
-                n for n in set(others) | deps if ((services.get(n) or {}).get("build") or {}).get("secret_files")
-            )
+            def uses_secrets(n: str) -> bool:
+                build = (services.get(n) or {}).get("build") or {}
+                return bool(build.get("secret_files") or build.get("secret_envs"))
+
+            with_secrets = sorted(n for n in set(others) | deps if uses_secrets(n))
             code = 0
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)

@@ -148,7 +148,8 @@ def _service_paths(
             add(link, "")
     # Read by the builder no matter what .dockerignore excludes, and (for the
     # ignore files) existing or not yet: creating one changes what is sent.
-    for p in (df, df + ".dockerignore", os.path.join(context, ".dockerignore")):
+    for p in (df, df + ".dockerignore", os.path.join(context, ".dockerignore"),
+              *[os.path.join(e, ".dockerignore") for e in extra]):
         rel = rel_of(p)
         if outside(rel):
             if os.path.exists(p):
