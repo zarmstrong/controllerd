@@ -212,6 +212,31 @@ class Ops:
             )
         return seen
 
+    def _record_started(self, repo: RepoInfo, names: Sequence[str], head: str, moved: Sequence[str], config_moved: bool) -> None:
+        """Build records for dependencies that were stopped and that compose
+        built and started along: like any other, changed-during-build if
+        their inputs moved. One still not running (a one-shot that exited)
+        gets its record from before back: nothing runs that it vouches for."""
+        if not names:
+            return
+        git = Git(repo.path, cancel=self.cancel)
+        try:
+            now = self.docker.running()
+        except DockerError:
+            now = {}
+        build = self.docker.build_services(self._services)
+        for name in names:
+            found = now.get(name) or ""
+            container = found if isinstance(found, str) else (found[0] if found else "")
+            image = self.docker.images([container]).get(container, ("", None))[0] if container else ""
+            if not image or name not in build:
+                self.store.set_builds({name: self._prior_records.get(name)})
+                continue
+            paths, _, config, ignores, _ = engine._build_inputs(repo.path, name, build)
+            tree = engine.CHANGED_DURING_BUILD if (name in moved or config_moved) else git.tree_fingerprint(paths, ignores)
+            self.store.record_build(name, repo.path, head, tree=tree, image=image, config=config,
+                                    modes=git.mode_fingerprint(paths))
+
     def _check_unchanged_config(self, repo: RepoInfo, names: Sequence[str]) -> None:
         """The compose config just read (by _check_dependencies) must still
         describe the selected services as checked: the shared compose file
@@ -332,7 +357,8 @@ class Ops:
             config_started = time.time()
             config_before = self._config_state()
             deps = self._check_dependencies(repo, others)
-            self._check_unchanged_config(repo, others)
+            # Running dependencies compose rebuilds along too: theirs as well.
+            self._check_unchanged_config(repo, [*others, *[s.name for s in repo.services if s.name in deps]])
         else:
             deps = set()
         head = git.rev("HEAD") or ""
@@ -352,6 +378,8 @@ class Ops:
         # the selected services (so a change during the build keeps them
         # stale); the others are only watched for the job's result.
         rebuilt_along = [d for d in self._dep_inputs if d in running and d not in others and d not in own]
+        # Stopped ones compose builds and starts: marked too, recorded once running.
+        started_along = [d for d in self._dep_inputs if d not in running and d not in others and d not in own]
         deps_before = {
             d: (git.tree_fingerprint(p, ign), git.mode_fingerprint(p))
             for d, (p, ign) in self._dep_inputs.items() if d not in others and d not in running
@@ -382,13 +410,15 @@ class Ops:
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
             # nobody verified. One write for all, done before the last check.
-            marked = [*others, *rebuilt_along]
+            marked = [*others, *rebuilt_along, *started_along]
             self._prior_records = {n: self.store.built().get(n) for n in marked}
             incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
             self.store.set_builds({n: dict(incomplete) for n in marked})
-            selected_paths = [p for s in repo.services if s.name in marked for p in s.paths]
-            selected_paths += [p for d, (dp, _) in self._dep_inputs.items() if d not in marked for p in dp]
+            # Everything compose reads: the selected services, and every
+            # dependency at the inputs found for this build (not discovery's).
+            selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
+            selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
             if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
                 # Re-checked last, right before docker reads the files:
                 # edits made since the update's check were never vetted.
@@ -413,6 +443,7 @@ class Ops:
                         or _changed_after(self._dep_secrets.get(dep, []), started)
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
+                self._record_started(repo, started_along, head, moved, config_moved)
                 self.log(f"Built and restarted: {', '.join(others)}")
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an

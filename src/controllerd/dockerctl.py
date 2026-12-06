@@ -70,6 +70,7 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
     base = os.path.dirname(path)
     found: List[str] = []
     inside = False
+    extends_indent: Optional[int] = None  # indent of an open `extends:` block
     for line in text.splitlines():
         bare = _strip_comment(line).rstrip()
         if not bare.strip():
@@ -79,10 +80,22 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
             if inside:
                 found += _scalars(bare[len("include:"):])
             continue
-        # extends: {file: ...}, or `file:` indented under extends: a service's
-        # settings (build ones included) can come from that file.
-        for m in re.finditer(r"\bfile:\s*([\"']?)([^,}\s\"']+\.ya?ml)\1", bare):
-            found.append(m.group(2))
+        # extends: a service's settings (build ones included) can come from
+        # another file: `extends: {file: ...}` or `file:` in an extends block.
+        indent = len(line) - len(line.lstrip())
+        if extends_indent is not None and (indent <= extends_indent):
+            extends_indent = None
+        flow = re.search(r"\bextends:\s*\{(.*)\}", bare)
+        if flow:
+            m = re.search(r"\bfile:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)", flow.group(1))
+            if m:
+                found += _scalars(m.group(1))
+        elif re.match(r"\s*extends:\s*$", bare):
+            extends_indent = indent
+        elif extends_indent is not None:
+            m = re.match(r"\s*file:\s*(.+)$", bare)
+            if m:
+                found += _scalars(m.group(1))
         if not inside:
             continue
         m = re.match(r"\s*(?:-\s*)?(?:([A-Za-z_]+):)?\s*(.*)$", bare)

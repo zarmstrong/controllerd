@@ -75,6 +75,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     ops.defer_self_update = True
     failures = 0
+    interrupted = False
     with store.run_lock(timeout=args.wait_lock):
         try:
             snap = ops.check(fetch=True)
@@ -133,10 +134,17 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
+        except (KeyboardInterrupt, SystemExit):
+            interrupted = True
+            raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it.
-            _after_action(ops, store, None)
+            # must not be outdated by it. After Ctrl-C or SIGTERM only the
+            # quick part: no new git or compose work once asked to stop.
+            if interrupted:
+                notify.outdate(store)
+            else:
+                _after_action(ops, store, None)
     return 1 if failures else 0
 
 
@@ -161,19 +169,28 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
+    interrupted = False
     with store.run_lock(timeout=args.wait_lock):
         try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
             return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
+        except (KeyboardInterrupt, SystemExit):
+            interrupted = True
+            raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it.
-            _after_action(ops, store, [args.repo])
+            # must not be outdated by it. After Ctrl-C or SIGTERM only the
+            # quick part: no new git or compose work once asked to stop.
+            if interrupted:
+                notify.outdate(store)
+            else:
+                _after_action(ops, store, [args.repo])
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
+    interrupted = False
     with store.run_lock(timeout=args.wait_lock):
         try:
             repo = ops.find(args.repo)
@@ -182,10 +199,17 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
                 if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
                     return 1
             return 0 if ops.switch(repo) else 1
+        except (KeyboardInterrupt, SystemExit):
+            interrupted = True
+            raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it.
-            _after_action(ops, store, [args.repo])
+            # must not be outdated by it. After Ctrl-C or SIGTERM only the
+            # quick part: no new git or compose work once asked to stop.
+            if interrupted:
+                notify.outdate(store)
+            else:
+                _after_action(ops, store, [args.repo])
 
 
 def cmd_check(settings: Settings, store: Store, args) -> int:
