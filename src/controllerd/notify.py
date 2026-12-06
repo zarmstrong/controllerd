@@ -30,7 +30,8 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     items = []
     record = {}
     for repo in snapshot["repos"]:
-        if repo["state"] not in NOTIFY_STATES:
+        # A failed check is news in any state (say, on a feature branch).
+        if repo["state"] not in NOTIFY_STATES and not repo.get("error"):
             continue
         key = _key(repo)
         record[repo["path"]] = key
@@ -56,7 +57,7 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
         before = dict(notified)
         for path in paths:
             row = rows.get(path)
-            if row is None or row["state"] not in NOTIFY_STATES:
+            if row is None or (row["state"] not in NOTIFY_STATES and not row.get("error")):
                 notified.pop(path, None)
                 notified.pop(path + ERROR_SUFFIX, None)
             elif not row.get("error"):

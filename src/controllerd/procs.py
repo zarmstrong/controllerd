@@ -246,7 +246,7 @@ def run(
         # during this cleanup is raised once it is done.
         stop_group(proc)
         # A child that left the group (setsid) may still hold the pipes.
-        stop_pipe_holders([p.fileno() for p in (proc.stdout, proc.stderr) if p is not None and not p.closed])
+        stop_pipe_holders(_open_fds(proc))
         _close_pipes(proc)
         proc.wait()
         return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
@@ -264,6 +264,7 @@ def run(
             # Hooks may leave background children: stop them too (the leader
             # has exited, so the checkout change itself is complete).
         stop_group(proc, unwinding=True)
+        stop_pipe_holders(_open_fds(proc), unwinding=True)  # detached (setsid) ones too
         raise
     finally:
         if cancel is not None and proc is not None:
@@ -312,7 +313,11 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
     return partial["out"], partial["err"]
 
 
-def stop_pipe_holders(fds, grace: float = 5.0) -> None:
+def _open_fds(proc: subprocess.Popen) -> list:
+    return [p.fileno() for p in (proc.stdout, proc.stderr) if p is not None and not p.closed]
+
+
+def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
     """Stop processes outside the command's group that still hold its output
     pipes: a child that detached into its own session (setsid) is beyond
     stop_group, but holding the pipe gives it away (Linux /proc). One that
@@ -339,7 +344,7 @@ def stop_pipe_holders(fds, grace: float = 5.0) -> None:
             continue  # gone, or not ours to inspect
     if not holders:
         return
-    with _Shield():
+    with _Shield(unwinding):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for pid in holders:
                 try:
@@ -450,6 +455,7 @@ def stream(
     except BaseException:
         if proc is not None:
             stop_group(proc, unwinding=True)
+            stop_pipe_holders(_open_fds(proc), unwinding=True)  # detached (setsid) ones too
         raise
     finally:
         if proc is not None:

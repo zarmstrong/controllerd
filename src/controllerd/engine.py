@@ -39,6 +39,9 @@ STATE_LABELS = {
 }
 
 
+# Build record of a build that started but never finished (see Ops.build).
+INCOMPLETE = "build-incomplete"
+
 @dataclass
 class ServiceInfo:
     name: str
@@ -340,6 +343,9 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     assume: Dict[str, dict] = {}
     for svc in repo.services:
         rec = built.get(svc.name) or {}
+        if rec.get("repo") == repo.path and rec.get("tree") == INCOMPLETE:
+            stale.append(svc.name)  # a build that never finished: nothing vouches for the image
+            continue
         usable = (
             rec.get("repo") == repo.path
             # Records from before image/tree/config tracking can't be verified.

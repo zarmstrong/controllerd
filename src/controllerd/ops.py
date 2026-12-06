@@ -16,6 +16,7 @@ from .store import Store
 
 
 SELF_UPDATE_LOGS = 10
+INCOMPLETE = engine.INCOMPLETE
 # The console container's own variables, not the environment it was given.
 _CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
 _HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_SELF_SERVICE",
@@ -309,6 +310,13 @@ class Ops:
                     f"{repo.name}: tracked files changed since the check; not building automatically. "
                     "Review them, then rebuild by hand"
                 )
+            # Until _record replaces it, the service counts as needing a
+            # rebuild: a build that fails or is cancelled part-way may already
+            # have restarted containers with images nobody verified.
+            # (The selected services only: a dependency compose doesn't
+            # recreate keeps its old container, and its record stays valid.)
+            for name in others:
+                self.store.record_build(name, repo.path, head, tree=INCOMPLETE, image="", config="", modes="")
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
             if code == 0:
@@ -518,6 +526,7 @@ class Ops:
         """
         snap = self.check(fetch=True)
         results = []
+        console_repo = self.settings.self_service
         statuses = [engine.status_from_dict(r) for r in snap["repos"]]
         for st in statuses:
             off_default = bool(st.default_branch) and not st.on_default
@@ -533,8 +542,13 @@ class Ops:
             self.log("")
             self.log(f"== {st.name} ({st.label.lower()})")
             try:
+                queued = self._pending_self_update
                 ok = self.update(self.find(st.path))
                 result = "built" if ok else "failed"
+                if ok and self._pending_self_update is not queued:
+                    # Its console rebuild is only queued; settled below.
+                    result = "console rebuild queued"
+                    console_repo = st.name
             except (ActionError, GitError) as exc:
                 self.log(f"skipped: {exc}")
                 result = f"skipped: {exc}"
@@ -544,7 +558,7 @@ class Ops:
         handed_off = self.run_deferred_self_update()
         if handed_off is not None:
             result = "console rebuild started" if handed_off else "failed: console rebuild not started"
-            results.append((f"{self.settings.self_service} (console)", result))
+            results = [(n, result if r == "console rebuild queued" else r) for n, r in results]
             if on_result:
-                on_result(self.settings.self_service, result)
+                on_result(console_repo, result)
         return results

@@ -131,4 +131,5 @@ def test_update_all_summary_with_console_handoff(settings, upstream, checkout):
     ctx = type("Ctx", (), {"log": staticmethod(lambda _l: None), "cancel": procs.CancelToken()})()
     result = console.job_update_all(ctx)
     assert result.ok
-    assert result.summary.startswith("1 of 1 repo(s) built") and "started in the background" in result.summary
+    # only queued, so not counted as built (r28); the job still succeeds
+    assert result.summary.startswith("0 of 1 repo(s) built") and "started in the background" in result.summary

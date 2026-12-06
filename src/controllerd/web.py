@@ -140,18 +140,17 @@ class Console:
         ops = self.ops_factory(ctx)
         results = ops.update_all()
         self._refresh(ops, {r.path for r in ops.repos()})
-        console = f"{self.settings.self_service} (console)"
-        handoff = dict(results).get(console)
-        repos = [(n, r) for n, r in results if n != console]
-        if not repos:
+        if not results:
             return JobResult(True, "nothing to update")
-        built = sum(1 for _, r in repos if r == "built")
-        summary = f"{built} of {len(repos)} repo(s) built"
-        if handoff is not None:
-            started = handoff == "console rebuild started"
+        built = sum(1 for _, r in results if r == "built")
+        summary = f"{built} of {len(results)} repo(s) built"
+        handoff = [r for _, r in results if r in ("console rebuild started", "failed: console rebuild not started")]
+        if handoff:
+            # Not counted as built: the helper builds once this job is over.
+            started = handoff[0] == "console rebuild started"
             summary += "; console rebuild " + ("started in the background (see its log)" if started else "not started")
-            return JobResult(built == len(repos) and started, summary)
-        return JobResult(built == len(repos), summary)
+        ok = all(r in ("built", "console rebuild started") for _, r in results)
+        return JobResult(ok, summary)
 
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):

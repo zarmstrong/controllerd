@@ -67,7 +67,9 @@ def test_failed_build_is_not_recorded(settings, docker_for, upstream, checkout):
     docker.build_code = 1
     ops, _ = make_ops(settings, docker)
     assert not ops.update(ops.find("checkout"))
-    assert "app" not in ops.store.built()
+    # Not recorded as built: the record says the build never finished (r28).
+    assert ops.store.built()["app"]["tree"] == "build-incomplete"
+    assert "app" in ops.status(ops.find("checkout"), fetch=False).stale_services
 
 
 def test_switch_checks_out_main_pulls_and_builds_everything(settings, docker_for, upstream, checkout):

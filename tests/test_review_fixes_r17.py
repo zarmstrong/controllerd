@@ -46,7 +46,8 @@ def test_update_all_starts_console_rebuild_last(settings, upstream, checkout, tm
     ops, _ = make_ops(settings, docker)
     results = dict(ops.update_all())
     assert order[-1] == ("helper", None) and ("build", ["zz_other"]) in order
-    assert results["controllerd (console)"] == "console rebuild started"
+    # the console's repo reports the handoff, not "built" (r28)
+    assert [r for n, r in results.items() if n.endswith("checkout")] == ["console rebuild started"]
 
 
 # 2. global and untracked attribute files count as normalization
