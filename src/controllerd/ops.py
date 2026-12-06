@@ -220,9 +220,27 @@ class Ops:
                 "run a new check, then build"
             )
 
+    def _config_changed_since(self, started: float) -> bool:
+        """Whether a compose configuration file changed after `started`:
+        compose may have built with settings other than the checked ones,
+        even if the file is back as it was."""
+        try:
+            files = self.docker.config_files()
+        except Exception:  # noqa: BLE001 - a fake or odd setup: nothing to watch
+            return False
+        for f in files:
+            try:
+                st = os.stat(f)
+            except OSError:
+                continue
+            if max(st.st_mtime, st.st_ctime) > started:
+                self.log(f"{f} changed during the build")
+                return True
+        return False
+
     def _record(
         self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0,
-        along: Sequence[str] = (),
+        along: Sequence[str] = (), config_moved: bool = False,
     ) -> List[str]:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
@@ -244,11 +262,11 @@ class Ops:
             image = images.get(current[s.name], ("", None))[0]
             tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
             touched = started and (git.newest_input_time(s.paths, s.ignores) or 0) > started
-            if (tree, modes) != before.get(s.name) or touched:
+            if (tree, modes) != before.get(s.name) or touched or config_moved:
                 # Same fingerprints but touched: edited and put back (an undo)
                 # while docker read it, so the image may hold the other version.
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
-                tree = "changed-during-build"
+                tree = engine.CHANGED_DURING_BUILD
                 moved.append(s.name)
             if s.name in along and (not image or image == s.image_id):
                 # A dependency compose built (say, for a service: context) but
@@ -350,7 +368,10 @@ class Ops:
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                moved = self._record(repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along)
+                config_moved = self._config_changed_since(started)
+                moved = self._record(
+                    repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along, config_moved=config_moved
+                )
                 for dep, (p, ign) in self._dep_inputs.items():
                     if dep in deps_before and (
                         (git.tree_fingerprint(p, ign), git.mode_fingerprint(p)) != deps_before[dep]

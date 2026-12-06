@@ -41,6 +41,8 @@ STATE_LABELS = {
 
 # Build record of a build that started but never finished (see Ops.build).
 INCOMPLETE = "build-incomplete"
+# Build record of a build whose inputs changed while docker read them.
+CHANGED_DURING_BUILD = "changed-during-build"
 
 @dataclass
 class ServiceInfo:
@@ -343,8 +345,10 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
     assume: Dict[str, dict] = {}
     for svc in repo.services:
         rec = built.get(svc.name) or {}
-        if rec.get("repo") == repo.path and rec.get("tree") == INCOMPLETE:
-            stale.append(svc.name)  # a build that never finished: nothing vouches for the image
+        if rec.get("repo") == repo.path and rec.get("tree") in (INCOMPLETE, CHANGED_DURING_BUILD):
+            # A build that never finished, or whose inputs moved while docker
+            # read them: nothing vouches for the image, whatever runs now.
+            stale.append(svc.name)
             continue
         usable = (
             rec.get("repo") == repo.path

@@ -59,6 +59,28 @@ def parse_docker_time(value: str) -> Optional[float]:
         return None
 
 
+def _includes(path: str) -> List[str]:
+    """Paths named in a compose file's top-level `include:` (the `- path`
+    and `path:` forms), relative to that file. A small reader, not YAML."""
+    from .fsutil import read_text
+
+    text = read_text(path) or ""
+    found, inside = [], False
+    for line in text.splitlines():
+        bare = line.split(" #", 1)[0].rstrip()
+        if not bare.strip() or bare.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            inside = bare.startswith("include:")
+            continue
+        if inside:
+            m = re.match(r"\s*(?:-\s*)?(?:path:\s*)?(?:-\s*)?([^\s:]+\.ya?ml)\s*$", bare)
+            if m:
+                target = m.group(1).strip("'\"")
+                found.append(target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target))
+    return found
+
+
 def _env_args(args) -> List[str]:
     """Build args whose value compose takes from the environment."""
     if isinstance(args, dict):
@@ -93,7 +115,39 @@ class Docker:
         overridden by the process environment."""
         from .config import _load_env_file
 
-        return {**_load_env_file(Path(self.compose_dir) / ".env"), **os.environ}
+        env: dict = {}
+        for f in self.env_files():
+            env.update(_load_env_file(Path(f)))  # later files win, as in compose
+        return {**env, **os.environ}
+
+    def env_files(self) -> List[str]:
+        """The env files compose reads: COMPOSE_ENV_FILES if set, else .env."""
+        listed = [f.strip() for f in os.environ.get("COMPOSE_ENV_FILES", "").split(",") if f.strip()]
+        return [os.path.join(self.compose_dir, f) for f in (listed or [".env"])]
+
+    def config_files(self) -> List[str]:
+        """Files compose builds the project configuration from: the compose
+        files (COMPOSE_FILE, or the default names and override), what they
+        include (`include:` entries, recursively) and the env files. Used to
+        notice the configuration changing while a build runs."""
+        listed = [f for f in os.environ.get("COMPOSE_FILE", "").split(os.pathsep) if f.strip()]
+        if listed:
+            todo = [os.path.join(self.compose_dir, f) for f in listed]
+        else:
+            todo = []
+            for group in (("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"),
+                          ("compose.override.yaml", "compose.override.yml",
+                           "docker-compose.override.yaml", "docker-compose.override.yml")):
+                found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
+                todo += found[:1]
+        files: List[str] = []
+        while todo:
+            f = os.path.normpath(todo.pop(0))
+            if f in files:
+                continue
+            files.append(f)
+            todo += _includes(f)
+        return files + [f for f in self.env_files() if f not in files]
 
     def _compose(self, *args: str, timeout: float = 180):
         return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)

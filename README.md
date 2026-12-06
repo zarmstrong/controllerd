@@ -82,7 +82,9 @@ Limitations:
   changed while docker was reading it. Files that a running service creates
   or deletes in a build input directory during a build (logs, say) therefore
   mark that service as needing a rebuild. Keep such files out of build
-  contexts.
+  contexts. The same goes for the compose files themselves (the main file,
+  its `include:`s, the env files): editing one while a build runs marks the
+  services of that build as needing a rebuild.
 - If a git hook (post-merge, post-checkout) changes tracked files during an
   update or switch, controllerd stops before building and asks you to review.
 - Automatic updates build only committed code: tracked edits are refused
