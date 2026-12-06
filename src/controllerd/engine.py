@@ -47,7 +47,7 @@ class ServiceInfo:
     image_id: str = ""
     config_hash: str = ""  # compose build settings (args, target, ...)
     external: List[str] = field(default_factory=list)  # build inputs outside the checkout
-    ignores: Optional[Dict[str, str]] = None  # path -> ignore file docker applies ("" = none)
+    ignores: Optional[Dict[str, List[str]]] = None  # path -> ignore files of the ways it is sent ("" = none)
 
 
 @dataclass
@@ -75,54 +75,66 @@ def repo_name(path: str) -> str:
 
 def _service_paths(
     top: str, context: str, dockerfile: str, extra: Sequence[str] = ()
-) -> Tuple[List[str], List[str], Dict[str, str]]:
-    """Build inputs relative to the repo: the context, plus a Dockerfile and
-    additional contexts elsewhere in the same repo.
+) -> Tuple[List[str], List[str], Dict[str, List[str]]]:
+    """Build inputs relative to the repo: the context, plus the Dockerfile,
+    ignore files and additional contexts.
 
     Returns (paths, external, ignores). Inputs outside the checkout can't be
     checked or tracked, so they are reported instead of silently ignored.
-    ignores maps each path to the ignore file docker applies to it ("" for
-    none): the Dockerfile-specific or context .dockerignore for the context,
-    nothing for the Dockerfile and for additional contexts (which may sit
-    inside the context yet are sent whole, whatever its .dockerignore says).
+    ignores maps each path to the ignore files of the ways docker sends it
+    ("" = unfiltered): the context goes through the Dockerfile-specific or
+    context .dockerignore, an additional context through its own
+    .dockerignore (BuildKit named contexts), and the Dockerfile and the ignore
+    files themselves are read whatever any .dockerignore says.
     """
     base = os.path.realpath(top)
-    ctx = os.path.relpath(os.path.realpath(context), base)
+
+    def rel_of(p: str) -> str:
+        return os.path.relpath(os.path.realpath(p), base)
+
+    def outside(rel: str) -> bool:
+        return rel == ".." or rel.startswith("../")
+
     df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
+    ctx = rel_of(context)
     ignore_file = ignore_file_for(context, df)
     paths = [ctx]
-    ignores = {ctx: ignore_file}
+    ignores: Dict[str, List[str]] = {ctx: [ignore_file]}
     external: List[str] = []
-    matcher = DockerIgnore.load_file(ignore_file)
-    # The Dockerfile is always read, even when .dockerignore excludes it; its
-    # own <Dockerfile>.dockerignore (existing or not yet) decides what is sent.
-    candidates = [(df, "dockerfile"), (df + ".dockerignore", "ignore")] + [(e, "context") for e in extra]
-    for p, kind in candidates:
-        rel = os.path.relpath(os.path.realpath(p), base)
-        if rel == ".." or rel.startswith("../"):
-            if kind != "ignore" or os.path.exists(p):
+
+    def add(rel: str, ignore: str) -> None:
+        if rel not in paths:
+            paths.append(rel)
+            ignores[rel] = []
+        if ignore not in ignores[rel]:
+            ignores[rel].append(ignore)
+
+    for e in extra:
+        rel = rel_of(e)
+        if outside(rel):
+            external.append(e)
+        else:
+            add(rel, os.path.join(e, ".dockerignore"))
+    # Read by the builder no matter what .dockerignore excludes, and (for the
+    # ignore files) existing or not yet: creating one changes what is sent.
+    for p in (df, df + ".dockerignore", os.path.join(context, ".dockerignore")):
+        rel = rel_of(p)
+        if outside(rel):
+            if os.path.exists(p):
                 external.append(p)
             continue
-        if rel in paths:
-            continue
-        covered = ctx == "." or rel.startswith(ctx.rstrip("/") + "/")
-        if covered and kind != "context":
-            inner = rel if ctx == "." else rel[len(ctx.rstrip("/")) + 1:]
-            if kind == "ignore" or not (matcher and matcher.excluded(inner)):
-                continue  # inside the context and sent with it (an ignore file is tracked by git as part of it)
-        paths.append(rel)
-        ignores[rel] = ""
+        add(rel, "")
     return paths, external, ignores
 
 
-def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str, Dict[str, str]]:
+def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str, Dict[str, List[str]]]:
     """A service's inputs (paths, external inputs, config hash), including those
     of services it builds FROM via `additional_contexts: {x: "service:<name>"}`:
     a change to such a base must make its consumers stale too."""
     paths: List[str] = []
     external: List[str] = []
     configs: List[str] = []
-    ignores: Dict[str, str] = {}
+    ignores: Dict[str, List[str]] = {}
     todo, seen = [name], set()
     while todo:
         cur = todo.pop(0)
@@ -142,9 +154,8 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
         for q in p:
             if q not in paths:
                 paths.append(q)
-                ignores[q] = ign[q]
-            elif ignores.get(q) and ign[q] != ignores[q]:
-                ignores[q] = ""  # used two ways: count everything rather than miss something
+                ignores[q] = []
+            ignores[q] += [i for i in ign[q] if i not in ignores[q]]
         external += e + [f"remote context {c}" for c in spec.get("remote_contexts", [])]
         todo += spec.get("service_contexts", [])
     config = configs[0] if len(configs) == 1 else hashlib.sha256("\0".join(configs).encode()).hexdigest()[:16]

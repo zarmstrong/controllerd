@@ -130,15 +130,17 @@ def test_discover_groups_by_repo_and_skips_non_git(settings, docker_for, tmp_pat
     docker.running_map.pop("stopped")
     repos, skipped = discover(docker, str(tmp_path))
     assert [s.name for s in repos[0].services] == ["app", "web"]
-    assert repos[0].services[0].paths == ["app"]
+    assert dirs(repos[0].services[0].paths) == ["app"]
     assert [s.service for s in skipped] == ["bot"]
 
 
 def test_dockerfile_outside_context_is_a_build_input(checkout):
     paths, external, _ = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
-    # The Dockerfile's own (future) .dockerignore counts too: docker would use it.
-    assert paths == ["app", "docker/app.Dockerfile", "docker/app.Dockerfile.dockerignore"] and external == []
-    assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile")[:2] == (["."], [])
+    # The Dockerfile and the ignore files docker could use are inputs of their own.
+    assert paths == ["app", "docker/app.Dockerfile", "docker/app.Dockerfile.dockerignore", "app/.dockerignore"]
+    assert external == []
+    paths, external, _ = engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile")
+    assert dirs(paths) == ["."] and external == []
 
 
 def test_check_all_saves_snapshot_sorted_by_state(settings, docker_for, upstream):
@@ -162,3 +164,8 @@ def test_parse_docker_time():
     assert t == datetime(2026, 11, 10, 20, 22, 45, 26217, tzinfo=timezone.utc).timestamp()
     assert parse_docker_time("2026-11-17T23:49:23-07:00") == parse_docker_time("2026-11-18T06:49:23Z")
     assert parse_docker_time("garbage") is None
+
+
+def dirs(paths):
+    """The directory inputs, without the files docker always reads (Dockerfile, ignore files)."""
+    return [p for p in paths if not (p.endswith("Dockerfile") or p.endswith(".dockerignore"))]

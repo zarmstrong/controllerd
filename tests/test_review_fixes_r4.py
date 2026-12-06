@@ -164,7 +164,7 @@ def test_service_context_base_change_makes_consumer_stale(settings, checkout):
     )
     ops, _ = make_ops(settings, docker)
     repo = ops.find("checkout")
-    assert [s.paths for s in repo.services] == [["app", "web"]]
+    assert [[p for p in s.paths if not p.endswith(("Dockerfile", ".dockerignore"))] for s in repo.services] == [["app", "web"]]
     assert ops.build(repo)
     commit(checkout, "web/base.txt", "new base layer")
     assert ops.status(ops.find("checkout"), fetch=False).stale_services == ["app"]

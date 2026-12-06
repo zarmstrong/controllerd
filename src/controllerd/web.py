@@ -102,7 +102,8 @@ class Console:
         built = self.store.built()
         for repo in ops.repos(refresh=True):
             if repo.path in paths:
-                st, _ = engine.inspect_repo(self.settings, repo, built, fetch=False)
+                st, _ = engine.inspect_repo(self.settings, repo, built, fetch=False, cancel=ops.cancel)
+                ops.cancel.check()
                 snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
         snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
         self.store.save_snapshot(snap)

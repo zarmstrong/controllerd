@@ -292,12 +292,26 @@ class Ops:
         if local:
             cmd = ["switch", "--quiet", branch]
         else:
-            # Create it from the configured remote explicitly, never by git's remote guessing.
-            cmd = ["switch", "--quiet", "--no-guess", "-c", branch, "--track", remote_ref]
+            # Create it from the configured remote explicitly, never by git's
+            # remote guessing. Upstream is set by hand: --track refuses refs a
+            # single-branch clone's fetch refspec doesn't map (fetch_default
+            # fetches them anyway).
+            cmd = ["switch", "--quiet", "--no-guess", "--no-track", "-c", branch, remote_ref]
         self.log(f"$ git -C {repo.path} " + " ".join(cmd))
         self.cancel.check()
         try:
             git.mutate(*cmd)
+            if not local:
+                # Part of the switch: done even if a cancel arrived meanwhile.
+                remote = self.settings.remote
+                specs = git.out("config", "--get-all", f"remote.{remote}.fetch", cancellable=False).split()
+                wanted = f"refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+                if not any(s.lstrip("+") in (wanted, f"refs/heads/*:refs/remotes/{remote}/*") for s in specs):
+                    # Single-branch clone: also fetch this branch from now on
+                    # (what `git remote set-branches --add` does).
+                    git.out("remote", "set-branches", "--add", remote, branch, cancellable=False)
+                git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False)
+                git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False)
         except GitError as exc:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)

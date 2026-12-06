@@ -46,12 +46,13 @@ class Git:
         return self.out(*args, timeout=timeout or MUTATE_TIMEOUT, cancellable=False)
 
     def zlist(self, *args: str) -> List[str]:
-        """NUL-separated output (-z) as a list, names kept byte-exact."""
-        res = self._run(args)
+        """NUL-separated output (-z) as a list. Read as bytes and decoded with
+        os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
+        res = procs.run(["git", "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
-        return [p for p in res.stdout.split("\0") if p]
+        return [os.fsdecode(p) for p in res.stdout.split(b"\0") if p]
 
     def out(self, *args: str, timeout: Optional[float] = None, cancellable: bool = True) -> str:
         res = self._run(args, timeout, cancellable)
@@ -140,26 +141,37 @@ class Git:
     def has_path(self, ref: str, path: str) -> bool:
         return self.ok("cat-file", "-e", f"{ref}:{path}")
 
-    def context_files(self, paths: Sequence[str], ignores: Optional[Dict[str, str]] = None) -> List[str]:
+    def context_files(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> List[str]:
         """Untracked files under paths that a docker build would send.
 
-        ignores maps a path to the ignore file filtering it ("" = none);
-        by default each path's own .dockerignore. A file counts when any
-        path that covers it sends it. Git-ignored files are left out on
-        purpose: in practice they are runtime data, dependencies, caches and
-        agent worktrees that live in build contexts (often by the thousand)
-        without being COPYed, and counting them would flag images as stale
-        forever. Build output made on the host and git-ignored is therefore
-        not tracked.
+        ignores maps a path to the ignore files of the ways docker sends it
+        ("" = unfiltered); by default each path's own .dockerignore. A file
+        counts when any of them sends it. Untracked nested git checkouts are
+        listed file by file (git reports them as one directory entry).
+        Git-ignored files are left out on purpose: in practice they are
+        runtime data, dependencies, caches and agent worktrees that live in
+        build contexts (often by the thousand) without being COPYed, and
+        counting them would flag images as stale forever. Build output made
+        on the host and git-ignored is therefore not tracked.
         """
         if ignores is None:
-            ignores = {p: os.path.join(self.path, p, ".dockerignore") for p in paths}
-        untracked = self.zlist("ls-files", "-z", "--others", "--exclude-standard", "--", *paths)
-        matchers = {p: (DockerIgnore.load_file(ignores[p]) if ignores.get(p) else None) for p in paths}
+            ignores = {p: [os.path.join(self.path, p, ".dockerignore")] for p in paths}
+        untracked: List[str] = []
+        for entry in self.zlist("ls-files", "-z", "--others", "--exclude-standard", "--", *paths):
+            if not entry.endswith("/"):
+                untracked.append(entry)
+                continue
+            for dirpath, dirnames, filenames in os.walk(os.path.join(self.path, entry)):
+                dirnames.sort()
+                for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                    untracked.append(os.path.relpath(os.path.join(dirpath, f), self.path).replace(os.sep, "/"))
+        matchers = {
+            p: [DockerIgnore.load_file(f) if f else None for f in (ignores.get(p) or [""])] for p in paths
+        }
         found = []
         for rel in untracked:
             sent = False
-            for base, ignore in matchers.items():
+            for base, ways in matchers.items():
                 if base in (".", ""):
                     inner = rel
                 elif rel == base:
@@ -169,14 +181,14 @@ class Git:
                     inner = rel[len(base.rstrip("/")) + 1:]
                 else:
                     continue
-                if ignore is None or not ignore.excluded(inner):
+                if any(m is None or not m.excluded(inner) for m in ways):
                     sent = True
                     break
             if sent:
                 found.append(rel)
-        return sorted(found)
+        return sorted(set(found))
 
-    def tree_fingerprint(self, paths: Sequence[str], ignores: Optional[Dict[str, str]] = None) -> str:
+    def tree_fingerprint(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> str:
         """Identifies the uncommitted state of a build's inputs ("" = none).
 
         Covers tracked changes (diff against HEAD, mode changes included) and
@@ -201,6 +213,8 @@ class Git:
                 else:
                     with open(full, "rb") as fh:
                         for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            if self.cancel is not None:
+                                self.cancel.check()  # large files on slow disks
                             h.update(chunk)
             except OSError:
                 h.update(b"unreadable")

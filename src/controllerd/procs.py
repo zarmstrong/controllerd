@@ -109,12 +109,52 @@ def base_env() -> dict:
     return env
 
 
+# -- signals during process start -----------------------------------------------
+# A signal handler that raises (the CLI turns SIGTERM/SIGINT into exceptions)
+# could fire after Popen started a child but before the code that stops it on
+# the way out is in place. While the main thread is in that window, handlers
+# defer the exception here and it is raised once cleanup is armed.
+_window = threading.local()
+
+
+def deliver(exc: BaseException) -> None:
+    """Raise exc from a signal handler, or defer it while a child is starting."""
+    if threading.current_thread() is threading.main_thread() and getattr(_window, "depth", 0):
+        if getattr(_window, "pending", None) is None:
+            _window.pending = exc
+        return
+    raise exc
+
+
+class _Starting:
+    def __enter__(self) -> "_Starting":
+        _window.depth = getattr(_window, "depth", 0) + 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _window.depth -= 1
+        if exc_type is not None and not _window.depth:
+            # Start-up failed: a deferred signal still wins over that error.
+            pending, _window.pending = getattr(_window, "pending", None), None
+            if pending is not None:
+                raise pending
+
+    @staticmethod
+    def armed() -> None:
+        """Call inside the cleanup try: raises a signal that arrived meanwhile."""
+        if not getattr(_window, "depth", 0):
+            pending, _window.pending = getattr(_window, "pending", None), None
+            if pending is not None:
+                raise pending
+
+
 def run(
     cmd: Sequence[str],
     cwd: Optional[str] = None,
     timeout: Optional[float] = None,
     cancel: Optional[CancelToken] = None,
     protect: bool = False,
+    binary: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Never raises on a non-zero exit,
     but raises Cancelled when cancel fires before or during the run.
@@ -122,32 +162,40 @@ def run(
     protect: the command must not be killed half-way (it changes a checkout).
     An interrupt of the caller (Ctrl-C, SIGTERM) then waits for it to finish
     within its timeout before propagating.
+    binary: stdout is returned as bytes (exact file names); stderr stays text.
     """
     if cancel is not None:
         cancel.check()
+    proc: Optional[subprocess.Popen] = None
     try:
-        proc = subprocess.Popen(
-            list(cmd),
-            cwd=cwd,
-            env=base_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
-    except FileNotFoundError as exc:
-        return subprocess.CompletedProcess(list(cmd), 127, "", str(exc))
-    if cancel is not None:
-        cancel.attach(proc)
-    try:
+        # Signals are deferred until proc is set, so cleanup below always
+        # knows the child; the try covers every instruction after Popen.
+        with _Starting():
+            try:
+                proc = subprocess.Popen(
+                    list(cmd),
+                    cwd=cwd,
+                    env=base_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except FileNotFoundError as exc:
+                missing = subprocess.CompletedProcess(list(cmd), 127, b"" if binary else "", str(exc))
+            if proc is not None and cancel is not None:
+                cancel.attach(proc)
+        _Starting.armed()
+        if proc is None:
+            return missing
         out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         stop_group(proc)
         out, err = proc.communicate()
-        return subprocess.CompletedProcess(list(cmd), 124, out or "", f"timed out after {timeout}s")
+        return subprocess.CompletedProcess(list(cmd), 124, _out(out, binary), f"timed out after {timeout}s")
     except BaseException:
+        if proc is None:
+            raise
         if protect:
             try:
                 proc.communicate(timeout=timeout)
@@ -157,13 +205,21 @@ def run(
             stop_group(proc)
         raise
     finally:
-        if cancel is not None:
+        if cancel is not None and proc is not None:
             cancel.detach(proc)
     if _group_alive(proc.pid):
         stop_group(proc)  # leftovers that detached from the pipes
     if cancel is not None:
         cancel.check()
-    return subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
+    return subprocess.CompletedProcess(list(cmd), proc.returncode, _out(out, binary), _text(err))
+
+
+def _text(data: Optional[bytes]) -> str:
+    return (data or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def _out(data: Optional[bytes], binary: bool):
+    return (data or b"") if binary else _text(data)
 
 
 def stream(
@@ -175,21 +231,24 @@ def stream(
     """Run a command, sending each output line to log. Returns the exit code."""
     if cancel is not None:
         cancel.check()
-    proc = subprocess.Popen(
-        list(cmd),
-        cwd=cwd,
-        env=base_env(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        errors="replace",
-        start_new_session=True,
-    )
-    if cancel is not None:
-        cancel.attach(proc)
+    proc: Optional[subprocess.Popen] = None
     try:
+        with _Starting():  # see run()
+            proc = subprocess.Popen(
+                list(cmd),
+                cwd=cwd,
+                env=base_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                errors="replace",
+                start_new_session=True,
+            )
+            if cancel is not None:
+                cancel.attach(proc)
+        _Starting.armed()
         assert proc.stdout is not None
         for line in proc.stdout:
             log(line.rstrip("\n"))
@@ -197,13 +256,15 @@ def stream(
         if _group_alive(proc.pid):
             stop_group(proc)
     except BaseException:
-        stop_group(proc)
+        if proc is not None:
+            stop_group(proc)
         raise
     finally:
-        if cancel is not None:
-            cancel.detach(proc)
-        if proc.stdout is not None:
-            proc.stdout.close()
+        if proc is not None:
+            if cancel is not None:
+                cancel.detach(proc)
+            if proc.stdout is not None:
+                proc.stdout.close()
     if cancel is not None and cancel.cancelled:
         raise Cancelled()
     return code

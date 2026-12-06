@@ -10,7 +10,7 @@ import signal
 import sys
 from typing import List, Optional
 
-from . import engine, notify
+from . import engine, procs, notify
 from .config import Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -251,8 +251,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _on_sigterm(signum, _frame) -> None:
     # Unwind like Ctrl-C, so running commands are stopped (procs.stop_group)
-    # before the run lock is released.
-    raise SystemExit(128 + signum)
+    # before the run lock is released. procs defers it while a child starts.
+    procs.deliver(SystemExit(128 + signum))
+
+
+def _on_sigint(_signum, _frame) -> None:
+    procs.deliver(KeyboardInterrupt())
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -262,6 +266,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd != "serve":  # uvicorn installs its own handlers
         signal.signal(signal.SIGTERM, _on_sigterm)
         signal.signal(signal.SIGHUP, _on_sigterm)
+        signal.signal(signal.SIGINT, _on_sigint)
     try:
         return args.fn(settings, store, args)
     except Busy as exc:
