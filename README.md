@@ -83,6 +83,11 @@ Limitations:
   contexts.
 - If a git hook (post-merge, post-checkout) changes tracked files during an
   update or switch, controllerd stops before building and asks you to review.
+- Automatic updates build only committed code: tracked edits are refused
+  right before docker starts. Compose builds from the live checkout, though,
+  so an edit saved while docker is reading the files can still reach the
+  image. controllerd notices afterwards, marks the job failed and the service
+  as needing a rebuild, but the restarted container is already running it.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

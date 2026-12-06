@@ -442,31 +442,46 @@ class Git:
                 tracked += 1
         return tracked + len(self.hidden_changes()), untracked
 
+    def _blob_id(self, data: bytes) -> str:
+        """git's object id for a blob holding data (sha1 or sha256 repos)."""
+        algo = self._run(["rev-parse", "--show-object-format"]).stdout.strip() or "sha1"
+        return hashlib.new(algo, b"blob %d\0" % len(data) + data).hexdigest()
+
     def hidden_changes(self, paths: Sequence[str] = ()) -> List[str]:
         """Tracked files flagged assume-unchanged or skip-worktree whose
         working copy differs from the index (git status won't say so).
         A skip-worktree file absent from the worktree (sparse checkout) isn't
         a change: docker can't send it either way."""
-        flagged = []
+        flagged, changed = [], []
         for entry in self.zlist("ls-files", "-z", "-v", "--", *paths):
             tag, _, rel = entry.partition(" ")
-            if tag == "S" or (len(tag) == 1 and tag.islower()):
-                if os.path.lexists(os.path.join(self.path, rel)):
-                    flagged.append(rel)
+            skip_worktree = tag == "S"
+            if not (skip_worktree or (len(tag) == 1 and tag.islower())):
+                continue
+            if os.path.lexists(os.path.join(self.path, rel)):
+                flagged.append(rel)
+            elif not skip_worktree:
+                changed.append(rel)  # assume-unchanged but deleted: a real change
         if not flagged:
-            return []
+            return changed
         index = {}
         for entry in self.zlist("ls-files", "-z", "-s", "--", *flagged):
             meta, _, rel = entry.partition("\t")
-            index[rel] = meta.split()[1] if len(meta.split()) > 1 else ""
-        changed = []
+            parts = meta.split()
+            index[rel] = (parts[0], parts[1]) if len(parts) > 1 else ("", "")
         for rel in flagged:
             full = os.path.join(self.path, rel)
-            if os.path.islink(full) or not os.path.isfile(full):
+            mode, blob = index.get(rel, ("", ""))
+            if os.path.islink(full):
+                # A symlink's blob is its target text; unchanged if both agree.
+                if mode != "120000" or self._blob_id(os.fsencode(os.readlink(full))) != blob:
+                    changed.append(rel)
+                continue
+            if mode == "120000" or not os.path.isfile(full):
                 changed.append(rel)  # a type change; hashed as such
                 continue
             res = self._run(["hash-object", "--", rel])  # same filters as git add
-            if res.returncode != 0 or res.stdout.strip() != index.get(rel):
+            if res.returncode != 0 or res.stdout.strip() != blob:
                 changed.append(rel)
         return changed
 

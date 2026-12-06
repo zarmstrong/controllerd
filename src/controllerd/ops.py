@@ -25,7 +25,9 @@ _HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_S
 def _helper_env_names() -> List[str]:
     return sorted(
         n for n in os.environ
-        if n not in _CONTAINER_ENV and n not in _HELPER_SET and not n.startswith("PYTHON") and n.isidentifier()
+        # The helper runs the same image, so the image's own variables
+        # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
+        if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()
     )
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
@@ -187,7 +189,7 @@ class Ops:
             )
         return seen
 
-    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0) -> None:
+    def _record(self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0) -> List[str]:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
         matches neither state, so the record is made never to match."""
@@ -199,6 +201,7 @@ class Ops:
         except DockerError:
             now = {}
         current = {}
+        moved: List[str] = []  # services whose inputs changed during the build
         for s in svcs:
             names_now = now.get(s.name) or [s.container]
             current[s.name] = names_now if isinstance(names_now, str) else names_now[0]
@@ -212,7 +215,9 @@ class Ops:
                 # while docker read it, so the image may hold the other version.
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = "changed-during-build"
+                moved.append(s.name)
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
+        return moved
 
     def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None, require_clean: bool = False) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset).
@@ -271,13 +276,28 @@ class Ops:
                 # services' builds, whose own cache keys don't see the change.
                 with_secrets = sorted(set(with_secrets) | set(others))
             code = 0
+            if require_clean and git.changes()[0]:
+                # Re-checked right before docker reads the files: fingerprinting
+                # can take a while, and edits made meanwhile were never checked.
+                raise ActionError(
+                    f"{repo.name}: tracked files changed since the check; not building automatically. "
+                    "Review them, then rebuild by hand"
+                )
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
             if code == 0:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
-                self._record(repo, others, head, before, started)
+                moved = self._record(repo, others, head, before, started)
                 self.log(f"Built and restarted: {', '.join(others)}")
+                if require_clean and moved:
+                    # Can't be undone (the containers are restarted), but an
+                    # automatic update must not report success for it.
+                    self.log(
+                        f"Files changed while docker read them ({', '.join(moved)}); the running image may "
+                        "include uncommitted edits. Review the checkout, then rebuild by hand"
+                    )
+                    ok = False
             else:
                 self.log(f"docker compose exited with {code}")
                 ok = False

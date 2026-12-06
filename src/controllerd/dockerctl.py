@@ -15,6 +15,9 @@ from . import procs
 
 
 
+# Every profile: a service started with --profile keeps running whatever
+# profiles controllerd's own environment enables, and must stay managed.
+ALL_PROFILES = ("--profile", "*")
 DETACHED_TIMEOUT = 45  # seconds for `docker run -d` of the self-update helper
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
@@ -77,7 +80,7 @@ class Docker:
     cancel: Optional[procs.CancelToken] = None  # set by Ops: reads stop when its job is cancelled
 
     def _compose(self, *args: str, timeout: float = 180):
-        return procs.run(["docker", "compose", *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
+        return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
 
     def compose_services(self) -> Dict[str, dict]:
         """Every service: name -> {build: {context, dockerfile, extra_contexts} | None, depends_on: [...]}."""
@@ -179,12 +182,12 @@ class Docker:
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # "--" keeps a service name from ever being read as an option.
-        cmd = ["docker", "compose", "up", "-d", "--build", "--", *services]
+        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--build", "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 
     def build_no_cache(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
-        cmd = ["docker", "compose", "build", "--no-cache", "--", *services]
+        cmd = ["docker", "compose", *ALL_PROFILES, "build", "--no-cache", "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 
