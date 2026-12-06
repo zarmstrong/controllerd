@@ -6,6 +6,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from .fsutil import read_text
 
@@ -16,9 +17,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _FILE_ENV: dict = {}
 
 
-def _load_env_file(path: Path) -> dict:
-    """KEY=VALUE lines of a compose-style .env file (comments, quotes, export)."""
-    values = {}
+def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
+    """KEY=VALUE lines of a compose-style .env file (comments, quotes, export).
+    earlier: values of env files read before this one; they are kept in the
+    result and visible to this file's interpolation."""
+    values = dict(earlier or {})
     text = read_text(str(path))  # None for a FIFO: never block on one
     if text is None:
         return values

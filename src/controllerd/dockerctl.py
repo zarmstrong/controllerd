@@ -60,25 +60,60 @@ def parse_docker_time(value: str) -> Optional[float]:
 
 
 def _includes(path: str) -> List[str]:
-    """Paths named in a compose file's top-level `include:` (the `- path`
-    and `path:` forms), relative to that file. A small reader, not YAML."""
+    """Files named in a compose file's top-level `include:` (short `- file`,
+    long `path:`/`env_file:` with a value or a list, flow `[a, b]`, quoted
+    or not), relative to that file. A small reader for this one key, not
+    YAML: compose YAML that it misreads only means a file isn't watched."""
     from .fsutil import read_text
 
     text = read_text(path) or ""
-    found, inside = [], False
+    base = os.path.dirname(path)
+    found: List[str] = []
+    inside = False
     for line in text.splitlines():
-        bare = line.split(" #", 1)[0].rstrip()
-        if not bare.strip() or bare.lstrip().startswith("#"):
+        bare = _strip_comment(line).rstrip()
+        if not bare.strip():
             continue
-        if not line[0].isspace():
+        if not line[0].isspace() and not bare.startswith("-"):
             inside = bare.startswith("include:")
+            if inside:
+                found += _scalars(bare[len("include:"):])
             continue
-        if inside:
-            m = re.match(r"\s*(?:-\s*)?(?:path:\s*)?(?:-\s*)?([^\s:]+\.ya?ml)\s*$", bare)
-            if m:
-                target = m.group(1).strip("'\"")
-                found.append(target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target))
-    return found
+        if not inside:
+            continue
+        m = re.match(r"\s*(?:-\s*)?(?:([A-Za-z_]+):)?\s*(.*)$", bare)
+        key, value = m.group(1), m.group(2)
+        if key in (None, "path", "env_file"):
+            found += _scalars(value)
+    return [f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f)) for f in found]
+
+
+def _strip_comment(line: str) -> str:
+    """line without a trailing # comment (one outside quotes)."""
+    quote = ""
+    for i, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
+
+
+def _scalars(value: str) -> List[str]:
+    """The file names in a YAML value: a plain or quoted scalar, or a flow list."""
+    value = value.strip()
+    if not value:
+        return []
+    items = value[1:-1].split(",") if value.startswith("[") and value.endswith("]") else [value]
+    out = []
+    for item in items:
+        item = item.strip().strip("'\"").strip()
+        if item and not item.endswith(":"):
+            out.append(item)
+    return out
 
 
 def _env_args(args) -> List[str]:
@@ -117,7 +152,9 @@ class Docker:
 
         env: dict = {}
         for f in self.env_files():
-            env.update(_load_env_file(Path(f)))  # later files win, as in compose
+            # Later files win, and see the earlier ones' values when they
+            # interpolate, as in compose.
+            env = _load_env_file(Path(f), env)
         return {**env, **os.environ}
 
     def env_files(self) -> List[str]:
@@ -180,7 +217,9 @@ class Docker:
                 # Without one, compose builds for DOCKER_DEFAULT_PLATFORM.
                 # Only counted when set, so unset keeps earlier records valid.
                 default_platform = (env.get("DOCKER_DEFAULT_PLATFORM") or "").strip()
-                if default_platform and not svc.get("platform") and not build.get("platforms"):
+                # (build.platforms doesn't stop it: up --build builds the
+                # default platform's image out of that list.)
+                if default_platform and not svc.get("platform"):
                     shaping["default_platform"] = default_platform
                 # `args: [NAME]` renders as NAME: null; compose takes the value
                 # from its environment when building. Only those are added, so
