@@ -183,9 +183,9 @@ def test_untracked_external_dockerfile_is_fingerprinted(settings, checkout):
 def test_dockerignore_classes_and_double_star():
     ig = DockerIgnore(["[^a]*.txt"])
     assert not ig.excluded("a.txt") and ig.excluded("b.txt")
-    # moby compiles "**.log" to ^(.*/)?\.log$: it doesn't match "a.log"
-    assert not DockerIgnore(["**.log"]).excluded("a.log")
-    assert DockerIgnore(["**.log"]).excluded(".log")
+    # moby treats a leading "**" as a plain suffix match (patternmatcher suffixMatch)
+    assert DockerIgnore(["**.log"]).excluded("a.log")
+    assert DockerIgnore(["**.log"]).excluded("sub/a.log")
 
 
 # 8. missing image metadata is not "up to date"

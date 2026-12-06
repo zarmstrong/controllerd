@@ -179,7 +179,16 @@ class Ops:
         ok = True
         if others:
             self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))
-            code = self.docker.up_build(others, self.log, cancel=self.cancel)
+            # BuildKit keeps secret contents out of its cache keys: a step using
+            # a changed secret would be reused from cache, so those services
+            # are built without the cache first.
+            services = self._services or {}
+            with_secrets = [n for n in others if ((services.get(n) or {}).get("build") or {}).get("secret_files")]
+            code = 0
+            if with_secrets:
+                code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
+            if code == 0:
+                code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
                 self._record(repo, others, head, before)
                 self.log(f"Built and restarted: {', '.join(others)}")

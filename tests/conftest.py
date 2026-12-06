@@ -69,6 +69,7 @@ class FakeDocker:
         self.image_only = list(image_only)
         self.image_ids = image_ids if image_ids is not None else {}
         self.builds = []
+        self.no_cache_builds = []
         self.detached = []
         self.build_code = 0
         self.compose_dir = "/tmp"
@@ -92,6 +93,10 @@ class FakeDocker:
     def up_build(self, services, log, cancel=None):
         self.builds.append(list(services))
         log("$ docker compose up -d --build " + " ".join(services))
+        return self.build_code
+
+    def build_no_cache(self, services, log, cancel=None):
+        self.no_cache_builds.append(list(services))
         return self.build_code
 
     def own_image(self):

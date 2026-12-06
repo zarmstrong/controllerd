@@ -149,6 +149,11 @@ class Docker:
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 
+    def build_no_cache(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
+        cmd = ["docker", "compose", "build", "--no-cache", "--", *services]
+        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+
     def own_image(self) -> Optional[str]:
         """Image ID of the container this process runs in (by its hostname)."""
         res = procs.run(["docker", "inspect", "--format", "{{.Image}}", socket.gethostname()], timeout=30, cancel=self.cancel)

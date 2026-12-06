@@ -106,14 +106,17 @@ class Git:
     def has_commit(self, sha: str) -> bool:
         return bool(sha) and self.ok("cat-file", "-e", sha + "^{commit}")
 
-    def fetch_default(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
-        """Fetch main/master explicitly when the remote's fetch refspecs leave
-        it out (a clone made with --single-branch of a feature branch);
-        otherwise the default branch would never be seen, or go stale."""
-        specs = self._run(["config", "--get-all", f"remote.{remote}.fetch"]).stdout.split()
-        wildcard = any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs)
-        if wildcard and not any(s.startswith("^") for s in specs):
-            return  # the normal fetch already covers every branch (no exclusions)
+    def fetch_default(
+        self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None
+    ) -> Optional[str]:
+        """Ask the remote which of main/master is its default branch now, and
+        fetch that branch explicitly when the fetch refspecs leave it out (a
+        --single-branch clone, or a negative refspec). Returns the branch.
+
+        The local refs/remotes/<remote>/HEAD is set at clone time and plain
+        fetches keep it, so after upstream switches master -> main it would
+        go on pointing at master; asking the remote avoids following that.
+        """
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
         res = procs.run(
@@ -131,21 +134,35 @@ class Git:
                 heads.add(line.split("\trefs/heads/", 1)[1])
         branch = head if head in {"main", "master"} and head in heads else next((b for b in ("main", "master") if b in heads), None)
         if not branch:
-            return
-        args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
-        res = procs.run(["git", "-C", self.path, *args], timeout=timeout, cancel=cancel)
-        if res.returncode != 0:
-            msg = (res.stderr or "").strip().splitlines()
-            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            return None
+        specs = self._run(["config", "--get-all", f"remote.{remote}.fetch"]).stdout.split()
+        wildcard = any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs)
+        if not wildcard or any(s.startswith("^") for s in specs):
+            args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
+            res = procs.run(["git", "-C", self.path, *args], timeout=timeout, cancel=cancel)
+            if res.returncode != 0:
+                msg = (res.stderr or "").strip().splitlines()
+                raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+        return branch
 
     def local_change_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
         """When the uncommitted inputs last changed: the newest ctime among
         changed tracked files and untracked inputs (a deleted file counts by
-        its directory). ctime, unlike mtime, can't be set back by cp -p or
-        tar, so a file copied in later never looks older than it is."""
-        names = self.zlist("diff", "--name-only", "-z", "HEAD", "--", *paths) + self.context_files(paths, ignores)
+        its directory). ctime, unlike mtime, can't be set back by cp -p or tar,
+        so a file copied in later never looks older than it is.
+
+        Unchanged tracked files don't count: checkouts and pulls rewrite them
+        (same content, new ctime), so their ctime routinely postdates images
+        built from that very content; commit time is the signal for them.
+        Directories don't count either: their ctime moves whenever anything
+        inside is created or removed, ignored files included.
+        """
+        names = set(self.zlist("diff", "--name-only", "-z", "HEAD", "--", *paths))
+        names |= set(self.context_files(paths, ignores))
         newest: Optional[float] = None
         for rel in names:
+            if self.cancel is not None:
+                self.cancel.check()
             full = os.path.join(self.path, rel)
             for candidate in (full, os.path.dirname(full)):
                 try:
@@ -180,12 +197,15 @@ class Git:
         out = self.out("rev-parse", "--path-format=absolute", "--git-common-dir")
         return os.path.realpath(out)
 
-    def default_branch(self, remote: str) -> Optional[str]:
-        """main or master on the remote, preferring the remote's HEAD.
+    def default_branch(self, remote: str, prefer: Optional[str] = None) -> Optional[str]:
+        """main or master on the remote: prefer (what the remote reported just
+        now), else the remote's HEAD as last recorded, else whichever exists.
 
         Refs are always fully qualified: a tag named "origin/main" must never
         stand in for the remote branch.
         """
+        if prefer in {"main", "master"} and self.rev(f"refs/remotes/{remote}/{prefer}"):
+            return prefer
         res = self._run(["symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"])
         if res.returncode == 0:
             name = res.stdout.strip().rsplit("/", 1)[-1]
@@ -223,15 +243,18 @@ class Git:
                 dirnames.sort()
                 for f in filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
                     untracked.append(os.path.relpath(os.path.join(dirpath, f), self.path).replace(os.sep, "/"))
-        # Empty untracked directories (COPY creates them) are listed as "dir/".
+        # Empty untracked directories (COPY creates them). git collapses an
+        # untracked tree to its top "dir/", so look inside for empty ones.
         for entry in self.zlist("ls-files", "-z", "--others", "--exclude-standard", "--directory", "--", *paths):
             full = os.path.join(self.path, entry)
-            if entry.endswith("/") and os.path.isdir(full) and not os.path.islink(full.rstrip("/")):
-                try:
-                    if not os.listdir(full):
-                        untracked.append(entry.rstrip("/"))
-                except OSError:
-                    pass
+            if not entry.endswith("/") or not os.path.isdir(full) or os.path.islink(full.rstrip("/")):
+                continue
+            for dirpath, dirnames, filenames in os.walk(full):
+                if os.path.exists(os.path.join(dirpath, ".git")) and dirpath != full.rstrip("/"):
+                    dirnames[:] = []
+                    continue  # a nested checkout: its files are listed above
+                if not dirnames and not filenames:
+                    untracked.append(os.path.relpath(dirpath, self.path).replace(os.sep, "/"))
         matchers = {
             p: [DockerIgnore.load_file(f) if f else None for f in (ignores.get(p) or [""])] for p in paths
         }

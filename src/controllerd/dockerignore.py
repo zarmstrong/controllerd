@@ -1,81 +1,146 @@
-""".dockerignore matching, following Docker's patternmatcher (moby/patternmatcher).
+""".dockerignore matching: a port of Docker's moby/patternmatcher.
 
-Patterns are anchored at the context root; `*` and `?` stay within one path
-segment, `**` crosses segments, a pattern that matches a directory excludes
-everything below it, and `!pattern` re-includes. The last matching pattern
-wins.
+Follows ignorefile.ReadAll (BOM, comments, cleaning) and PatternMatcher
+(MatchesOrParentMatches with the exact / prefix / suffix / regexp match types
+of Pattern.compile), so a path counts as excluded exactly when docker would
+leave it out of the build context.
 """
 
 from __future__ import annotations
 
 import os
+import posixpath
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
-# Same set as moby's shouldEscape: "^" stays literal so "[^a]" keeps its meaning.
-_ESCAPE = set(".+()|{}$")
+_ESCAPE = set(".+()|{}$")  # moby's shouldEscape: regexp-special, not filepath.Match-special
+
+EXACT, PREFIX, SUFFIX, REGEXP = "exact", "prefix", "suffix", "regexp"
 
 
-def _compile(pattern: str) -> "re.Pattern[str]":
-    out = "^"
-    i, n = 0, len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch == "*":
-            if i + 1 < n and pattern[i + 1] == "*":
-                i += 2
-                if i < n and pattern[i] == "/":
-                    i += 1  # "**/" is treated as "**"
-                out += ".*" if i >= n else "(.*/)?"
-                continue
-            out += "[^/]*"
-        elif ch == "?":
-            out += "[^/]"
-        elif ch == "\\" and i + 1 < n:
+def _clean(p: str) -> str:
+    """Go's filepath.Clean for slash paths."""
+    if p == "":
+        return "."
+    cleaned = posixpath.normpath(p)
+    if cleaned.startswith("//"):
+        cleaned = "/" + cleaned.lstrip("/")
+    return cleaned
+
+
+def read_patterns(lines: List[str]) -> List[str]:
+    """ignorefile.ReadAll."""
+    out: List[str] = []
+    for n, line in enumerate(lines):
+        if n == 0 and line.startswith("\ufeff"):
+            line = line[1:]
+        if line.startswith("#"):  # only at column 0, before trimming
+            continue
+        pattern = line.strip()
+        if not pattern:
+            continue
+        invert = pattern[0] == "!"
+        if invert:
+            pattern = pattern[1:].strip()
+        if pattern:
+            pattern = _clean(pattern)
+            if len(pattern) > 1 and pattern[0] == "/":
+                pattern = pattern[1:]
+        out.append("!" + pattern if invert else pattern)
+    return out
+
+
+class _Pattern:
+    def __init__(self, cleaned: str, exclusion: bool) -> None:
+        self.cleaned = cleaned
+        self.exclusion = exclusion
+        self.kind, self.regexp = self._compile(cleaned)
+
+    @staticmethod
+    def _compile(pattern: str):
+        """Pattern.compile: the match type follows from the wildcards used."""
+        reg = "^"
+        kind = EXACT
+        i, n, it = 0, len(pattern), 0
+        while i < n:
+            ch = pattern[i]
             i += 1
-            out += re.escape(pattern[i])
-        elif ch in _ESCAPE:
-            out += "\\" + ch
-        else:
-            out += ch
-        i += 1
-    return re.compile(out + "$")
+            if ch == "*":
+                if i < n and pattern[i] == "*":
+                    i += 1
+                    if i < n and pattern[i] == "/":
+                        i += 1  # "**/" is treated as "**"
+                    if i >= n:
+                        if kind == EXACT:
+                            kind = PREFIX
+                        else:
+                            reg += ".*"
+                            kind = REGEXP
+                    else:
+                        reg += "(.*/)?"
+                        kind = REGEXP
+                    if it == 0:
+                        kind = SUFFIX
+                else:
+                    reg += "[^/]*"
+                    kind = REGEXP
+            elif ch == "?":
+                reg += "[^/]"
+                kind = REGEXP
+            elif ch in _ESCAPE:
+                reg += "\\" + ch
+            elif ch == "\\":
+                if i < n:
+                    reg += "\\" + pattern[i]
+                    i += 1
+                    kind = REGEXP
+                else:
+                    reg += "\\\\"
+            elif ch in "[]":
+                reg += ch
+                kind = REGEXP
+            else:
+                reg += ch
+            it += 1
+        if kind == REGEXP:
+            return kind, re.compile(reg + "$")
+        return kind, None
 
-
-def _clean(pattern: str) -> str:
-    p = os.path.normpath(pattern).replace(os.sep, "/")
-    if len(p) > 1 and p.startswith("/"):
-        p = p.lstrip("/") or "."
-    return p
+    def match(self, path: str) -> bool:
+        if self.kind == EXACT:
+            return path == self.cleaned
+        if self.kind == PREFIX:
+            return path.startswith(self.cleaned[:-2])
+        if self.kind == SUFFIX:
+            suffix = self.cleaned[2:]
+            if path.endswith(suffix):
+                return True
+            return suffix[:1] == "/" and path == suffix[1:]
+        return bool(self.regexp.fullmatch(path))
 
 
 class DockerIgnore:
     def __init__(self, lines: List[str]) -> None:
-        self.patterns: List[Tuple[bool, "re.Pattern[str]"]] = []
-        lines = list(lines)
-        if lines and lines[0].startswith("\ufeff"):
-            lines[0] = lines[0][1:]  # docker strips a UTF-8 byte order mark
-        for raw in lines:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            negate = line.startswith("!")
-            if negate:
-                line = line[1:].strip()
-                if not line:
-                    continue
+        self.patterns: List[_Pattern] = []
+        for raw in read_patterns(list(lines)):
+            p = _clean(raw.strip())  # PatternMatcher.New
+            exclusion = p.startswith("!")
+            if exclusion:
+                if len(p) == 1:
+                    continue  # docker rejects the file; nothing sensible to match
+                p = p[1:]
             try:
-                self.patterns.append((negate, _compile(_clean(line))))
+                self.patterns.append(_Pattern(p, exclusion))
             except re.error:
                 continue  # docker rejects the build; nothing sensible to match
         # Without "!" patterns an excluded directory can never be re-included.
-        self.can_prune = not any(neg for neg, _ in self.patterns)
+        self.can_prune = not any(p.exclusion for p in self.patterns)
 
     @classmethod
     def load_file(cls, path: str) -> Optional["DockerIgnore"]:
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
-                return cls(fh.read().splitlines())
+                return cls(fh.read().split("\n"))
         except OSError:
             return None
 
@@ -83,18 +148,20 @@ class DockerIgnore:
     def load(cls, context_dir: str) -> Optional["DockerIgnore"]:
         return cls.load_file(os.path.join(context_dir, ".dockerignore"))
 
-
     def excluded(self, rel: str) -> bool:
-        """rel: slash-separated path relative to the context root."""
-        parts = rel.split("/")
-        parents = ["/".join(parts[: i + 1]) for i in range(len(parts) - 1)]
+        """MatchesOrParentMatches; rel is slash-separated, relative to the context."""
+        rel = _clean(rel)
+        parent = posixpath.dirname(rel) or "."
+        dirs = parent.split("/")
         matched = False
-        for negate, rx in self.patterns:
-            if negate != matched:
+        for p in self.patterns:
+            if p.exclusion != matched:
                 continue  # only an exclusion can unmatch, only an inclusion can match
-            hit = bool(rx.match(rel)) or any(rx.match(p) for p in parents)
+            hit = p.match(rel)
+            if not hit and parent != ".":
+                hit = any(p.match("/".join(dirs[: i + 1])) for i in range(len(dirs)))
             if hit:
-                matched = not negate
+                matched = not p.exclusion
         return matched
 
 

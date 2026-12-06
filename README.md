@@ -58,6 +58,10 @@ Limitations:
   `COPY`ed, so counting them would flag images as stale forever. If a service
   `COPY`s git-ignored build output produced on the host, rebuild it by hand
   after changing that output.
+- Before controllerd's first build of a service, a `chmod` of a tracked file
+  or a directory isn't detected: checkouts and pulls rewrite files and
+  directories change with their contents, so those times can't tell a real
+  change from routine git activity. After a build, the record catches it.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
@@ -71,6 +75,11 @@ their 60-second timeout), even on Ctrl-C or SIGTERM: killing git mid-checkout
 can leave a half-updated tree and a stale `index.lock`. Cancellation takes
 effect right after them. The console's shutdown waits for that, which is why
 `compose.yaml` gives it a 120-second `stop_grace_period`.
+
+Cancelling a build stops `docker compose`, not the Docker daemon: a container
+stop or start the daemon already began still completes after the job ends, so
+an action started right after a cancelled build may find a service mid-restart
+(Compose then fails or waits; nothing is corrupted).
 
 ## CLI
 

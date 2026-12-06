@@ -344,10 +344,10 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         if commit_time is not None and commit_time > svc.image_created:
             stale.append(svc.name)
             continue
+        # No record says what went into the image: it can only have the
+        # local changes if they predate it.
         tree = git.tree_fingerprint(svc.paths, svc.ignores)
         if tree:
-            # Local changes with no record of building them: the image can only
-            # have them if they predate it.
             changed_at = git.local_change_time(svc.paths, svc.ignores)
             if changed_at is None or changed_at > svc.image_created:
                 stale.append(svc.name)
@@ -365,16 +365,17 @@ def inspect_repo(
     git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
+    remote_default: Optional[str] = None
     try:
         st.web_url = web_url(git.remote_url(settings.remote))
         if fetch:
             try:
                 with repo.fetch_lock or contextlib.nullcontext():
                     git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
-                    git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                    remote_default = git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
-        st.default_branch = git.default_branch(settings.remote)
+        st.default_branch = git.default_branch(settings.remote, prefer=remote_default)
         st.branch = git.current_branch()
         st.head = git.rev("HEAD")
         st.head_subject = git.subject("HEAD") if st.head else ""

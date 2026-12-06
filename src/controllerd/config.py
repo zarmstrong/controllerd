@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,8 +30,9 @@ def _load_env_file(path: Path) -> dict:
         if key.startswith("export "):
             key = key[len("export "):].strip()
         value = value.strip()
-        if value[:1] in ("'", '"'):
-            end = value.find(value[0], 1)
+        quote = value[:1] if value[:1] in ("'", '"') else ""
+        if quote:
+            end = value.find(quote, 1)
             value = value[1:end] if end > 0 else value[1:]  # anything after the closing quote is ignored
         else:
             # Unquoted: " #" starts a comment, as in compose's .env syntax.
@@ -38,8 +40,37 @@ def _load_env_file(path: Path) -> dict:
                 if ch == "#" and i > 0 and value[i - 1] in " \t":
                     value = value[:i].rstrip()
                     break
+        if quote != "'":  # single quotes are literal; otherwise compose interpolates
+            value = _interpolate(value, values)
         values[key] = value
     return values
+
+
+_VAR = re.compile(r"\$(?:\$|\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-?+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _interpolate(value: str, earlier: dict) -> str:
+    """${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:+alt}, ${VAR+alt}, $VAR
+    and $$, resolved from the environment, then earlier lines of the file."""
+
+    def lookup(name: str):
+        return os.environ.get(name, earlier.get(name))
+
+    def sub(m: "re.Match[str]") -> str:
+        if m.group(0) == "$$":
+            return "$"
+        name = m.group(1) or m.group(4)
+        op, arg = m.group(2), m.group(3) or ""
+        current = lookup(name)
+        if op in (":-", "-"):
+            unset = current is None or (op == ":-" and current == "")
+            return arg if unset else current
+        if op in (":+", "+"):
+            set_ = current is not None and (op == "+" or current != "")
+            return arg if set_ else ""
+        return current or ""  # plain, or ?/:? (compose would refuse; treat as empty)
+
+    return _VAR.sub(sub, value)
 
 
 def _get(name: str, default: str = "") -> str:
