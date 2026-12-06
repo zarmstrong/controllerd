@@ -64,7 +64,8 @@ class Ops:
         return self.find(repo.path)
 
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
-        st, _ = engine.inspect_repo(self.settings, repo, self.store.built(), fetch=fetch)
+        st, _ = engine.inspect_repo(self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel)
+        self.cancel.check()
         return st
 
     def check(self, fetch: bool = True) -> dict:

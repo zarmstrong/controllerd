@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
+from .dockerignore import DockerIgnore
 
 
 # Untracked files larger than this are fingerprinted by size and mtime only.
@@ -82,47 +84,56 @@ class Git:
     def has_path(self, ref: str, path: str) -> bool:
         return self.ok("cat-file", "-e", f"{ref}:{path}")
 
-    def build_untracked(self, paths: Sequence[str]) -> List[str]:
+    def context_files(self, paths: Sequence[str]) -> List[str]:
         """Untracked files under paths that a docker build would send.
 
-        Skips what .gitignore (and git's other excludes) ignore, and what a
-        .dockerignore in the path's directories ignores. git applies
-        .dockerignore patterns the gitignore way, so an unanchored "*.log" also
-        matches in subdirectories where docker would still send the file; such
-        files are missed, which errs toward "up to date".
+        Applies each path's .dockerignore with Docker's own matching rules.
+        Git-ignored files are left out on purpose: in practice they are
+        runtime data, dependencies, caches and agent worktrees that live in
+        build contexts (often by the thousand) without being COPYed, and
+        counting them would flag images as stale forever. Build output made
+        on the host and git-ignored is therefore not tracked.
         """
-        if not paths:
-            return []
-
-        def listing(*opts: str) -> set:
-            out = self.out("ls-files", "-z", "--others", *opts, "--", *paths)
-            return {p for p in out.split("\0") if p}
-
-        files = listing("--exclude-standard")
-        if files and any(os.path.exists(os.path.join(self.path, p, ".dockerignore")) for p in paths):
-            files &= listing("--exclude-per-directory=.dockerignore")
-        return sorted(files)
+        untracked = [p for p in self.out("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split("\0") if p]
+        ignores = {}
+        for base in paths:
+            root = os.path.normpath(os.path.join(self.path, base))
+            ignores[base] = DockerIgnore.load(root) if os.path.isdir(root) else None
+        found = []
+        for rel in untracked:
+            sent = False
+            for base, ignore in ignores.items():
+                prefix = "" if base in (".", "") else base.rstrip("/") + "/"
+                if prefix and not rel.startswith(prefix):
+                    continue
+                if ignore is None or not ignore.excluded(rel[len(prefix):]):
+                    sent = True
+                    break
+            if sent:
+                found.append(rel)
+        return sorted(found)
 
     def tree_fingerprint(self, paths: Sequence[str]) -> str:
-        """Identifies uncommitted state under paths ("" when there is none).
+        """Identifies the uncommitted state of a build's inputs ("" = none).
 
-        Covers tracked changes (their diff against HEAD) and the untracked
-        files a build would include (names and contents), since both end up
-        in an image built from the working tree.
+        Covers tracked changes (diff against HEAD, mode changes included) and
+        the untracked files a docker build would send (see context_files), by
+        name, permission bits and content, since COPY keeps all three.
         """
         diff = self._run(["diff", "HEAD", "--binary", "--", *paths], timeout=120)
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
-        untracked = self.build_untracked(paths)
-        if not diff.stdout and not untracked:
+        extra = self.context_files(paths)
+        if not diff.stdout and not extra:
             return ""
         h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
-        for rel in untracked:
+        for rel in extra:
             h.update(b"\0" + rel.encode("utf-8", "surrogateescape") + b"\0")
             full = os.path.join(self.path, rel)
             try:
                 st = os.lstat(full)
-                if os.path.islink(full):
+                h.update(f"mode:{st.st_mode:o}:".encode())
+                if stat.S_ISLNK(st.st_mode):
                     h.update(b"link:" + os.readlink(full).encode("utf-8", "surrogateescape"))
                 elif st.st_size > FINGERPRINT_MAX_BYTES:
                     h.update(f"big:{st.st_size}:{st.st_mtime_ns}".encode())

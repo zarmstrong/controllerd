@@ -121,6 +121,15 @@ class Console:
             if self._stop.wait(interval):
                 return
 
+    def begin_shutdown(self) -> None:
+        """Stop scheduling, end log streams and cancel the running job, without waiting."""
+        self._stop.set()
+        self.jobs.cancel_current("Console is shutting down: cancelling.")
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
     def stop(self) -> None:
         self._stop.set()
         self.jobs.shutdown()
@@ -149,6 +158,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         console.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.console = console
     app.state.console = console
     app.add_middleware(
         SessionMiddleware,
@@ -283,7 +293,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     @app.get("/partials/{name}", response_class=HTMLResponse)
     def partial(request: Request, name: str):
         user = require_user(request)
-        if name not in {"repos", "jobs", "summary"}:
+        if name not in {"repos", "jobs", "summary", "checked-at"}:
             raise HTTPException(status_code=404)
         return templates.TemplateResponse(request, f"_{name}.html", page_context(request, user))
 
@@ -371,7 +381,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                     payload = job.to_dict() if job else {}
                     yield f"event: done\ndata: {json.dumps(payload)}\n\n"
                     return
-                if await request.is_disconnected():
+                if await request.is_disconnected() or console.stopping:
                     return
                 if time.monotonic() - beat >= 15:
                     beat = time.monotonic()

@@ -247,8 +247,11 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         if commit_time > svc.image_created:
             stale.append(svc.name)
             continue
-        tree = git.tree_fingerprint(svc.paths)
-        if not tree:
+        if git.tree_fingerprint(svc.paths):
+            # Local changes with no record of building them: whether the image
+            # has them is unknown, so a rebuild is the only way to be sure.
+            stale.append(svc.name)
+        else:
             # Only a clean tree can be tied to the image by age alone.
             assume[svc.name] = {"sha": head, "tree": "", "image": svc.image_id, "config": svc.config_hash}
     return stale, assume
@@ -338,6 +341,7 @@ def check_all(
     """
     cancel = cancel or CancelToken()
     cancel.check()
+    started = time.time()
     repos, skipped = discover(docker, str(settings.repo_root))
     built = store.built()
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -350,6 +354,7 @@ def check_all(
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
     snapshot = {
         "checked_at": int(time.time()),
+        "started_at": started,
         "fetched": fetch,
         "repos": [s.to_dict() for s in statuses],
         "skipped": [asdict(s) for s in skipped],

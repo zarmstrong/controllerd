@@ -185,15 +185,21 @@ class JobManager:
         ctx.cancel.cancel()
         return True
 
+    def cancel_current(self, reason: str = "") -> Optional[JobContext]:
+        with self._lock:
+            ctx = self._current
+        if ctx is not None and not ctx.cancel.cancelled:
+            if reason:
+                ctx.log(reason)
+            ctx.cancel.cancel()
+        return ctx
+
     def shutdown(self, timeout: float = GRACE + 15) -> None:
         """Cancel the running job and wait for it, so its commands are stopped
         before the process exits and releases the run lock."""
-        with self._lock:
-            ctx = self._current
+        ctx = self.cancel_current("Console is shutting down: cancelling.")
         if ctx is None:
             return
-        ctx.log("Console is shutting down: cancelling.")
-        ctx.cancel.cancel()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:

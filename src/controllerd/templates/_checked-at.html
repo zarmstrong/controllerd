@@ -1,0 +1,2 @@
+{% if snap %}Last check <time data-ts="{{ snap.checked_at }}" title="{{ snap.checked_at|clocktime }}">{{ snap.checked_at|reltime }}</time>{% else %}Not checked yet{% endif %}
+{% if check_interval %}· checks every {{ (check_interval / 60)|round|int }} min{% endif %}

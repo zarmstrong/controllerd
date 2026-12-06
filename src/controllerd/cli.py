@@ -185,7 +185,19 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
 
     from .web import create_app
 
-    uvicorn.run(create_app(settings), host=args.host, port=args.port, proxy_headers=False, access_log=False)
+    app = create_app(settings)
+
+    class Server(uvicorn.Server):
+        def handle_exit(self, sig, frame) -> None:
+            # Uvicorn waits for open responses (log streams follow the running
+            # job) before lifespan shutdown, so cancel the job right away.
+            app.state.console.begin_shutdown()
+            super().handle_exit(sig, frame)
+
+    config = uvicorn.Config(
+        app, host=args.host, port=args.port, proxy_headers=False, access_log=False, timeout_graceful_shutdown=15
+    )
+    Server(config).run()
     return 0
 
 

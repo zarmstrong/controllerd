@@ -62,10 +62,7 @@
   }
 
   function refreshAll() {
-    return Promise.all([refresh("repos"), refresh("summary"), refresh("jobs")]).then(() => {
-      const el = $("#checked-at time");
-      if (el) el.textContent = reltime(Number(el.dataset.ts));
-    });
+    return Promise.all([refresh("repos"), refresh("summary"), refresh("jobs"), refresh("checked-at")]);
   }
 
   function applyFilter() {

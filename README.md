@@ -33,13 +33,34 @@ the same command the repos' `build.sh` scripts use.
 
 ### How "needs rebuild" is decided
 
-After every build controllerd records the commit each service was built from
-(`data/state.json`). A service is stale when `git diff` shows changes to its
-build inputs (its context directory, plus its Dockerfile if that lives
-outside the context) between that commit and `HEAD`. For services it has never
-built, it compares the last commit touching those paths with the running
-image's creation time, and records `HEAD` as the build commit when the image is
-newer.
+A service's build inputs are its context directory, a Dockerfile or
+`additional_contexts` elsewhere in the same repo, and the inputs of services it
+builds `FROM` via `service:` contexts. Inputs outside the checkout block
+automatic builds.
+
+After every build controllerd records, per service (`data/state.json`): the
+commit, the running image ID, a hash of the compose `build:` settings, and a
+fingerprint of the uncommitted inputs (tracked changes, plus untracked files
+the build would send, by name, mode and content, after `.dockerignore`). A
+service is stale when any of these no longer match, or `git diff` shows changes
+to its inputs between the recorded commit and `HEAD`.
+
+Without a usable record (never built by controllerd, or its image was replaced
+by hand) it compares the last commit touching the inputs with the image's
+creation time. A clean tree with a newer image is recorded as built from
+`HEAD`; local changes make the service stale, since nothing says the image
+has them.
+
+Limitations:
+
+- **Git-ignored files are not tracked.** Build contexts here hold runtime data,
+  dependencies, caches and agent worktrees by the thousand, mostly never
+  `COPY`ed, so counting them would flag images as stale forever. If a service
+  `COPY`s git-ignored build output produced on the host, rebuild it by hand
+  after changing that output.
+- Untracked files that a context sends but no `COPY` uses (notes, logs) still
+  make the service stale. Add them to the context's `.dockerignore`; that also
+  keeps them out of the image.
 
 ## CLI
 

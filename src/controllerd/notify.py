@@ -11,6 +11,7 @@ from .config import Settings
 from .procs import LogFn
 from .store import Store
 
+SEEN_AT = "__snapshot_started_at__"  # when the check behind the saved record began
 NOTIFY_STATES = {engine.UPDATE, engine.REBUILD, engine.OFF_DEFAULT_UPDATES, engine.DIVERGED, engine.ERROR}
 
 
@@ -81,7 +82,11 @@ def notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender=
 
 def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender) -> int:
     notified = store.read("notified.json", {})
+    taken = snapshot.get("started_at", snapshot.get("checked_at", 0))
+    if notified.get(SEEN_AT, 0) > taken:
+        return 0  # a newer check already announced (or cleared) these states
     items, record = pending(snapshot, notified)
+    record[SEEN_AT] = taken
     if items:
         if not settings.discord_webhook_url:
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
