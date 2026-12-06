@@ -67,6 +67,11 @@ Limitations:
   not detected: compose reads it from its own environment, and keeping any
   hash of the value would leak it. Services using build secrets are always
   built with `--no-cache`, since BuildKit keeps secrets out of its cache keys.
+- Before controllerd's first build of a service, its image is assumed to match
+  the current compose build settings (args, target, platform): Compose doesn't
+  label images with the settings they were built with, and the shared compose
+  file's timestamps would flag every service at once. After a build, the
+  record catches setting changes.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

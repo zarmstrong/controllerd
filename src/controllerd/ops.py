@@ -10,7 +10,7 @@ from . import engine
 from .config import Settings
 from .dockerctl import Docker
 from .engine import RepoInfo, RepoStatus
-from .gitrepo import Git, GitError
+from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .procs import CancelToken, LogFn
 from .store import Store
 
@@ -338,18 +338,25 @@ class Ops:
         self.log(f"$ git -C {repo.path} " + " ".join(cmd))
         self.cancel.check()
         try:
-            git.mutate(*cmd)
+            # One budget for the switch and its upstream setup together, so
+            # shutdown's wait (jobs.SHUTDOWN_WAIT) covers the whole sequence.
+            deadline = time.monotonic() + MUTATE_TIMEOUT
+
+            def left() -> float:
+                return max(1.0, deadline - time.monotonic())
+
+            git.mutate(*cmd, timeout=left())
             if not local:
                 # Part of the switch: done even if a cancel arrived meanwhile.
                 remote = self.settings.remote
-                specs = git.out("config", "--get-all", f"remote.{remote}.fetch", cancellable=False).split()
+                specs = git.out("config", "--get-all", f"remote.{remote}.fetch", cancellable=False, timeout=left()).split()
                 wanted = f"refs/heads/{branch}:refs/remotes/{remote}/{branch}"
                 if not any(s.lstrip("+") in (wanted, f"refs/heads/*:refs/remotes/{remote}/*") for s in specs):
                     # Single-branch clone: also fetch this branch from now on
                     # (what `git remote set-branches --add` does).
-                    git.out("remote", "set-branches", "--add", remote, branch, cancellable=False)
-                git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False)
-                git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False)
+                    git.out("remote", "set-branches", "--add", remote, branch, cancellable=False, timeout=left())
+                git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False, timeout=left())
+                git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False, timeout=left())
         except GitError as exc:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)

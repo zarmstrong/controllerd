@@ -92,7 +92,9 @@ class Docker:
                 build = {"context": build}
             if build:
                 # Everything that shapes the image besides the files: args, target, ...
-                entry["config_hash"] = hashlib.sha256(json.dumps(build, sort_keys=True).encode()).hexdigest()[:16]
+                # The service-level platform picks the build platform too.
+                shaping = {"build": build, "platform": svc.get("platform")}
+                entry["config_hash"] = hashlib.sha256(json.dumps(shaping, sort_keys=True).encode()).hexdigest()[:16]
             context = (build or {}).get("context")
             if build and (not context or "://" in context):
                 entry["remote_build"] = True  # built, but not from a local checkout

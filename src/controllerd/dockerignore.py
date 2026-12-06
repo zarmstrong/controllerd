@@ -51,6 +51,49 @@ def read_patterns(lines: List[str]) -> List[str]:
     return out
 
 
+# Go's regexp (RE2) understands POSIX classes inside brackets; Python's re
+# doesn't, so they are spelled out.
+_POSIX = {
+    "alnum": "0-9A-Za-z", "alpha": "A-Za-z", "ascii": "\\x00-\\x7f", "blank": "\\t ",
+    "cntrl": "\\x00-\\x1f\\x7f", "digit": "0-9", "graph": "!-~", "lower": "a-z", "print": " -~",
+    "punct": "!-/:-@\\[-`{-~", "space": "\\t\\n\\v\\f\\r ", "upper": "A-Z", "word": "0-9A-Za-z_",
+    "xdigit": "0-9A-Fa-f",
+}
+
+
+def _posix_classes(reg: str) -> str:
+    out, i, in_class = [], 0, False
+    while i < len(reg):
+        ch = reg[i]
+        if ch == "\\" and i + 1 < len(reg):
+            out.append(reg[i:i + 2])
+            i += 2
+            continue
+        if in_class and reg.startswith("[:", i):
+            end = reg.find(":]", i + 2)
+            name = reg[i + 2:end] if end > 0 else ""
+            if name in _POSIX:
+                out.append(_POSIX[name])
+                i = end + 2
+                continue
+        if ch == "[" and not in_class:
+            in_class = True
+            out.append(ch)
+            i += 1
+            if i < len(reg) and reg[i] == "^":
+                out.append("^")
+                i += 1
+            if i < len(reg) and reg[i] == "]":
+                out.append("\\]")  # a leading "]" is literal
+                i += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 class _Pattern:
     def __init__(self, cleaned: str, exclusion: bool) -> None:
         self.cleaned = cleaned
@@ -104,7 +147,7 @@ class _Pattern:
                 reg += ch
             it += 1
         if kind == REGEXP:
-            return kind, re.compile(reg + "$")
+            return kind, re.compile(_posix_classes(reg) + "$")
         return kind, None
 
     def match(self, path: str) -> bool:
