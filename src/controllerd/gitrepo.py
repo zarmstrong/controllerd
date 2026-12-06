@@ -160,6 +160,16 @@ class Git:
         files = set(self.zlist("ls-files", "-z", "--", *paths)) | set(self.context_files(paths, ignores))
         names = files | _parent_dirs(sorted(files), paths) | {p for p in paths if p not in (".", "")} | {"."}
         newest: Optional[float] = None
+        for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
+            meta, _, rel = entry.partition("\t")
+            if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
+                # A submodule: in-place edits inside it don't touch its
+                # directory, so look at its own files.
+                t = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel).newest_input_time(
+                    ["."], {".": [""]}
+                )
+                if t is not None:
+                    newest = t if newest is None else max(newest, t)
         for rel in names:
             if self.cancel is not None:
                 self.cancel.check()
@@ -364,7 +374,9 @@ class Git:
         )
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
-        extra = self.context_files(paths, ignores)
+        # Files git is told not to look at (assume-unchanged, skip-worktree):
+        # their edits are missing from the diff, so their bytes count directly.
+        extra = sorted(set(self.context_files(paths, ignores)) | set(self.hidden_changes(paths)))
         # A dirty submodule shows in the parent's diff only as "<sha>-dirty":
         # further edits inside it don't change that, so its own state counts.
         subs = []
@@ -418,7 +430,9 @@ class Git:
         return int(self.out("rev-list", "--count", rev_range) or 0)
 
     def changes(self) -> Tuple[int, int]:
-        """(tracked files with changes, untracked files)."""
+        """(tracked files with changes, untracked files). Tracked changes
+        include edits git status hides because of assume-unchanged or
+        skip-worktree flags."""
         out = self.out("status", "--porcelain")
         tracked = untracked = 0
         for line in out.splitlines():
@@ -426,7 +440,35 @@ class Git:
                 untracked += 1
             elif line.strip():
                 tracked += 1
-        return tracked, untracked
+        return tracked + len(self.hidden_changes()), untracked
+
+    def hidden_changes(self, paths: Sequence[str] = ()) -> List[str]:
+        """Tracked files flagged assume-unchanged or skip-worktree whose
+        working copy differs from the index (git status won't say so).
+        A skip-worktree file absent from the worktree (sparse checkout) isn't
+        a change: docker can't send it either way."""
+        flagged = []
+        for entry in self.zlist("ls-files", "-z", "-v", "--", *paths):
+            tag, _, rel = entry.partition(" ")
+            if tag == "S" or (len(tag) == 1 and tag.islower()):
+                if os.path.lexists(os.path.join(self.path, rel)):
+                    flagged.append(rel)
+        if not flagged:
+            return []
+        index = {}
+        for entry in self.zlist("ls-files", "-z", "-s", "--", *flagged):
+            meta, _, rel = entry.partition("\t")
+            index[rel] = meta.split()[1] if len(meta.split()) > 1 else ""
+        changed = []
+        for rel in flagged:
+            full = os.path.join(self.path, rel)
+            if os.path.islink(full) or not os.path.isfile(full):
+                changed.append(rel)  # a type change; hashed as such
+                continue
+            res = self._run(["hash-object", "--", rel])  # same filters as git add
+            if res.returncode != 0 or res.stdout.strip() != index.get(rel):
+                changed.append(rel)
+        return changed
 
     def worktree_branches(self) -> Dict[str, str]:
         """branch -> path for branches checked out in *other* worktrees."""

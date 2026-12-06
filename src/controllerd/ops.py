@@ -58,7 +58,7 @@ class Ops:
         # Multi-repo runs (update all, CLI update) hand the console's own
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
-        self._pending_self_update: Optional[RepoInfo] = None
+        self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
@@ -284,14 +284,16 @@ class Ops:
         if own and ok:
             self.cancel.check()
             if self.defer_self_update:
-                self._pending_self_update = repo
+                self._pending_self_update = (repo, require_clean)
                 self.log("The console's own rebuild is handed off once the other repos are done.")
             else:
-                ok = self._self_update(repo)
+                ok = self._self_update(repo, require_clean)
         return ok
 
-    def _self_update(self, repo: RepoInfo) -> bool:
-        """Rebuild this console from a helper container that outlives it."""
+    def _self_update(self, repo: RepoInfo, require_clean: bool = False) -> bool:
+        """Rebuild this console from a helper container that outlives it.
+        require_clean carries an automatic action's rule over to the helper,
+        which builds later: it refuses edits made in the meantime."""
         image = self.docker.own_image()
         self.cancel.check()
         if not image:
@@ -321,7 +323,7 @@ class Ops:
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
             "controllerd", "build", f"--services={self.settings.self_service}",
-            f"--wait-lock={SELF_UPDATE_WAIT}", "--", repo.path,
+            f"--wait-lock={SELF_UPDATE_WAIT}", *(["--require-clean"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
         self.cancel.check()
@@ -448,12 +450,13 @@ class Ops:
 
     def run_deferred_self_update(self) -> Optional[bool]:
         """Start the console's rebuild queued during this run (None if none)."""
-        repo, self._pending_self_update = self._pending_self_update, None
-        if repo is None:
+        pending, self._pending_self_update = self._pending_self_update, None
+        if pending is None:
             return None
+        repo, require_clean = pending
         self.cancel.check()
         self.log("")
-        return self._self_update(repo)
+        return self._self_update(repo, require_clean)
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
         """Pull and rebuild every repo that is on main/master and safe to update.

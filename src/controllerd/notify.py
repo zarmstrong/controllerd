@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from typing import Optional, List, Tuple
 
@@ -49,8 +50,10 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
     """Drop notice records of the given repos whose announced state (or
     check failure) is gone from the snapshot, as notify() does for a check."""
     rows = {r["path"]: r for r in snapshot["repos"]}
+    now = time.time()
 
     def prune(notified: dict) -> dict:
+        before = dict(notified)
         for path in paths:
             row = rows.get(path)
             if row is None or row["state"] not in NOTIFY_STATES:
@@ -58,6 +61,11 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
                 notified.pop(path + ERROR_SUFFIX, None)
             elif not row.get("error"):
                 notified.pop(path + ERROR_SUFFIX, None)
+        if notified != before:
+            # A check that started earlier saw the old state: it must not
+            # announce it, nor write its record back over this pruning. Its
+            # other news goes out with the next check.
+            notified[SEEN_AT] = max(notified.get(SEEN_AT, 0), now)
         return notified
 
     with store.lock("notify", cancel=cancel or CancelToken()):

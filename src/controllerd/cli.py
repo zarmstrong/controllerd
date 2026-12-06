@@ -140,7 +140,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
     with store.run_lock(timeout=args.wait_lock):
         repo = ops.find(args.repo)
         services = args.services.split(",") if args.services else None
-        return 0 if ops.build(repo, services) else 1
+        return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
@@ -241,6 +241,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("build", "Rebuild a repo's running services from its current checkout")
     sp.add_argument("repo", help="path, name under /opt, or directory name")
     sp.add_argument("--services", help="comma-separated subset of the repo's services")
+    sp.add_argument(
+        "--require-clean", action="store_true",
+        help="refuse if tracked files have uncommitted changes (automatic self-updates use this)",
+    )
     sp.set_defaults(fn=cmd_build)
 
     sp = add("switch", "Check out main/master in a repo, fast-forward it and build")
