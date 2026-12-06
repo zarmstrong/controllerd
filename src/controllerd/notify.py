@@ -54,7 +54,6 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
     now = time.time()
 
     def prune(notified: dict) -> dict:
-        before = dict(notified)
         for path in paths:
             row = rows.get(path)
             if row is None or (row["state"] not in NOTIFY_STATES and not row.get("error")):
@@ -62,11 +61,11 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
                 notified.pop(path + ERROR_SUFFIX, None)
             elif not row.get("error"):
                 notified.pop(path + ERROR_SUFFIX, None)
-        if notified != before:
-            # A check that started earlier saw the old state: it must not
-            # announce it, nor write its record back over this pruning. Its
-            # other news goes out with the next check.
-            notified[SEEN_AT] = max(notified.get(SEEN_AT, 0), now)
+        # Always, pruned or not: a check that started earlier saw the old
+        # state (maybe an update this action just deployed, never announced
+        # yet) and must not announce it, nor write its record back over this.
+        # Its other news goes out with the next check.
+        notified[SEEN_AT] = max(notified.get(SEEN_AT, 0), now)
         return notified
 
     with store.lock("notify", cancel=cancel or CancelToken()):

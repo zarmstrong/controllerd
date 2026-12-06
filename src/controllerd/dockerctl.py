@@ -178,13 +178,17 @@ class Docker:
                 found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
                 todo += found[:1]
         files: List[str] = []
+        main = {os.path.normpath(f) for f in todo}
         while todo:
             f = os.path.normpath(todo.pop(0))
             if f in files:
                 continue
             files.append(f)
-            todo += _includes(f)
-        return files + [f for f in self.env_files() if f not in files]
+            if f not in main and f.endswith((".yml", ".yaml")):
+                # An included project reads the .env next to it on its own.
+                files.append(os.path.join(os.path.dirname(f), ".env"))
+            todo += [i for i in _includes(f) if i not in files]
+        return list(dict.fromkeys(files + self.env_files()))
 
     def _compose(self, *args: str, timeout: float = 180):
         return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)

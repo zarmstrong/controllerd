@@ -98,5 +98,7 @@ def test_config_files_follow_includes(tmp_path, monkeypatch):
     (tmp_path / "sub" / "a.yml").write_text("include:\n  - c.yml\n")
     files = Docker(tmp_path).config_files()
     expected = [tmp_path / "docker-compose.yml", tmp_path / "sub" / "a.yml", tmp_path / "sub" / "b.yaml",
-                tmp_path / "sub" / "c.yml", tmp_path / ".env"]
-    assert files == [os.path.normpath(str(p)) for p in expected]
+                tmp_path / "sub" / "c.yml", tmp_path / ".env",
+                tmp_path / "sub" / ".env"]  # included projects read their own .env (r36)
+    assert set(files) == {os.path.normpath(str(p)) for p in expected}
+    assert not any("disabled" in f for f in files)
