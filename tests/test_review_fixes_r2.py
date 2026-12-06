@@ -166,9 +166,11 @@ def test_replaced_image_invalidates_build_record(settings, checkout):
 
 # 10. additional build contexts in the repo are build inputs
 def test_additional_contexts_are_tracked(checkout):
-    paths, external = engine._service_paths(str(checkout), str(checkout / "app"), "Dockerfile", [str(checkout / "web")])
+    paths, external, _ = engine._service_paths(str(checkout), str(checkout / "app"), "Dockerfile", [str(checkout / "web")])
     assert paths == ["app", "web"] and external == []
-    assert engine._service_paths(str(checkout), str(checkout), "Dockerfile", [str(checkout / "web")]) == (["."], [])
+    # Nested additional contexts stay separate inputs (sent whole, no .dockerignore).
+    paths, _, ignores = engine._service_paths(str(checkout), str(checkout), "Dockerfile", [str(checkout / "web")])
+    assert paths == [".", "web"] and ignores["web"] == ""
 
 
 # 11. update-all fails when repos on main couldn't be checked

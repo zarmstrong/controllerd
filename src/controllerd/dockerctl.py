@@ -45,8 +45,10 @@ class Docker:
     def __init__(self, compose_dir: Path) -> None:
         self.compose_dir = str(compose_dir)
 
+    cancel: Optional[procs.CancelToken] = None  # set by Ops: reads stop when its job is cancelled
+
     def _compose(self, *args: str, timeout: float = 180):
-        return procs.run(["docker", "compose", *args], cwd=self.compose_dir, timeout=timeout)
+        return procs.run(["docker", "compose", *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
 
     def compose_services(self) -> Dict[str, dict]:
         """Every service: name -> {build: {context, dockerfile, extra_contexts} | None, depends_on: [...]}."""
@@ -79,6 +81,11 @@ class Docker:
                     "context": context,
                     "dockerfile": build.get("dockerfile") or "Dockerfile",
                     "extra_contexts": [c for c in extra if c and "://" not in c and ":" not in c.split("/", 1)[0]],
+                    # Remote sources (git or HTTP URLs) can't be checked or tracked.
+                    "remote_contexts": [
+                        str(c) for c in extra
+                        if str(c).startswith("git@") or ("://" in str(c) and not str(c).startswith("docker-image://"))
+                    ],
                     # "service:<name>": built from another service's image, so a build dependency.
                     "service_contexts": sorted({c[len("service:"):] for c in extra if str(c).startswith("service:")}),
                     "config_hash": entry["config_hash"],
@@ -107,7 +114,7 @@ class Docker:
         containers = [c for c in containers if c]
         if not containers:
             return {}
-        res = procs.run(["docker", "inspect", *containers], timeout=60)
+        res = procs.run(["docker", "inspect", *containers], timeout=60, cancel=self.cancel)
         if res.returncode != 0 and not res.stdout.strip():
             return {}
         images = {}
@@ -116,7 +123,7 @@ class Docker:
         ids = sorted({i for i in images.values() if i})
         if not ids:
             return {}
-        res = procs.run(["docker", "image", "inspect", *ids], timeout=60)
+        res = procs.run(["docker", "image", "inspect", *ids], timeout=60, cancel=self.cancel)
         created = {}
         for item in json.loads(res.stdout or "[]"):
             created[item.get("Id")] = parse_docker_time(item.get("Created", ""))

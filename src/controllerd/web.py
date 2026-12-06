@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 import secrets
 import sys
 import threading
@@ -63,6 +64,33 @@ class Console:
         self.user_limiter = RateLimiter(limit=10, window=900)
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
         self._stop = threading.Event()
+        self._wake_w: Optional[int] = None
+
+    # -- shutdown --------------------------------------------------------------
+    def install_shutdown_watcher(self) -> None:
+        """Lets a signal handler start shutdown safely: the handler only writes
+        to a pipe, and this thread does the work that takes locks (the handler
+        may interrupt the main thread while it holds them)."""
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        self._wake_w = w
+
+        def watch() -> None:
+            try:
+                os.read(r, 1)
+            except OSError:
+                return
+            self.begin_shutdown()
+
+        threading.Thread(target=watch, name="shutdown-watcher", daemon=True).start()
+
+    def request_shutdown(self) -> None:
+        """Async-signal-safe."""
+        if self._wake_w is not None:
+            try:
+                os.write(self._wake_w, b"x")
+            except OSError:
+                pass
 
     # -- jobs ----------------------------------------------------------------
     def _refresh(self, ops: Ops, paths) -> None:

@@ -13,6 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .config import Settings
 from .dockerctl import Docker
 from .procs import CancelToken
+from .dockerignore import ignore_file_for
 from .gitrepo import Git, GitError
 
 # Repo states, in the order the dashboard lists them.
@@ -46,6 +47,7 @@ class ServiceInfo:
     image_id: str = ""
     config_hash: str = ""  # compose build settings (args, target, ...)
     external: List[str] = field(default_factory=list)  # build inputs outside the checkout
+    ignores: Optional[Dict[str, str]] = None  # path -> ignore file docker applies ("" = none)
 
 
 @dataclass
@@ -71,35 +73,48 @@ def repo_name(path: str) -> str:
     return path
 
 
-def _service_paths(top: str, context: str, dockerfile: str, extra: Sequence[str] = ()) -> Tuple[List[str], List[str]]:
-    """Build inputs relative to the repo: the context, plus a Dockerfile or
-    additional contexts that live elsewhere in the same repo.
+def _service_paths(
+    top: str, context: str, dockerfile: str, extra: Sequence[str] = ()
+) -> Tuple[List[str], List[str], Dict[str, str]]:
+    """Build inputs relative to the repo: the context, plus a Dockerfile and
+    additional contexts elsewhere in the same repo.
 
-    Returns (paths, external): inputs outside the checkout can't be checked or
-    tracked, so they are reported instead of silently ignored.
+    Returns (paths, external, ignores). Inputs outside the checkout can't be
+    checked or tracked, so they are reported instead of silently ignored.
+    ignores maps each path to the ignore file docker applies to it ("" for
+    none): the Dockerfile-specific or context .dockerignore for the context,
+    nothing for the Dockerfile and for additional contexts (which may sit
+    inside the context yet are sent whole, whatever its .dockerignore says).
     """
     base = os.path.realpath(top)
     ctx = os.path.relpath(os.path.realpath(context), base)
-    paths = [ctx]
-    external: List[str] = []
     df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
-    for p in [df, *extra]:
+    paths = [ctx]
+    ignores = {ctx: ignore_file_for(context, df)}
+    external: List[str] = []
+    for p, is_dockerfile in [(df, True)] + [(e, False) for e in extra]:
         rel = os.path.relpath(os.path.realpath(p), base)
         if rel == ".." or rel.startswith("../"):
             external.append(p)
             continue
-        if not any(q == "." or rel == q or rel.startswith(q.rstrip("/") + "/") for q in paths):
-            paths.append(rel)
-    return paths, external
+        if rel in paths:
+            continue
+        covered = ctx == "." or rel.startswith(ctx.rstrip("/") + "/")
+        if is_dockerfile and covered:
+            continue  # inside the context: already an input
+        paths.append(rel)
+        ignores[rel] = ""
+    return paths, external, ignores
 
 
-def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str]:
+def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str], List[str], str, Dict[str, str]]:
     """A service's inputs (paths, external inputs, config hash), including those
     of services it builds FROM via `additional_contexts: {x: "service:<name>"}`:
     a change to such a base must make its consumers stale too."""
     paths: List[str] = []
     external: List[str] = []
     configs: List[str] = []
+    ignores: Dict[str, str] = {}
     todo, seen = [name], set()
     while todo:
         cur = todo.pop(0)
@@ -115,14 +130,17 @@ def _build_inputs(top: str, name: str, build: Dict[str, dict]) -> Tuple[List[str
         if cur != name and not _within(ctx, top):
             external.append(f"service:{cur} ({ctx})")
             continue
-        p, e = _service_paths(top, ctx, spec["dockerfile"], spec.get("extra_contexts", ()))
+        p, e, ign = _service_paths(top, ctx, spec["dockerfile"], spec.get("extra_contexts", ()))
         for q in p:
             if q not in paths:
                 paths.append(q)
-        external += e
+                ignores[q] = ign[q]
+            elif ignores.get(q) and ign[q] != ignores[q]:
+                ignores[q] = ""  # used two ways: count everything rather than miss something
+        external += e + [f"remote context {c}" for c in spec.get("remote_contexts", [])]
         todo += spec.get("service_contexts", [])
     config = configs[0] if len(configs) == 1 else hashlib.sha256("\0".join(configs).encode()).hexdigest()[:16]
-    return paths, external, config
+    return paths, external, config, ignores
 
 
 def _within(path: str, root: str) -> bool:
@@ -153,8 +171,8 @@ def discover(docker: Docker, root: str = "/opt", services: Optional[dict] = None
         if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
             continue
-        paths, external, config = _build_inputs(top, name, build)
-        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=config, external=external)
+        paths, external, config, ignores = _build_inputs(top, name, build)
+        svc = ServiceInfo(name, running[name], ctx, paths, config_hash=config, external=external, ignores=ignores)
         repos.setdefault(top, RepoInfo(top)).services.append(svc)
     images = docker.images([s.container for r in repos.values() for s in r.services])
     for repo in repos.values():
@@ -236,18 +254,19 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         if usable:
             if (
                 rec["config"] != svc.config_hash
-                or rec["tree"] != git.tree_fingerprint(svc.paths)
+                or rec["tree"] != git.tree_fingerprint(svc.paths, svc.ignores)
                 or (rec["sha"] != head and git.changed(rec["sha"], head, svc.paths))
             ):
                 stale.append(svc.name)
             continue
         commit_time = git.last_commit_time(svc.paths)
-        if svc.image_created is None or commit_time is None:
+        if svc.image_created is None:
+            stale.append(svc.name)  # the image couldn't be inspected: nothing vouches for it
             continue
-        if commit_time > svc.image_created:
+        if commit_time is not None and commit_time > svc.image_created:
             stale.append(svc.name)
             continue
-        if git.tree_fingerprint(svc.paths):
+        if git.tree_fingerprint(svc.paths, svc.ignores):
             # Local changes with no record of building them: whether the image
             # has them is unknown, so a rebuild is the only way to be sure.
             stale.append(svc.name)
@@ -260,7 +279,7 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
 def inspect_repo(
     settings: Settings, repo: RepoInfo, built: dict, fetch: bool = True, cancel: Optional[CancelToken] = None
 ) -> Tuple[RepoStatus, Dict[str, str]]:
-    git = Git(repo.path)
+    git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
     try:
@@ -344,8 +363,16 @@ def check_all(
     started = time.time()
     repos, skipped = discover(docker, str(settings.repo_root))
     built = store.built()
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch, cancel), repos))
+    except BaseException:
+        # Ctrl-C, SIGTERM or a failure: stop the other workers' commands
+        # instead of waiting for them, then let the error through.
+        cancel.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
     cancel.check()
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():

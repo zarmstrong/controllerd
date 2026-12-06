@@ -36,6 +36,7 @@ class Ops:
         self.log = log
         self.docker = docker or Docker(settings.compose_dir)
         self.cancel = cancel or CancelToken()
+        self.docker.cancel = self.cancel
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
 
@@ -125,7 +126,8 @@ class Ops:
             if not top or os.path.realpath(top) != os.path.realpath(repo.path):
                 refused.append(f"{dep} ({build['context']})")
                 continue
-            _, external = engine._service_paths(top, build["context"], build["dockerfile"], build.get("extra_contexts", ()))
+            _, external, _ = engine._service_paths(top, build["context"], build["dockerfile"], build.get("extra_contexts", ()))
+            external += build.get("remote_contexts", [])
             if external:
                 refused.append(f"{dep} (builds from {', '.join(external)})")
         if refused:
@@ -138,12 +140,12 @@ class Ops:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
         matches neither state, so the record is made never to match."""
-        git = Git(repo.path)
+        git = Git(repo.path, cancel=self.cancel)
         svcs = [s for s in repo.services if s.name in names]
         images = self.docker.images([s.container for s in svcs])
         for s in svcs:
             image = images.get(s.container, ("", None))[0]
-            tree = git.tree_fingerprint(s.paths)
+            tree = git.tree_fingerprint(s.paths, s.ignores)
             if tree != before.get(s.name):
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = "changed-during-build"
@@ -162,7 +164,7 @@ class Ops:
         external = [f"{s.name}: {', '.join(s.external)}" for s in repo.services if s.name in names and s.external]
         if external:
             raise ActionError(f"{repo.name}: builds from files outside the checkout ({'; '.join(external)})")
-        git = Git(repo.path)
+        git = Git(repo.path, cancel=self.cancel)
         own = [n for n in names if n == self.settings.self_service and self.settings.in_container]
         others = [n for n in names if n not in own]
         if others:
@@ -170,7 +172,7 @@ class Ops:
             self._check_dependencies(repo, others)
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
-        before = {s.name: git.tree_fingerprint(s.paths) for s in repo.services if s.name in others}
+        before = {s.name: git.tree_fingerprint(s.paths, s.ignores) for s in repo.services if s.name in others}
         ok = True
         if others:
             self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))
@@ -228,7 +230,7 @@ class Ops:
         self.cancel.check()
         remote_ref = self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {remote_ref}")
-        out = git.out("merge", "--ff-only", "--quiet", remote_ref)
+        out = git.mutate("merge", "--ff-only", "--quiet", remote_ref)
         if out:
             self.log(out)
 
@@ -242,7 +244,7 @@ class Ops:
             raise ActionError(f"{repo.name} is on {st.branch or 'a detached HEAD'}, not {st.default_branch}; use switch")
         if st.blockers:
             raise ActionError(f"{repo.name}: " + "; ".join(st.blockers))
-        git = Git(repo.path)
+        git = Git(repo.path, cancel=self.cancel)
         old = st.head or ""
         if st.behind:
             self.log(f"{repo.name}: {st.behind} new commit(s) on {st.default_branch}")
@@ -276,7 +278,7 @@ class Ops:
             return self.update(repo)
         if st.blockers:
             raise ActionError(f"{repo.name}: " + "; ".join(st.blockers))
-        git = Git(repo.path)
+        git = Git(repo.path, cancel=self.cancel)
         branch = st.default_branch or ""
         remote_ref = self._remote_ref(branch)
         local = git.rev(f"refs/heads/{branch}")
@@ -292,7 +294,7 @@ class Ops:
         self.log(f"$ git -C {repo.path} " + " ".join(cmd))
         self.cancel.check()
         try:
-            git.out(*cmd)
+            git.mutate(*cmd)
         except GitError as exc:
             raise ActionError(str(exc)) from None
         st = self.status(repo, fetch=False)

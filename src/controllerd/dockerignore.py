@@ -12,7 +12,8 @@ import os
 import re
 from typing import List, Optional, Tuple
 
-_ESCAPE = set(".+()|{}$^")
+# Same set as moby's shouldEscape: "^" stays literal so "[^a]" keeps its meaning.
+_ESCAPE = set(".+()|{}$")
 
 
 def _compile(pattern: str) -> "re.Pattern[str]":
@@ -68,12 +69,17 @@ class DockerIgnore:
         self.can_prune = not any(neg for neg, _ in self.patterns)
 
     @classmethod
-    def load(cls, context_dir: str) -> Optional["DockerIgnore"]:
+    def load_file(cls, path: str) -> Optional["DockerIgnore"]:
         try:
-            with open(os.path.join(context_dir, ".dockerignore"), encoding="utf-8", errors="replace") as fh:
+            with open(path, encoding="utf-8", errors="replace") as fh:
                 return cls(fh.read().splitlines())
         except OSError:
             return None
+
+    @classmethod
+    def load(cls, context_dir: str) -> Optional["DockerIgnore"]:
+        return cls.load_file(os.path.join(context_dir, ".dockerignore"))
+
 
     def excluded(self, rel: str) -> bool:
         """rel: slash-separated path relative to the context root."""
@@ -87,3 +93,10 @@ class DockerIgnore:
             if hit:
                 matched = not negate
         return matched
+
+
+def ignore_file_for(context: str, dockerfile: str) -> str:
+    """The ignore file docker uses: <Dockerfile>.dockerignore next to the
+    Dockerfile takes precedence over the context's .dockerignore."""
+    specific = dockerfile + ".dockerignore"
+    return specific if os.path.isfile(specific) else os.path.join(context, ".dockerignore")

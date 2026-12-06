@@ -135,9 +135,9 @@ def test_discover_groups_by_repo_and_skips_non_git(settings, docker_for, tmp_pat
 
 
 def test_dockerfile_outside_context_is_a_build_input(checkout):
-    paths, external = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
+    paths, external, _ = engine._service_paths(str(checkout), str(checkout / "app"), "../docker/app.Dockerfile")
     assert paths == ["app", "docker/app.Dockerfile"] and external == []
-    assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile") == (["."], [])
+    assert engine._service_paths(str(checkout), str(checkout), "apps/crm/Dockerfile")[:2] == (["."], [])
 
 
 def test_check_all_saves_snapshot_sorted_by_state(settings, docker_for, upstream):

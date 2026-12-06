@@ -186,12 +186,14 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
     from .web import create_app
 
     app = create_app(settings)
+    app.state.console.install_shutdown_watcher()
 
     class Server(uvicorn.Server):
         def handle_exit(self, sig, frame) -> None:
             # Uvicorn waits for open responses (log streams follow the running
-            # job) before lifespan shutdown, so cancel the job right away.
-            app.state.console.begin_shutdown()
+            # job) before lifespan shutdown, so cancel the job right away. Runs
+            # in signal context: only poke the watcher thread, take no locks.
+            app.state.console.request_shutdown()
             super().handle_exit(sig, frame)
 
     config = uvicorn.Config(

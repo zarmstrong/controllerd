@@ -20,16 +20,29 @@ class GitError(Exception):
 
 
 class Git:
-    def __init__(self, path: str, timeout: float = 60) -> None:
+    def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None) -> None:
         self.path = path
         self.timeout = timeout
+        self.cancel = cancel
 
     # -- plumbing -----------------------------------------------------------
-    def _run(self, args: Sequence[str], timeout: Optional[float] = None):
-        return procs.run(["git", "-C", self.path, *args], timeout=timeout or self.timeout)
+    def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
+        return procs.run(
+            ["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=self.cancel if cancellable else None
+        )
 
-    def out(self, *args: str, timeout: Optional[float] = None) -> str:
-        res = self._run(args, timeout)
+    def mutate(self, *args: str, timeout: Optional[float] = None) -> str:
+        """Run a command that changes the checkout (merge, switch).
+
+        Never interrupted by cancellation: killing git mid-checkout can leave
+        a half-updated tree and a stale index.lock. Bounded by the timeout.
+        """
+        if self.cancel is not None:
+            self.cancel.check()
+        return self.out(*args, timeout=timeout, cancellable=False)
+
+    def out(self, *args: str, timeout: Optional[float] = None, cancellable: bool = True) -> str:
+        res = self._run(args, timeout, cancellable)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -48,7 +61,7 @@ class Git:
 
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
         args = ["fetch", "--quiet", "--prune", remote]
-        res = procs.run(["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel)
+        res = procs.run(["git", "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -84,36 +97,43 @@ class Git:
     def has_path(self, ref: str, path: str) -> bool:
         return self.ok("cat-file", "-e", f"{ref}:{path}")
 
-    def context_files(self, paths: Sequence[str]) -> List[str]:
+    def context_files(self, paths: Sequence[str], ignores: Optional[Dict[str, str]] = None) -> List[str]:
         """Untracked files under paths that a docker build would send.
 
-        Applies each path's .dockerignore with Docker's own matching rules.
-        Git-ignored files are left out on purpose: in practice they are
-        runtime data, dependencies, caches and agent worktrees that live in
-        build contexts (often by the thousand) without being COPYed, and
-        counting them would flag images as stale forever. Build output made
-        on the host and git-ignored is therefore not tracked.
+        ignores maps a path to the ignore file filtering it ("" = none);
+        by default each path's own .dockerignore. A file counts when any
+        path that covers it sends it. Git-ignored files are left out on
+        purpose: in practice they are runtime data, dependencies, caches and
+        agent worktrees that live in build contexts (often by the thousand)
+        without being COPYed, and counting them would flag images as stale
+        forever. Build output made on the host and git-ignored is therefore
+        not tracked.
         """
+        if ignores is None:
+            ignores = {p: os.path.join(self.path, p, ".dockerignore") for p in paths}
         untracked = [p for p in self.out("ls-files", "-z", "--others", "--exclude-standard", "--", *paths).split("\0") if p]
-        ignores = {}
-        for base in paths:
-            root = os.path.normpath(os.path.join(self.path, base))
-            ignores[base] = DockerIgnore.load(root) if os.path.isdir(root) else None
+        matchers = {p: (DockerIgnore.load_file(ignores[p]) if ignores.get(p) else None) for p in paths}
         found = []
         for rel in untracked:
             sent = False
-            for base, ignore in ignores.items():
-                prefix = "" if base in (".", "") else base.rstrip("/") + "/"
-                if prefix and not rel.startswith(prefix):
+            for base, ignore in matchers.items():
+                if base in (".", ""):
+                    inner = rel
+                elif rel == base:
+                    sent = True  # an input that is a single file, like a Dockerfile
+                    break
+                elif rel.startswith(base.rstrip("/") + "/"):
+                    inner = rel[len(base.rstrip("/")) + 1:]
+                else:
                     continue
-                if ignore is None or not ignore.excluded(rel[len(prefix):]):
+                if ignore is None or not ignore.excluded(inner):
                     sent = True
                     break
             if sent:
                 found.append(rel)
         return sorted(found)
 
-    def tree_fingerprint(self, paths: Sequence[str]) -> str:
+    def tree_fingerprint(self, paths: Sequence[str], ignores: Optional[Dict[str, str]] = None) -> str:
         """Identifies the uncommitted state of a build's inputs ("" = none).
 
         Covers tracked changes (diff against HEAD, mode changes included) and
@@ -123,7 +143,7 @@ class Git:
         diff = self._run(["diff", "HEAD", "--binary", "--", *paths], timeout=120)
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
-        extra = self.context_files(paths)
+        extra = self.context_files(paths, ignores)
         if not diff.stdout and not extra:
             return ""
         h = hashlib.sha256(diff.stdout.encode("utf-8", "surrogateescape"))
