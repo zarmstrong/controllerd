@@ -501,6 +501,7 @@ class Git:
         checkout form, `git cat-file --filters`, since that's what an image
         built from a clean checkout contains.)"""
         normalizes = self.normalizes()
+        transformed: Optional[set] = None
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             parts = meta.split()
@@ -516,6 +517,10 @@ class Git:
                 continue
             if len(parts) < 2 or parts[0] not in ("100644", "100755"):
                 continue
+            if transformed is None:
+                transformed = self._transformed(paths)
+            if rel not in transformed:
+                continue  # stored and checked out byte for byte: the diff sees it
             if self.cancel is not None:
                 self.cancel.check()
             full = os.path.join(self.path, rel)
@@ -548,6 +553,26 @@ class Git:
                     return True
         return False
 
+    def _transformed(self, paths: Sequence[str]) -> set:
+        """Tracked files under paths whose bytes git converts between the
+        worktree and the repository (line endings, filters, ident, encoding)."""
+        files = self.zlist("ls-files", "-z", "--", *paths)
+        autocrlf = self._run(["config", "--get", "core.autocrlf"]).stdout.strip().lower()
+        if autocrlf in ("true", "input"):
+            return set(files)
+        out: set = set()
+        for i in range(0, len(files), 200):
+            res = procs.run(
+                [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
+                 "working-tree-encoding", "--", *files[i:i + 200]],
+                timeout=self.timeout, cancel=self.cancel,
+            )
+            fields = res.stdout.split("\0")
+            for j in range(0, len(fields) - 2, 3):
+                if fields[j + 2] not in ("unspecified", "unset", ""):
+                    out.add(fields[j])
+        return out
+
     def hidden_changes(self, paths: Sequence[str] = ()) -> List[str]:
         """Tracked files flagged assume-unchanged or skip-worktree whose
         working copy differs from the index (git status won't say so).
@@ -556,7 +581,8 @@ class Git:
         flagged, changed = [], []
         for entry in self.zlist("ls-files", "-z", "-v", "--", *paths):
             tag, _, rel = entry.partition(" ")
-            skip_worktree = tag == "S"
+            # "S" skip-worktree; lowercase when assume-unchanged is set too.
+            skip_worktree = tag in ("S", "s")
             if not (skip_worktree or (len(tag) == 1 and tag.islower())):
                 continue
             if os.path.lexists(os.path.join(self.path, rel)):

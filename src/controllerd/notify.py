@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 from typing import Optional, List, Tuple
@@ -141,6 +142,37 @@ def send_discord(url: str, content: str) -> None:
         resp.read()
 
 
+SEND_DEADLINE = 45.0  # seconds for one notice, the whole request included
+
+
+def _send(sender, url: str, text: str, cancel: CancelToken) -> None:
+    """sender(url, text) in a helper thread, given up on when the job is
+    cancelled or SEND_DEADLINE passes: urlopen's timeout bounds each socket
+    operation, not the request, so a server trickling bytes could otherwise
+    hold the job (and the run lock) indefinitely. A send given up on may
+    still arrive; it is then announced again with the next check."""
+    done = threading.Event()
+    failure: list = []
+
+    def run() -> None:
+        try:
+            sender(url, text)
+        except BaseException as exc:  # noqa: BLE001 - reported below
+            failure.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name="discord-send").start()
+    deadline = time.monotonic() + SEND_DEADLINE
+    while not done.wait(0.2):
+        if cancel.cancelled:
+            raise RuntimeError("cancelled while sending")
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"no answer within {SEND_DEADLINE:.0f}s")
+    if failure:
+        raise failure[0]
+
+
 def notify(
     settings: Settings, store: Store, snapshot: dict, log: LogFn, sender=send_discord, cancel: Optional[CancelToken] = None
 ) -> int:
@@ -171,7 +203,7 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                 log("Cancelled: the remaining notices go out with the next check")
                 break
             try:
-                sender(settings.discord_webhook_url, text)
+                _send(sender, settings.discord_webhook_url, text, cancel)
             except Exception as exc:  # noqa: BLE001 - a failed notice must not fail the check
                 log(f"Discord notification failed: {exc}")
                 break

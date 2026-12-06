@@ -262,6 +262,12 @@ class Ops:
             image = images.get(current[s.name], ("", None))[0]
             tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
             touched = started and (git.newest_input_time(s.paths, s.ignores) or 0) > started
+            for secret in s.secret_files:  # outside the checkout, but inputs too
+                try:
+                    st = os.stat(secret)
+                    touched = touched or (started and max(st.st_mtime, st.st_ctime) > started)
+                except OSError:
+                    touched = True  # gone during the build
             if (tree, modes) != before.get(s.name) or touched or config_moved:
                 # Same fingerprints but touched: edited and put back (an undo)
                 # while docker read it, so the image may hold the other version.
@@ -355,7 +361,8 @@ class Ops:
             incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
             self.store.set_builds({n: dict(incomplete) for n in marked})
-            if require_clean and git.changes()[0]:
+            selected_paths = [p for s in repo.services if s.name in marked for p in s.paths]
+            if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
                 # Re-checked last, right before docker reads the files:
                 # edits made since the update's check were never vetted.
                 self.store.set_builds(self._prior_records)  # nothing was built

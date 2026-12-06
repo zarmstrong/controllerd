@@ -73,8 +73,13 @@ class Users:
         encoded = hash_password(password)
 
         def fn(data):
+            # Returned, so a document that wasn't an object ([] or null) is
+            # replaced rather than written back unchanged.
             data = data if isinstance(data, dict) else {}
-            data.setdefault("users", {})[username] = encoded
+            if not isinstance(data.get("users"), dict):
+                data["users"] = {}
+            data["users"][username] = encoded
+            return data
 
         # Locked read-modify-write, so concurrent changes can't undo each other.
         self.store.update("users.json", {}, fn)
