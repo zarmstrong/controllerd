@@ -184,3 +184,13 @@ def test_stream_resumes_from_last_event_id(client, upstream):
 
 def test_healthz(client):
     assert client.get("/healthz").text == "ok"
+
+
+def test_branding_assets_are_served(client):
+    for path, kind in [("/favicon.ico", "image/x-icon"), ("/static/favicon-32.png", "image/png"),
+                       ("/static/logo.png", "image/png"), ("/static/logo-wordmark.png", "image/png"),
+                       ("/static/apple-touch-icon.png", "image/png")]:
+        r = client.get(path)
+        assert r.status_code == 200 and r.headers["content-type"].startswith(kind), path
+    page = client.get("/login").text
+    assert "/static/favicon.ico" in page and "/static/logo-wordmark.png" in page

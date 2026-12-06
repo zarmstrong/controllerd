@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="art/controllerd-wordmark-trimmed.png" alt="controllerd" width="440">
+</p>
+
 # controllerd
 
 Keeps the source-built containers in the `zachs_stack` Compose project
