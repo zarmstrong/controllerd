@@ -364,13 +364,28 @@ def _pipe_holders(inodes: set) -> set:
             continue
         try:
             for fd in os.listdir(f"/proc/{entry}/fd"):
-                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes:
+                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes and _writes(entry, fd):
+                    # Only writers keep the pipe open for us. A process with
+                    # just a read end can be another worker's command that
+                    # inherited ours while starting (before close_fds).
                     if _alive(int(entry)):
                         holders.add(int(entry))
                     break
         except OSError:
             continue  # gone, or not ours to inspect
     return holders
+
+
+def _writes(pid: str, fd: str) -> bool:
+    """Whether /proc/<pid>/fd/<fd> is open for writing."""
+    try:
+        with open(f"/proc/{pid}/fdinfo/{fd}") as fh:
+            for line in fh:
+                if line.startswith("flags:"):
+                    return int(line.split()[1], 8) & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR)
+    except (OSError, ValueError, IndexError):
+        pass
+    return True  # can't tell: count it
 
 
 def _alive(pid: int) -> bool:

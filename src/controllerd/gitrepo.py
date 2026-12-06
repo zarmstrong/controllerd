@@ -565,9 +565,11 @@ class Git:
             res = procs.run(
                 [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
                  "working-tree-encoding", "--", *files[i:i + 200]],
-                timeout=self.timeout, cancel=self.cancel,
+                timeout=self.timeout, cancel=self.cancel, binary=True,
             )
-            fields = res.stdout.split("\0")
+            # Bytes, decoded like the file names above: names that aren't
+            # valid UTF-8 must still match.
+            fields = [os.fsdecode(f) for f in res.stdout.split(b"\0")]
             for j in range(0, len(fields) - 2, 3):
                 if fields[j + 2] not in ("unspecified", "unset", ""):
                     out.add(fields[j])

@@ -170,7 +170,10 @@ class Docker:
         files (COMPOSE_FILE, or the default names and override), what they
         include (`include:` entries, recursively) and the env files. Used to
         notice the configuration changing while a build runs."""
-        listed = [f for f in os.environ.get("COMPOSE_FILE", "").split(os.pathsep) if f.strip()]
+        # COMPOSE_FILE may come from the shell or the project's env files.
+        project_env = self._project_env()
+        separator = project_env.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
+        listed = [f for f in (project_env.get("COMPOSE_FILE") or "").split(separator) if f.strip()]
         if listed:
             todo = [os.path.join(self.compose_dir, f) for f in listed]
         else:

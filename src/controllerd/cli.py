@@ -135,7 +135,19 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                 failures += 1
         return 1 if failures else 0
     finally:
-        notify.outdate(store)  # an action may have resolved what older checks saw
+        _after_action(ops, store, None)
+
+
+def _after_action(ops: Ops, store: Store, targets) -> None:
+    """Like the console after an action: drop notice records of what the
+    action resolved (so a relapse is news), and outdate checks that started
+    earlier. targets: repo arguments, or None for every repo."""
+    try:
+        repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
+        rows = [ops.status(r, fetch=False).to_dict() for r in repos]
+        notify.forget_resolved(store, {"repos": rows}, [r.path for r in repos])
+    except Exception:  # noqa: BLE001 - at least keep older checks quiet
+        notify.outdate(store)
 
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
@@ -146,7 +158,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             services = args.services.split(",") if args.services else None
             return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
     finally:
-        notify.outdate(store)  # an action may have resolved what older checks saw
+        _after_action(ops, store, [args.repo])
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
@@ -160,7 +172,7 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
                     return 1
             return 0 if ops.switch(repo) else 1
     finally:
-        notify.outdate(store)  # an action may have resolved what older checks saw
+        _after_action(ops, store, [args.repo])
 
 
 def cmd_check(settings: Settings, store: Store, args) -> int:
