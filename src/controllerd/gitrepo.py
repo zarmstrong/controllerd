@@ -185,7 +185,19 @@ class Git:
         info = os.path.join(self.out("rev-parse", "--path-format=absolute", "--git-common-dir"), "info", "attributes")
         if os.path.isfile(info):
             return True
-        return any(os.path.basename(p) == ".gitattributes" for p in self.zlist("ls-files", "-z"))
+        # git's global and system attribute files (git var knows them from 2.42;
+        # older gits use the XDG location and /etc/gitattributes).
+        for var, fallback in (
+            ("GIT_ATTR_GLOBAL", os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "git", "attributes")),
+            ("GIT_ATTR_SYSTEM", "/etc/gitattributes"),
+        ):
+            res = self._run(["var", var])
+            path = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else fallback
+            if os.path.isfile(path):
+                return True
+        # .gitattributes files take effect tracked or not.
+        names = self.zlist("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+        return any(os.path.basename(p) == ".gitattributes" for p in names)
 
     def mode_fingerprint(self, paths: Sequence[str]) -> str:
         """Hash of tracked inputs' metadata git doesn't see.
@@ -216,6 +228,12 @@ class Git:
                             h.update(chunk)
                 except OSError:
                     h.update(b"unreadable")
+        # Submodules: their own permission bits (and bytes, if they normalize).
+        for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
+            meta, _, rel = entry.partition("\t")
+            if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
+                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
+                h.update(f"\0sub:{rel}:{inner.mode_fingerprint(['.'])}".encode("utf-8", "surrogateescape"))
         return h.hexdigest()[:32]
 
     def common_dir(self) -> str:

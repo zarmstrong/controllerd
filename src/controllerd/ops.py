@@ -16,6 +16,9 @@ from .store import Store
 
 
 SELF_UPDATE_LOGS = 10
+# How long the self-update helper waits for the run lock (owner's choice).
+# It is started last in a run, so it normally gets the lock within seconds.
+SELF_UPDATE_WAIT = 600
 
 
 class ActionError(Exception):
@@ -40,6 +43,10 @@ class Ops:
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
+        # Multi-repo runs (update all, CLI update) hand the console's own
+        # rebuild off last, so its helper doesn't wait out the rest of the run.
+        self.defer_self_update = False
+        self._pending_self_update: Optional[RepoInfo] = None
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
@@ -223,7 +230,11 @@ class Ops:
                 ok = False
         if own and ok:
             self.cancel.check()
-            ok = self._self_update(repo)
+            if self.defer_self_update:
+                self._pending_self_update = repo
+                self.log("The console's own rebuild is handed off once the other repos are done.")
+            else:
+                ok = self._self_update(repo)
         return ok
 
     def _self_update(self, repo: RepoInfo) -> bool:
@@ -252,7 +263,8 @@ class Ops:
             "-e", "CONTROLLERD_IN_CONTAINER=0",
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
-            "controllerd", "build", f"--services={self.settings.self_service}", "--wait-lock=600", "--", repo.path,
+            "controllerd", "build", f"--services={self.settings.self_service}",
+            f"--wait-lock={SELF_UPDATE_WAIT}", "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
         self.cancel.check()
@@ -365,6 +377,15 @@ class Ops:
         self.cancel.check()
         return self.build(self._refind(repo))
 
+    def run_deferred_self_update(self) -> Optional[bool]:
+        """Start the console's rebuild queued during this run (None if none)."""
+        repo, self._pending_self_update = self._pending_self_update, None
+        if repo is None:
+            return None
+        self.cancel.check()
+        self.log("")
+        return self._self_update(repo)
+
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
         """Pull and rebuild every repo that is on main/master and safe to update.
 
@@ -382,6 +403,7 @@ class Ops:
         todo = [s for s in statuses if s.auto]
         if not todo:
             self.log("Nothing to update on main/master.")
+        self.defer_self_update = True
         for st in todo:
             self.cancel.check()
             self.log("")
@@ -395,4 +417,10 @@ class Ops:
             results.append((st.name, result))
             if on_result:
                 on_result(st.name, result)
+        handed_off = self.run_deferred_self_update()
+        if handed_off is not None:
+            result = "console rebuild started" if handed_off else "failed: console rebuild not started"
+            results.append((f"{self.settings.self_service} (console)", result))
+            if on_result:
+                on_result(self.settings.self_service, result)
         return results

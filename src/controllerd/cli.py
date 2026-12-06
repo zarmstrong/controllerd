@@ -73,6 +73,7 @@ def cmd_status(settings: Settings, store: Store, args) -> int:
 def cmd_update(settings: Settings, store: Store, args) -> int:
     """The original build.sh-style flow: build what's on main, then offer to switch the rest."""
     ops = Ops(settings, store, log)
+    ops.defer_self_update = True
     failures = 0
     with store.run_lock(timeout=args.wait_lock):
         snap = ops.check(fetch=True)
@@ -129,6 +130,8 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                 except (ActionError, GitError) as exc:
                     print(c(f"  {s.name}: {exc}", "31"))
                     failures += 1
+        if ops.run_deferred_self_update() is False:
+            failures += 1
     return 1 if failures else 0
 
 

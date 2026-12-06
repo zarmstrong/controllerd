@@ -11,6 +11,7 @@ from .config import Settings
 from .procs import CancelToken, LogFn
 from .store import Store
 
+ERROR_SUFFIX = "#error"  # record key: this repo's check failure was announced
 SEEN_AT = "__snapshot_started_at__"  # when the check behind the saved record began
 NOTIFY_STATES = {engine.UPDATE, engine.REBUILD, engine.OFF_DEFAULT_UPDATES, engine.DIVERGED, engine.ERROR}
 
@@ -32,7 +33,14 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
             continue
         key = _key(repo)
         record[repo["path"]] = key
-        if notified.get(repo["path"]) != key:
+        new = notified.get(repo["path"]) != key
+        if repo.get("error"):
+            # A failed check is news when it starts, even if the state (say,
+            # an update already announced) is unchanged; recovering is not.
+            err_key = repo["path"] + ERROR_SUFFIX
+            record[err_key] = "1"
+            new = new or err_key not in notified
+        if new:
             items.append(repo)
     return items, record
 
@@ -136,10 +144,11 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         unsent = {r["path"] for r in items} - {r["path"] for r in sent}
         for path in unsent:
             # Not announced: keep the old record so the next check tries again.
-            if path in notified:
-                record[path] = notified[path]
-            else:
-                record.pop(path, None)
+            for key in (path, path + ERROR_SUFFIX):
+                if key in notified:
+                    record[key] = notified[key]
+                else:
+                    record.pop(key, None)
         if sent:
             log(f"Notified Discord about {len(sent)} repo(s)")
         # Written even when nothing went out: other repos' recoveries (their
