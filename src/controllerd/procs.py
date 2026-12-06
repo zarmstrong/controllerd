@@ -252,6 +252,8 @@ def run(
             stop_pipe_holders(_open_fds(proc))
             _close_pipes(proc)
             proc.wait()
+        if cancel is not None:
+            cancel.check()  # cancelled meanwhile: that's the outcome, not the timeout
         return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
     except BaseException:
         if proc is None:

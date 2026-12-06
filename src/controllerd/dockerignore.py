@@ -156,7 +156,8 @@ def _run(tokens: list, s: str) -> bool:
         nxt: set = set()
         for st in cur:
             if isinstance(st, tuple):  # inside "(.*/)?": any characters, then a "/"
-                nxt.add(st)
+                if ch != "\n":  # "." (Go's, like Python's) stops at a newline
+                    nxt.add(st)
                 if ch == "/":
                     nxt.add(st[1] + 1)
                 continue
@@ -176,9 +177,11 @@ def _run(tokens: list, s: str) -> bool:
                 if ch != "/":
                     nxt.add(st)
             elif kind == _ALL:
-                nxt.add(st)
+                if ch != "\n":
+                    nxt.add(st)
             elif kind == _DIRS:
-                nxt.add(("d", st))
+                if ch != "\n":
+                    nxt.add(("d", st))
                 if ch == "/":
                     nxt.add(st + 1)
         if not nxt:

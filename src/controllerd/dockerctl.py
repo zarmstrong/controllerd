@@ -172,6 +172,9 @@ def _resolve_aliases(text: str) -> str:
     by their values written inline, and the anchors (&name) dropped: enough
     for the keys _references reads (include: *parts, - *one, path: *p).
     An anchored block list becomes a flow list."""
+    # Quoted keys ("include": ..., {'path': x}) read like plain ones.
+    text = re.sub(r"""(^|\n)(\s*(?:-\s+)?)(["'])([A-Za-z_][\w.-]*)\3(\s*):""", r"\1\2\4\5:", text)
+    text = re.sub(r"""([{,]\s*)(["'])([A-Za-z_][\w.-]*)\2(\s*):""", r"\1\3\4:", text)
     lines = text.splitlines()
     anchors: dict = {}
     for k, line in enumerate(lines):

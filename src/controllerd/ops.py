@@ -541,7 +541,9 @@ class Ops:
         logfile = f"{logs}/self-update-{stamp}.log"
         # Values travel as positional arguments, never inside the script text.
         script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
-        name = f"controllerd-self-update-{stamp}"
+        # Unique: a retry within the same second must not inherit the
+        # called-off marker of the launch before it.
+        name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
         args = [
             "--name", name,
             "--init",  # reaps what the build's commands leave behind
