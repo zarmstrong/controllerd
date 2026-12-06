@@ -48,7 +48,7 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     return items, record
 
 
-def outdate(store: Store, cancel: Optional[CancelToken] = None) -> None:
+def outdate(store: Store, cancel: Optional[CancelToken] = None, timeout: Optional[float] = None) -> None:
     """After an action: checks that started before it must not announce
     what they saw (the action may have resolved it)."""
     now = time.time()
@@ -57,7 +57,7 @@ def outdate(store: Store, cancel: Optional[CancelToken] = None) -> None:
         notified[SEEN_AT] = max(notified.get(SEEN_AT, 0), now)
         return notified
 
-    with store.lock("notify", cancel=cancel or CancelToken()):
+    with store.lock("notify", timeout=timeout, cancel=cancel or CancelToken()):
         store.update("notified.json", {}, bump)
 
 

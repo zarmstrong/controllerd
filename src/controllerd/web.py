@@ -480,12 +480,18 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             fp = await asyncio.to_thread(console.users.fingerprint, user)
             return fp is not None and hmac.compare_digest(fp, fingerprint)
 
+        # The cookie (renewed with this response) lapses session_max_age from
+        # now: a stream must not outlive it. The reconnect then has to sign in.
+        expires = time.monotonic() + settings.session_max_age
+
         async def events():
             offset = start_offset
             beat = time.monotonic()
             vetted = time.monotonic()
             yield "retry: 3000\n\n"
             while True:
+                if time.monotonic() >= expires:
+                    return
                 if time.monotonic() - vetted >= AUTH_RECHECK:
                     vetted = time.monotonic()
                     if not await still_signed_in():

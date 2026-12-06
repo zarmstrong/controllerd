@@ -212,7 +212,10 @@ class Ops:
             )
         return seen
 
-    def _record_started(self, repo: RepoInfo, names: Sequence[str], head: str, moved: Sequence[str], config_moved: bool) -> None:
+    def _record_started(
+        self, repo: RepoInfo, names: Sequence[str], head: str, moved: Sequence[str], config_moved: bool,
+        started: float = 0.0,
+    ) -> None:
         """Build records for dependencies that were stopped and that compose
         built and started along: like any other, changed-during-build if
         their inputs moved. One still not running (a one-shot that exited)
@@ -232,8 +235,14 @@ class Ops:
             if not image or name not in build:
                 self.store.set_builds({name: self._prior_records.get(name)})
                 continue
-            paths, _, config, ignores, _ = engine._build_inputs(repo.path, name, build)
-            tree = engine.CHANGED_DURING_BUILD if (name in moved or config_moved) else git.tree_fingerprint(paths, ignores)
+            paths, _, config, ignores, secrets = engine._build_inputs(repo.path, name, build)
+            # All its inputs, those of services it builds FROM included: a
+            # base edited during the build may be in this image or not.
+            touched = started and (
+                (git.newest_input_time(paths, ignores) or 0) > started or _changed_after(secrets, started)
+            )
+            tree = (engine.CHANGED_DURING_BUILD if (name in moved or config_moved or touched)
+                    else git.tree_fingerprint(paths, ignores))
             self.store.record_build(name, repo.path, head, tree=tree, image=image, config=config,
                                     modes=git.mode_fingerprint(paths))
 
@@ -249,8 +258,12 @@ class Ops:
             if svc.name not in build:
                 changed.append(f"{svc.name} (no longer built from a local checkout)")
                 continue
-            paths, external, config, _, _ = engine._build_inputs(repo.path, svc.name, build)
-            if (build[svc.name]["context"], paths, external, config) != (svc.context, svc.paths, svc.external, svc.config_hash):
+            paths, external, config, ignores, _ = engine._build_inputs(repo.path, svc.name, build)
+            # The ignore files too: one created since (Dockerfile.dockerignore)
+            # changes what docker sends, and what to fingerprint.
+            if (build[svc.name]["context"], paths, external, config, ignores) != (
+                svc.context, svc.paths, svc.external, svc.config_hash, svc.ignores
+            ):
                 changed.append(svc.name)
         if changed:
             raise ActionError(
@@ -449,7 +462,7 @@ class Ops:
                         or _changed_after(self._dep_secrets.get(dep, []), started)
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
-                self._record_started(repo, started_along, head, moved, config_moved)
+                self._record_started(repo, started_along, head, moved, config_moved, started)
                 self.log(f"Built and restarted: {', '.join(others)}")
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an

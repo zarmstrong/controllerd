@@ -142,10 +142,20 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
             if interrupted:
-                notify.outdate(store)
+                _outdate_quickly(store)
             else:
                 _after_action(ops, store, None)
     return 1 if failures else 0
+
+
+def _outdate_quickly(store: Store) -> None:
+    """notify.outdate after Ctrl-C/SIGTERM: bounded, since a check holding
+    the notify lock (sending to Discord) must not keep an interrupted
+    command, which ignores further signals while it unwinds, from exiting."""
+    try:
+        notify.outdate(store, timeout=5)
+    except Exception:  # noqa: BLE001 - busy: at worst one notice from an older check
+        pass
 
 
 def _after_action(ops: Ops, store: Store, targets) -> None:
@@ -183,7 +193,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
             if interrupted:
-                notify.outdate(store)
+                _outdate_quickly(store)
             else:
                 _after_action(ops, store, [args.repo])
 
@@ -207,7 +217,7 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
             if interrupted:
-                notify.outdate(store)
+                _outdate_quickly(store)
             else:
                 _after_action(ops, store, [args.repo])
 
