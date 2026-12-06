@@ -122,6 +122,11 @@ class Git:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
 
+    def common_dir(self) -> str:
+        """The git directory shared by all linked worktrees of this repo."""
+        out = self.out("rev-parse", "--path-format=absolute", "--git-common-dir")
+        return os.path.realpath(out)
+
     def default_branch(self, remote: str) -> Optional[str]:
         """main or master on the remote, preferring the remote's HEAD.
 
@@ -210,6 +215,8 @@ class Git:
                 h.update(f"mode:{st.st_mode:o}:".encode())
                 if stat.S_ISLNK(st.st_mode):
                     h.update(b"link:" + os.readlink(full).encode("utf-8", "surrogateescape"))
+                elif not stat.S_ISREG(st.st_mode):
+                    h.update(b"special")  # FIFO, socket, device: opening could block forever
                 else:
                     with open(full, "rb") as fh:
                         for chunk in iter(lambda: fh.read(1 << 20), b""):

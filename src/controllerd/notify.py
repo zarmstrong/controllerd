@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import urllib.request
-from typing import List, Tuple
+from typing import Optional, List, Tuple
 
 from . import engine
 from .config import Settings
-from .procs import LogFn
+from .procs import CancelToken, LogFn
 from .store import Store
 
 SEEN_AT = "__snapshot_started_at__"  # when the check behind the saved record began
@@ -98,17 +98,19 @@ def send_discord(url: str, content: str) -> None:
         resp.read()
 
 
-def notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender=send_discord) -> int:
+def notify(
+    settings: Settings, store: Store, snapshot: dict, log: LogFn, sender=send_discord, cancel: Optional[CancelToken] = None
+) -> int:
     """Post repos with new updates. Returns how many were announced.
 
     Holds a lock from reading the notice record to writing it back, so two
     concurrent checks can't both announce the same state.
     """
     with store.lock("notify"):
-        return _notify(settings, store, snapshot, log, sender)
+        return _notify(settings, store, snapshot, log, sender, cancel or CancelToken())
 
 
-def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender) -> int:
+def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender, cancel: CancelToken) -> int:
     notified = store.read("notified.json", {})
     taken = snapshot.get("started_at", snapshot.get("checked_at", 0))
     if notified.get(SEEN_AT, 0) > taken:
@@ -121,6 +123,9 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
             return 0
         sent: List[dict] = []
         for text, repos in format_messages(items, settings.public_url):
+            if cancel.cancelled:
+                log("Cancelled: the remaining notices go out with the next check")
+                break
             try:
                 sender(settings.discord_webhook_url, text)
             except Exception as exc:  # noqa: BLE001 - a failed notice must not fail the check
@@ -137,7 +142,9 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         if sent:
             log(f"Notified Discord about {len(sent)} repo(s)")
         if not sent:
+            cancel.check()
             return 0
         items = sent
     store.update("notified.json", {}, lambda _old: record)
+    cancel.check()  # what was sent is recorded either way
     return len(items)

@@ -111,7 +111,7 @@ class Console:
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
         snap = ops.check(fetch=True)
-        notify.notify(self.settings, self.store, snap, ctx.log)
+        notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
         return f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
 
     def job_update_all(self, ctx: JobContext) -> JobResult:

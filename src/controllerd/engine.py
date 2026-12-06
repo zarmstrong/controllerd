@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .config import Settings
 from .dockerctl import Docker
@@ -54,6 +56,8 @@ class ServiceInfo:
 class RepoInfo:
     path: str
     services: List[ServiceInfo] = field(default_factory=list)
+    # Shared by linked worktrees of one repo (see check_all).
+    fetch_lock: Optional[Any] = field(default=None, repr=False, compare=False)
 
     @property
     def name(self) -> str:
@@ -92,6 +96,16 @@ def _service_paths(
     def rel_of(p: str) -> str:
         return os.path.relpath(os.path.realpath(p), base)
 
+    def links_of(p: str) -> List[str]:
+        """Symlinks on the way to p inside the repo: retargeting one changes
+        what docker reads without changing the file it pointed to."""
+        found, cur = [], os.path.abspath(p)
+        while cur.startswith(os.path.abspath(top).rstrip("/") + "/"):
+            if os.path.islink(cur):
+                found.append(os.path.relpath(cur, os.path.abspath(top)))
+            cur = os.path.dirname(cur)
+        return found
+
     def outside(rel: str) -> bool:
         return rel == ".." or rel.startswith("../")
 
@@ -115,6 +129,9 @@ def _service_paths(
             external.append(e)
         else:
             add(rel, os.path.join(e, ".dockerignore"))
+    for p in [context, df, *extra]:
+        for link in links_of(p):
+            add(link, "")
     # Read by the builder no matter what .dockerignore excludes, and (for the
     # ignore files) existing or not yet: creating one changes what is sent.
     for p in (df, df + ".dockerignore", os.path.join(context, ".dockerignore")):
@@ -305,8 +322,9 @@ def inspect_repo(
         st.web_url = web_url(git.remote_url(settings.remote))
         if fetch:
             try:
-                git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
-                git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                with repo.fetch_lock or contextlib.nullcontext():
+                    git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                    git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
         st.default_branch = git.default_branch(settings.remote)
@@ -383,6 +401,15 @@ def check_all(
     started = time.time()
     repos, skipped = discover(docker, str(settings.repo_root))
     built = store.built()
+    # Linked worktrees share remote-tracking refs: concurrent fetches into
+    # one git dir fail each other's ref updates, so they take turns.
+    fetch_locks: Dict[str, threading.Lock] = {}
+    for r in repos:
+        try:
+            key = Git(r.path).common_dir()
+        except GitError:
+            key = r.path
+        r.fetch_lock = fetch_locks.setdefault(key, threading.Lock())
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch, cancel), repos))

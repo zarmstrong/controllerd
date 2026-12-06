@@ -52,6 +52,9 @@ def _clean(pattern: str) -> str:
 class DockerIgnore:
     def __init__(self, lines: List[str]) -> None:
         self.patterns: List[Tuple[bool, "re.Pattern[str]"]] = []
+        lines = list(lines)
+        if lines and lines[0].startswith("\ufeff"):
+            lines[0] = lines[0][1:]  # docker strips a UTF-8 byte order mark
         for raw in lines:
             line = raw.strip()
             if not line or line.startswith("#"):
