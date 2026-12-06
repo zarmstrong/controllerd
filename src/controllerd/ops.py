@@ -214,8 +214,12 @@ class Ops:
                 tree = "changed-during-build"
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
 
-    def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None) -> bool:
-        """docker compose up -d --build for the repo's running services (or a subset)."""
+    def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None, require_clean: bool = False) -> bool:
+        """docker compose up -d --build for the repo's running services (or a subset).
+
+        require_clean: part of an automatic update or switch, which only ever
+        deploys committed code; a manual rebuild may include local edits.
+        """
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -237,6 +241,13 @@ class Ops:
             deps = set()
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
+        if dirty and require_clean:
+            # Clean when the update was checked: edited since (an editor, a
+            # script). Refused rather than deployed unseen.
+            raise ActionError(
+                f"{repo.name}: tracked files changed since the check; not building automatically. "
+                "Review them, then rebuild by hand"
+            )
         started = time.time()
         before = {
             s.name: (git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths))
@@ -375,7 +386,7 @@ class Ops:
             # Existing records stay valid: their sha..HEAD diff touches no inputs.
             self.log(f"{repo.name}: no running service's build inputs changed; nothing to rebuild")
             return True
-        return self.build(repo, targets)
+        return self.build(repo, targets, require_clean=True)
 
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
@@ -433,7 +444,7 @@ class Ops:
             self._fast_forward(git, st)
         self._refuse_hook_changes(git, repo)
         self.cancel.check()
-        return self.build(self._refind(repo))
+        return self.build(self._refind(repo), require_clean=True)
 
     def run_deferred_self_update(self) -> Optional[bool]:
         """Start the console's rebuild queued during this run (None if none)."""

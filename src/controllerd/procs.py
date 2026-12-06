@@ -231,6 +231,13 @@ def run(
             return missing
         started = time.monotonic()
         out, err = proc.communicate(timeout=timeout)
+        # Still inside the try: a signal arriving before the shield goes to
+        # the cleanup below; inside it, it waits until leftovers are stopped.
+        with _Shield():
+            if cancel is not None:
+                cancel.detach(proc)
+            if _group_alive(proc.pid):
+                stop_group(proc)  # leftovers that detached from the pipes
     except subprocess.TimeoutExpired:
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
@@ -255,8 +262,6 @@ def run(
     finally:
         if cancel is not None and proc is not None:
             cancel.detach(proc)
-    if _group_alive(proc.pid):
-        stop_group(proc)  # leftovers that detached from the pipes
     if cancel is not None:
         cancel.check()
     return subprocess.CompletedProcess(list(cmd), proc.returncode, _out(out, binary), _text(err))

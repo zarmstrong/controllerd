@@ -31,6 +31,8 @@ from .store import Busy, Store
 
 HERE = Path(__file__).resolve().parent
 
+AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
+
 CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
     "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
@@ -124,6 +126,9 @@ class Console:
         snap["repos"] = [r for r in snap["repos"] if r["path"] not in paths or r["path"] in found]
         snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
         self.store.save_snapshot(snap)
+        # What an action resolved is no longer "announced": a relapse to the
+        # same state before the next scheduled check is news again.
+        notify.forget_resolved(self.store, snap, paths, cancel=ops.cancel)
 
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
@@ -323,7 +328,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         snap = console.store.snapshot()
         repos = snap["repos"] if snap else []
         counts = {
-            "updates": sum(1 for r in repos if r["state"] in (engine.UPDATE, engine.REBUILD)),
+            # Ready means actionable: blocked ones are counted under attention.
+            "updates": sum(1 for r in repos if r.get("auto")),
             "off_main": sum(1 for r in repos if r["state"] == engine.OFF_DEFAULT_UPDATES),
             "attention": sum(1 for r in repos if r["state"] in (engine.DIVERGED, engine.ERROR) or (r["blockers"] and r["state"] != engine.OK)),
             "ok": sum(1 for r in repos if r["state"] in (engine.OK, engine.OFF_DEFAULT)),
@@ -432,11 +438,24 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         last_id = request.headers.get("last-event-id", "")
         start_offset = int(last_id) if last_id.isdigit() else 0
 
+        user = request.session.get("u", "")
+        fingerprint = request.session.get("fp", "")
+
+        async def still_signed_in() -> bool:
+            # A password change signs sessions out: open streams included.
+            fp = await asyncio.to_thread(console.users.fingerprint, user)
+            return fp is not None and hmac.compare_digest(fp, fingerprint)
+
         async def events():
             offset = start_offset
             beat = time.monotonic()
+            vetted = time.monotonic()
             yield "retry: 3000\n\n"
             while True:
+                if time.monotonic() - vetted >= AUTH_RECHECK:
+                    vetted = time.monotonic()
+                    if not await still_signed_in():
+                        return  # the reconnect then gets a 401
                 # Lock-taking and disk work run in a thread: a slow disk must
                 # not stall every other request (cancel, health check).
                 job = await asyncio.to_thread(console.jobs.get, job_id)

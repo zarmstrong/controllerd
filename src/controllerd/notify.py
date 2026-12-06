@@ -45,6 +45,25 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     return items, record
 
 
+def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[CancelToken] = None) -> None:
+    """Drop notice records of the given repos whose announced state (or
+    check failure) is gone from the snapshot, as notify() does for a check."""
+    rows = {r["path"]: r for r in snapshot["repos"]}
+
+    def prune(notified: dict) -> dict:
+        for path in paths:
+            row = rows.get(path)
+            if row is None or row["state"] not in NOTIFY_STATES:
+                notified.pop(path, None)
+                notified.pop(path + ERROR_SUFFIX, None)
+            elif not row.get("error"):
+                notified.pop(path + ERROR_SUFFIX, None)
+        return notified
+
+    with store.lock("notify", cancel=cancel or CancelToken()):
+        store.update("notified.json", {}, prune)
+
+
 def _line(repo: dict) -> str:
     line = _state_line(repo)
     error = repo.get("error") or ""
