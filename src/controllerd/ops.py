@@ -145,11 +145,11 @@ class Ops:
         images = self.docker.images([s.container for s in svcs])
         for s in svcs:
             image = images.get(s.container, ("", None))[0]
-            tree = git.tree_fingerprint(s.paths, s.ignores)
-            if tree != before.get(s.name):
+            tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
+            if (tree, modes) != before.get(s.name):
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = "changed-during-build"
-            self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash)
+            self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
 
     def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset)."""
@@ -172,7 +172,10 @@ class Ops:
             self._check_dependencies(repo, others)
         head = git.rev("HEAD") or ""
         dirty = git.changes()[0] > 0
-        before = {s.name: git.tree_fingerprint(s.paths, s.ignores) for s in repo.services if s.name in others}
+        before = {
+            s.name: (git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths))
+            for s in repo.services if s.name in others
+        }
         ok = True
         if others:
             self.log(f"Building {repo.name}: {', '.join(others)} at {head[:10]}" + (" with uncommitted changes" if dirty else ""))

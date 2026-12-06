@@ -10,15 +10,46 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+_FILE_ENV: dict = {}
+
+
+def _load_env_file(path: Path) -> dict:
+    """KEY=VALUE lines of a compose-style .env file (comments, quotes, export)."""
+    values = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def _get(name: str, default: str = "") -> str:
+    """The environment wins; otherwise the .env file (as compose would load it)."""
+    value = os.environ.get(name)
+    return value if value is not None else _FILE_ENV.get(name, default)
+
+
 def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
+    raw = _get(name, None)
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(name)
+    raw = _get(name, None)
     if raw is None or raw.strip() == "":
         return default
     return int(raw)
@@ -56,17 +87,21 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        # The host CLI reads the same .env compose gives the container, so
+        # `controllerd check --notify` works without exporting anything.
+        global _FILE_ENV
+        _FILE_ENV = _load_env_file(Path(os.environ.get("CONTROLLERD_ENV_FILE", str(REPO_ROOT / ".env"))))
         return cls(
-            repo_root=Path(os.environ.get("CONTROLLERD_REPO_ROOT", "/opt")),
-            compose_dir=Path(os.environ.get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
-            data_dir=Path(os.environ.get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
-            self_service=os.environ.get("CONTROLLERD_SELF_SERVICE", "controllerd"),
+            repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
+            compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
+            data_dir=Path(_get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
+            self_service=_get("CONTROLLERD_SELF_SERVICE", "controllerd"),
             in_container=_env_bool("CONTROLLERD_IN_CONTAINER", False),
-            public_url=os.environ.get("CONTROLLERD_PUBLIC_URL", "").rstrip("/"),
-            discord_webhook_url=os.environ.get("CONTROLLERD_DISCORD_WEBHOOK_URL", "").strip(),
+            public_url=_get("CONTROLLERD_PUBLIC_URL", "").rstrip("/"),
+            discord_webhook_url=_get("CONTROLLERD_DISCORD_WEBHOOK_URL", "").strip(),
             check_interval=_env_int("CONTROLLERD_CHECK_INTERVAL", 3600),
             fetch_timeout=_env_int("CONTROLLERD_FETCH_TIMEOUT", 120),
             cookie_secure=_env_bool("CONTROLLERD_COOKIE_SECURE", True),
             session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600),
-            remote=os.environ.get("CONTROLLERD_REMOTE", "origin"),
+            remote=_get("CONTROLLERD_REMOTE", "origin"),
         )

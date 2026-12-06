@@ -3,6 +3,7 @@ import time
 from conftest import commit, git
 
 from controllerd import engine
+from controllerd.gitrepo import Git
 from controllerd.dockerctl import parse_docker_time
 from controllerd.engine import discover, inspect_repo
 from controllerd.store import Store
@@ -21,10 +22,11 @@ def test_up_to_date_repo_is_ok_and_assumed_built(settings, docker_for, checkout)
     assert st.branch == "main" and st.default_branch == "main"
     assert st.behind == 0 and not st.blockers
     # Images newer than the last commit: recorded as built from HEAD.
-    assert assume == {
+    assert {n: {k: v for k, v in rec.items() if k != "modes"} for n, rec in assume.items()} == {
         "app": {"sha": st.head, "tree": "", "image": "sha256:app_c", "config": ""},
         "web": {"sha": st.head, "tree": "", "image": "sha256:web_c", "config": ""},
     }
+    assert all(rec["modes"] for rec in assume.values())
 
 
 def test_new_commits_on_origin_mean_update(settings, docker_for, upstream):
@@ -48,11 +50,14 @@ def test_running_image_older_than_code_means_rebuild(settings, docker_for, check
 def test_build_record_decides_staleness_by_build_inputs(settings, docker_for, checkout):
     base = git(checkout, "rev-parse", "HEAD")
     commit(checkout, "app/x.txt", "x\n")
+    docker = docker_for()
+    repo = engine.discover(docker, str(settings.repo_root))[0][0]
+    modes = {s.name: Git(str(checkout)).mode_fingerprint(s.paths) for s in repo.services}
     built = {
-        "app": {"repo": str(checkout), "sha": base, "tree": "", "image": "sha256:app_c", "config": ""},
-        "web": {"repo": str(checkout), "sha": base, "tree": "", "image": "sha256:web_c", "config": ""},
+        n: {"repo": str(checkout), "sha": base, "tree": "", "image": f"sha256:{n}_c", "config": "", "modes": modes[n]}
+        for n in ("app", "web")
     }
-    st, assume, _ = status(settings, docker_for(), built)
+    st, assume, _ = status(settings, docker, built)
     assert st.stale_services == ["app"]  # web's context did not change
     assert assume == {}
 

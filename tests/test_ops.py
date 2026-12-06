@@ -40,8 +40,11 @@ def test_update_rebuilds_stale_service_when_nothing_to_pull(settings, docker_for
     commit(checkout, "app/x", "x")
     docker = docker_for()
     ops, _ = make_ops(settings, docker)
-    ops.store.record_build("app", str(checkout), base, image="sha256:app_c")
-    ops.store.record_build("web", str(checkout), base, image="sha256:web_c")
+    from controllerd.gitrepo import Git
+
+    for svc in ops.find("checkout").services:
+        modes = Git(str(checkout)).mode_fingerprint(svc.paths)
+        ops.store.record_build(svc.name, str(checkout), base, image=f"sha256:{svc.name}_c", modes=modes)
     assert ops.update(ops.find("checkout"))
     assert docker.builds == [["app"]]
 

@@ -101,7 +101,15 @@ class Store:
         return self.read("state.json", {}).get("built", {})
 
     def record_build(
-        self, service: str, repo: str, sha: str, assumed: bool = False, tree: str = "", image: str = "", config: str = ""
+        self,
+        service: str,
+        repo: str,
+        sha: str,
+        assumed: bool = False,
+        tree: str = "",
+        image: str = "",
+        config: str = "",
+        modes: str = "",
     ) -> None:
         def fn(state: dict) -> None:
             state.setdefault("built", {})[service] = {
@@ -112,6 +120,7 @@ class Store:
                 "tree": tree,  # fingerprint of uncommitted build inputs ("" = clean)
                 "image": image,  # image ID the service ran right after the build
                 "config": config,  # hash of the compose build settings
+                "modes": modes,  # hash of the tracked inputs' permission bits
             }
 
         self.update("state.json", {}, fn)

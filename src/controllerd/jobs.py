@@ -198,19 +198,20 @@ class JobManager:
                 self._closed = True  # no job may start after shutdown began
             ctx = self._current
         if ctx is not None and not ctx.cancel.cancelled:
-            if reason:
-                ctx.log(reason)
             ctx.cancel.cancel()
+            if reason:
+                # A stalled log write must not hold up shutdown.
+                threading.Thread(target=ctx.log, args=(reason,), daemon=True).start()
         return ctx
 
     def shutdown(self, timeout: float = SHUTDOWN_WAIT) -> None:
         """Refuse new jobs, cancel the running one and wait for it, so its
         commands are stopped (or, for a merge/switch, finished) before the
         process exits and releases the run lock."""
+        deadline = time.monotonic() + timeout
         ctx = self.cancel_current("Console is shutting down: cancelling.", close=True)
         if ctx is None:
             return
-        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._lock:
                 if self._current is not ctx:

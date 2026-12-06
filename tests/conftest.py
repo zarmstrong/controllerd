@@ -16,6 +16,8 @@ def git_env(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("HOME", str(home))
+    # Never the real .env: it holds the live Discord webhook.
+    monkeypatch.setenv("CONTROLLERD_ENV_FILE", str(home / "no.env"))
 
 
 def git(path, *args):

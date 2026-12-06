@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional, Sequence
@@ -41,7 +42,17 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 
 def stop_group(proc: subprocess.Popen, grace: float = GRACE) -> None:
-    """Stop every process in proc's group, whether or not the leader is still alive."""
+    """Stop every process in proc's group, whether or not the leader is still alive.
+
+    Another Ctrl-C or SIGTERM during the grace period must not cut this short
+    (the lock would be released with the command still running): signals are
+    deferred meanwhile and raised afterwards.
+    """
+    with _Shield():
+        _stop_group(proc, grace)
+
+
+def _stop_group(proc: subprocess.Popen, grace: float) -> None:
     pgid = proc.pid  # start_new_session=True makes the leader's pid the group id
     _signal_group(pgid, signal.SIGTERM)
     deadline = time.monotonic() + grace
@@ -118,12 +129,41 @@ _window = threading.local()
 
 
 def deliver(exc: BaseException) -> None:
-    """Raise exc from a signal handler, or defer it while a child is starting."""
+    """Raise exc from a signal handler, or defer it while a child is starting
+    or being stopped. A further signal while the main thread already handles
+    one (the cleanup in an except block) is redundant and dropped, so it can't
+    cut that cleanup short."""
+    if isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt)):
+        return
     if threading.current_thread() is threading.main_thread() and getattr(_window, "depth", 0):
         if getattr(_window, "pending", None) is None:
             _window.pending = exc
         return
     raise exc
+
+
+class _Shield:
+    """Defers signal exceptions (see deliver) for the duration of the block.
+
+    On a clean exit a deferred one is raised; when the block is left by an
+    exception it is dropped, since the caller is already unwinding.
+    """
+
+    def __enter__(self) -> "_Shield":
+        _window.depth = getattr(_window, "depth", 0) + 1
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _window.depth -= 1
+        if _window.depth:
+            return
+        pending, _window.pending = getattr(_window, "pending", None), None
+        if pending is not None and exc_type is None and not _unwinding():
+            raise pending
+
+
+def _unwinding() -> bool:
+    return sys.exc_info()[0] is not None
 
 
 class _Starting:
@@ -198,11 +238,13 @@ def run(
             raise
         if protect:
             try:
-                proc.communicate(timeout=timeout)
-            except BaseException:  # noqa: BLE001 - out of time (or interrupted again)
-                stop_group(proc)
-        else:
-            stop_group(proc)
+                with _Shield():
+                    proc.communicate(timeout=timeout)
+            except BaseException:  # noqa: BLE001 - out of time
+                pass
+            # Hooks may leave background children: stop them too (the leader
+            # has exited, so the checkout change itself is complete).
+        stop_group(proc)
         raise
     finally:
         if cancel is not None and proc is not None:

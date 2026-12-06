@@ -66,8 +66,8 @@ class Git:
 
     # -- queries ------------------------------------------------------------
     @staticmethod
-    def toplevel(path: str) -> Optional[str]:
-        res = procs.run(["git", "-C", path, "rev-parse", "--show-toplevel"], timeout=30)
+    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> Optional[str]:
+        res = procs.run(["git", "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
         # Only drop git's line terminator: whitespace can be part of a path.
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
@@ -96,8 +96,9 @@ class Git:
         it out (a clone made with --single-branch of a feature branch);
         otherwise the default branch would never be seen, or go stale."""
         specs = self._run(["config", "--get-all", f"remote.{remote}.fetch"]).stdout.split()
-        if any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs):
-            return  # the normal fetch already covers every branch
+        wildcard = any(s.lstrip("+") == f"refs/heads/*:refs/remotes/{remote}/*" for s in specs)
+        if wildcard and not any(s.startswith("^") for s in specs):
+            return  # the normal fetch already covers every branch (no exclusions)
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
         res = procs.run(
@@ -121,6 +122,21 @@ class Git:
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+
+    def mode_fingerprint(self, paths: Sequence[str]) -> str:
+        """Hash of the full permission bits of tracked files under paths.
+
+        git records only the executable bit, but COPY keeps the file's mode,
+        so a chmod to 0600 changes the image without changing git's view.
+        """
+        h = hashlib.sha256()
+        for rel in sorted(self.zlist("ls-files", "-z", "--", *paths)):
+            try:
+                mode = os.lstat(os.path.join(self.path, rel)).st_mode
+            except OSError:
+                mode = 0  # deleted: the diff part of the fingerprint covers it
+            h.update(rel.encode("utf-8", "surrogateescape") + f"\0{mode:o}\0".encode())
+        return h.hexdigest()[:32]
 
     def common_dir(self) -> str:
         """The git directory shared by all linked worktrees of this repo."""

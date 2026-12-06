@@ -100,11 +100,16 @@ class Console:
             ops.check(fetch=False)
             return
         built = self.store.built()
+        found = set()
         for repo in ops.repos(refresh=True):
+            found.add(repo.path)
             if repo.path in paths:
                 st, _ = engine.inspect_repo(self.settings, repo, built, fetch=False, cancel=ops.cancel)
                 ops.cancel.check()
                 snap["repos"] = [st.to_dict() if r["path"] == repo.path else r for r in snap["repos"]]
+        # An action can take a repo out of management (its services moved or
+        # stopped): drop its row rather than keep stale actions on it.
+        snap["repos"] = [r for r in snap["repos"] if r["path"] not in paths or r["path"] in found]
         snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
         self.store.save_snapshot(snap)
 

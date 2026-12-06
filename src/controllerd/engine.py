@@ -97,13 +97,26 @@ def _service_paths(
         return os.path.relpath(os.path.realpath(p), base)
 
     def links_of(p: str) -> List[str]:
-        """Symlinks on the way to p inside the repo: retargeting one changes
-        what docker reads without changing the file it pointed to."""
-        found, cur = [], os.path.abspath(p)
-        while cur.startswith(os.path.abspath(top).rstrip("/") + "/"):
-            if os.path.islink(cur):
-                found.append(os.path.relpath(cur, os.path.abspath(top)))
-            cur = os.path.dirname(cur)
+        """Symlinks inside the repo that resolving p goes through, following
+        chains (a link whose target is itself a link, or sits under one):
+        retargeting any of them changes what docker reads without changing
+        the file it pointed to."""
+        top_abs = os.path.abspath(top).rstrip("/") + "/"
+        found: List[str] = []
+        parts = [x for x in os.path.abspath(p).split("/") if x]
+        cur, hops = "/", 0
+        while parts:
+            nxt = os.path.join(cur, parts.pop(0))
+            if os.path.islink(nxt) and hops < 40:
+                hops += 1
+                if nxt.startswith(top_abs):
+                    found.append(os.path.relpath(nxt, top))
+                target = os.readlink(nxt)
+                resolved = os.path.normpath(target if os.path.isabs(target) else os.path.join(cur, target))
+                parts = [x for x in resolved.split("/") if x] + parts
+                cur = "/"
+                continue
+            cur = nxt
         return found
 
     def outside(rel: str) -> bool:
@@ -184,7 +197,9 @@ def _within(path: str, root: str) -> bool:
     return real == base or real.startswith(base.rstrip("/") + "/")
 
 
-def discover(docker: Docker, root: str = "/opt", services: Optional[dict] = None) -> Tuple[List[RepoInfo], List[Skipped]]:
+def discover(
+    docker: Docker, root: str = "/opt", services: Optional[dict] = None, cancel: Optional[CancelToken] = None
+) -> Tuple[List[RepoInfo], List[Skipped]]:
     """Running services that are built from a git checkout under root, grouped by repo."""
     build = docker.build_services(services)
     running = docker.running()
@@ -199,7 +214,9 @@ def discover(docker: Docker, root: str = "/opt", services: Optional[dict] = None
             skipped.append(Skipped(name, ctx, f"build context is outside {root}"))
             continue
         if ctx not in tops:
-            tops[ctx] = Git.toplevel(ctx) if os.path.isdir(ctx) else None
+            if cancel is not None:
+                cancel.check()
+            tops[ctx] = Git.toplevel(ctx, cancel) if os.path.isdir(ctx) else None
         top = tops[ctx]
         if not top:
             skipped.append(Skipped(name, ctx, "build context is not a git checkout"))
@@ -282,7 +299,7 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
         usable = (
             rec.get("repo") == repo.path
             # Records from before image/tree/config tracking can't be verified.
-            and all(k in rec for k in ("tree", "image", "config"))
+            and all(k in rec for k in ("tree", "image", "config", "modes"))
             and git.has_commit(rec.get("sha", ""))
         )
         if usable and not (rec["image"] and rec["image"] == svc.image_id):
@@ -291,6 +308,7 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
             if (
                 rec["config"] != svc.config_hash
                 or rec["tree"] != git.tree_fingerprint(svc.paths, svc.ignores)
+                or rec["modes"] != git.mode_fingerprint(svc.paths)
                 or (rec["sha"] != head and git.changed(rec["sha"], head, svc.paths))
             ):
                 stale.append(svc.name)
@@ -308,7 +326,10 @@ def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[Li
             stale.append(svc.name)
         else:
             # Only a clean tree can be tied to the image by age alone.
-            assume[svc.name] = {"sha": head, "tree": "", "image": svc.image_id, "config": svc.config_hash}
+            assume[svc.name] = {
+                "sha": head, "tree": "", "image": svc.image_id, "config": svc.config_hash,
+                "modes": git.mode_fingerprint(svc.paths),
+            }
     return stale, assume
 
 
@@ -399,14 +420,15 @@ def check_all(
     cancel = cancel or CancelToken()
     cancel.check()
     started = time.time()
-    repos, skipped = discover(docker, str(settings.repo_root))
+    repos, skipped = discover(docker, str(settings.repo_root), cancel=cancel)
     built = store.built()
     # Linked worktrees share remote-tracking refs: concurrent fetches into
     # one git dir fail each other's ref updates, so they take turns.
     fetch_locks: Dict[str, threading.Lock] = {}
     for r in repos:
+        cancel.check()
         try:
-            key = Git(r.path).common_dir()
+            key = Git(r.path, cancel=cancel).common_dir()
         except GitError:
             key = r.path
         r.fetch_lock = fetch_locks.setdefault(key, threading.Lock())
@@ -423,7 +445,10 @@ def check_all(
     cancel.check()
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():
-            store.record_build(service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"], config=rec["config"])
+            store.record_build(
+                service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"],
+                config=rec["config"], modes=rec["modes"],
+            )
     statuses = [st for st, _ in results]
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
     snapshot = {
