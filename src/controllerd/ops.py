@@ -349,7 +349,10 @@ class Ops:
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
         return moved
 
-    def build(self, repo: RepoInfo, services: Optional[Sequence[str]] = None, require_clean: bool = False) -> bool:
+    def build(
+        self, repo: RepoInfo, services: Optional[Sequence[str]] = None, require_clean: bool = False,
+        expect_head: str = "",
+    ) -> bool:
         """docker compose up -d --build for the repo's running services (or a subset).
 
         require_clean: part of an automatic update or switch, which only ever
@@ -380,7 +383,16 @@ class Ops:
             self._check_unchanged_config(repo, [*others, *[s.name for s in repo.services if s.name in deps]])
         else:
             deps = set()
+        # The watch starts before HEAD is read: a switch from here on rewrites
+        # files after `started`, so it counts as a change during the build.
+        started = time.time()
         head = git.rev("HEAD") or ""
+        if expect_head and head != expect_head:
+            # A handed-off automatic build: only the commit that was approved.
+            raise ActionError(
+                f"{repo.name}: the checkout moved to {head[:10] or 'an unreadable commit'} since "
+                f"{expect_head[:10]} was approved; not building automatically"
+            )
         dirty = git.changes()[0] > 0
         if dirty and require_clean:
             # Clean when the update was checked: edited since (an editor, a
@@ -389,7 +401,6 @@ class Ops:
                 f"{repo.name}: tracked files changed since the check; not building automatically. "
                 "Review them, then rebuild by hand"
             )
-        started = time.time()
         if not others:
             self._dep_inputs = {}
         running = {s.name for s in repo.services}
@@ -478,10 +489,10 @@ class Ops:
         if own and ok:
             self.cancel.check()
             if self.defer_self_update:
-                self._pending_self_update = (repo, require_clean)
+                self._pending_self_update = (repo, require_clean, head)
                 self.log("The console's own rebuild is handed off once the other repos are done.")
             else:
-                ok = self._self_update(repo, require_clean)
+                ok = self._self_update(repo, require_clean, head)
         return ok
 
     def refresh_snapshot(self, paths) -> None:
@@ -525,7 +536,7 @@ class Ops:
         # same state before the next scheduled check is news again.
         notify.forget_resolved(self.store, snap, paths, cancel=self.cancel)
 
-    def _self_update(self, repo: RepoInfo, require_clean: bool = False) -> bool:
+    def _self_update(self, repo: RepoInfo, require_clean: bool = False, approved: str = "") -> bool:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
         which builds later: it refuses edits made in the meantime."""
@@ -544,10 +555,14 @@ class Ops:
         # Unique: a retry within the same second must not inherit the
         # called-off marker of the launch before it.
         name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
-        expected = Git(repo.path, cancel=self.cancel).rev("HEAD") if require_clean else ""
-        if require_clean and not expected:
-            self.log(f"{repo.name}: can't read the checked-out commit; not handing off the rebuild")
-            return False
+        # The commit the automatic action validated (passed in: by now, say
+        # after update-all built the other repos, HEAD may have moved).
+        expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
+        if require_clean:
+            now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
+            if not expected or now != expected:
+                self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
+                return False
         args = [
             "--name", name,
             "--init",  # reaps what the build's commands leave behind
@@ -727,10 +742,10 @@ class Ops:
         pending, self._pending_self_update = self._pending_self_update, None
         if pending is None:
             return None
-        repo, require_clean = pending
+        repo, require_clean, head = pending
         self.cancel.check()
         self.log("")
-        return self._self_update(repo, require_clean)
+        return self._self_update(repo, require_clean, head)
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
         """Pull and rebuild every repo that is on main/master and safe to update.

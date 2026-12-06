@@ -126,6 +126,12 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
             m = re.match(r"\s*file:\s*(.+)$", bare)
             if m:
                 extends += _scalars(m.group(1))
+            else:
+                # a merged-in mapping: `<<: *template`, written inline above
+                inline = re.search(r"\{(.*)\}", bare)
+                fm = inline and re.search(r"\bfile:\s*(\"[^\"]*\"|'[^']*'|[^,}]+)", inline.group(1))
+                if fm:
+                    extends += _scalars(fm.group(1))
         if not inside:
             continue
         stripped = bare.strip()
@@ -185,19 +191,30 @@ def _resolve_aliases(text: str) -> str:
         if m.group(2) and m.group(2).strip():
             anchors[m.group(1)] = m.group(2).strip()
             continue
-        # A block value: the list items indented below it.
+        # A block value below it: a list ("- x" items) or a mapping of
+        # scalars ("key: value"), written inline as a flow list or mapping.
         indent = len(line) - len(line.lstrip())
-        items = []
+        items, pairs, child = [], [], None
         for nxt in lines[k + 1:]:
             nb = _strip_comment(nxt).rstrip()
             if not nb.strip():
                 continue
             ni = len(nxt) - len(nxt.lstrip())
-            if ni < indent or (ni == indent and not nb.strip().startswith("-")) or not nb.strip().startswith("-"):
+            stripped = nb.strip()
+            if stripped.startswith("-") and ni >= indent and not pairs:
+                items.append(stripped[1:].strip())
+                continue
+            if ni <= indent or items:
                 break
-            items.append(nb.strip()[1:].strip())
+            child = ni if child is None else child
+            if ni == child and re.match(r"[A-Za-z_<][\w.<-]*:\s*\S", stripped):
+                pairs.append(stripped)
+            elif ni == child:
+                break  # a nested block: beyond this reader
         if items:
             anchors[m.group(1)] = "[" + ", ".join(items) + "]"
+        elif pairs:
+            anchors[m.group(1)] = "{" + ", ".join(pairs) + "}"
     if not anchors:
         return text
 

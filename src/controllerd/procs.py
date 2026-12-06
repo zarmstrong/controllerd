@@ -338,17 +338,26 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
     with _Shield(unwinding):
         # Rescanned after every round: a holder can start another process
         # (say, from its SIGTERM handler) that inherits the pipe.
-        for attempt in range(HOLDER_ROUNDS):
+        attempt = empty = 0
+        while attempt < HOLDER_ROUNDS:
             holders = _pipe_holders(inodes)
             if not holders:
-                return
+                # An empty scan can miss a holder that handed the pipe to a
+                # child and exited mid-scan: done only once the pipes read
+                # EOF, i.e. no process anywhere still holds a write end.
+                if not _writers_remain(fds) or empty >= EMPTY_SCANS:
+                    return
+                empty += 1
+                time.sleep(0.05)
+                continue
+            attempt += 1
             for sig in (signal.SIGTERM, signal.SIGKILL):
                 for pid in holders:
                     try:
                         os.kill(pid, sig)
                     except ProcessLookupError:
                         pass
-                end = time.monotonic() + (grace if attempt == 0 else 1.0)
+                end = time.monotonic() + (grace if attempt == 1 else 1.0)
                 while time.monotonic() < end and any(_alive(pid) for pid in holders):
                     time.sleep(0.05)
                 if not any(_alive(pid) for pid in holders):
@@ -356,6 +365,35 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
 
 
 HOLDER_ROUNDS = 5  # rescans for processes that took over a stopped holder's pipe
+EMPTY_SCANS = 20  # rescans while a write end is open but no holder was seen
+
+
+def _writers_remain(fds) -> bool:
+    """Whether any of the pipes still has a writer: a non-blocking read
+    gives EOF only once every write end is closed. (Output still buffered
+    is read and dropped: the command is over.)"""
+    for fd in fds:
+        try:
+            blocking = os.get_blocking(fd)
+        except OSError:
+            continue
+        try:
+            os.set_blocking(fd, False)
+            for _ in range(1024):  # at most 64 MiB of leftovers
+                if os.read(fd, 65536) == b"":
+                    break  # EOF: no writers left on this one
+            else:
+                return True
+        except BlockingIOError:
+            return True  # empty but open: a writer remains
+        except OSError:
+            continue
+        finally:
+            try:
+                os.set_blocking(fd, blocking)
+            except OSError:
+                pass
+    return False
 
 
 def _pipe_holders(inodes: set) -> set:

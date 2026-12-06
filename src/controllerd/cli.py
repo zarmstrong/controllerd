@@ -13,7 +13,7 @@ from typing import List, Optional
 from . import engine, procs, notify
 from .config import Settings
 from .dockerctl import DockerError
-from .gitrepo import Git, GitError
+from .gitrepo import GitError
 from .ops import ActionError, Ops
 from .store import Busy, Store
 
@@ -193,14 +193,13 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
         try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
-            expected = getattr(args, "expect_head", "")
-            if expected:
-                head = Git(repo.path).rev("HEAD") or ""
-                if head != expected:
-                    print(f"{repo.name}: the checkout moved to {head[:10] or 'an unreadable commit'} since "
-                          f"{expected[:10]} was approved; not building automatically")
-                    return 1
-            return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
+            try:
+                built = ops.build(repo, services, require_clean=args.require_clean,
+                                  expect_head=getattr(args, "expect_head", ""))
+            except ActionError as exc:
+                print(str(exc))
+                return 1
+            return 0 if built else 1
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
             raise
