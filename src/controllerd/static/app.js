@@ -123,7 +123,16 @@
       }
     });
     source.onerror = () => {
-      if (source && source.readyState === EventSource.CLOSED) setStatus("interrupted");
+      if (source && source.readyState === EventSource.CLOSED) {
+        // Closed for good (signed out, say): the job may still be running.
+        // Drop the stream so polling resumes; a refresh shows the real state
+        // (or goes to the sign-in page).
+        source.close();
+        source = null;
+        setStatus("interrupted");
+        subEl.textContent = "Lost the live log; reopen the job to follow it";
+        refreshAll();
+      }
     };
   }
 

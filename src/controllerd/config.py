@@ -25,7 +25,7 @@ def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
     text = read_text(str(path))  # None for a FIFO: never block on one
     if text is None:
         return values
-    lines = text.splitlines()
+    lines = text.removeprefix("\ufeff").splitlines()  # a BOM, as editors may write (compose strips it)
     i = 0
     while i < len(lines):
         line = lines[i].strip()

@@ -71,12 +71,14 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
     relative to that file. See _references."""
     entries, extends = _references(path, env)
     out = list(extends)
-    for files, env_files in entries:
+    for files, env_files, _ in entries:
         out += files + env_files
     return out
 
 
-def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[str], List[str]]], List[str]]:
+def _references(
+    path: str, env: Optional[dict] = None, base: Optional[str] = None,
+) -> Tuple[List[Tuple[List[str], List[str], str]], List[str]]:
     """What a compose file loads besides itself, interpolated with env:
     ([(included files, the env files their project reads)], extends files).
     Include entries are the short `- file` form, flow `[a, b]`, or long
@@ -88,11 +90,15 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
     from .fsutil import read_text
 
     text = _resolve_aliases(read_text(path) or "")
-    base = os.path.dirname(path)
+    # Relative paths resolve against the file's project directory (an
+    # include's project_directory applies to the files it loads, nested ones
+    # included); by default, the file's own directory.
+    here = os.path.dirname(path)
+    base = base or here
 
-    def resolve(f: str) -> str:
+    def resolve(f: str, against: Optional[str] = None) -> str:
         f = _interpolate(f, env or {})
-        return f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f))
+        return f if os.path.isabs(f) else os.path.normpath(os.path.join(against or base, f))
 
     items: List[dict] = []  # raw include entries: key -> [values]
     extends: List[str] = []
@@ -166,8 +172,10 @@ def _references(path: str, env: Optional[dict] = None) -> Tuple[List[Tuple[List[
         dirs = [resolve(d) for d in item.get("project_directory", [])]
         project = dirs[0] if dirs else os.path.dirname(files[0])
         env_files = [resolve(f) for f in item.get("env_file", [])] or [os.path.join(project, ".env")]
-        entries.append((files, env_files))
-    return entries, [resolve(f) for f in extends]
+        entries.append((files, env_files, project))
+    # extends.file: watched as resolved against both directories (compose
+    # versions differ; an extra watched path costs nothing).
+    return entries, list(dict.fromkeys(p for f in extends for p in (resolve(f), resolve(f, here))))
 
 
 _ANCHOR = r"[A-Za-z0-9_.-]+"
@@ -378,19 +386,20 @@ class Docker:
                 found = [os.path.join(self.compose_dir, n) for n in group if os.path.isfile(os.path.join(self.compose_dir, n))]
                 todo += found[:1]
         files: List[str] = []
-        # (file, the environment its ${VARS} resolve from)
-        queue = [(os.path.normpath(f), project_env) for f in todo]
+        # (file, the environment its ${VARS} resolve from, its project directory)
+        top = os.path.dirname(os.path.normpath(todo[0])) if todo else self.compose_dir
+        queue = [(os.path.normpath(f), project_env, top) for f in todo]
         while queue:
-            f, env = queue.pop(0)
+            f, env, base = queue.pop(0)
             if f in files:
                 continue
             files.append(f)
-            entries, extends = _references(f, env)
-            queue += [(x, env) for x in extends]  # same project
-            for included, env_files in entries:
+            entries, extends = _references(f, env, base)
+            queue += [(x, env, base) for x in extends]  # same project
+            for included, env_files, project in entries:
                 files += [e for e in env_files if e not in files]
                 child = _included_env(env_files, env)
-                queue += [(x, child) for x in included]
+                queue += [(x, child, project) for x in included]
         return list(dict.fromkeys(files + self.env_files()))
 
     def _compose(self, *args: str, timeout: float = 180):

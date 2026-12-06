@@ -654,6 +654,13 @@ class Ops:
             self._refuse_hook_changes(git, repo)
         self.cancel.check()
         new = git.rev("HEAD") or ""
+        # What this update inspected: main/master's head, or the merged one.
+        approved = (st.remote_head or "") if st.behind else old
+        if new != approved:
+            raise ActionError(
+                f"{repo.name}: the checkout moved to {new[:10] or 'an unreadable commit'} during the update "
+                f"(expected {approved[:10]}); not building automatically"
+            )
         if old != new:
             repo = self._refind(repo)  # the merge may have changed the compose setup
         if force_build:
@@ -666,7 +673,9 @@ class Ops:
             # Existing records stay valid: their sha..HEAD diff touches no inputs.
             self.log(f"{repo.name}: no running service's build inputs changed; nothing to rebuild")
             return True
-        return self.build(repo, targets, require_clean=True)
+        # Built only if HEAD is still that commit where the build reads it (a
+        # switch while compose's config is validated would build something else).
+        return self.build(repo, targets, require_clean=True, expect_head=approved)
 
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
@@ -731,11 +740,12 @@ class Ops:
             # Re-inspected after the switch: what was checked out, and what a
             # fast-forward would bring in, must pass the same checks.
             raise ActionError(f"{repo.name}: switched to {branch}, but not building: " + "; ".join(st.blockers))
+        approved = (st.remote_head or "") if st.behind else (st.head or "")
         if st.behind:
             self._fast_forward(git, st)
         self._refuse_hook_changes(git, repo)
         self.cancel.check()
-        return self.build(self._refind(repo), require_clean=True)
+        return self.build(self._refind(repo), require_clean=True, expect_head=approved)
 
     def run_deferred_self_update(self) -> Optional[bool]:
         """Start the console's rebuild queued during this run (None if none)."""
