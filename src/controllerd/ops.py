@@ -6,7 +6,7 @@ import os
 import time
 from typing import Callable, List, Optional, Sequence
 
-from . import engine
+from . import engine, procs
 from .config import Settings
 from .dockerctl import Docker, DockerError
 from .engine import RepoInfo, RepoStatus
@@ -626,18 +626,22 @@ class Ops:
             def left() -> float:
                 return max(1.0, deadline - time.monotonic())
 
-            git.mutate(*cmd, timeout=left())
-            if not local:
-                # Part of the switch: done even if a cancel arrived meanwhile.
-                remote = self.settings.remote
-                specs = git.out("config", "--get-all", f"remote.{remote}.fetch", cancellable=False, timeout=left()).split()
-                wanted = f"refs/heads/{branch}:refs/remotes/{remote}/{branch}"
-                if not any(s.lstrip("+") in (wanted, f"refs/heads/*:refs/remotes/{remote}/*") for s in specs):
-                    # Single-branch clone: also fetch this branch from now on
-                    # (what `git remote set-branches --add` does).
-                    git.out("remote", "set-branches", "--add", remote, branch, cancellable=False, timeout=left())
-                git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False, timeout=left())
-                git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False, timeout=left())
+            # Ctrl-C/SIGTERM wait for the whole sequence: interrupted after
+            # the switch, a new branch would be left without its upstream
+            # (and a retry takes the already-on-default path).
+            with procs._Shield():
+                git.mutate(*cmd, timeout=left())
+                if not local:
+                    # Part of the switch: done even if a cancel arrived meanwhile.
+                    remote = self.settings.remote
+                    specs = git.out("config", "--get-all", f"remote.{remote}.fetch", cancellable=False, timeout=left()).split()
+                    wanted = f"refs/heads/{branch}:refs/remotes/{remote}/{branch}"
+                    if not any(s.lstrip("+") in (wanted, f"refs/heads/*:refs/remotes/{remote}/*") for s in specs):
+                        # Single-branch clone: also fetch this branch from now on
+                        # (what `git remote set-branches --add` does).
+                        git.out("remote", "set-branches", "--add", remote, branch, cancellable=False, timeout=left())
+                    git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False, timeout=left())
+                    git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False, timeout=left())
         except GitError as exc:
             raise ActionError(str(exc)) from None
         self._refuse_hook_changes(git, repo)  # the precise reason, if a hook made changes

@@ -111,6 +111,12 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
     return [f if os.path.isabs(f) else os.path.normpath(os.path.join(base, f)) for f in found]
 
 
+def _included_env(path: str) -> dict:
+    from .config import _load_env_file
+
+    return {**_load_env_file(Path(os.path.dirname(path)) / ".env", {}), **os.environ}
+
+
 def _strip_comment(line: str) -> str:
     """line without a trailing # comment (one outside quotes)."""
     quote = ""
@@ -214,7 +220,10 @@ class Docker:
             if f not in main and f.endswith((".yml", ".yaml")):
                 # An included project reads the .env next to it on its own.
                 files.append(os.path.join(os.path.dirname(f), ".env"))
-            todo += [i for i in _includes(f, env) if i not in files]
+            # An included file is interpolated with its own project's
+            # environment: the .env beside it, under the process environment.
+            own_env = env if f in main else _included_env(f)
+            todo += [i for i in _includes(f, own_env) if i not in files]
         return list(dict.fromkeys(files + self.env_files()))
 
     def _compose(self, *args: str, timeout: float = 180):
