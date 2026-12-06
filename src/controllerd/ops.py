@@ -8,7 +8,7 @@ from typing import Callable, List, Optional, Sequence
 
 from . import engine
 from .config import Settings
-from .dockerctl import Docker
+from .dockerctl import Docker, DockerError
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .procs import CancelToken, LogFn
@@ -168,9 +168,18 @@ class Ops:
         matches neither state, so the record is made never to match."""
         git = Git(repo.path, cancel=self.cancel)
         svcs = [s for s in repo.services if s.name in names]
-        images = self.docker.images([s.container for s in svcs])
+        # A pulled compose change can rename containers: ask what runs now.
+        try:
+            now = self.docker.running()
+        except DockerError:
+            now = {}
+        current = {}
         for s in svcs:
-            image = images.get(s.container, ("", None))[0]
+            names_now = now.get(s.name) or [s.container]
+            current[s.name] = names_now if isinstance(names_now, str) else names_now[0]
+        images = self.docker.images(list(current.values()))
+        for s in svcs:
+            image = images.get(current[s.name], ("", None))[0]
             tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
             if (tree, modes) != before.get(s.name):
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")

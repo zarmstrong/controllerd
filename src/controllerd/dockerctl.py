@@ -52,6 +52,11 @@ def parse_docker_time(value: str) -> Optional[float]:
         return None
 
 
+def _unescape(value):
+    """Undo compose config's "$$" escaping of a literal "$"."""
+    return value.replace("$$", "$") if isinstance(value, str) else value
+
+
 def _json_lines(text: str) -> List[dict]:
     text = text.strip()
     if not text:
@@ -95,15 +100,20 @@ class Docker:
                 # The service-level platform picks the build platform too.
                 shaping = {"build": build, "platform": svc.get("platform")}
                 entry["config_hash"] = hashlib.sha256(json.dumps(shaping, sort_keys=True).encode()).hexdigest()[:16]
-            context = (build or {}).get("context")
+            # compose config escapes "$" as "$$" in its output, paths included.
+            context = _unescape((build or {}).get("context"))
             if build and (not context or "://" in context):
                 entry["remote_build"] = True  # built, but not from a local checkout
             elif context:
                 extra = build.get("additional_contexts") or {}
                 extra = list(extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra])
+                extra = [_unescape(str(c)) for c in extra]
                 entry["build"] = {
                     "context": context,
-                    "dockerfile": build.get("dockerfile") or "Dockerfile",
+                    # dockerfile_inline: buildx writes the recipe to a temporary
+                    # directory, so no Dockerfile in the context (nor its
+                    # Dockerfile-specific ignore file) is used. "" says so.
+                    "dockerfile": "" if build.get("dockerfile_inline") else (_unescape(build.get("dockerfile")) or "Dockerfile"),
                     "extra_contexts": [c for c in extra if c and "://" not in c and ":" not in c.split("/", 1)[0]],
                     # Remote sources (git or HTTP URLs) can't be checked or tracked.
                     "remote_contexts": [
@@ -114,7 +124,7 @@ class Docker:
                     "service_contexts": sorted({c[len("service:"):] for c in extra if str(c).startswith("service:")}),
                     "config_hash": entry["config_hash"],
                     # File-backed build secrets: inputs too, tracked by file metadata.
-                    "secret_files": _secret_files(build, top_secrets),
+                    "secret_files": [_unescape(f) for f in _secret_files(build, top_secrets)],
                     # Environment-backed build secrets: their values can't be
                     # tracked, but the build still has to bypass the cache.
                     "secret_envs": _secret_envs(build, top_secrets),

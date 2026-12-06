@@ -110,7 +110,8 @@ class Console:
                 unresolved = old_error.startswith("fetch failed") and not ops.fetched_ok(repo.path)
                 st, _ = engine.inspect_repo(
                     self.settings, repo, built, fetch=False, cancel=ops.cancel,
-                    remote_default=ops.remote_default(repo.path),
+                    # A new job's Ops hasn't fetched: use what the last check heard.
+                    remote_default=ops.remote_default(repo.path) or (previous.get(repo.path) or {}).get("remote_default"),
                     fetch_error=old_error if unresolved else "",
                 )
                 ops.cancel.check()
@@ -131,10 +132,18 @@ class Console:
         ops = self.ops_factory(ctx)
         results = ops.update_all()
         self._refresh(ops, {r.path for r in ops.repos()})
-        built = sum(1 for _, r in results if r in ("built", "console rebuild started"))
-        if not results:
+        console = f"{self.settings.self_service} (console)"
+        handoff = dict(results).get(console)
+        repos = [(n, r) for n, r in results if n != console]
+        if not repos:
             return JobResult(True, "nothing to update")
-        return JobResult(built == len(results), f"{built} of {len(results)} repo(s) built")
+        built = sum(1 for _, r in repos if r == "built")
+        summary = f"{built} of {len(repos)} repo(s) built"
+        if handoff is not None:
+            started = handoff == "console rebuild started"
+            summary += "; console rebuild " + ("started in the background (see its log)" if started else "not started")
+            return JobResult(built == len(repos) and started, summary)
+        return JobResult(built == len(repos), summary)
 
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):

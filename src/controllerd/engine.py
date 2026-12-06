@@ -124,9 +124,10 @@ def _service_paths(
     def outside(rel: str) -> bool:
         return rel == ".." or rel.startswith("../")
 
-    df = dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)
+    # dockerfile "" = inline recipe: only the context's .dockerignore applies.
+    df = (dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile)) if dockerfile else ""
     ctx = rel_of(context)
-    ignore_file = ignore_file_for(context, df)
+    ignore_file = ignore_file_for(context, df) if df else os.path.join(context, ".dockerignore")
     paths = [ctx]
     ignores: Dict[str, List[str]] = {ctx: [ignore_file]}
     external: List[str] = []
@@ -144,12 +145,12 @@ def _service_paths(
             external.append(e)
         else:
             add(rel, os.path.join(e, ".dockerignore"))
-    for p in [context, df, *extra]:
+    for p in [context, *([df] if df else []), *extra]:
         for link in links_of(p):
             add(link, "")
     # Read by the builder no matter what .dockerignore excludes, and (for the
     # ignore files) existing or not yet: creating one changes what is sent.
-    for p in (df, df + ".dockerignore", os.path.join(context, ".dockerignore"),
+    for p in (*([df, df + ".dockerignore"] if df else []), os.path.join(context, ".dockerignore"),
               *[os.path.join(e, ".dockerignore") for e in extra]):
         rel = rel_of(p)
         if outside(rel):
@@ -287,6 +288,7 @@ class RepoStatus:
     head: Optional[str] = None
     head_subject: str = ""
     remote_head: Optional[str] = None
+    remote_default: Optional[str] = None  # the default branch the remote last reported
     behind: int = 0
     ahead: int = 0
     tracked_changes: int = 0
@@ -407,6 +409,7 @@ def inspect_repo(
                     ) or remote_default
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
+        st.remote_default = remote_default
         st.default_branch = git.default_branch(settings.remote, prefer=remote_default)
         st.branch = git.current_branch()
         st.head = git.rev("HEAD")
@@ -419,15 +422,18 @@ def inspect_repo(
         remote_ref = f"refs/remotes/{settings.remote}/{st.default_branch}"
         short_ref = f"{settings.remote}/{st.default_branch}"
         st.remote_head = git.rev(remote_ref)
-        st.behind = git.count(f"HEAD..{remote_ref}")
-        st.ahead = git.count(f"{remote_ref}..HEAD")
+        # Count against that commit, not the ref: a linked worktree's fetch
+        # can move the shared ref mid-inspection.
+        upstream = st.remote_head or remote_ref
+        st.behind = git.count(f"HEAD..{upstream}")
+        st.ahead = git.count(f"{upstream}..HEAD")
         if st.behind:
-            st.incoming = git.log(f"HEAD..{remote_ref}", limit=15)
+            st.incoming = git.log(f"HEAD..{upstream}", limit=15)
         stale, assume = stale_services(git, repo, st.head or "", built)
         st.stale_services = stale
         if not st.on_default:
             st.default_elsewhere = git.worktree_branches().get(st.default_branch)
-        has_submodules = git.has_path("HEAD", ".gitmodules") or git.has_path(remote_ref, ".gitmodules")
+        has_submodules = git.has_path("HEAD", ".gitmodules") or git.has_path(upstream, ".gitmodules")
     except GitError as exc:
         st.state = ERROR
         st.error = str(exc)
