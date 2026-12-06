@@ -59,6 +59,15 @@ def parse_docker_time(value: str) -> Optional[float]:
         return None
 
 
+def _env_args(args) -> List[str]:
+    """Build args whose value compose takes from the environment."""
+    if isinstance(args, dict):
+        return sorted(k for k, v in args.items() if v is None)
+    if isinstance(args, list):
+        return sorted(str(a) for a in args if "=" not in str(a))
+    return []
+
+
 def _unescape(value):
     """Undo compose config's "$$" escaping of a literal "$"."""
     return value.replace("$$", "$") if isinstance(value, str) else value
@@ -79,6 +88,13 @@ class Docker:
 
     cancel: Optional[procs.CancelToken] = None  # set by Ops: reads stop when its job is cancelled
 
+    def _project_env(self) -> dict:
+        """What compose resolves variables from: the project's .env file,
+        overridden by the process environment."""
+        from .config import _load_env_file
+
+        return {**_load_env_file(Path(self.compose_dir) / ".env"), **os.environ}
+
     def _compose(self, *args: str, timeout: float = 180):
         return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
 
@@ -90,6 +106,7 @@ class Docker:
         data = json.loads(res.stdout)
         services = data.get("services", {})
         top_secrets = data.get("secrets") or {}
+        env = self._project_env()  # read once per call: .env edits count on the next one
         result = {}
         for name, svc in services.items():
             deps = svc.get("depends_on") or {}
@@ -108,9 +125,15 @@ class Docker:
                 shaping = {"build": build, "platform": svc.get("platform")}
                 # Without one, compose builds for DOCKER_DEFAULT_PLATFORM.
                 # Only counted when set, so unset keeps earlier records valid.
-                default_platform = os.environ.get("DOCKER_DEFAULT_PLATFORM", "").strip()
+                default_platform = (env.get("DOCKER_DEFAULT_PLATFORM") or "").strip()
                 if default_platform and not svc.get("platform") and not build.get("platforms"):
                     shaping["default_platform"] = default_platform
+                # `args: [NAME]` renders as NAME: null; compose takes the value
+                # from its environment when building. Only those are added, so
+                # other services' hashes (and records) stay as they were.
+                unresolved = _env_args(build.get("args"))
+                if unresolved:
+                    shaping["env_args"] = {k: env.get(k) for k in unresolved}
                 entry["config_hash"] = hashlib.sha256(json.dumps(shaping, sort_keys=True).encode()).hexdigest()[:16]
             # compose config escapes "$" as "$$" in its output, paths included.
             context = _unescape((build or {}).get("context"))

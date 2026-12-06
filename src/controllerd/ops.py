@@ -58,6 +58,7 @@ class Ops:
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
         self._dep_inputs: dict = {}  # dependency service -> (paths, ignores), from _check_dependencies
+        self._prior_records: dict = {}  # build records replaced by the incomplete marker
         self._fetch_errors: dict = {}  # repo path -> error of this Ops' failed fetch
         # Multi-repo runs (update all, CLI update) hand the console's own
         # rebuild off last, so its helper doesn't wait out the rest of the run.
@@ -230,7 +231,9 @@ class Ops:
                 moved.append(s.name)
             if s.name in along and (not image or image == s.image_id):
                 # A dependency compose built (say, for a service: context) but
-                # didn't recreate: its container still runs the old image.
+                # didn't recreate: its container still runs the old image, so
+                # its record from before the build stands.
+                self.store.set_builds({s.name: self._prior_records.get(s.name)})
                 continue
             self.store.record_build(s.name, repo.path, head, tree=tree, image=image, config=s.config_hash, modes=modes)
         return moved
@@ -303,20 +306,23 @@ class Ops:
                 # services' builds, whose own cache keys don't see the change.
                 with_secrets = sorted(set(with_secrets) | set(others))
             code = 0
+            # Until _record replaces them, the services compose may recreate
+            # count as needing a rebuild: a build that fails or is cancelled
+            # part-way may already have restarted containers with images
+            # nobody verified. One write for all, done before the last check.
+            marked = [*others, *rebuilt_along]
+            self._prior_records = {n: self.store.built().get(n) for n in marked}
+            incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
+                          "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
+            self.store.set_builds({n: dict(incomplete) for n in marked})
             if require_clean and git.changes()[0]:
-                # Re-checked right before docker reads the files: fingerprinting
-                # can take a while, and edits made meanwhile were never checked.
+                # Re-checked last, right before docker reads the files:
+                # edits made since the update's check were never vetted.
+                self.store.set_builds(self._prior_records)  # nothing was built
                 raise ActionError(
                     f"{repo.name}: tracked files changed since the check; not building automatically. "
                     "Review them, then rebuild by hand"
                 )
-            # Until _record replaces it, the service counts as needing a
-            # rebuild: a build that fails or is cancelled part-way may already
-            # have restarted containers with images nobody verified.
-            # (The selected services only: a dependency compose doesn't
-            # recreate keeps its old container, and its record stays valid.)
-            for name in others:
-                self.store.record_build(name, repo.path, head, tree=INCOMPLETE, image="", config="", modes="")
             if with_secrets:
                 code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
             if code == 0:

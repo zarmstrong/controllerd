@@ -128,6 +128,19 @@ class Store:
 
         self.update("state.json", {}, fn)
 
+    def set_builds(self, records: dict) -> None:
+        """Replace build records as they are: service -> record, or None to
+        remove one (restoring what was there before a build)."""
+        def fn(state: dict) -> None:
+            built = state.setdefault("built", {})
+            for service, record in records.items():
+                if record is None:
+                    built.pop(service, None)
+                else:
+                    built[service] = record
+
+        self.update("state.json", {}, fn)
+
     # -- snapshot of the last check --------------------------------------------
     def save_snapshot(self, snapshot: dict) -> None:
         self._write("snapshot.json", snapshot)
