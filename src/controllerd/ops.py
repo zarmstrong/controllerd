@@ -56,6 +56,7 @@ class Ops:
         self._repos: Optional[List[RepoInfo]] = None
         self._services: Optional[dict] = None
         self._remote_defaults: dict = {}  # repo path -> default branch the remote reported
+        self._dep_inputs: dict = {}  # dependency service -> (paths, ignores), from _check_dependencies
         self._fetch_errors: dict = {}  # repo path -> error of this Ops' failed fetch
         # Multi-repo runs (update all, CLI update) hand the console's own
         # rebuild off last, so its helper doesn't wait out the rest of the run.
@@ -161,7 +162,9 @@ class Ops:
                     seen.add(dep)
                     stack.append(dep)
         refused = []
+        self._dep_inputs = {}
         for dep in sorted(seen):
+            self.cancel.check()
             entry = services.get(dep, {})
             if dep == self.settings.self_service and self.settings.in_container:
                 refused.append(f"{dep} (this console; rebuild it on its own)")
@@ -174,14 +177,19 @@ class Ops:
             build = entry.get("build")
             if not build:
                 continue  # image-only: compose just starts it
-            top = Git.toplevel(build["context"]) if os.path.isdir(build["context"]) else None
+            top = Git.toplevel(build["context"], cancel=self.cancel) if os.path.isdir(build["context"]) else None
             if not top or os.path.realpath(top) != os.path.realpath(repo.path):
                 refused.append(f"{dep} ({build['context']})")
                 continue
-            _, external, _ = engine._service_paths(top, build["context"], build["dockerfile"], build.get("extra_contexts", ()))
+            dep_paths, external, dep_ignores = engine._service_paths(
+                top, build["context"], build["dockerfile"], build.get("extra_contexts", ())
+            )
             external += build.get("remote_contexts", [])
             if external:
                 refused.append(f"{dep} (builds from {', '.join(external)})")
+            else:
+                # Compose rebuilds it too: its inputs are watched during the build.
+                self._dep_inputs[dep] = (dep_paths, dep_ignores)
         if refused:
             raise ActionError(
                 f"{repo.name}: building {', '.join(names)} would also build dependencies it can't vouch for: "
@@ -254,6 +262,12 @@ class Ops:
                 "Review them, then rebuild by hand"
             )
         started = time.time()
+        if not others:
+            self._dep_inputs = {}
+        deps_before = {
+            d: (git.tree_fingerprint(p, ign), git.mode_fingerprint(p))
+            for d, (p, ign) in self._dep_inputs.items() if d not in others
+        }
         before = {
             s.name: (git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths))
             for s in repo.services if s.name in others
@@ -289,6 +303,12 @@ class Ops:
                 code = self.docker.up_build(others, self.log, cancel=self.cancel)
             if code == 0:
                 moved = self._record(repo, others, head, before, started)
+                for dep, (p, ign) in self._dep_inputs.items():
+                    if dep in deps_before and (
+                        (git.tree_fingerprint(p, ign), git.mode_fingerprint(p)) != deps_before[dep]
+                        or (git.newest_input_time(p, ign) or 0) > started
+                    ):
+                        moved.append(dep)  # rebuilt along as a dependency
                 self.log(f"Built and restarted: {', '.join(others)}")
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an

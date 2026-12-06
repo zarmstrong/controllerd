@@ -195,6 +195,7 @@ class Git:
         """
         names = set(self.zlist("diff", "--name-only", "-z", "HEAD", "--", *paths))
         names |= set(self.context_files(paths, ignores))
+        names |= set(self.hidden_changes(paths))  # edits git status doesn't show
         newest: Optional[float] = None
         for rel in names:
             if self.cancel is not None:
@@ -464,6 +465,8 @@ class Git:
                 changed.append(rel)  # assume-unchanged but deleted: a real change
         if not flagged:
             return changed
+        # git compares the executable bit unless core.fileMode is off.
+        filemode = self._run(["config", "--type=bool", "--get", "core.fileMode"]).stdout.strip() != "false"
         index = {}
         for entry in self.zlist("ls-files", "-z", "-s", "--", *flagged):
             meta, _, rel = entry.partition("\t")
@@ -480,6 +483,11 @@ class Git:
             if mode == "120000" or not os.path.isfile(full):
                 changed.append(rel)  # a type change; hashed as such
                 continue
+            if filemode and mode in ("100644", "100755"):
+                executable = bool(os.lstat(full).st_mode & 0o100)
+                if executable != (mode == "100755"):
+                    changed.append(rel)  # only the executable bit changed
+                    continue
             res = self._run(["hash-object", "--", rel])  # same filters as git add
             if res.returncode != 0 or res.stdout.strip() != blob:
                 changed.append(rel)

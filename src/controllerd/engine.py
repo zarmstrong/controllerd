@@ -404,9 +404,12 @@ def inspect_repo(
             try:
                 with repo.fetch_lock or contextlib.nullcontext():
                     git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
-                    remote_default = git.fetch_default(
-                        settings.remote, timeout=settings.fetch_timeout, cancel=cancel
-                    ) or remote_default
+                    reported = git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                    if reported is None:
+                        # Upstream has neither main nor master now: refs cached
+                        # from an earlier fetch must not be offered as one.
+                        raise GitError(f"{settings.remote} has no main or master branch")
+                    remote_default = reported
             except GitError as exc:
                 st.error = f"fetch failed: {exc}"
         st.remote_default = remote_default
