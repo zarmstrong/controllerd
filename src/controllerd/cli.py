@@ -75,8 +75,8 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     ops.defer_self_update = True
     failures = 0
-    try:
-        with store.run_lock(timeout=args.wait_lock):
+    with store.run_lock(timeout=args.wait_lock):
+        try:
             snap = ops.check(fetch=True)
             statuses = [engine.status_from_dict(r) for r in snap["repos"]]
             auto = [s for s in statuses if s.auto]
@@ -133,9 +133,11 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
-        return 1 if failures else 0
-    finally:
-        _after_action(ops, store, None)
+        finally:
+            # Still under the run lock: a check started after this action
+            # must not be outdated by it.
+            _after_action(ops, store, None)
+    return 1 if failures else 0
 
 
 def _after_action(ops: Ops, store: Store, targets) -> None:
@@ -144,7 +146,14 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
     earlier. targets: repo arguments, or None for every repo."""
     try:
         repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
-        rows = [ops.status(r, fetch=False).to_dict() for r in repos]
+        previous = {r["path"]: r for r in (store.snapshot() or {}).get("repos", [])}
+        rows = []
+        for r in repos:
+            row = ops.status(r, fetch=False).to_dict()
+            old = (previous.get(r.path) or {}).get("error") or ""
+            if old.startswith("fetch failed") and not ops.fetched_ok(r.path) and not row.get("error"):
+                row["error"] = old  # unresolved: a local action can't clear an outage
+            rows.append(row)
         notify.forget_resolved(store, {"repos": rows}, [r.path for r in repos])
     except Exception:  # noqa: BLE001 - at least keep older checks quiet
         notify.outdate(store)
@@ -152,27 +161,31 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    try:
-        with store.run_lock(timeout=args.wait_lock):
+    with store.run_lock(timeout=args.wait_lock):
+        try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
             return 0 if ops.build(repo, services, require_clean=args.require_clean) else 1
-    finally:
-        _after_action(ops, store, [args.repo])
+        finally:
+            # Still under the run lock: a check started after this action
+            # must not be outdated by it.
+            _after_action(ops, store, [args.repo])
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    try:
-        with store.run_lock(timeout=args.wait_lock):
+    with store.run_lock(timeout=args.wait_lock):
+        try:
             repo = ops.find(args.repo)
             st = ops.status(repo)
             if not args.yes and sys.stdin.isatty():
                 if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
                     return 1
             return 0 if ops.switch(repo) else 1
-    finally:
-        _after_action(ops, store, [args.repo])
+        finally:
+            # Still under the run lock: a check started after this action
+            # must not be outdated by it.
+            _after_action(ops, store, [args.repo])
 
 
 def cmd_check(settings: Settings, store: Store, args) -> int:

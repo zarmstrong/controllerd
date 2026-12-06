@@ -79,6 +79,10 @@ def _includes(path: str, env: Optional[dict] = None) -> List[str]:
             if inside:
                 found += _scalars(bare[len("include:"):])
             continue
+        # extends: {file: ...}, or `file:` indented under extends: a service's
+        # settings (build ones included) can come from that file.
+        for m in re.finditer(r"\bfile:\s*([\"']?)([^,}\s\"']+\.ya?ml)\1", bare):
+            found.append(m.group(2))
         if not inside:
             continue
         m = re.match(r"\s*(?:-\s*)?(?:([A-Za-z_]+):)?\s*(.*)$", bare)
