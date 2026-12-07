@@ -1,0 +1,56 @@
+name: Feature request
+description: A change to what controllerd checks, does or shows
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Rough ideas that still need shaping fit better in [Ideas](https://github.com/zarmstrong/controllerd/discussions/categories/ideas). Open an issue once it's clear what should change.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you're trying to do, and where controllerd gets in the way or falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What controllerd should do. Include CLI flags, console changes or Discord notice text if you have them in mind.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Repo status and rebuilds
+        - Registry images and changelogs
+        - Discord notices
+        - Web console
+        - CLI
+        - Settings (.env)
+        - Deploy
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety
+      description: |
+        controllerd only fetches, fast-forwards and switches managed repos, never builds or switches a repo with uncommitted tracked changes automatically (a manual build still can), and runs every git or Compose action under the shared run lock. Does this change touch any of that? If so, how does it stay safe?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Workarounds you use now, or other ways to get the same result.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for this.
+          required: true
