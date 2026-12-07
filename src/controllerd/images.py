@@ -334,7 +334,9 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
             s = tag_shape(v) if shape else None
             if s and s[0] == shape:
                 return s[1]
-            return _numeric(v)
+            # Otherwise only a bare version: a suffix is another channel or
+            # build (-develop, -alpine, -ls329-debug), not this image's.
+            return _numeric(v) if re.fullmatch(r"\d+(?:\.\d+)*", v) else ()
 
         def within(v: Tuple[int, ...]) -> bool:
             lo, hi = v[:len(o_num)], v[:len(n_num)]
