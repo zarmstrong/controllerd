@@ -218,3 +218,12 @@ def test_the_images_tab_says_not_checked_before_the_first_image_check(client, se
     assert "not checked" in tabs
     Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": []})
     assert "not checked" not in client.get("/partials/tabs").text
+
+
+
+def test_update_all_says_it_also_rebuilds_stale_services(client):
+    # (review r1) update-all also picks repos whose services are only stale (state rebuild).
+    login(client)
+    page = client.get("/").text
+    button = re.search(r'<button[^>]*data-endpoint="/api/update-all".*?</button>', page, re.S).group(0)
+    assert "stale" in button and "restart" in button
