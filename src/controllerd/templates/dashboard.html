@@ -30,9 +30,9 @@
           {{ icon("refresh") }}<span class="btn-text"><span>Check for updates</span><small>fetch only, changes nothing</small></span>
         </button>
         <button class="btn btn-primary" data-endpoint="/api/update-all" data-tabs="all source"
-                title="Pull and rebuild every repo that is on main/master and has new commits"
-                data-confirm="Pull and rebuild every repo that is on main/master and has updates?">
-          {{ icon("download") }}<span class="btn-text"><span>Update all on main</span><small>pull &amp; rebuild source repos</small></span>
+                title="For every repo on main/master: pull new commits, and rebuild and restart its services that are behind the code (stale ones too, with no new commits)"
+                data-confirm="For every repo on main/master: pull new commits and rebuild and restart the services that are behind (including stale ones)?">
+          {{ icon("download") }}<span class="btn-text"><span>Update all on main</span><small>pull, rebuild &amp; restart what's behind</small></span>
         </button>
       </div>
     </div>
