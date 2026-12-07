@@ -19,6 +19,7 @@ import json
 import re
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -74,6 +75,7 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
+CHANGELOG_FORMAT = "tags1"  # part of the cache key: a new way of compiling recompiles every changelog once
 MAX_RELEASE_PAGES = 3
 NOTES_GRACE = 7 * 24 * 3600  # a release without notes this recent may get them still
 RELEASES_PER_PAGE = 100
@@ -432,6 +434,243 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     return picked, how
 
 
+_PRE_TAG = r"[-.]?(rc|beta|alpha|preview|pre|dev|snapshot|nightly|canary|insiders|b|a)[-.]?(\d*)"
+_PRE_RANK = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "insiders": 0,
+             "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "rc": 4}
+
+
+def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str, str]]:
+    """A version plus one pre-release marker, and any variant after it:
+    1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
+    (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
+    itself). None for anything else (a stable version)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)[-.]?(rc|beta|alpha|preview|pre|dev|snapshot|nightly|canary|insiders|b|a)(\d*)"
+                     r"((?:\.[0-9A-Za-z]+|-\d+)*)((?:-[A-Za-z][\w.-]*)?)", v, re.I)
+    if not m:
+        return None
+    # The identifiers after the marker, compared as SemVer does: numbers
+    # before words, fewer before more (rc < rc.1 < rc.2 < rc.2a, rc1 = rc.1).
+    ids = ([m.group(3)] if m.group(3) else []) + [x for x in re.split(r"[-.]", m.group(4)) if x]
+    key = tuple((0, int(x), "") if x.isdigit() else (1, 0, x.lower()) for x in ids)
+    marker = m.group(2).lower()
+    return tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[marker],) + key, m.group(5).lower(), marker
+
+
+def taggable(old: dict, new: dict) -> bool:
+    """Whether both versions are version numbers (not a moving label or a
+    hash), so the releases between them can be picked from the tag list."""
+    old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
+    return bool(old_v and new_v and old_v != new_v and tag_shape(old_v) and tag_shape(new_v))
+
+
+def _vnorm(t: str) -> str:
+    """_norm, without semver build metadata (2.0.0-rc1+build.1: no part of
+    the version's order)."""
+    return re.sub(r"\+[0-9A-Za-z.-]+$", "", _norm(t))
+
+
+def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple[List[List[str]], Optional[List[str]]]:
+    """The repo's tags after old's version up to new's, newest version first
+    (each as the tag names that normalize to it: v1.0 and 1.0), and new's
+    own entry among them (None: it isn't tagged). The tag list is complete (git's own),
+    so this goes by version alone, never by date or list position:
+    - Versions of the same shape compare in full (6.4.4-ls325 < 6.4.4-ls326).
+    - Otherwise bare version numbers count (a suffix is another channel or
+      build: -develop, -alpine, -ls329-debug), compared on the length each
+      side gives (`7` -> `8` takes every 8.x).
+    - Pre-releases count only for a pre-release image, and only of its own
+      version: 1.0.0-rc1 -> 1.0.0-rc3 takes rc2 and rc3; 1.0.0 -> 2.0.0-rc1
+      takes 1.5.0 and 2.0.0's betas up to rc1."""
+    # A short number is a moving major tag (`7`, `v8`, pointing at the newest
+    # 7.x) when longer versions of it are tagged too; otherwise it's a release
+    # number of its own (`123`, `124`).
+    # (Never one the image's own labels name: `1 -> 2` with tags v1, v1.1, v2.)
+    # The same for a moving minor tag (`7.4` for the newest 7.4.x): a version
+    # of one or two numbers with longer versions under it.
+    # With the commits the tags point to (git's list), that's known: a moving
+    # tag points at the same commit as the newest version under it, a release
+    # `v2` at its own (v1, v2, v2.1, v3 are all releases).
+    oids = tags if isinstance(tags, dict) else None
+    plain = {_norm(t) for t in tags if re.fullmatch(r"[vV]?\d+(?:\.\d+)*", t)}
+    detailed = {".".join(p.split(".")[:k]) for p in plain for k in range(1, p.count(".") + 1)}
+    newest: Dict[str, Tuple[Tuple[int, ...], str]] = {}  # prefix -> (version, commit) of its newest version
+    under: Dict[str, set] = {}  # prefix -> the commits of the versions under it
+    if oids is not None:
+        for t, oid in oids.items():
+            n = _norm(t)
+            if re.fullmatch(r"\d+(?:\.\d+)+", n):
+                num = tuple(int(x) for x in n.split("."))
+                for k in range(1, n.count(".") + 1):
+                    prefix = ".".join(n.split(".")[:k])
+                    if prefix not in newest or num > newest[prefix][0]:
+                        newest[prefix] = (num, oid)
+                    under.setdefault(prefix, set()).add(oid)
+    labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
+    # An image tag (`8`) names its line: a git tag of that name is the line's
+    # moving alias when longer versions are tagged under it, wherever it points.
+    lines = {line for line in (_line_of(old), _line_of(new)) if line}
+    names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
+    aliases: List[str] = []  # moving tags left out: spellings of the version on their commit
+    for t in sorted(tags):
+        m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
+        if m and m.group(1) not in labelled and (
+                # A line's tag: moving when it points at a version under it
+                # (the newest, or one it lags behind); a fixed `v2` on a
+                # commit of its own is a release.
+                (m.group(1) in lines and (oids[t] in under.get(m.group(1), ()) if oids is not None
+                                          else m.group(1) in detailed))
+                or (_moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed)):
+            aliases.append(t)
+            continue
+        names.setdefault(_norm(t), []).append(t)
+    if oids is not None:
+        # Its release notes can be under the alias (v2 and v2.0 on one commit,
+        # notes under v2): the alias is another spelling of that version.
+        for t in aliases:
+            same = [k for k, ts in names.items() if any(oids.get(x) == oids[t] for x in ts)]
+            if same:
+                names[max(same, key=lambda k: (len(k), k))].append(t)
+    old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
+    variant_tagged = False
+    if new_v not in names:
+        # Image tags often add a variant the tags don't have (`0.53.0-alpine`
+        # for v0.53.0, `8-alpine` for the 8.x versions): the version itself,
+        # when both carry the same variant and it isn't a pre-release marker.
+        cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", _vnorm(v)) for v in (old_v, new_v)]  # (+build.2 off)
+        if cores[0] and cores[1]:
+            (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()
+            # Only when the repo doesn't tag that variant itself (then its
+            # own tags, v1.1.0-alpine, are the versions in between).
+            variant_tagged = bool(n_rest) and any(re.fullmatch(r"\d+(?:\.\d+)*" + re.escape(n_rest), k) for k in names)
+            if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest) and not variant_tagged:
+                old_v, new_v = o_core, n_core
+            elif n_rest and o_rest.endswith(n_rest) and _PRERELEASE.match(o_rest[:-len(n_rest)] or "-") \
+                    and not _PRERELEASE.match(n_rest) and not variant_tagged:
+                # 1.0.0-rc1-alpine -> 1.0.0-alpine: the plain rc to the plain release.
+                old_v, new_v = o_core + o_rest[:-len(n_rest)], n_core
+    # A label with build metadata the tags don't carry (2.0.0+build.1 for v2.0.0).
+    if new_v not in names and _vnorm(new_v) in names:
+        new_v = _vnorm(new_v)
+    if old_v not in names and _vnorm(old_v) in names:
+        old_v = _vnorm(old_v)
+    # A pre-release image variant (1.0.0-rc3-alpine) of a repo that tags its
+    # pre-releases plain (v1.0.0-rc3): compared without the variant.
+    plain_pre = False
+    n_pk0 = _prerelease_key(_vnorm(new_v))
+    if n_pk0 and n_pk0[2] and not any((_prerelease_key(_vnorm(k)) or ((), (), None))[2] == n_pk0[2] for k in names):
+        plain_pre = True
+        new_v = _vnorm(new_v)  # (+build.2 after the variant: off first)
+        if new_v.lower().endswith(n_pk0[2]):
+            new_v = new_v[:len(new_v) - len(n_pk0[2])]
+        o_pk0 = _prerelease_key(_vnorm(old_v))
+        if o_pk0 and o_pk0[2] == n_pk0[2] and _vnorm(old_v).lower().endswith(o_pk0[2]):
+            old_v = _vnorm(old_v)[:len(_vnorm(old_v)) - len(o_pk0[2])]
+    tagged = new_v in names
+    old_exact = old_v in names
+    new_key, old_key = new_v, old_v
+    # Build metadata (+build.1) is no part of the order: compared without it.
+    old_v, new_v = _vnorm(old_v), _vnorm(new_v)
+    s_old, s_new = tag_shape(old_v), tag_shape(new_v)
+    o_pk, n_pk = _prerelease_key(old_v), _prerelease_key(new_v)
+    o_num, n_num = _numeric(old_v, pre=True), _numeric(new_v, pre=True)
+    o_pre, n_pre = not _numeric(old_v), not _numeric(new_v)
+    # GitHub calls new (and old) a pre-release though the names don't say so
+    # (2.0.0-1 -> 3.0.0-1): stable versions in between count, the release of
+    # new's own version doesn't.
+    flagged = bool(new.get("flagged_pre"))
+    if flagged:
+        n_pre = True
+        o_pre = o_pre or bool(old.get("flagged_pre"))  # (GitHub's flag on the installed one, read too)
+    # Versions of one shape compare in full; not for pre-releases, whose
+    # stable versions in between have another shape.
+    shape = s_new[0] if (s_old and s_new and s_old[0] == s_new[0] and s_new[1] and not (o_pk or n_pk)) else ""
+    if not shape and not (o_num and n_num):
+        return [], tagged
+    found: List[Tuple[tuple, str]] = []
+    for key in names:
+        v = _vnorm(key)
+        if key == old_key or (v == new_v and key != new_key):
+            continue  # the installed version, or another build of the target's: not the image's
+        if key == new_key:
+            continue  # the target itself: always, first (below)
+        s = tag_shape(v)
+        if shape and s and s[0] == shape:
+            if s_old[1] < s[1] <= s_new[1]:  # type: ignore[index]
+                found.append(((s[1], 1, (0, 0), ()), key))
+        elif shape and (tagged or variant_tagged) and not flagged:
+            continue  # the target's shape is tagged here: only that shape counts
+        elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
+                tagged and s and s_new and s[0] == s_new[0] and _numeric(v))):
+            # A bare version, or one shaped like the target (1.0.0-rc1-alpine
+            # -> 1.0.0-alpine: the target's own variant, not another channel).
+            num = _numeric(v)
+            shaped = not re.fullmatch(r"\d+(?:\.\d+)*", v)  # like the target: its packaging counter counts
+            if len(num) == 1 < len(n_num):
+                continue  # a moving major tag (`7`), not a version
+            # An endpoint that is a tag of its own compares in full (1.0 ->
+            # 1.0.1 takes 1.0.1; 1.9.9 -> 2.0 leaves 2.0.1 out); an
+            # abbreviated one (`8` for the 8.x versions: no tag) by its length.
+            lo, o_cmp = _against(num, o_num, old_exact)
+            hi, n_cmp = _against(num, n_num, tagged)
+            # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
+            if shaped and s and s_new and s[1] > s_new[1]:
+                continue  # a later build of the target's version (7.0.3-ls331 after -ls330)
+            if flagged and shaped and s and s_new and num == n_num:
+                # An earlier pre-release build of the target's version (2.0.0-1, -2 for 2.0.0-3).
+                lo, o_cmp = _against(num, o_num, old_exact)
+                if s[1] < s_new[1] and (lo >= o_cmp if o_pre else lo > o_cmp):
+                    found.append(((num, 1, (0, 0), s[1]), key))
+                continue
+            if (lo >= o_cmp if o_pre else lo > o_cmp) and (hi < n_cmp if n_pre else hi <= n_cmp):
+                found.append(((num, 1, (0, 0), s[1] if shaped and s else ()), key))
+        elif n_pk:
+            pk = _prerelease_key(v)
+            # Of the target's version and variant (1.0.0-beta2-alpine for 1.0.0-rc1-alpine).
+            # Builds of a parallel channel (dev, nightly, canary: one rank)
+            # only of the target's own channel.
+            if pk and pk[0] == n_pk[0] and pk[2] == n_pk[2] and pk[1] <= n_pk[1] \
+                    and (pk[1][0] != 0 or pk[3] == n_pk[3]) \
+                    and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
+                found.append(((pk[0], 0, pk[1], ()), key))
+    found.sort(key=lambda kv: kv[0], reverse=True)
+    if tagged:
+        found.insert(0, ((), new_key))
+    return [names[k] for _, k in found], (names[new_key] if tagged else None)
+
+
+def _line_of(d: dict) -> str:
+    """The version line an endpoint names, or "": an image tag (8, 8-alpine)
+    always does; a version label only when it abbreviates with a variant
+    (8-alpine, not 8.0.1-alpine or 8-rc1)."""
+    v = _vnorm(d.get("version", ""))
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)(.*)", v)
+    if not m:
+        return ""
+    if d.get("image_tag"):
+        return m.group(1)
+    short = re.fullmatch(r"\d{1,3}(?:\.\d{1,3})?", m.group(1))
+    return m.group(1) if short and re.fullmatch(r"-[A-Za-z][\w.-]*", m.group(2)) and not _PRERELEASE.match(m.group(2)) else ""
+
+
+def _moves(short: str, oid: str, newest: Dict[str, Tuple[Tuple[int, ...], str]]) -> bool:
+    """Whether tag `short` (7, 7.4) is a moving alias: it points at the
+    newest version under it, and that version is a later one than short
+    itself (7.4.2 for 7.4). One at short's own release (v2 and v2.0 on one
+    commit) is that release, whatever it does later."""
+    num, commit = newest.get(short, ((), ""))
+    own = tuple(int(x) for x in short.split("."))
+    return oid == commit and any(num[len(own):])
+
+
+def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """num and end made comparable: padded with zeros to one length when end
+    is a version of its own, else num cut to end's length (end abbreviates)."""
+    if not exact:
+        return num[:len(end)], end
+    n = max(len(num), len(end))
+    return num + (0,) * (n - len(num)), end + (0,) * (n - len(end))
+
+
 def plain_notes(text: str) -> str:
     """Release notes (GitHub markdown) as readable plain text: the console
     and CLI show them as text, never as HTML. Drops emphasis markers and
@@ -455,6 +694,8 @@ def _release(r: dict) -> dict:
         "url": r.get("html_url", ""),
         "published": parse_docker_time(r.get("published_at") or "") or None,
         "prerelease": bool(r.get("prerelease")),
+        "tag_only": bool(r.get("tag_only")),  # a git tag without a GitHub release
+        "unresolved": bool(r.get("unresolved")),  # its release wasn't looked up
         "body": body[:MAX_BODY],
         "truncated": len(body) > MAX_BODY,
     }
@@ -472,6 +713,8 @@ class _GitHubCache:
     def __init__(self, gh: GitHub) -> None:
         self.gh = gh
         self._releases: Dict[str, dict] = {}  # repo -> {list, pages, last, error}
+        self._tags: Dict[str, object] = {}  # repo -> tag names, or the RegistryError
+        self._by_tag: Dict[Tuple[str, str], Optional[dict]] = {}
         self._limited: Optional[RegistryError] = None
         # Workers checking images of the same repo wait for one request.
         self._guard = threading.Lock()
@@ -491,6 +734,11 @@ class _GitHubCache:
         """The repo's releases, newest first (no drafts). Further pages are
         read (up to MAX_RELEASE_PAGES) until enough(releases) says the list
         goes back far enough: nightly builds can fill whole pages."""
+        return self.release_list(repo, enough)[0]
+
+    def release_list(self, repo: str, enough: Optional[Callable[[List[dict]], bool]] = None) -> Tuple[List[dict], bool]:
+        """releases(), and whether that list is every release: both taken
+        together (another worker can read further pages meanwhile)."""
         with self._guard:
             lock = self._locks.setdefault(repo, threading.Lock())
         with lock:
@@ -508,9 +756,36 @@ class _GitHubCache:
                 entry["pages"] += 1
                 entry["last"] = len(page) < RELEASES_PER_PAGE
                 entry["list"] = entry["list"] + [r for r in page if not r.get("draft")]
-        if entry["error"] is not None and (not entry["list"] or (enough is not None and not enough(entry["list"]))):
-            raise entry["error"]  # a page that was needed couldn't be read
-        return entry["list"]
+            got, last, error = entry["list"], entry["last"], entry["error"]
+        if error is not None and (not got or (enough is not None and not enough(got))):
+            raise error  # a page that was needed couldn't be read
+        return got, last
+
+    def tags(self, repo: str) -> "Dict[str, str] | List[str]":
+        """Every tag of repo and its commit (git's list, not the API: no
+        rate limit)."""
+        with self._guard:
+            lock = self._locks.setdefault("tags:" + repo, threading.Lock())
+        with lock:
+            if repo not in self._tags:
+                try:
+                    self._tags[repo] = self.gh.tags(repo)
+                except RegistryError as exc:
+                    self._tags[repo] = exc
+        got = self._tags[repo]
+        if isinstance(got, RegistryError):
+            raise got
+        return got  # type: ignore[return-value]
+
+    def release(self, repo: str, tag: str) -> Optional[dict]:
+        """The release of one tag (None: there is none)."""
+        key = (repo, tag)
+        with self._guard:
+            lock = self._locks.setdefault(f"release:{repo}:{tag}", threading.Lock())
+        with lock:  # workers asking for the same tag wait for one request
+            if key not in self._by_tag:
+                self._by_tag[key] = self._call(self.gh.release, repo, tag)
+            return self._by_tag[key]
 
     def exhausted(self, repo: str) -> bool:
         """Whether every release of repo was read (the last page reached)."""
@@ -519,6 +794,201 @@ class _GitHubCache:
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         return self._call(self.gh.compare, repo, base, head)
+
+
+MAX_LOOKUPS = 20  # releases looked up by tag, per changelog
+
+
+def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]", old: dict, new: dict,
+               out: dict) -> None:
+    """Fills out's releases from the repo's full tag list: the versions in
+    between are known exactly, and only their notes are looked up (the
+    newest page of releases first, then one request per tag)."""
+    if _vnorm(_norm(old.get("version", ""))) == _vnorm(_norm(new.get("version", ""))):
+        # Only the build metadata differs (1.0.0+build.1 -> +build.2): the
+        # same version, rebuilt; no release in between.
+        out["notes"].append("Same version (another build of it): no releases in between")
+        out["complete"] = True
+        return
+    picked, target_names = pick_tags(listed, old, new)
+    tagged = target_names is not None
+    new_pre = not _numeric(_vnorm(_norm(new.get("version", ""))))  # (+dev.1 is build metadata, not a pre-release)
+    failed: Optional[RegistryError] = None
+    lookups = 0
+    try:
+        rels, every = gh.release_list(repo)  # the newest page: most targets are on it
+        # (every: that page is all there is, so a tag not on it has no release)
+    except RegistryError as exc:
+        # The versions in between are known all the same: listed, unresolved.
+        rels, every, failed = [], False, exc
+    by_tag: Dict[str, Optional[dict]] = {r.get("tag_name") or "": r for r in rels}
+    flagged_pre = False
+    if target_names and not new_pre and not re.fullmatch(r"\d+(?:\.\d+)*", _vnorm(_norm(target_names[0]))):
+        # GitHub may call the target a pre-release though its name doesn't
+        # say so (2.0.0-1, 2.0.0-3): then pre-releases in between count too.
+        # (Not for a plain version, 3.0.0: the flag is more likely a slip.)
+        own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
+        for t in target_names:  # every spelling: each can have its own release
+            if every or failed or t in by_tag or lookups >= MAX_LOOKUPS:
+                continue
+            lookups += 1
+            try:
+                by_tag[t] = gh.release(repo, t)
+            except RegistryError as exc:
+                failed = exc
+            own_rels = [by_tag[x] for x in target_names if by_tag.get(x)]
+        flagged_pre = bool(own_rels) and all(x.get("prerelease") for x in own_rels)
+        if flagged_pre:
+            # Picked again as a pre-release: the stable versions in between
+            # count, the later release of its own version doesn't.
+            new_pre = True
+            # And the installed one's flag: a stable 2.0.0-1 has 2.0.0 behind it.
+            old_v = _vnorm(_norm(old.get("version", "")))
+            old_names = [t for t in listed if _vnorm(_norm(t)) == old_v]
+            old_rels = [by_tag[t] for t in old_names if by_tag.get(t)]
+            for t in old_names:  # until a stable spelling turns up
+                if any(not x.get("prerelease") for x in old_rels) or every or failed or t in by_tag \
+                        or lookups >= MAX_LOOKUPS:
+                    continue
+                lookups += 1
+                try:
+                    by_tag[t] = gh.release(repo, t)
+                except RegistryError as exc:
+                    failed = exc
+                old_rels = [by_tag[x] for x in old_names if by_tag.get(x)]
+            old_flagged = bool(old_rels) and all(x.get("prerelease") for x in old_rels)
+            picked, target_names = pick_tags(listed, dict(old, flagged_pre=old_flagged), dict(new, flagged_pre=True))
+    shown: List[dict] = []
+    target: Optional[dict] = None  # new's own entry, wherever it lands
+    unresolved = left = 0
+    for names in picked:
+        if len(shown) >= MAX_RELEASES:
+            left += 1
+            continue
+        # Of its spellings' releases, a stable one first for a stable image
+        # (1.1.0 flagged pre-release, v1.1.0 not): the others are looked up
+        # while only a pre-release was found.
+        def usable(x: Optional[dict]) -> bool:
+            return bool(x) and (new_pre or not x.get("prerelease"))  # type: ignore[union-attr]
+
+        found_rels = [by_tag[t] for t in names if by_tag.get(t)]
+        # (and of those, one with notes: v1.1.0's can be empty, 1.1.0's not)
+        r = next((x for x in found_rels if usable(x) and (x.get("body") or "").strip()),
+                 next((x for x in found_rels if usable(x)), found_rels[0] if found_rels else None))
+        def noted(x: Optional[dict]) -> bool:
+            return usable(x) and bool((x.get("body") or "").strip())  # type: ignore[union-attr]
+
+        looked = every
+        if not noted(r) and not every:
+            # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
+            looked = True
+            for t in names:
+                if t in by_tag:
+                    continue
+                if lookups >= MAX_LOOKUPS or failed:
+                    looked = False
+                    break
+                lookups += 1
+                try:
+                    by_tag[t] = gh.release(repo, t)
+                except RegistryError as exc:
+                    # Keep what was found; the rest isn't claimed either way,
+                    # and the error makes the next check compile it again.
+                    failed = failed or exc
+                    looked = False
+                    break
+                if noted(by_tag[t]) or (usable(by_tag[t]) and not usable(r)) or (by_tag[t] and r is None):
+                    r = by_tag[t]
+                if noted(r):
+                    break
+        # A stable image's changes are stable releases' (GitHub's flag
+        # counts too), except the target itself: the image is that version.
+        own = names is target_names
+        if r is not None and r.get("prerelease") and not new_pre and not own:
+            if looked:
+                continue
+            # Only a pre-release spelling found, the others not asked (the
+            # lookup limit): no claim either way.
+            r = None
+        if r is not None and not looked and not noted(r):
+            unresolved += 1  # another spelling, not asked, may have the notes: asked again later
+        if r is None and not looked:
+            # Not asked (the lookup limit): no claim either way.
+            unresolved += 1
+            r = {"tag_name": names[-1], "unresolved": True,
+                 "html_url": f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(names[-1], safe='')}"}
+        shown.append(r or {"tag_name": names[-1], "tag_only": True,
+                           "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[-1], safe='')}"})
+        if own:
+            target = shown[-1]
+    if target is not None and flagged_pre:
+        # GitHub calls the target a pre-release though its name doesn't say
+        # so (2.0.0-1): the release of its version comes after it.
+        core = _numeric(_vnorm(_norm(target.get("tag_name", ""))), pre=True)
+        shown = [r for r in shown if r is target or _numeric(_vnorm(_norm(r.get("tag_name", ""))), pre=True) != core
+                 or not re.fullmatch(r"\d+(?:\.\d+)*", _vnorm(_norm(r.get("tag_name", ""))))]
+    out["releases"] = [_release(r) for r in shown]
+    if left:
+        out["notes"].append(f"{left} older version(s) not shown")
+    if unresolved:
+        out["notes"].append(f"Release notes of {unresolved} older version(s) weren't looked up"
+                            + ("" if failed else f" (at most {MAX_LOOKUPS} per check)"))
+    if not picked:
+        out["notes"].append(f"No tags of {repo} found between these versions")
+    elif not tagged and _numeric(_norm(new.get("version", "")), pre=True) and not any(
+            len(_numeric(_norm(t), pre=True)) > len(_numeric(_norm(new.get("version", "")), pre=True)) for t in picked[0]):
+        # (An abbreviated version, `8-alpine`, is no tag of its own.)
+        out["notes"].append(f"{new.get('version')} isn't tagged in {repo} (yet)")
+    # Complete once the new version's tag has its release with notes, and
+    # every version in between has its release (tags carry no date, so one
+    # without a release may still get it: asked again later) and, when it's
+    # recent, its notes.
+    recent = time.time() - NOTES_GRACE
+    pending = [r for r in shown if r is not target and (
+        r.get("tag_only")
+        or (not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent))]
+    out["complete"] = bool(target) and not unresolved and not pending and not target.get("tag_only") \
+        and not target.get("unresolved") and bool((target.get("body") or "").strip())
+    if failed is not None:
+        raise failed
+
+
+def _from_releases(gh: _GitHubCache, repo: str, old: dict, new: dict, out: dict) -> None:
+    """Fills out's releases from GitHub's release list: for images whose
+    versions aren't version numbers (matched by date), or when the tag
+    list can't be read."""
+    # A release list is newest-first by publication, not by version: a
+    # newer version can be listed after any older one (maintenance
+    # releases of an older line go up later). So with a version to
+    # look for, read every page there is, up to MAX_RELEASE_PAGES.
+    versioned = bool(tag_shape(_norm(old.get("version", ""))))
+    releases = gh.releases(repo, enough=(lambda rels: False) if versioned else (lambda rels: _reaches(rels, old)))
+    picked, how = pick_releases(releases, old, new)
+    gap = how in ("tags", "prefix") and not gh.exhausted(repo) and (
+        not _settled(releases, old) or not _continuous(picked, old))
+    # Complete once the new version's release is there with its notes:
+    # notes are often added after a release, so the target's without
+    # them, or a recent one's in between, is asked again later (an
+    # older release in between without notes keeps none).
+    recent = time.time() - NOTES_GRACE
+    unnoted = [r for i, r in enumerate(picked) if not (r.get("body") or "").strip()
+               and (i == 0 or (_published_at(r) or 0) > recent)]
+    # Only a list read to its end shows every release in between: GitHub
+    # lists by date, so one published earlier can be on a page not read.
+    out["complete"] = how == "same version" or (
+        how == "tags" and gh.exhausted(repo) and bool(picked) and not unnoted)
+    if gap:
+        out["notes"].append(f"Only the newest {MAX_RELEASE_PAGES * RELEASES_PER_PAGE} releases were read; "
+                            "some between these versions may be missing")
+    out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
+    if len(picked) > MAX_RELEASES:
+        out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")
+    if how == "time":
+        out["notes"].append("Releases matched by date (the version labels aren't release tags)")
+    if how == "partial":
+        out["notes"].append(f"{old.get('version') or 'The installed version'} is older than the releases GitHub lists; showing the newest")
+    if not picked and old.get("version") != new.get("version"):
+        out["notes"].append(f"No GitHub releases of {repo} found between these versions")
 
 
 def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
@@ -554,41 +1024,26 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
             )
         return out
     errors = []
+    listed: "Dict[str, str] | List[str] | None" = None
+    tags_failed = False
+    if taggable(old, new):
+        try:
+            listed = gh.tags(repo)
+        except NotPublic:
+            out["notes"].append(f"The tag list of {repo} isn't public; releases matched from GitHub's release list")
+        except RegistryError:
+            # An outage: the fallback is compiled again later, never kept for good.
+            tags_failed = True
+            out["notes"].append(f"The tag list of {repo} couldn't be read; releases matched from GitHub's release list")
     try:
-        # A release list is newest-first by publication, not by version: a
-        # newer version can be listed after any older one (maintenance
-        # releases of an older line go up later). So with a version to
-        # look for, read every page there is, up to MAX_RELEASE_PAGES.
-        versioned = bool(tag_shape(_norm(old.get("version", ""))))
-        releases = gh.releases(repo, enough=(lambda rels: False) if versioned else (lambda rels: _reaches(rels, old)))
-        picked, how = pick_releases(releases, old, new)
-        gap = how in ("tags", "prefix") and not gh.exhausted(repo) and (
-            not _settled(releases, old) or not _continuous(picked, old))
-        # Complete once the new version's release is there with its notes:
-        # notes are often added after a release, so the target's without
-        # them, or a recent one's in between, is asked again later (an
-        # older release in between without notes keeps none).
-        recent = time.time() - NOTES_GRACE
-        unnoted = [r for i, r in enumerate(picked) if not (r.get("body") or "").strip()
-                   and (i == 0 or (_published_at(r) or 0) > recent)]
-        # Only a list read to its end shows every release in between: GitHub
-        # lists by date, so one published earlier can be on a page not read.
-        out["complete"] = how == "same version" or (
-            how == "tags" and gh.exhausted(repo) and bool(picked) and not unnoted)
-        if gap:
-            out["notes"].append(f"Only the newest {MAX_RELEASE_PAGES * RELEASES_PER_PAGE} releases were read; "
-                                "some between these versions may be missing")
-        out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
-        if len(picked) > MAX_RELEASES:
-            out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")
-        if how == "time":
-            out["notes"].append("Releases matched by date (the version labels aren't release tags)")
-        if how == "partial":
-            out["notes"].append(f"{old.get('version') or 'The installed version'} is older than the releases GitHub lists; showing the newest")
-        if not picked and old.get("version") != new.get("version"):
-            out["notes"].append(f"No GitHub releases of {repo} found between these versions")
+        if listed is not None:
+            _from_tags(gh, repo, listed, old, new, out)
+        else:
+            _from_releases(gh, repo, old, new, out)
     except RegistryError as exc:
         errors.append(str(exc))
+    if tags_failed:
+        out["complete"] = False
     a, b = old.get("revision", ""), new.get("revision", "")
     if _is_sha(a) and _is_sha(b) and a != b:
         try:
@@ -630,7 +1085,7 @@ def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
     # The installed labels too: one image ID (a multi-platform index) can
     # carry other labels for another platform.
     return "|".join([
-        ref, old.get("id", ""), old.get("version", ""), old.get("revision", ""), str(old.get("created") or ""),
+        CHANGELOG_FORMAT, ref, old.get("id", ""), old.get("version", ""), old.get("revision", ""), str(old.get("created") or ""),
         new.get("digest", "") or new.get("id", ""), new.get("version", ""), new.get("revision", ""),
         str(new.get("created") or ""),  # date matching needs it
         json.dumps(new.get("platform") or {}, sort_keys=True), source,
@@ -886,8 +1341,9 @@ def check_images(
             row["remote"] = new_meta
             row["state"] = NEWER_TAG if newer else OK
         if newer:
-            want = {"version": newer[0]}
-            have = {"version": p.tag}
+            # Image tags, not version labels: `8` here names the 8.x line.
+            want = {"version": newer[0], "image_tag": True}
+            have = {"version": p.tag, "image_tag": True}
             key = _cl_key(ref, have, want, source)
             kept_cl = old.get("tag_changelog") or {}
             if (kept_cl.get("key") == key and not remote) or _reusable(kept_cl, key):

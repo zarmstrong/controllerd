@@ -10,7 +10,7 @@ import pytest
 from controllerd import images, notify
 from controllerd.ops import ActionError, Ops
 from controllerd.registry import (
-    ImageRef, RegistryError, _challenge, _request, github_repo, newer_tags, parse_ref, tag_shape,
+    GitHub, ImageRef, NotPublic, RegistryError, _challenge, _request, github_repo, newer_tags, parse_ref, tag_shape,
 )
 from controllerd.store import Store
 
@@ -222,10 +222,30 @@ class FakeRegistry:
         return self.configs[digest]
 
 
+UNREADABLE = "unreadable"  # FakeGitHub(tags=UNREADABLE): the release-list fallback
+
+
 class FakeGitHub:
-    def __init__(self, releases=None, compare=None):
+    def __init__(self, releases=None, compare=None, tags=None):
         self.rel, self.cmp = releases or {}, compare
+        self.tag_lists = tags or {}  # repo -> tag names (or an exception); default: the releases' tags
         self.calls = 0
+        self.tag_calls = 0
+
+    def tags(self, repo):
+        self.tag_calls += 1
+        if self.tag_lists == UNREADABLE:
+            raise NotPublic("GitHub: no tag list (HTTP 401)")  # private: the fallback for good
+        got = self.tag_lists.get(repo)
+        if isinstance(got, Exception):
+            raise got
+        if isinstance(got, dict):
+            return dict(got)  # with the commits they point to, as git lists them
+        return list(got) if got is not None else [r["tag_name"] for r in self.rel.get(repo, [])]
+
+    def release(self, repo, tag):
+        self.calls += 1
+        return next((r for r in self.rel.get(repo, []) if r["tag_name"] == tag and not r.get("draft")), None)
 
     def releases(self, repo, per_page=100, page=1):
         self.calls += 1
@@ -1101,7 +1121,9 @@ def test_a_failed_later_page_is_an_error_not_a_short_history():
                 raise RegistryError("GitHub: HTTP 503")
             return [rel(f"nightly-{i}") for i in range(per_page)]
 
-    cl = images.changelog(images._GitHubCache(Flaky()), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "2.0.0"})
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
+    cl = images.changelog(images._GitHubCache(Flaky(tags=UNREADABLE)), "https://github.com/o/r", {"version": "1.0.0"},
+                          {"version": "2.0.0"})
     assert "503" in cl["error"]
 
 
@@ -1559,9 +1581,10 @@ def test_same_line_releases_on_a_later_page_are_read():
 
 
 def test_reading_stops_short_of_the_releases_before_the_install_is_incomplete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v1.2.0")] + [rel(f"v1.2.0-nightly.{i}", pre=True) for i in range(98)] + [rel("v1.0.1")]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.1"}, {"version": "1.2.0"})
     assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
 
@@ -1673,9 +1696,10 @@ def test_a_changelog_cached_without_creation_dates_is_compiled_again_with_them()
 
 
 def test_the_page_limit_note_also_covers_a_missing_target(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel(f"v2.{i}.0") for i in range(99, -1, -1)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
     assert any("may be missing" in n for n in cl["notes"]) and not cl["complete"]
 
@@ -1803,17 +1827,19 @@ def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(setti
 
 
 def test_a_window_with_a_gap_in_the_version_line_is_incomplete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
     assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
 
 
 def test_a_continuous_window_stays_complete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v3.1.0"), rel("v3.0.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
     # Round 19: no note for a continuous window, but a list not read to its
     # end is never complete (asked again later), whatever it shows.
@@ -1856,12 +1882,13 @@ def test_a_pinned_image_pulled_unchanged_says_nothing_restarted(settings):
 # -- review round 19 ---------------------------------------------------------------------
 
 def test_a_list_not_read_to_its_end_is_never_complete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.2"), rel("v1.0.1")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.2"), rel("v1.0.1")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "1.0.3"})
     assert not cl["complete"]
-    full = FakeGitHub({"o/r": [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")]})
+    full = FakeGitHub({"o/r": [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")]}, tags=UNREADABLE)
     assert images.changelog(images._GitHubCache(full), "https://github.com/o/r", {"version": "1.0.0"},
                             {"version": "1.0.3"})["complete"]
 
@@ -1972,3 +1999,698 @@ def test_a_variant_tag_with_unknown_installed_labels_still_matches_by_date():
     picked, _ = images.pick_releases(releases, {"version": "", "created": t(2026, 6, 1)},
                                      {"version": "2.0.0-alpine", "created": t(2026, 11, 2)})
     assert [r["tag_name"] for r in picked] == ["v2.0.0"]
+
+
+
+# -- changelogs from the tag list ------------------------------------------------------------
+
+def _cl(gh, old, new, repo="o/r"):
+    return images.changelog(images._GitHubCache(gh), f"https://github.com/{repo}", {"version": old}, {"version": new})
+
+
+def test_an_rc_upgrade_whose_target_isnt_tagged_yet_shows_the_rcs_between():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True), rel("v0.9.0")]})
+    cl = _cl(gh, "1.0.0-rc1", "1.0.0-rc3")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc2"]
+    assert not cl["complete"] and any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_a_stable_to_rc_upgrade_keeps_the_stable_releases_between():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1", pre=True), rel("v2.0.0-beta1", pre=True), rel("v1.6.0-rc1", pre=True),
+                             rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1", "v2.0.0-beta1", "v1.5.0"] and cl["complete"]
+
+
+def test_a_release_past_the_newest_page_is_found_by_its_tag(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0", body="Big one")]})
+    cl = _cl(gh, "2.2.1", "3.1.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v3.1.0", "v3.0.0"] and cl["releases"][1]["body"] == "Big one"
+    assert cl["complete"] and not any("may be missing" in n for n in cl["notes"])
+
+
+def test_tags_without_releases_are_listed_as_tags():
+    gh = FakeGitHub({"o/r": []}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0", "latest"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [(r["tag"], r["tag_only"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", True)]
+    assert cl["releases"][0]["url"] == "https://github.com/o/r/tree/v1.2.0"
+    # (review r1) Not complete: the target's first release may still go up.
+    assert not cl["complete"]
+
+
+def test_a_tag_whose_release_isnt_up_yet_is_asked_again():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [(r["tag"], r["tag_only"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", False)]
+    assert not cl["complete"]
+
+
+def test_a_stable_image_skips_releases_github_flags_but_never_its_own():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0", pre=True), rel("v2.0.0", pre=True), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "3.0.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v3.0.0"]
+
+
+def test_release_lookups_by_tag_are_bounded(monkeypatch):
+    monkeypatch.setattr(images, "MAX_LOOKUPS", 3)
+    newest = [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(100)]
+    gh = FakeGitHub({"o/r": newest}, tags={"o/r": [f"v1.{i}.0" for i in range(10)]})
+    cl = _cl(gh, "1.0.0", "1.9.0")
+    assert len(cl["releases"]) == 9 and gh.calls == 1 + 3 and not cl["complete"]
+
+
+def test_an_unreadable_tag_list_falls_back_to_the_release_list():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags=UNREADABLE)
+    cl = _cl(gh, "1.0.0", "1.1.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.1.0"] and any("tag list" in n for n in cl["notes"])
+
+
+def test_moving_labels_never_read_the_tag_list():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0")]})
+    _cl(gh, "latest", "latest")
+    _cl(gh, "main", "develop")
+    assert gh.tag_calls == 0
+
+
+def _git_server(answer, status=200):
+    seen = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen["path"] = self.path
+            seen["headers"] = dict(self.headers)
+            seen["body"] = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+@pytest.fixture
+def local_http(monkeypatch):
+    """The real _request, for tests against a server on 127.0.0.1 only."""
+    from controllerd import registry
+
+    monkeypatch.setattr(registry, "_request", _request)
+
+
+def _pkts(*lines):
+    return b"".join(b"%04x" % (len(x) + 4) + x for x in lines) + b"0000"
+
+
+def test_the_tag_list_is_read_with_git_protocol_v2(local_http):
+    from controllerd import registry
+
+    oid = b"a" * 40
+    commit = b"c" * 40
+    server, seen = _git_server(_pkts(oid + b" refs/tags/v1.0.0\n", oid + b" refs/tags/v1.1.0 peeled:" + commit + b"\n"))
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        # (tag-list r12) Each tag with its commit: an annotated tag's peeled one.
+        assert gh.tags("o/r") == {"v1.0.0": "a" * 40, "v1.1.0": "c" * 40}
+    finally:
+        server.shutdown()
+    assert seen["path"] == "/o/r.git/git-upload-pack" and seen["headers"]["Git-Protocol"] == "version=2"
+    assert registry._pkt_lines(seen["body"][seen["body"].index(b"0001") + 4:]) == ["peel", "ref-prefix refs/tags/"]
+    assert seen["body"].startswith(b"0014command=ls-refs\n")
+
+
+@pytest.mark.parametrize("answer,status", [
+    (b"Repository not found.", 401),
+    (_pkts(b"ERR upload-pack: not our ref"), 200),
+    (b"0032" + b"a" * 40 + b" refs/heads/main", 200),  # no flush: cut short
+    (_pkts(b"version 2\n"), 200),  # not a ref line: the server didn't speak v2
+])
+def test_a_tag_list_that_isnt_one_is_an_error(answer, status, local_http):
+    server, _ = _git_server(answer, status)
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(RegistryError):
+            gh.tags("o/r")
+    finally:
+        server.shutdown()
+
+
+def test_an_abbreviated_variant_tag_takes_its_whole_line():
+    tags = ["v7.4.2", "v8.0.0", "8.0.1", "8.2.0", "8.2.0-rc1", "9.0.0", "7.4.3"]
+    gh = FakeGitHub({"redis/redis": [rel(t) for t in ("8.2.0", "8.0.1", "8.0.0")]}, tags={"redis/redis": tags})
+    cl = _cl(gh, "7-alpine", "8-alpine", repo="redis/redis")
+    assert [r["tag"] for r in cl["releases"]] == ["8.2.0", "8.0.1", "v8.0.0"]
+    assert not any("isn't tagged" in n for n in cl["notes"])  # 8-alpine is no tag of its own
+
+
+def test_versions_the_repo_doesnt_tag_get_one_note():
+    gh = FakeGitHub({}, tags={"o/r": ["mariadb-11.4.5", "mariadb-11.4.6"]})
+    cl = _cl(gh, "11.4.5", "11.4.6")
+    assert cl["releases"] == [] and cl["notes"] == ["No tags of o/r found between these versions"] and not cl["complete"]
+
+
+def test_a_moving_major_tag_is_no_version_between():
+    tags = ["7", "6", "6.4.4.10685-ls325", "6.4.4.10685-ls326", "7.0.3.10918-ls330"]
+    gh = FakeGitHub({}, tags={"o/r": tags})
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.3.10918-ls330")
+    assert [r["tag"] for r in cl["releases"]] == ["7.0.3.10918-ls330", "6.4.4.10685-ls326"]
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.4.11000-ls331")  # not tagged yet
+    assert "7" not in [r["tag"] for r in cl["releases"]]
+
+
+
+# -- tag-list review round 1 ---------------------------------------------------------------
+
+def test_a_release_list_and_its_completeness_are_read_together():
+    cache = images._GitHubCache(FakeGitHub({"o/r": [rel("v1.1.0")]}))
+    rels, every = cache.release_list("o/r")
+    assert [r["tag_name"] for r in rels] == ["v1.1.0"] and every is True
+
+
+def test_workers_asking_for_one_tag_make_one_request():
+    started = threading.Event()
+
+    class Slow(FakeGitHub):
+        def release(self, repo, tag):
+            started.set()
+            time.sleep(0.2)
+            return super().release(repo, tag)
+
+    gh = Slow({"o/r": [rel("v1.0.0")]})
+    cache = images._GitHubCache(gh)
+    threads = [threading.Thread(target=cache.release, args=("o/r", "v1.0.0")) for _ in range(4)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert gh.calls == 1
+
+
+def test_every_spelling_of_an_older_version_is_looked_up(monkeypatch):
+    newest = [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(100)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.1.0", body="old notes")]}, tags={"o/r": ["1.0.0", "1.1.0", "v1.1.0", "1.2.0"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    older = next(r for r in cl["releases"] if r["tag"] in ("1.1.0", "v1.1.0"))
+    assert older["body"] == "old notes" and not older["tag_only"]
+
+
+def test_moving_major_tags_never_stand_for_the_target():
+    gh = FakeGitHub({"redis/redis": [rel("v8.1.0"), rel("v8.0.0")]}, tags={"redis/redis": ["7", "8", "v8.0.0", "v8.1.0", "v7.4.0"]})
+    cl = _cl(gh, "7-alpine", "8-alpine", repo="redis/redis")
+    assert [r["tag"] for r in cl["releases"]] == ["v8.1.0", "v8.0.0"]
+
+
+def test_tags_past_the_lookup_limit_make_no_claim(monkeypatch):
+    monkeypatch.setattr(images, "MAX_LOOKUPS", 2)
+    newest = [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(100)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.3.0"), rel("v1.2.0"), rel("v1.1.0")]},
+                    tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"]})
+    cl = _cl(gh, "1.0.0", "1.3.0")
+    last = cl["releases"][-1]
+    assert last["tag"] == "v1.1.0" and not last["tag_only"] and last["unresolved"]
+    assert not cl["complete"] and any("weren't looked up" in n for n in cl["notes"])
+
+
+def test_a_recent_tag_in_between_without_its_release_is_asked_again():
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    gh = FakeGitHub({"o/r": [rel("v1.2.0", now), rel("v1.0.0", "2026-01-01T00:00:00Z")]},
+                    tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    assert not _cl(gh, "1.0.0", "1.2.0")["complete"]
+    gh = FakeGitHub({"o/r": [rel("v1.2.0", "2026-02-01T00:00:00Z"), rel("v1.0.0", "2026-01-01T00:00:00Z")]},
+                    tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    # (review r6) Not even long after the target: tags carry no date, and
+    # v1.1.0 may be a maintenance tag pushed today, its release still to come.
+    assert not _cl(gh, "1.0.0", "1.2.0")["complete"]
+
+
+def test_a_tag_list_outage_is_never_kept_for_good():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags={"o/r": RegistryError("github.com: timeout")})
+    cl = _cl(gh, "1.0.0", "1.1.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.1.0"] and not cl["complete"]
+    private = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags={"o/r": NotPublic("GitHub: no tag list (HTTP 401)")})
+    assert _cl(private, "1.0.0", "1.1.0")["complete"]
+
+
+
+# -- tag-list review round 2 ---------------------------------------------------------------
+
+def test_an_rc_variant_to_its_release_finds_the_variant_tag():
+    gh = FakeGitHub({"o/r": [rel("1.0.0-alpine"), rel("1.0.0-rc1-alpine", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["1.0.0-alpine"] and cl["complete"]
+
+
+def test_a_failed_older_lookup_keeps_what_was_found():
+    class Flaky(FakeGitHub):
+        def release(self, repo, tag):
+            raise RegistryError("GitHub: HTTP 503")
+
+    newest = [rel("v1.2.0", body="target notes")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(99)]
+    gh = Flaky({"o/r": newest + [rel("v1.1.0")]}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.2.0", "v1.1.0"] and cl["releases"][0]["body"] == "target notes"
+    assert cl["releases"][1]["unresolved"] and not cl["releases"][1]["tag_only"]
+    assert "503" in cl["error"] and not cl["complete"]
+
+
+def test_a_403_on_the_tag_list_is_an_outage_not_private(local_http):
+    server, _ = _git_server(b"slow down", 403)
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(RegistryError) as err:
+            gh.tags("o/r")
+    finally:
+        server.shutdown()
+    assert not isinstance(err.value, NotPublic)
+
+
+
+# -- tag-list review round 3 ---------------------------------------------------------------
+
+def test_prereleases_with_a_variant_step_through_their_rcs():
+    tags = ["v1.0.0-beta1-alpine", "v1.0.0-beta2-alpine", "v1.0.0-rc1-alpine", "v1.0.0-beta2", "v0.9.0"]
+    cl = _cl(FakeGitHub({}, tags={"o/r": tags}), "1.0.0-beta1-alpine", "1.0.0-rc1-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc1-alpine", "v1.0.0-beta2-alpine"]
+
+
+def test_endpoints_that_are_tags_compare_in_full():
+    gh = FakeGitHub({}, tags={"o/r": ["1.0", "1.0.1", "1.0.2"]})
+    assert [r["tag"] for r in _cl(gh, "1.0", "1.0.1")["releases"]] == ["1.0.1"]
+    gh = FakeGitHub({}, tags={"o/r": ["1.9.9", "2.0", "2.0.1"]})
+    assert [r["tag"] for r in _cl(gh, "1.9.9", "2.0")["releases"]] == ["2.0"]
+
+
+def test_a_failed_release_page_still_lists_the_versions_between():
+    class Down(FakeGitHub):
+        def releases(self, repo, per_page=100, page=1):
+            raise RegistryError("GitHub: HTTP 503")
+
+    cl = _cl(Down({}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]}), "1.0.0", "1.2.0")
+    assert [(r["tag"], r["unresolved"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", True)]
+    assert "503" in cl["error"] and not cl["complete"]
+
+
+def test_a_same_host_redirect_repeats_the_post(local_http):
+    from controllerd import registry
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.path, body[:20]))
+            if self.path.startswith("/old/"):
+                self.send_response(301)
+                self.send_header("Location", "/new/r.git/git-upload-pack")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            answer = _pkts(b"a" * 40 + b" refs/tags/v1.0.0\n")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        assert list(gh.tags("old/r")) == ["v1.0.0"]
+    finally:
+        server.shutdown()
+    assert [p for p, _ in seen] == ["/old/r.git/git-upload-pack", "/new/r.git/git-upload-pack"]
+    assert seen[1][1].startswith(b"0014command=ls-refs")
+    assert registry  # (imported for local_http)
+
+
+
+# -- tag-list review round 4 ---------------------------------------------------------------
+
+def test_a_prerelease_target_with_build_metadata_is_found():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1+build.1", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1+build.1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1+build.1", "v1.5.0"] and cl["complete"]
+
+
+def test_a_shape_change_never_takes_later_builds_of_the_target():
+    tags = ["6.4.4.10685-ls325", "7.0.3-ls329", "7.0.3-ls330", "7.0.3-ls331"]
+    gh = FakeGitHub({"o/r": [rel(t) for t in reversed(tags)]})
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.3-ls330")
+    assert [r["tag"] for r in cl["releases"]] == ["7.0.3-ls330", "7.0.3-ls329"]
+
+
+def test_completeness_follows_the_targets_own_release_not_the_first_listed():
+    # The target's release has no notes yet; an older one with notes must not stand in for it.
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body=""), rel("v1.5.0", "2026-01-02T00:00:00Z"), rel("v1.0.0")]})
+    assert not _cl(gh, "1.0.0", "2.0.0")["complete"]
+
+
+
+# -- tag-list review round 5 ---------------------------------------------------------------
+
+def test_another_build_of_the_target_never_stands_in_for_it():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1+build.2", body="", pre=True), rel("v2.0.0-rc1+build.1", body="b1", pre=True),
+                             rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1+build.2"] and not cl["complete"]
+
+
+@pytest.mark.parametrize("target", ["2.0.0-rc.1.123", "2.0.0-rc1-linux-amd64"])
+def test_dotted_and_platform_prerelease_targets_are_found(target):
+    gh = FakeGitHub({"o/r": [rel("v" + target, pre=True), rel("v2.0.0-rc.1.100", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", target)
+    tags = [r["tag"] for r in cl["releases"]]
+    assert tags[0] == "v" + target and "v1.5.0" in tags and cl["complete"]
+
+
+def test_integer_release_numbers_are_versions():
+    gh = FakeGitHub({"o/r": [rel("124"), rel("123")]})
+    assert [r["tag"] for r in _cl(gh, "123", "124")["releases"]] == ["124"]
+
+
+
+# -- tag-list review round 6 ---------------------------------------------------------------
+
+def test_a_label_with_build_metadata_finds_its_plain_tag():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body="two"), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0+build.1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0", "v1.5.0"] and cl["complete"]
+    assert not any("isn't tagged" in n for n in cl["notes"])
+
+
+
+# -- tag-list review round 7 ---------------------------------------------------------------
+
+def test_a_tagged_variant_stays_when_the_target_isnt_tagged_yet():
+    gh = FakeGitHub({}, tags={"o/r": ["v1.0.0-alpine", "v1.1.0-alpine", "v1.1.0"]})
+    cl = _cl(gh, "1.0.0-alpine", "1.2.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.1.0-alpine"] and any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_integer_versions_the_labels_name_are_releases_not_moving_tags():
+    gh = FakeGitHub({"o/r": [rel("v2.1"), rel("v2", body="two"), rel("v1.1"), rel("v1")]})
+    cl = _cl(gh, "1", "2")
+    assert [r["tag"] for r in cl["releases"]][0] == "v2" and "v2.1" not in [r["tag"] for r in cl["releases"]]
+
+
+
+# -- tag-list review round 8 ---------------------------------------------------------------
+
+def test_a_stable_spelling_of_a_version_wins_over_a_prerelease_one():
+    gh = FakeGitHub({"o/r": [rel("v1.2.0"), rel("v1.1.0", body="stable"), rel("1.1.0", pre=True), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [r["body"] for r in cl["releases"]] == ["notes", "stable"]
+
+
+def test_a_variant_prerelease_tag_doesnt_hide_the_plain_versions():
+    gh = FakeGitHub({"o/r": [rel("v1.2.0"), rel("v1.1.0"), rel("v1.1.0-rc1-alpine", pre=True), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0-alpine", "1.2.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.2.0", "v1.1.0"]
+
+
+def test_a_newer_image_tag_names_its_line_not_the_moving_git_tag():
+    gh = FakeGitHub({"o/r": [rel("v8.1.0"), rel("v8.0.0"), rel("v7.4.0")]}, tags={"o/r": ["7", "8", "v7.4.0", "v8.0.0", "v8.1.0"]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
+                          {"version": "8", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.1.0", "v8.0.0"]
+
+
+def test_a_prerelease_with_a_numeric_suffix_is_found():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1-123", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc1-123")["releases"]] == ["v2.0.0-rc1-123", "v1.5.0"]
+
+
+
+# -- tag-list review round 9 ---------------------------------------------------------------
+
+def test_a_stable_spelling_on_an_older_page_is_looked_up_past_a_prerelease_one():
+    newest = [rel("v1.2.0"), rel("1.1.0", pre=True)] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.1.0", body="stable"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [r["body"] for r in cl["releases"]] == ["notes", "stable"]
+
+
+def test_numbered_rc_builds_step_through():
+    tags = ["v2.0.0-rc1-122", "v2.0.0-rc1-123", "v2.0.0-rc1-124", "v2.0.0-rc1-125"]
+    gh = FakeGitHub({"o/r": [rel(t, pre=True) for t in reversed(tags)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-rc1-122", "2.0.0-rc1-124")["releases"]] == ["v2.0.0-rc1-124", "v2.0.0-rc1-123"]
+
+
+def test_a_target_github_calls_a_prerelease_leaves_its_later_release_out():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v2.0.0-1", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-1")["releases"]] == ["v2.0.0-1", "v1.5.0"]
+
+
+
+# -- tag-list review round 10 --------------------------------------------------------------
+
+def test_a_prerelease_image_variant_steps_through_plain_upstream_rcs():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc3", pre=True), rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-rc3-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc3", "v1.0.0-rc2"] and cl["complete"]
+    cl = _cl(FakeGitHub({"o/r": [rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]}), "1.0.0-rc1-alpine", "1.0.0-rc3-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc2"] and not cl["complete"]
+
+
+def test_unmarked_prereleases_github_flags_keep_the_ones_between():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-3", pre=True), rel("v2.0.0-2", pre=True), rel("v2.0.0-1", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "2.0.0-3")["releases"]] == ["v2.0.0-3", "v2.0.0-2"]
+
+
+def test_a_prerelease_spelling_past_the_lookup_limit_makes_no_claim(monkeypatch):
+    monkeypatch.setattr(images, "MAX_LOOKUPS", 1)
+    newest = [rel("v1.3.0"), rel("1.1.0", pre=True)] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.2.0"), rel("v1.1.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.3.0")
+    tags = [(r["tag"], r["unresolved"]) for r in cl["releases"]]
+    assert len(tags) == 3 and tags[2][1] and not cl["complete"]
+
+
+
+# -- tag-list review round 11 --------------------------------------------------------------
+
+def test_the_targets_flag_is_read_from_any_of_its_spellings():
+    newest = [rel("v2.0.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(99)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1", pre=True), rel("v1.0.0")]},
+                    tags={"o/r": ["v1.0.0", "2.0.0-1", "v2.0.0-1", "v2.0.0"]})
+    cl = _cl(gh, "1.0.0", "2.0.0-1")
+    assert "v2.0.0" not in [r["tag"] for r in cl["releases"]]
+
+
+def test_moving_minor_image_tags_take_their_patch_releases():
+    gh = FakeGitHub({"o/r": [rel("v7.4.2"), rel("v7.4.1"), rel("v7.4.0"), rel("v7.2.3")]},
+                    tags={"o/r": ["7.2", "7.4", "v7.2.3", "v7.4.0", "v7.4.1", "v7.4.2"]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7.2", "image_tag": True},
+                          {"version": "7.4", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v7.4.2", "v7.4.1", "v7.4.0"]
+
+
+def test_alphanumeric_prerelease_identifiers_are_found():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc.1.2a", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc.1.2a")["releases"]] == ["v2.0.0-rc.1.2a", "v1.5.0"]
+
+
+def test_flagged_numbered_prereleases_keep_the_stable_versions_between():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0"), rel("v2.0.0-1", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0", "v2.0.0"]
+
+
+
+# -- tag-list review round 12 --------------------------------------------------------------
+
+def test_a_short_tag_is_moving_only_when_it_shares_its_newest_versions_commit():
+    rels = [rel("v3"), rel("v2.1"), rel("v2", body="two"), rel("v1")]
+    releases_kept = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.1": "c" * 40, "v3": "d" * 40}})
+    # (v2.1 has another shape than the tagged endpoints: left out either way.)
+    assert [r["tag"] for r in _cl(releases_kept, "1", "3")["releases"]] == ["v3", "v2"]
+    moving = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "c" * 40, "v2.1": "c" * 40, "v3": "d" * 40}})
+    assert [r["tag"] for r in _cl(moving, "1", "3")["releases"]] == ["v3"]
+
+
+def test_a_spelling_with_notes_wins_over_an_empty_one():
+    # (1.1.0 sorts first: its empty release must not hide v1.1.0's notes)
+    gh = FakeGitHub({"o/r": [rel("v1.2.0"), rel("1.1.0", "2026-01-02T00:00:00Z", body=""),
+                             rel("v1.1.0", "2026-01-02T00:00:00Z", body="migration notes"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert cl["releases"][1]["body"] == "migration notes"
+
+
+
+# -- tag-list review round 13 --------------------------------------------------------------
+
+def test_a_short_release_sharing_an_older_versions_commit_isnt_moving():
+    rels = [rel("v3"), rel("v2.1"), rel("v2", body="two"), rel("v2.0"), rel("v1")]
+    gh = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40, "v2.1": "c" * 40,
+                                                 "v3": "d" * 40}})
+    assert "v2" in [r["tag"] for r in _cl(gh, "1", "3")["releases"]]
+
+
+def test_an_empty_release_on_the_first_page_doesnt_stop_the_other_spelling():
+    newest = [rel("v1.2.0"), rel("1.1.0", "2026-01-02T00:00:00Z", body="")] + \
+        [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.1.0", "2026-01-02T00:00:00Z", body="migration notes"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert cl["releases"][1]["body"] == "migration notes"
+
+
+def test_a_stable_spelling_of_the_target_on_an_older_page_unflags_it():
+    newest = [rel("2.0.0-1", pre=True), rel("v2.0.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1"), rel("v1.0.0")]})
+    assert "v2.0.0" in [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-1")["releases"]]
+
+
+def test_an_unnumbered_prerelease_comes_before_its_number_zero():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-alpha.1", pre=True), rel("v1.0.0-alpha.0", pre=True), rel("v1.0.0-alpha", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0-alpha", "1.0.0-alpha.1")["releases"]] == ["v1.0.0-alpha.1", "v1.0.0-alpha.0"]
+
+
+
+# -- tag-list review round 14 --------------------------------------------------------------
+
+def test_a_short_tag_on_its_own_dot_zero_release_is_that_release():
+    gh = FakeGitHub({"o/r": [rel("v3"), rel("v2", body="two"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40, "v3": "d" * 40}})
+    assert [r["tag"] for r in _cl(gh, "1", "3")["releases"]] == ["v3", "v2"]
+
+
+def test_a_build_metadata_only_change_lists_nothing_new():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0"), rel("v0.9.0")]})
+    cl = _cl(gh, "1.0.0+build.1", "1.0.0+build.2")
+    assert cl["releases"] == [] and cl["complete"]
+
+
+def test_a_prerelease_variant_with_build_metadata_steps_through_plain_rcs():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc3", pre=True), rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine+build.1", "1.0.0-rc3-alpine+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc3", "v1.0.0-rc2"]
+
+
+
+# -- tag-list review round 15 --------------------------------------------------------------
+
+def test_a_moving_image_tag_line_keeps_its_dot_zero_release():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
+                          {"version": "8", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.0.0"]
+
+
+def test_alphanumeric_prerelease_identifiers_sort_after_numbers():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc.2a", pre=True), rel("v2.0.0-rc.2", pre=True), rel("v2.0.0-rc.1", pre=True),
+                             rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc.2a")["releases"]] == ["v2.0.0-rc.2a", "v2.0.0-rc.2", "v2.0.0-rc.1"]
+
+
+def test_a_prerelease_variant_to_its_stable_variant_finds_the_plain_release():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0", body="final"), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0"] and cl["complete"]
+
+
+
+# -- tag-list review round 16 --------------------------------------------------------------
+
+def test_a_variant_image_tag_line_keeps_its_dot_zero_release():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7-alpine", "image_tag": True},
+                          {"version": "8-alpine", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.0.0"]
+
+
+def test_parallel_prerelease_channels_stay_apart():
+    tags = ["v1.0.0-dev1", "v1.0.0-dev2", "v1.0.0-dev3", "v1.0.0-nightly2", "v1.0.0-canary2"]
+    gh = FakeGitHub({"o/r": [rel(t, pre=True) for t in tags]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0-dev1", "1.0.0-dev3")["releases"]] == ["v1.0.0-dev3", "v1.0.0-dev2"]
+
+
+
+# -- tag-list review round 17 --------------------------------------------------------------
+
+def test_an_abbreviated_variant_label_names_its_line():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    assert [r["tag"] for r in _cl(gh, "7-alpine", "8-alpine")["releases"]] == ["v8.0.0"]
+
+
+def test_a_stable_variant_with_build_metadata_finds_its_plain_tag():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body="two"), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0-alpine+build.1", "2.0.0-alpine+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0", "v1.5.0"] and cl["complete"]
+    assert not any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_a_stable_installed_package_release_keeps_its_version_behind_it():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0-1"), rel("v2.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0"]
+
+
+
+# -- tag-list review round 18 --------------------------------------------------------------
+
+def test_a_fixed_integer_image_tag_keeps_its_own_release():
+    gh = FakeGitHub({"o/r": [rel("v2.1"), rel("v2", body="two"), rel("v1.1"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v1.1": "b" * 40, "v2": "c" * 40, "v2.1": "d" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1", "image_tag": True},
+                          {"version": "2", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v2"]
+
+
+def test_the_installed_versions_stable_spelling_on_an_older_page_is_found():
+    newest = [rel("v3.0.0-1", pre=True), rel("2.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0")] + \
+        [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1")]})
+    assert "v2.0.0" not in [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]]
+
+
+
+# -- tag-list review round 19 --------------------------------------------------------------
+
+def test_a_flagged_numbered_prerelease_from_stable_keeps_its_earlier_builds():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-3", pre=True), rel("v2.0.0-2", pre=True), rel("v2.0.0-1", pre=True), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-3")["releases"]] == ["v2.0.0-3", "v2.0.0-2", "v2.0.0-1"]
+
+
+def test_build_metadata_never_makes_a_stable_image_a_prerelease():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v1.5.0", pre=True), rel("v1.2.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0+dev.1")["releases"]] == ["v2.0.0", "v1.2.0"]
+
+
+def test_a_lagging_moving_line_tag_still_names_its_line():
+    gh = FakeGitHub({"o/r": [rel("v8.1.0"), rel("v8.0.0"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40, "v8.1.0": "c" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
+                          {"version": "8", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.1.0", "v8.0.0"]
+
+
+
+# -- tag-list review round 20 --------------------------------------------------------------
+
+def test_notes_under_a_moving_alias_reach_the_version_on_its_commit():
+    gh = FakeGitHub({"o/r": [rel("v2", body="migration notes"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v1.0": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1", "image_tag": True},
+                          {"version": "2", "image_tag": True})
+    assert [r["body"] for r in cl["releases"]] == ["migration notes"]
+
+
+def test_summaries_count_versions_not_releases(settings):
+    row = image_row(images.UPDATE)
+    row["changelog"] = {"from": "1.0.0", "to": "1.2.0", "releases": [{"tag": "v1.2.0", "tag_only": True},
+                                                                      {"tag": "v1.1.0", "tag_only": True}]}
+    line = notify._state_line(row)
+    assert "2 version(s)" in line and "release(s)" not in line

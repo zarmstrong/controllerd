@@ -82,7 +82,7 @@ def print_images(snap: dict) -> None:
             if cl.get("from") or cl.get("to"):
                 extra.append(f"{cl.get('from') or '?'} -> {cl.get('to') or '?'}")
             if cl.get("releases"):
-                extra.append(f"{len(cl['releases'])} release(s)")
+                extra.append(f"{len(cl['releases'])} version(s)")  # (not all have a GitHub release)
             if cl.get("total_commits"):
                 extra.append(f"{cl['total_commits']} commit(s)")
             extra.append("services: " + ", ".join(r.get("stale_services") or r["services"]))
