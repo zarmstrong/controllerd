@@ -444,7 +444,7 @@ def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], 
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
     itself). None for anything else (a stable version)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:\.\d+)*)((?:[-.][A-Za-z][\w.-]*)?)", v, re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:\.\d+)*)((?:[-.][\w.-]+)?)", v, re.I)
     if not m:
         return None
     # rc.1.123: the numbers after the marker all count, in order.
@@ -483,7 +483,7 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     # number of its own (`123`, `124`).
     # (Never one the image's own labels name: `1 -> 2` with tags v1, v1.1, v2.)
     detailed = {m.group(1) for m in (re.match(r"[vV]?(\d+)\.\d", t) for t in tags) if m}
-    labelled = {_vnorm(old.get("version", "")), _vnorm(new.get("version", ""))}
+    labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3})", t)
@@ -501,7 +501,7 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
             (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()
             # Only when the repo doesn't tag that variant itself (then its
             # own tags, v1.1.0-alpine, are the versions in between).
-            variant_tagged = bool(n_rest) and any(k.endswith(n_rest) for k in names)
+            variant_tagged = bool(n_rest) and any(re.fullmatch(r"\d+(?:\.\d+)*" + re.escape(n_rest), k) for k in names)
             if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest) and not variant_tagged:
                 old_v, new_v = o_core, n_core
     # A label with build metadata the tags don't carry (2.0.0+build.1 for v2.0.0).
@@ -721,7 +721,10 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         if len(shown) >= MAX_RELEASES:
             left += 1
             continue
-        r = next((by_tag[t] for t in names if by_tag.get(t)), None)
+        # Of its spellings' releases, a stable one first for a stable image
+        # (1.1.0 flagged pre-release, v1.1.0 not).
+        found_rels = [by_tag[t] for t in names if by_tag.get(t)]
+        r = next((x for x in found_rels if new_pre or not x.get("prerelease")), found_rels[0] if found_rels else None)
         looked = every
         if r is None and not every:
             # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
@@ -1172,8 +1175,9 @@ def check_images(
             row["remote"] = new_meta
             row["state"] = NEWER_TAG if newer else OK
         if newer:
-            want = {"version": newer[0]}
-            have = {"version": p.tag}
+            # Image tags, not version labels: `8` here names the 8.x line.
+            want = {"version": newer[0], "image_tag": True}
+            have = {"version": p.tag, "image_tag": True}
             key = _cl_key(ref, have, want, source)
             kept_cl = old.get("tag_changelog") or {}
             if (kept_cl.get("key") == key and not remote) or _reusable(kept_cl, key):
