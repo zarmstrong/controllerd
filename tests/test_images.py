@@ -1530,3 +1530,37 @@ def test_date_tags_with_a_suffix_are_versions_not_hashes():
     assert registry.tag_shape("20261206-alpine") is not None
     assert registry.newer_tags("20261206-alpine", ["20261207-alpine", "20261205-alpine"]) == ["20261207-alpine"]
     assert registry.tag_shape("sha-478bd88") is None and registry.tag_shape("1.2.0-g1a2b3c4") is None
+
+
+
+# -- review round 13 ---------------------------------------------------------------------
+
+def test_a_replica_still_down_after_the_restart_fails_the_update(settings):
+    run = {c: details("sha256:w", "me/web", OLD) for c in ("web_c", "web_c2", "web_c3")}
+    docker = ImageDocker({"web": "me/web:1"}, run)
+    docker.running_map["web"] = ["web_c", "web_c2"]
+    docker.restarting = {"web": ["web_c3"]}  # and it stays down after the restart
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images("me/web:1") is False
+
+
+def test_same_line_releases_on_a_later_page_are_read():
+    page_one = [rel("v1.2.0")] + [rel(f"v1.2.0-nightly.{i}", pre=True) for i in range(98)] + [rel("v1.0.1")]
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.1"}, {"version": "1.2.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v1.2.0", "v1.1.0"]
+
+
+def test_reading_stops_short_of_the_releases_before_the_install_is_incomplete(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v1.2.0")] + [rel(f"v1.2.0-nightly.{i}", pre=True) for i in range(98)] + [rel("v1.0.1")]
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.1"}, {"version": "1.2.0"})
+    assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
+
+
+def test_a_stable_image_without_its_release_never_shows_nightlies():
+    releases = [rel("v2.0.0-nightly.1"), rel("v1.5.0"), rel("v1.5.0-beta", pre=True),
+                rel("v1.0.0")]
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0"}, {"version": "2.0.0"})
+    assert [r["tag_name"] for r in picked] == ["v1.5.0"]

@@ -192,7 +192,7 @@ def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[
     return groups
 
 
-_PRERELEASE = re.compile(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|b|a)\d*\b", re.I)
+_PRERELEASE = re.compile(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|nightly|canary|insiders|b|a)\d*\b", re.I)
 
 
 def _same_platform(a: dict, b: dict) -> bool:
@@ -222,20 +222,32 @@ def _norm(t: str) -> str:
     return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
 
 
-def _gap(releases: List[dict], old: dict, new: dict) -> bool:
-    """Whether the releases picked for old -> new may lack the start of a
-    newer line: the oldest one picked is of another major version and not
-    its X.0.0 (a recent maintenance release of old's line can list before
-    older releases of the newer line, on a later page)."""
-    picked, how = pick_releases(releases, old, new)
-    o = tag_shape(_norm(old.get("version", "")))
-    if how != "tags" or not picked or not o:
-        return False
-    nums = [s[1] for s in (tag_shape(_norm(r.get("tag_name", ""))) for r in picked) if s and s[1]]
-    if not nums:
-        return False
-    low = min(nums)
-    return low[0] != o[1][0] and any(low[1:3])
+def _settled(releases: List[dict], old: dict) -> bool:
+    """Whether a newest-first release list goes back past the installed
+    version: a lower version is listed after the installed one's release.
+    Until then a newer version can still be on a later page (the installed
+    one may be a recent maintenance release of an older line)."""
+    old_v = _norm(old.get("version", ""))
+    shape = tag_shape(old_v)
+    if not shape or not shape[1]:
+        return True  # matched by date, or nothing to match
+    mine = _numeric(old_v, pre=True)
+
+    seen = False
+    for r in releases:
+        tag = _norm(r.get("tag_name", ""))
+        if not seen:
+            seen = tag == old_v
+            continue
+        s = tag_shape(tag)
+        if s and s[0] == shape[0]:
+            lower = bool(s[1]) and s[1] < shape[1]  # 6.4.4-ls324 < 6.4.4-ls325
+        else:
+            k = _numeric(tag)
+            lower = bool(k) and bool(mine) and k < mine
+        if lower:
+            return True
+    return False
 
 
 def _reaches(releases: List[dict], old: dict) -> bool:
@@ -329,7 +341,9 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
             # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
             return (lo >= o_num if o_pre else lo > o_num) and (hi < n_num if n_pre else hi <= n_num)
 
-        picked = sorted((r for r in releases if full(r) and within(full(r))), key=full, reverse=True)
+        # A stable image's changes are stable releases' (GitHub's flag too).
+        picked = sorted((r for r in releases if full(r) and within(full(r)) and (n_pre or not r.get("prerelease"))),
+                        key=full, reverse=True)
         return picked, "prefix"
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
@@ -484,9 +498,9 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     try:
-        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old) and not _gap(rels, old, new))
+        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old) and _settled(rels, old))
         picked, how = pick_releases(releases, old, new)
-        gap = _gap(releases, old, new) and not gh.exhausted(repo)
+        gap = how == "tags" and not _settled(releases, old) and not gh.exhausted(repo)
         # Complete once the new version's release is there with its notes
         # (notes are often added after the release itself).
         out["complete"] = how == "same version" or (

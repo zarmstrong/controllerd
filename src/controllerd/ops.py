@@ -243,8 +243,8 @@ class Ops:
             return False
         self.cancel.check()
         running = self.docker.running()
-        # Every replica that ran before must run again.
-        down = [n for n in names if len(running.get(n) or []) < len(group["containers"].get(n) or [None])]
+        # Every replica that ran before (or was restarting) must run again.
+        down = [n for n in names if len(running.get(n) or []) < max(scales.get(n) or 0, 1)]
         if down:
             self.log(f"Not (fully) running after the restart: {', '.join(down)}; "
                      f"check `docker compose logs {' '.join(down)}`")
