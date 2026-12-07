@@ -2525,3 +2525,32 @@ def test_a_spelling_with_notes_wins_over_an_empty_one():
                              rel("v1.1.0", "2026-01-02T00:00:00Z", body="migration notes"), rel("v1.0.0")]})
     cl = _cl(gh, "1.0.0", "1.2.0")
     assert cl["releases"][1]["body"] == "migration notes"
+
+
+
+# -- tag-list review round 13 --------------------------------------------------------------
+
+def test_a_short_release_sharing_an_older_versions_commit_isnt_moving():
+    rels = [rel("v3"), rel("v2.1"), rel("v2", body="two"), rel("v2.0"), rel("v1")]
+    gh = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40, "v2.1": "c" * 40,
+                                                 "v3": "d" * 40}})
+    assert "v2" in [r["tag"] for r in _cl(gh, "1", "3")["releases"]]
+
+
+def test_an_empty_release_on_the_first_page_doesnt_stop_the_other_spelling():
+    newest = [rel("v1.2.0"), rel("1.1.0", "2026-01-02T00:00:00Z", body="")] + \
+        [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.1.0", "2026-01-02T00:00:00Z", body="migration notes"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert cl["releases"][1]["body"] == "migration notes"
+
+
+def test_a_stable_spelling_of_the_target_on_an_older_page_unflags_it():
+    newest = [rel("2.0.0-1", pre=True), rel("v2.0.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1"), rel("v1.0.0")]})
+    assert "v2.0.0" in [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-1")["releases"]]
+
+
+def test_an_unnumbered_prerelease_comes_before_its_number_zero():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-alpha.1", pre=True), rel("v1.0.0-alpha.0", pre=True), rel("v1.0.0-alpha", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0-alpha", "1.0.0-alpha.1")["releases"]] == ["v1.0.0-alpha.1", "v1.0.0-alpha.0"]

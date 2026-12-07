@@ -451,7 +451,8 @@ def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str]]:
     # count, in order (numbers before words, as in SemVer).
     extra = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"[-.]", m.group(4))[1:])
     return (tuple(int(x) for x in m.group(1).split(".")),
-            ((_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)),) + extra, m.group(5).lower())
+            # (no number sorts before 0: alpha < alpha.0 < alpha.1, as in SemVer)
+            ((_PRE_RANK[m.group(2).lower()], int(m.group(3)) if m.group(3) else -1),) + extra, m.group(5).lower())
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -491,19 +492,22 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     oids = tags if isinstance(tags, dict) else None
     plain = {_norm(t) for t in tags if re.fullmatch(r"[vV]?\d+(?:\.\d+)*", t)}
     detailed = {".".join(p.split(".")[:k]) for p in plain for k in range(1, p.count(".") + 1)}
-    under: Dict[str, set] = {}
+    newest: Dict[str, Tuple[Tuple[int, ...], str]] = {}  # prefix -> (version, commit) of its newest version
     if oids is not None:
         for t, oid in oids.items():
             n = _norm(t)
             if re.fullmatch(r"\d+(?:\.\d+)+", n):
+                num = tuple(int(x) for x in n.split("."))
                 for k in range(1, n.count(".") + 1):
-                    under.setdefault(".".join(n.split(".")[:k]), set()).add(oid)
+                    prefix = ".".join(n.split(".")[:k])
+                    if prefix not in newest or num > newest[prefix][0]:
+                        newest[prefix] = (num, oid)
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
-                oids[t] in under.get(m.group(1), ()) if oids is not None else m.group(1) in detailed):
+                oids[t] == newest.get(m.group(1), ((), ""))[1] if oids is not None else m.group(1) in detailed):
             continue
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
@@ -760,8 +764,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
         # say so (2.0.0-1, 2.0.0-3): then pre-releases in between count too.
         # (Not for a plain version, 3.0.0: the flag is more likely a slip.)
         own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
-        for t in target_names:  # every spelling: the release can be on any
-            if own_rels or every or failed or t in by_tag:
+        for t in target_names:  # every spelling: each can have its own release
+            if every or failed or t in by_tag or lookups >= MAX_LOOKUPS:
                 continue
             lookups += 1
             try:
@@ -792,8 +796,11 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
         # (and of those, one with notes: v1.1.0's can be empty, 1.1.0's not)
         r = next((x for x in found_rels if usable(x) and (x.get("body") or "").strip()),
                  next((x for x in found_rels if usable(x)), found_rels[0] if found_rels else None))
+        def noted(x: Optional[dict]) -> bool:
+            return usable(x) and bool((x.get("body") or "").strip())  # type: ignore[union-attr]
+
         looked = every
-        if not usable(r) and not every:
+        if not noted(r) and not every:
             # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
             looked = True
             for t in names:
@@ -811,9 +818,9 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
                     failed = failed or exc
                     looked = False
                     break
-                if usable(by_tag[t]) or (by_tag[t] and r is None):
+                if noted(by_tag[t]) or (usable(by_tag[t]) and not usable(r)) or (by_tag[t] and r is None):
                     r = by_tag[t]
-                if usable(r):
+                if noted(r):
                     break
         # A stable image's changes are stable releases' (GitHub's flag
         # counts too), except the target itself: the image is that version.
@@ -824,6 +831,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
             # Only a pre-release spelling found, the others not asked (the
             # lookup limit): no claim either way.
             r = None
+        if r is not None and not looked and not noted(r):
+            unresolved += 1  # another spelling, not asked, may have the notes: asked again later
         if r is None and not looked:
             # Not asked (the lookup limit): no claim either way.
             unresolved += 1
