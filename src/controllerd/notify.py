@@ -46,11 +46,16 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     items = []
     record = {}
     for repo in _rows(snapshot):
+        previous = str(notified.get(repo["path"], ""))
+        if repo.get("kind") == "image" and repo["state"] == images.NOT_PUBLIC and previous.startswith("image:"):
+            # The registry refusing anonymous access (for now) says nothing
+            # about the announced digest either: keep it.
+            record[repo["path"]] = previous
+            continue
         # A failed check is news in any state (say, on a feature branch).
         if not _announced(repo) and not repo.get("error"):
             continue
         key = _key(repo)
-        previous = str(notified.get(repo["path"], ""))
         if repo.get("kind") == "image" and repo["state"] == engine.ERROR and previous.startswith("image:"):
             # A failed check says nothing about the announced digest: keep it,
             # so recovering to the same update isn't announced again.

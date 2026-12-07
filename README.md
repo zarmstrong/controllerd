@@ -169,9 +169,12 @@ services:
 Registry and GitHub requests go out directly (HTTP proxy variables are not
 used). GitHub answers are cached in the snapshot per installed/new pair, so a check
 asks again only when something changes, or every 6 hours while the new
-version's release (or its notes) isn't on GitHub yet. Without a token the GitHub API
-allows 60 requests an hour; set `CONTROLLERD_GITHUB_TOKEN` (a read-only token
-with no scopes is enough) if that runs out.
+version's release (or its notes) isn't on GitHub yet. GitHub lists releases by
+publication date, not version, so a changelog reads up to the newest 300 releases
+(3 requests) of the image's repo; older releases in between are missed, and the
+changelog says so. A first check of this stack makes about 50 such requests: without
+a token the GitHub API allows 60 requests an hour, so set
+`CONTROLLERD_GITHUB_TOKEN` (a read-only token with no scopes is enough).
 
 **Pull & restart** runs `docker compose pull -- <services>` and
 `docker compose up -d --no-deps -- <services>` for every running service that

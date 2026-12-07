@@ -1564,3 +1564,45 @@ def test_a_stable_image_without_its_release_never_shows_nightlies():
                 rel("v1.0.0")]
     picked, _ = images.pick_releases(releases, {"version": "1.0.0"}, {"version": "2.0.0"})
     assert [r["tag_name"] for r in picked] == ["v1.5.0"]
+
+
+
+# -- review round 14 ---------------------------------------------------------------------
+
+def test_a_replica_giving_up_during_the_pull_is_brought_back(settings):
+    run = {c: details("sha256:w", "me/web", OLD) for c in ("web_c", "web_c2", "web_c3")}
+    docker = ImageDocker({"web": "me/web:1"}, run)
+    docker.running_map["web"] = ["web_c", "web_c2"]
+    docker.restarting = {"web": ["web_c3"]}
+    original_pull = docker.pull
+
+    def pull_while_it_gives_up(services, log, cancel=None):
+        code = original_pull(services, log, cancel)
+        docker.restarting = {}  # retry limit reached: exited
+        return code
+
+    docker.pull = pull_while_it_gives_up
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    ops.pull_images("me/web:1")
+    assert docker.scales[-1] == {"web": 3}
+
+
+def test_a_recent_maintenance_release_pair_doesnt_end_the_reading_early():
+    page_one = ([rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")]
+                + [rel(f"v3.1.0-nightly.{i}", pre=True) for i in range(97)])
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0"), rel("v2.1.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v3.1.0", "v3.0.0"]
+
+
+def test_an_announced_digest_survives_a_spell_of_refused_access(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+
+    def send(snap):
+        return notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t))
+
+    assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 1
+    send({"repos": [], "images": [image_row(images.NOT_PUBLIC, remote={})]})
+    assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 0
