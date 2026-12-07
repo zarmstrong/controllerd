@@ -228,8 +228,12 @@ class Ops:
             self.log(f"docker compose exited with {code}")
             return False
         self.cancel.check()
+        running = self.docker.running()
+        down = [n for n in names if not running.get(n)]
+        if down:
+            self.log(f"Not running after the restart: {', '.join(down)}; check `docker compose logs {' '.join(down)}`")
+            return False
         if pulled is not None:
-            running = self.docker.running()
             on = self.docker.container_images([c for n in names for c in running.get(n, [])])
             behind = sorted({n for n in names for c in running.get(n, []) if on.get(c) != pulled["id"]})
             if behind:

@@ -178,10 +178,15 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     tags = [norm(r.get("tag_name", "")) for r in releases]
     if new_v and new_v not in tags:
         # Image tags often add a variant the release tags don't have
-        # (`0.53.0-alpine` for release v0.53.0): match on the version itself.
-        cores = [re.match(r"\d+(?:\.\d+)*", v) for v in (old_v, new_v)]
-        if all(cores) and cores[1].group(0) in tags:  # type: ignore[union-attr]
-            old_v, new_v = cores[0].group(0), cores[1].group(0)  # type: ignore[union-attr]
+        # (`0.53.0-alpine` for release v0.53.0): match on the version itself,
+        # when both carry the same variant and it isn't a pre-release marker
+        # (`-rc1` is part of the version).
+        cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", v) for v in (old_v, new_v)]
+        if all(cores):
+            (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()  # type: ignore[union-attr]
+            prerelease = re.match(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|b|a)\d*\b", n_rest, re.I)
+            if o_rest == n_rest and n_rest and not prerelease and n_core in tags:
+                old_v, new_v = o_core, n_core
     shape = tag_shape(new_v) or tag_shape(old_v)
 
     def published(r: dict) -> float:
@@ -518,6 +523,15 @@ def check_images(
         row["stale_services"] = stale
         new_meta: dict = {"digest": remote_digest}
         if stale:
+            # What's installed, for the changelog: what a stale container
+            # runs (another service may already run the new image).
+            behind = next((d for s in stale for d in per_service[s]
+                           if d.get("id") and remote_digest not in _digests(d, p)), None)
+            if behind is not None and behind is not first:
+                installed = _meta(behind)
+                installed["digest"] = (_digests(behind, p) or [""])[0]
+                row["installed"] = installed
+                source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
             pulled = local_d is not None and remote_digest in _digests(local_d, p)
             row["state"] = RESTART if pulled else UPDATE
             # The new image's labels: from the local pull, else the registry

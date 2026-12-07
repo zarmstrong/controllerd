@@ -146,6 +146,7 @@ class ImageDocker(FakeDocker):
         self.pull_code = 0
         self.pulled = None  # details of the image a pull lands
         self.stuck = False  # up leaves the containers on their old image
+        self.exits = False  # the recreated containers exit right away
 
     def compose_services(self):
         result = super().compose_services()
@@ -178,6 +179,8 @@ class ImageDocker(FakeDocker):
             new = self.local.get(self.image_services[s])
             if new is not None and not self.stuck:
                 self.run_map[f"{s}_c"] = new
+            if self.exits:
+                self.running_map.pop(s, None)  # started, then exited at once
         return 0
 
 
@@ -675,6 +678,89 @@ def test_a_trickling_server_is_cut_off_when_the_request_is_given_up():
     try:
         with pytest.raises(Cancelled):
             _request(f"http://127.0.0.1:{srv.getsockname()[1]}/v2/", "HEAD", cancel=cancel)
+        deadline = time.monotonic() + 3
+        while any(t.name == "registry-request" for t in threading.enumerate()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(t.name == "registry-request" for t in threading.enumerate())
+    finally:
+        stop.set()
+        srv.close()
+
+
+
+# -- review round 2 ----------------------------------------------------------------------
+
+def test_restart_whose_container_exits_is_a_failure(settings):
+    run = {"a_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"a": "mariadb:10.11"}, run)
+    docker.exits = True
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images("mariadb:10.11") is False
+    docker.running_map["a"] = ["a_c"]  # back up, then the same with a pulled image
+    docker.pulled = details("sha256:n", "mariadb", NEW)
+    assert ops.pull_images("mariadb:10.11") is False
+
+
+def test_restart_uses_exactly_the_pulled_image(monkeypatch):
+    from pathlib import Path
+
+    from controllerd import dockerctl
+
+    seen = []
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    dockerctl.Docker(Path("/tmp")).up_no_deps(["db"], print)
+    assert seen[0][-7:] == ["up", "-d", "--no-deps", "--pull", "never", "--", "db"]
+
+
+def test_changelog_starts_from_what_the_stale_service_runs():
+    run = {
+        "a_c": details("sha256:new", "me/app", NEW, "2.0.0", "2" * 40),  # already on the new image
+        "b_c": details("sha256:old", "me/app", OLD, "1.0.0", "1" * 40),
+    }
+    docker = ImageDocker({"a": "me/app:latest", "b": "me/app:latest"}, run)
+    reg = FakeRegistry({"me/app": NEW}, configs={NEW: {"created": "", "labels": {
+        "org.opencontainers.image.version": "2.0.0", "org.opencontainers.image.revision": "2" * 40}}})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["stale_services"] == ["b"]
+    assert (row["changelog"]["from"], row["changelog"]["to"]) == ("1.0.0", "2.0.0")
+
+
+def test_prerelease_suffixes_stay_part_of_the_version():
+    releases = [rel("v1.1.0"), rel("v1.0.0"), rel("v1.0.0-rc1")]
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0-rc1"}, {"version": "1.1.0-alpine"})
+    assert picked == []  # stripping -rc1 would show 1.1.0 alone and drop the 1.0.0 release in between
+    picked, _ = images.pick_releases([rel("v2.0.0"), rel("v1.0.0")], {"version": "1.0.0-rc1"}, {"version": "2.0.0-rc1"})
+    assert picked == []  # an rc image is not the stable release's notes
+
+
+def test_a_trickling_body_after_connection_close_is_cut_off():
+    import socket
+
+    from controllerd.procs import Cancelled, CancelToken
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    stop = threading.Event()
+
+    def trickle():
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1000\r\n\r\n")
+        while not stop.is_set():
+            try:
+                conn.sendall(b"x")
+            except OSError:
+                break
+            time.sleep(0.5)
+        conn.close()
+
+    threading.Thread(target=trickle, daemon=True).start()
+    cancel = CancelToken()
+    threading.Timer(1.0, cancel.cancel).start()
+    try:
+        with pytest.raises(Cancelled):
+            _request(f"http://127.0.0.1:{srv.getsockname()[1]}/blob", cancel=cancel)
         deadline = time.monotonic() + 3
         while any(t.name == "registry-request" for t in threading.enumerate()) and time.monotonic() < deadline:
             time.sleep(0.05)
