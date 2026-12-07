@@ -2615,3 +2615,24 @@ def test_parallel_prerelease_channels_stay_apart():
     tags = ["v1.0.0-dev1", "v1.0.0-dev2", "v1.0.0-dev3", "v1.0.0-nightly2", "v1.0.0-canary2"]
     gh = FakeGitHub({"o/r": [rel(t, pre=True) for t in tags]})
     assert [r["tag"] for r in _cl(gh, "1.0.0-dev1", "1.0.0-dev3")["releases"]] == ["v1.0.0-dev3", "v1.0.0-dev2"]
+
+
+
+# -- tag-list review round 17 --------------------------------------------------------------
+
+def test_an_abbreviated_variant_label_names_its_line():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    assert [r["tag"] for r in _cl(gh, "7-alpine", "8-alpine")["releases"]] == ["v8.0.0"]
+
+
+def test_a_stable_variant_with_build_metadata_finds_its_plain_tag():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body="two"), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0-alpine+build.1", "2.0.0-alpine+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0", "v1.5.0"] and cl["complete"]
+    assert not any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_a_stable_installed_package_release_keeps_its_version_behind_it():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0-1"), rel("v2.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0"]

@@ -506,8 +506,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     # An image tag (`8`) names its line: a git tag of that name is the line's
     # moving alias when longer versions are tagged under it, wherever it points.
-    lines = {re.sub(r"^(\d+(?:\.\d+)*).*$", r"\1", _vnorm(d.get("version", "")))
-             for d in (old, new) if d.get("image_tag")}  # (8-alpine names the 8 line too)
+    lines = {line for line in (_line_of(old), _line_of(new)) if line}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
@@ -522,7 +521,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
         # Image tags often add a variant the tags don't have (`0.53.0-alpine`
         # for v0.53.0, `8-alpine` for the 8.x versions): the version itself,
         # when both carry the same variant and it isn't a pre-release marker.
-        cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", v) for v in (old_v, new_v)]
+        cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", _vnorm(v)) for v in (old_v, new_v)]  # (+build.2 off)
         if cores[0] and cores[1]:
             (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()
             # Only when the repo doesn't tag that variant itself (then its
@@ -566,7 +565,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     flagged = bool(new.get("flagged_pre"))
     if flagged:
         n_pre = True
-        o_pre = o_pre or bool(old.get("flagged_pre")) or bool(s_old and s_new and s_old[0] == s_new[0])
+        o_pre = o_pre or bool(old.get("flagged_pre"))  # (GitHub's flag on the installed one, read too)
     # Versions of one shape compare in full; not for pre-releases, whose
     # stable versions in between have another shape.
     shape = s_new[0] if (s_old and s_new and s_old[0] == s_new[0] and s_new[1] and not (o_pk or n_pk)) else ""
@@ -616,6 +615,20 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     if tagged:
         found.insert(0, ((), new_key))
     return [names[k] for _, k in found], (names[new_key] if tagged else None)
+
+
+def _line_of(d: dict) -> str:
+    """The version line an endpoint names, or "": an image tag (8, 8-alpine)
+    always does; a version label only when it abbreviates with a variant
+    (8-alpine, not 8.0.1-alpine or 8-rc1)."""
+    v = _vnorm(d.get("version", ""))
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)(.*)", v)
+    if not m:
+        return ""
+    if d.get("image_tag"):
+        return m.group(1)
+    short = re.fullmatch(r"\d{1,3}(?:\.\d{1,3})?", m.group(1))
+    return m.group(1) if short and re.fullmatch(r"-[A-Za-z][\w.-]*", m.group(2)) and not _PRERELEASE.match(m.group(2)) else ""
 
 
 def _moves(short: str, oid: str, newest: Dict[str, Tuple[Tuple[int, ...], str]]) -> bool:
@@ -808,7 +821,21 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
             # Picked again as a pre-release: the stable versions in between
             # count, the later release of its own version doesn't.
             new_pre = True
-            picked, target_names = pick_tags(listed, old, dict(new, flagged_pre=True))
+            # And the installed one's flag: a stable 2.0.0-1 has 2.0.0 behind it.
+            old_v = _vnorm(_norm(old.get("version", "")))
+            old_names = [t for t in listed if _vnorm(_norm(t)) == old_v]
+            old_rels = [by_tag[t] for t in old_names if by_tag.get(t)]
+            for t in old_names:
+                if old_rels or every or failed or t in by_tag or lookups >= MAX_LOOKUPS:
+                    continue
+                lookups += 1
+                try:
+                    by_tag[t] = gh.release(repo, t)
+                except RegistryError as exc:
+                    failed = exc
+                old_rels = [by_tag[x] for x in old_names if by_tag.get(x)]
+            old_flagged = bool(old_rels) and all(x.get("prerelease") for x in old_rels)
+            picked, target_names = pick_tags(listed, dict(old, flagged_pre=old_flagged), dict(new, flagged_pre=True))
     shown: List[dict] = []
     target: Optional[dict] = None  # new's own entry, wherever it lands
     unresolved = left = 0
