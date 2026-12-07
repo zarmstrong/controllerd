@@ -6,10 +6,11 @@
       <summary>
         {% if rel.url %}<a href="{{ rel.url }}" target="_blank" rel="noopener noreferrer">{{ rel.name or rel.tag }}</a>{% else %}{{ rel.name or rel.tag }}{% endif %}
         {% if rel.prerelease %}<span class="pill">pre-release</span>{% endif %}
+        {% if rel.tag_only %}<span class="pill">tag only</span>{% endif %}
         {% if rel.published %}<span class="muted">· <time data-ts="{{ rel.published|int }}" title="{{ rel.published|clocktime }}">{{ rel.published|reltime }}</time></span>{% endif %}
       </summary>
       {% if rel.body %}<pre class="release-notes">{{ rel.body }}{% if rel.truncated %}
-…{% endif %}</pre>{% else %}<p class="muted pad">No release notes.</p>{% endif %}
+…{% endif %}</pre>{% elif rel.tag_only %}<p class="muted pad">No GitHub release for this tag (yet).</p>{% else %}<p class="muted pad">No release notes.</p>{% endif %}
     </details>
     {% endfor %}
   </div>

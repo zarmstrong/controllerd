@@ -10,7 +10,7 @@ import pytest
 from controllerd import images, notify
 from controllerd.ops import ActionError, Ops
 from controllerd.registry import (
-    ImageRef, RegistryError, _challenge, _request, github_repo, newer_tags, parse_ref, tag_shape,
+    GitHub, ImageRef, RegistryError, _challenge, _request, github_repo, newer_tags, parse_ref, tag_shape,
 )
 from controllerd.store import Store
 
@@ -222,10 +222,28 @@ class FakeRegistry:
         return self.configs[digest]
 
 
+UNREADABLE = "unreadable"  # FakeGitHub(tags=UNREADABLE): the release-list fallback
+
+
 class FakeGitHub:
-    def __init__(self, releases=None, compare=None):
+    def __init__(self, releases=None, compare=None, tags=None):
         self.rel, self.cmp = releases or {}, compare
+        self.tag_lists = tags or {}  # repo -> tag names (or an exception); default: the releases' tags
         self.calls = 0
+        self.tag_calls = 0
+
+    def tags(self, repo):
+        self.tag_calls += 1
+        if self.tag_lists == UNREADABLE:
+            raise RegistryError("GitHub: no tag list (HTTP 401)")
+        got = self.tag_lists.get(repo)
+        if isinstance(got, Exception):
+            raise got
+        return list(got) if got is not None else [r["tag_name"] for r in self.rel.get(repo, [])]
+
+    def release(self, repo, tag):
+        self.calls += 1
+        return next((r for r in self.rel.get(repo, []) if r["tag_name"] == tag and not r.get("draft")), None)
 
     def releases(self, repo, per_page=100, page=1):
         self.calls += 1
@@ -1101,7 +1119,9 @@ def test_a_failed_later_page_is_an_error_not_a_short_history():
                 raise RegistryError("GitHub: HTTP 503")
             return [rel(f"nightly-{i}") for i in range(per_page)]
 
-    cl = images.changelog(images._GitHubCache(Flaky()), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "2.0.0"})
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
+    cl = images.changelog(images._GitHubCache(Flaky(tags=UNREADABLE)), "https://github.com/o/r", {"version": "1.0.0"},
+                          {"version": "2.0.0"})
     assert "503" in cl["error"]
 
 
@@ -1559,9 +1579,10 @@ def test_same_line_releases_on_a_later_page_are_read():
 
 
 def test_reading_stops_short_of_the_releases_before_the_install_is_incomplete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v1.2.0")] + [rel(f"v1.2.0-nightly.{i}", pre=True) for i in range(98)] + [rel("v1.0.1")]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.1.0"), rel("v1.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.1"}, {"version": "1.2.0"})
     assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
 
@@ -1673,9 +1694,10 @@ def test_a_changelog_cached_without_creation_dates_is_compiled_again_with_them()
 
 
 def test_the_page_limit_note_also_covers_a_missing_target(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel(f"v2.{i}.0") for i in range(99, -1, -1)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
     assert any("may be missing" in n for n in cl["notes"]) and not cl["complete"]
 
@@ -1803,17 +1825,19 @@ def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(setti
 
 
 def test_a_window_with_a_gap_in_the_version_line_is_incomplete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
     assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
 
 
 def test_a_continuous_window_stays_complete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v3.1.0"), rel("v3.0.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
     # Round 19: no note for a continuous window, but a list not read to its
     # end is never complete (asked again later), whatever it shows.
@@ -1856,12 +1880,13 @@ def test_a_pinned_image_pulled_unchanged_says_nothing_restarted(settings):
 # -- review round 19 ---------------------------------------------------------------------
 
 def test_a_list_not_read_to_its_end_is_never_complete(monkeypatch):
+    # (tag-list rewrite) The release-list fallback, for a repo whose tags can't be read.
     monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
     page_one = [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
-    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.2"), rel("v1.0.1")]})
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.2"), rel("v1.0.1")]}, tags=UNREADABLE)
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "1.0.3"})
     assert not cl["complete"]
-    full = FakeGitHub({"o/r": [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")]})
+    full = FakeGitHub({"o/r": [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")]}, tags=UNREADABLE)
     assert images.changelog(images._GitHubCache(full), "https://github.com/o/r", {"version": "1.0.0"},
                             {"version": "1.0.3"})["complete"]
 
@@ -1972,3 +1997,164 @@ def test_a_variant_tag_with_unknown_installed_labels_still_matches_by_date():
     picked, _ = images.pick_releases(releases, {"version": "", "created": t(2026, 6, 1)},
                                      {"version": "2.0.0-alpine", "created": t(2026, 11, 2)})
     assert [r["tag_name"] for r in picked] == ["v2.0.0"]
+
+
+
+# -- changelogs from the tag list ------------------------------------------------------------
+
+def _cl(gh, old, new, repo="o/r"):
+    return images.changelog(images._GitHubCache(gh), f"https://github.com/{repo}", {"version": old}, {"version": new})
+
+
+def test_an_rc_upgrade_whose_target_isnt_tagged_yet_shows_the_rcs_between():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True), rel("v0.9.0")]})
+    cl = _cl(gh, "1.0.0-rc1", "1.0.0-rc3")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc2"]
+    assert not cl["complete"] and any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_a_stable_to_rc_upgrade_keeps_the_stable_releases_between():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1", pre=True), rel("v2.0.0-beta1", pre=True), rel("v1.6.0-rc1", pre=True),
+                             rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1", "v2.0.0-beta1", "v1.5.0"] and cl["complete"]
+
+
+def test_a_release_past_the_newest_page_is_found_by_its_tag(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0", body="Big one")]})
+    cl = _cl(gh, "2.2.1", "3.1.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v3.1.0", "v3.0.0"] and cl["releases"][1]["body"] == "Big one"
+    assert cl["complete"] and not any("may be missing" in n for n in cl["notes"])
+
+
+def test_tags_without_releases_are_listed_as_tags():
+    gh = FakeGitHub({"o/r": []}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0", "latest"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [(r["tag"], r["tag_only"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", True)]
+    assert cl["releases"][0]["url"] == "https://github.com/o/r/tree/v1.2.0"
+    assert cl["complete"]  # the repo makes no releases: the tags are all there is
+
+
+def test_a_tag_whose_release_isnt_up_yet_is_asked_again():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [(r["tag"], r["tag_only"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", False)]
+    assert not cl["complete"]
+
+
+def test_a_stable_image_skips_releases_github_flags_but_never_its_own():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0", pre=True), rel("v2.0.0", pre=True), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "3.0.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v3.0.0"]
+
+
+def test_release_lookups_by_tag_are_bounded(monkeypatch):
+    monkeypatch.setattr(images, "MAX_LOOKUPS", 3)
+    newest = [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(100)]
+    gh = FakeGitHub({"o/r": newest}, tags={"o/r": [f"v1.{i}.0" for i in range(10)]})
+    cl = _cl(gh, "1.0.0", "1.9.0")
+    assert len(cl["releases"]) == 9 and gh.calls == 1 + 3 and not cl["complete"]
+
+
+def test_an_unreadable_tag_list_falls_back_to_the_release_list():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags=UNREADABLE)
+    cl = _cl(gh, "1.0.0", "1.1.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.1.0"] and any("tag list" in n for n in cl["notes"])
+
+
+def test_moving_labels_never_read_the_tag_list():
+    gh = FakeGitHub({"o/r": [rel("v1.1.0")]})
+    _cl(gh, "latest", "latest")
+    _cl(gh, "main", "develop")
+    assert gh.tag_calls == 0
+
+
+def _git_server(answer, status=200):
+    seen = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            seen["path"] = self.path
+            seen["headers"] = dict(self.headers)
+            seen["body"] = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+@pytest.fixture
+def local_http(monkeypatch):
+    """The real _request, for tests against a server on 127.0.0.1 only."""
+    from controllerd import registry
+
+    monkeypatch.setattr(registry, "_request", _request)
+
+
+def _pkts(*lines):
+    return b"".join(b"%04x" % (len(x) + 4) + x for x in lines) + b"0000"
+
+
+def test_the_tag_list_is_read_with_git_protocol_v2(local_http):
+    from controllerd import registry
+
+    oid = b"a" * 40
+    server, seen = _git_server(_pkts(oid + b" refs/tags/v1.0.0\n", oid + b" refs/tags/v1.1.0 peeled:" + oid + b"\n"))
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        assert gh.tags("o/r") == ["v1.0.0", "v1.1.0"]
+    finally:
+        server.shutdown()
+    assert seen["path"] == "/o/r.git/git-upload-pack" and seen["headers"]["Git-Protocol"] == "version=2"
+    assert registry._pkt_lines(seen["body"][seen["body"].index(b"0001") + 4:]) == ["ref-prefix refs/tags/"]
+    assert seen["body"].startswith(b"0014command=ls-refs\n")
+
+
+@pytest.mark.parametrize("answer,status", [
+    (b"Repository not found.", 401),
+    (_pkts(b"ERR upload-pack: not our ref"), 200),
+    (b"0032" + b"a" * 40 + b" refs/heads/main", 200),  # no flush: cut short
+    (_pkts(b"version 2\n"), 200),  # not a ref line: the server didn't speak v2
+])
+def test_a_tag_list_that_isnt_one_is_an_error(answer, status, local_http):
+    server, _ = _git_server(answer, status)
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(RegistryError):
+            gh.tags("o/r")
+    finally:
+        server.shutdown()
+
+
+def test_an_abbreviated_variant_tag_takes_its_whole_line():
+    tags = ["v7.4.2", "v8.0.0", "8.0.1", "8.2.0", "8.2.0-rc1", "9.0.0", "7.4.3"]
+    gh = FakeGitHub({"redis/redis": [rel(t) for t in ("8.2.0", "8.0.1", "8.0.0")]}, tags={"redis/redis": tags})
+    cl = _cl(gh, "7-alpine", "8-alpine", repo="redis/redis")
+    assert [r["tag"] for r in cl["releases"]] == ["8.2.0", "8.0.1", "v8.0.0"]
+    assert not any("isn't tagged" in n for n in cl["notes"])  # 8-alpine is no tag of its own
+
+
+def test_versions_the_repo_doesnt_tag_get_one_note():
+    gh = FakeGitHub({}, tags={"o/r": ["mariadb-11.4.5", "mariadb-11.4.6"]})
+    cl = _cl(gh, "11.4.5", "11.4.6")
+    assert cl["releases"] == [] and cl["notes"] == ["No tags of o/r found between these versions"] and not cl["complete"]
+
+
+def test_a_moving_major_tag_is_no_version_between():
+    tags = ["7", "6", "6.4.4.10685-ls325", "6.4.4.10685-ls326", "7.0.3.10918-ls330"]
+    gh = FakeGitHub({}, tags={"o/r": tags})
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.3.10918-ls330")
+    assert [r["tag"] for r in cl["releases"]] == ["7.0.3.10918-ls330", "6.4.4.10685-ls326"]
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.4.11000-ls331")  # not tagged yet
+    assert "7" not in [r["tag"] for r in cl["releases"]]

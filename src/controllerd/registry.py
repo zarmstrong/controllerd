@@ -149,7 +149,8 @@ class _Conn:
 
 
 def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
-             cancel: Optional[CancelToken] = None, max_body: int = MAX_BODY) -> _Response:
+             cancel: Optional[CancelToken] = None, max_body: int = MAX_BODY,
+             body: Optional[bytes] = None) -> _Response:
     """One HTTP request, bounded as a whole by DEADLINE and given up on as
     soon as the job is cancelled. A socket timeout bounds each read, not the
     request: a server trickling its status line or headers would otherwise
@@ -164,7 +165,7 @@ def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
 
     def run() -> None:
         try:
-            result.append(_request_sync(url, method, headers, cancel, max_body, holder))
+            result.append(_request_sync(url, method, headers, cancel, max_body, holder, body))
         except BaseException as exc:  # noqa: BLE001 - handed to the caller
             result.append(exc)
         finally:
@@ -187,7 +188,7 @@ def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
 
 
 def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Optional[CancelToken],
-                  max_body: int, holder: Optional[_Conn] = None) -> _Response:
+                  max_body: int, holder: Optional[_Conn] = None, body: Optional[bytes] = None) -> _Response:
     holder = holder or _Conn()
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     for _hop in range(5):
@@ -206,11 +207,14 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
             conn.connect()
             holder.set(conn.sock)
             target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-            conn.request(method, target, headers=hdrs)
+            conn.request(method, target, body=body, headers=hdrs)
             resp = conn.getresponse()
             status = resp.status
             headers_out = {k.lower(): v for k, v in resp.getheaders()}
             if status in (301, 302, 303, 307, 308) and headers_out.get("location"):
+                if body is not None and status not in (307, 308):
+                    # These turn a POST into a GET without its body.
+                    raise RegistryError(f"{host}: HTTP {status}")
                 nxt = urllib.parse.urljoin(url, headers_out["location"])
                 there = urllib.parse.urlsplit(nxt)
                 # The credentials go along only to the same scheme and host
@@ -439,8 +443,35 @@ def github_repo(url: str) -> str:
     return f"{m.group(1)}/{m.group(2)}" if m else ""
 
 
+def _pkt_lines(data: bytes) -> List[str]:
+    """The lines of a git pkt-line stream up to its flush packet (0000).
+    Raises RegistryError on anything else, an ERR packet included."""
+    lines: List[str] = []
+    i = 0
+    while True:
+        head = data[i:i + 4]
+        if len(head) < 4 or not re.fullmatch(rb"[0-9a-f]{4}", head):
+            raise RegistryError("GitHub: unreadable tag list")
+        n = int(head, 16)
+        if n == 0:
+            return lines
+        if n < 4 or i + n > len(data):
+            raise RegistryError("GitHub: unreadable tag list")
+        line = data[i + 4:i + n].decode("utf-8", "replace").rstrip("\n")
+        if line.startswith("ERR "):
+            raise RegistryError(f"GitHub: {line[4:200]}")
+        lines.append(line)
+        i += n
+
+
+def _pkt(text: str) -> bytes:
+    raw = text.encode()
+    return b"%04x" % (len(raw) + 4) + raw
+
+
 class GitHub:
     API = "https://api.github.com"
+    GIT = "https://github.com"
 
     def __init__(self, token: str = "", cancel: Optional[CancelToken] = None) -> None:
         self.token = token.strip()
@@ -467,6 +498,32 @@ class GitHub:
         left out of the result: a short page means the last one)."""
         data = self._json(f"/repos/{repo}/releases?per_page={per_page}&page={page}") or []
         return [r for r in data if isinstance(r, dict)]
+
+    def release(self, repo: str, tag: str) -> Optional[dict]:
+        """The published release of tag, or None (no release for it)."""
+        data = self._json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
+        return data if isinstance(data, dict) else None
+
+    def tags(self, repo: str) -> List[str]:
+        """Every tag of repo, from git itself (`git ls-remote --tags`): git's
+        protocol v2 ls-refs over HTTPS. Not the API, so no rate limit; public
+        repos only (a private one answers 401, like a missing one)."""
+        body = _pkt("command=ls-refs\n") + _pkt("agent=controllerd\n") + b"0001" \
+            + _pkt("ref-prefix refs/tags/\n") + b"0000"
+        resp = _request(f"{self.GIT}/{repo}.git/git-upload-pack", method="POST", cancel=self.cancel, body=body, headers={
+            "Git-Protocol": "version=2",
+            "Content-Type": "application/x-git-upload-pack-request",
+            "Accept": "application/x-git-upload-pack-result",
+        })
+        if resp.status != 200:
+            raise RegistryError(f"GitHub: no tag list for {repo} (HTTP {resp.status})")
+        tags = set()
+        for line in _pkt_lines(resp.body):
+            m = re.fullmatch(r"[0-9a-f]{40,64} refs/tags/(\S+)(?: .*)?", line)
+            if not m:
+                raise RegistryError("GitHub: unreadable tag list")
+            tags.add(m.group(1))
+        return sorted(tags)
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         q = urllib.parse.quote

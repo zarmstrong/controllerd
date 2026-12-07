@@ -143,12 +143,14 @@ containers run:
 registry (once per digest) and compiles:
 
 - the version change, installed → new;
-- the GitHub releases between the two versions, with their notes (matched by
-  version, or by date when the version labels aren't release numbers (`main`,
-  `latest`); up to 300 releases back; only
-  releases of the same tag shape, so nightly/develop releases of a stable
-  image are left out). linuxserver.io releases include the upstream app's
-  changes;
+- the versions between the two, from the source repo's full git tag list,
+  each with its GitHub release notes (a tag without a release is listed as
+  "tag only"). Only versions of the same tag shape count, so nightly/develop
+  tags of a stable image are left out, and pre-releases only for a
+  pre-release image (`1.0.0-rc1` → `1.0.0-rc3` shows rc2 and rc3). When the
+  version labels aren't version numbers (`main`, `latest`), releases are
+  matched by date instead, from up to 300 releases back. linuxserver.io
+  releases include the upstream app's changes;
 - the commits between the two source revisions, with a compare link;
 - a note when the version is the same (a base-image or package rebuild), or
   when the image has no version labels at all.
@@ -169,13 +171,16 @@ services:
 Registry and GitHub requests go out directly (HTTP proxy variables are not
 used). GitHub answers are cached in the snapshot per installed/new pair, so a check
 asks again only when something changes, or every 6 hours while the new
-version's release (or its notes) isn't on GitHub yet. GitHub lists releases by
-publication date, not version, so a changelog reads up to the newest 300 releases
-(3 requests) of the image's repo; older releases in between are missed. The changelog
-says so when the versions it found leave a gap, and one from a list not read to its
-end is compiled again every 6 hours. A first check of this stack makes about 50 such requests: without
-a token the GitHub API allows 60 requests an hour, so set
-`CONTROLLERD_GITHUB_TOKEN` (a read-only token with no scopes is enough).
+version's tag, release (or its notes) isn't on GitHub yet. The tag list comes
+from git itself (what `git ls-remote --tags` reads, over HTTPS from
+github.com; public repos only), which is complete and doesn't count against
+the API's rate limit. Release notes come from the newest page of releases (one
+API request per repo), and for older versions in between one request per tag,
+at most 20 per changelog. If the tag list can't be read (a private repo), the
+changelog falls back to GitHub's release list, newest 300 releases, and says so.
+A first check of this stack makes about 30 API requests: without a token the
+GitHub API allows 60 requests an hour, so set `CONTROLLERD_GITHUB_TOKEN` (a
+read-only token with no scopes is enough).
 
 **Pull & restart** runs `docker compose pull -- <services>` and
 `docker compose up -d --no-deps -- <services>` for every running service that
