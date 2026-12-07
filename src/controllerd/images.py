@@ -23,22 +23,26 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .dockerctl import Docker, parse_docker_time
 from .procs import Cancelled, CancelToken
-from .registry import GitHub, ImageRef, Registry, RegistryError, github_repo, newer_tags, parse_ref, tag_shape
+from .registry import (
+    GitHub, ImageRef, NotPublic, Registry, RegistryError, github_repo, newer_tags, parse_ref, tag_shape,
+)
 
 UPDATE = "image-update"  # the tag points at a newer image than the one running
 RESTART = "image-restart"  # the newer image is pulled already; containers still run the old one
 NEWER_TAG = "newer-tag"  # current for its tag, but newer version tags exist
 ERROR = "error"
 LOCAL = "local-image"  # not from a registry (built or loaded here): nothing to compare
+NOT_PUBLIC = "not-public"  # the registry doesn't serve it anonymously: local-only, or private
 OK = "ok"
 
-STATE_ORDER = [UPDATE, RESTART, ERROR, NEWER_TAG, LOCAL, OK]
+STATE_ORDER = [UPDATE, RESTART, ERROR, NEWER_TAG, NOT_PUBLIC, LOCAL, OK]
 STATE_LABELS = {
     UPDATE: "New image available",
     RESTART: "Pulled, restart needed",
     NEWER_TAG: "Newer version tag",
     ERROR: "Error",
     LOCAL: "Local image",
+    NOT_PUBLIC: "Not in a public registry",
     OK: "Up to date",
 }
 # States announced on Discord (once per new digest). Newer version tags are
@@ -69,6 +73,8 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
+MAX_RELEASE_PAGES = 3
+RELEASES_PER_PAGE = 100
 RECOMPILE_AFTER = 6 * 3600  # seconds before an incomplete changelog is compiled again
 WORKERS = 6
 
@@ -164,6 +170,27 @@ def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[
     return groups
 
 
+def _norm(t: str) -> str:
+    """A release tag or version label without a leading v (v1.2 -> 1.2)."""
+    t = (t or "").strip()
+    return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
+
+
+def _reaches(releases: List[dict], old: dict) -> bool:
+    """Whether a newest-first release list goes back as far as the installed
+    image (its version, or its creation time): earlier pages aren't needed."""
+    old_v = _norm(old.get("version", ""))
+    wanted = [s for s in (tag_shape(old_v), tag_shape((re.match(r"\d+(?:\.\d+)*", old_v) or [""])[0])) if s]
+    for r in releases:
+        s = tag_shape(_norm(r.get("tag_name", "")))
+        if s and any(s[0] == w[0] and s[1] <= w[1] for w in wanted):
+            return True
+        published = parse_docker_time(r.get("published_at") or r.get("created_at") or "")
+        if old.get("created") and published and published <= old["created"]:
+            return True
+    return not wanted and not old.get("created")  # nothing to look for
+
+
 def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict], str]:
     """Releases after old's version up to new's, newest first (GitHub lists
     them that way). Matched by tag name when both versions are release tags,
@@ -171,10 +198,7 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     Only releases of the same tag shape count, so a stable image's notes
     leave out nightly or develop releases."""
 
-    def norm(t: str) -> str:
-        t = (t or "").strip()
-        return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
-
+    norm = _norm
     old_v, new_v = norm(old.get("version", "")), norm(new.get("version", ""))
     tags = [norm(r.get("tag_name", "")) for r in releases]
     if new_v and new_v not in tags:
@@ -201,7 +225,11 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     i_old = tags.index(old_v) if old_v and old_v in tags else None
     how = ""
     if old_v and new_v and old_v == new_v:
-        return [], "same version"
+        moved = not old.get("revision") or old.get("revision") != new.get("revision")
+        if not (moved and tag_shape(old_v) is None and old.get("created") and new.get("created")):
+            return [], "same version"
+        # A moving label (main, latest, beta) on two different builds: by date.
+        i_new = i_old = None
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
         # Both are versions of one shape: the releases in that interval by
@@ -271,7 +299,7 @@ class _GitHubCache:
 
     def __init__(self, gh: GitHub) -> None:
         self.gh = gh
-        self._releases: Dict[str, object] = {}
+        self._releases: Dict[str, dict] = {}  # repo -> {list, pages, last, error}
         self._limited: Optional[RegistryError] = None
         # Workers checking images of the same repo wait for one request.
         self._guard = threading.Lock()
@@ -287,19 +315,30 @@ class _GitHubCache:
                 self._limited = exc
             raise
 
-    def releases(self, repo: str) -> List[dict]:
+    def releases(self, repo: str, enough: Optional[Callable[[List[dict]], bool]] = None) -> List[dict]:
+        """The repo's releases, newest first (no drafts). Further pages are
+        read (up to MAX_RELEASE_PAGES) until enough(releases) says the list
+        goes back far enough: nightly builds can fill whole pages."""
         with self._guard:
             lock = self._locks.setdefault(repo, threading.Lock())
         with lock:
-            if repo not in self._releases:
+            entry = self._releases.get(repo)
+            if entry is None:
+                entry = self._releases[repo] = {"list": [], "pages": 0, "last": False, "error": None}
+            while entry["error"] is None and not entry["last"] and (
+                entry["pages"] == 0 or (entry["pages"] < MAX_RELEASE_PAGES and enough is not None and not enough(entry["list"]))
+            ):
                 try:
-                    self._releases[repo] = self._call(self.gh.releases, repo)
+                    page = self._call(self.gh.releases, repo, RELEASES_PER_PAGE, entry["pages"] + 1)
                 except RegistryError as exc:
-                    self._releases[repo] = exc
-        got = self._releases[repo]
-        if isinstance(got, Exception):
-            raise got
-        return got  # type: ignore[return-value]
+                    entry["error"] = exc
+                    break
+                entry["pages"] += 1
+                entry["last"] = len(page) < RELEASES_PER_PAGE
+                entry["list"] = entry["list"] + [r for r in page if not r.get("draft")]
+        if entry["error"] is not None and not entry["list"]:
+            raise entry["error"]
+        return entry["list"]
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         return self._call(self.gh.compare, repo, base, head)
@@ -318,12 +357,15 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         # Complete: nothing more can appear (the new version's release was
         # found, or there's nothing to look up). Otherwise compiled again
         # after a while: release notes often go up after the image.
-        "complete": not repo or old.get("version", "") == new.get("version", "") != "",
+        "complete": not repo,
         "compiled_at": int(time.time()),
     }
-    if old.get("revision") and old.get("revision") == new.get("revision"):
-        out["notes"].append("Same source revision: a rebuild (base image or packages), no code changes")
-    elif old.get("version") and old.get("version") == new.get("version") and not (old.get("revision") or new.get("revision")):
+    # Only a real version number vouches for "the same code": a moving label
+    # (main, latest) doesn't, and a packaging repo's revision can stay put
+    # while its build downloads a newer application.
+    same_version = bool(old.get("version")) and old.get("version") == new.get("version") \
+        and tag_shape(_norm(old["version"])) is not None
+    if same_version:
         out["notes"].append("Same version: a rebuild of the tag (base image or packages)")
     elif not (old.get("version") or new.get("version")) and "digest" in new:
         out["notes"].append("The image has no version labels: the tag was rebuilt (often base-image or security updates)")
@@ -336,9 +378,11 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     try:
-        releases = gh.releases(repo)
+        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old))
         picked, how = pick_releases(releases, old, new)
-        out["complete"] = out["complete"] or how == "tags"
+        # Complete once the new version's release is there with its notes
+        # (notes are often added after the release itself).
+        out["complete"] = how == "same version" or (how == "tags" and bool(picked) and bool((picked[0].get("body") or "").strip()))
         out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
         if len(picked) > MAX_RELEASES:
             out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")
@@ -466,8 +510,9 @@ def check_images(
         }
         if self_service and self_service in g["services"]:
             row["blockers"].append(f"{self_service} is this console; update it by hand")
-        if "build" in g["pull_policy"] or "never" in g["pull_policy"]:
-            row["notes"].append("pull_policy " + "/".join(sorted(x for x in g["pull_policy"] if x)) + ": compose won't pull it")
+        held = sorted(x for x in g["pull_policy"] if x in ("never", "build"))
+        if held:
+            row["blockers"].append(f"pull_policy {'/'.join(held)} in the compose file: controllerd won't pull it")
         if isinstance(p, Exception):
             row["state"], row["error"] = ERROR, str(p)
             return row
@@ -514,6 +559,12 @@ def check_images(
             try:
                 remote_digest = reg.digest(p)
                 row["remote_checked_at"] = int(time.time())
+            except NotPublic as exc:
+                # Built or loaded here (the containerd image store gives
+                # local images digests too), or private: nothing to check.
+                row["state"] = NOT_PUBLIC
+                row["notes"].append(f"Can't be checked: {exc}")
+                return row
             except RegistryError as exc:
                 row["state"], row["error"] = ERROR, f"registry check failed: {exc}"
             if not row["error"] and tag_shape(p.tag):
@@ -523,6 +574,10 @@ def check_images(
                     row["notes"].append(f"Couldn't list newer tags: {exc}")
                     newer = list(old.get("newer_tags") or [])
         elif not remote:
+            if old.get("state") == NOT_PUBLIC and not p.digest:
+                row["state"] = NOT_PUBLIC
+                row["notes"] += [n for n in old.get("notes") or [] if n.startswith("Can't be checked")]
+                return row
             remote_digest = p.digest or (old.get("remote") or {}).get("digest", "")
             newer = list(old.get("newer_tags") or [])
             if old.get("error") and not p.digest:

@@ -135,7 +135,8 @@ containers run:
 | Pulled, restart needed | The newer image is already pulled; containers still run the old one | Restart on new image |
 | Newer version tag | Current for its tag, but newer tags of the same shape exist (`v2.197.0` → `v2.199.0`, `17-alpine` → `18-alpine`) | None: change `image:` in the compose file |
 | Local image | Built or loaded on this host (no registry digest) | None |
-| Error | The registry couldn't be asked (rate limit, private image, offline) | Pull & restart anyway |
+| Not in a public registry | The registry has no such tag, or won't serve it anonymously (private) | None |
+| Error | The registry couldn't be asked (rate limit, offline) | Pull & restart anyway |
 
 **Changelog.** For a new image, controllerd reads its labels
 (`org.opencontainers.image.version`, `.revision`, `.source`) from the
@@ -143,13 +144,14 @@ registry (once per digest) and compiles:
 
 - the version change, installed → new;
 - the GitHub releases between the two versions, with their notes (matched by
-  tag name, or by date when the version labels aren't release tags; only
+  version, or by date when the version labels aren't release numbers (`main`,
+  `latest`); up to 300 releases back; only
   releases of the same tag shape, so nightly/develop releases of a stable
   image are left out). linuxserver.io releases include the upstream app's
   changes;
 - the commits between the two source revisions, with a compare link;
-- a note when the source revision is the same (a base-image or package
-  rebuild, no code change), or when the image has no version labels at all.
+- a note when the version is the same (a base-image or package rebuild), or
+  when the image has no version labels at all.
 
 For newer version tags it shows the release notes up to the newest tag.
 Images that don't label their source get it from a short built-in list
@@ -166,7 +168,8 @@ services:
 
 Registry and GitHub requests go out directly (HTTP proxy variables are not
 used). GitHub answers are cached in the snapshot per installed/new pair, so a check
-asks again only when something changes. Without a token the GitHub API
+asks again only when something changes, or every 6 hours while the new
+version's release (or its notes) isn't on GitHub yet. Without a token the GitHub API
 allows 60 requests an hour; set `CONTROLLERD_GITHUB_TOKEN` (a read-only token
 with no scopes is enough) if that runs out.
 

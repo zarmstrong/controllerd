@@ -43,6 +43,11 @@ class RegistryError(Exception):
     pass
 
 
+class NotPublic(RegistryError):
+    """The registry doesn't serve this image to anonymous clients: not there
+    (built or loaded locally), or private."""
+
+
 @dataclass(frozen=True)
 class ImageRef:
     registry: str  # docker.io, ghcr.io, ...
@@ -276,29 +281,29 @@ class Registry:
                     url = resp.url
                 params = _challenge(resp.headers.get("www-authenticate", ""))
                 if not params.get("realm"):
-                    raise RegistryError(f"{ref.registry}: needs credentials")
+                    raise NotPublic(f"{ref.registry}: needs credentials")
                 query = {"service": params.get("service", ""), "scope": params.get("scope") or f"repository:{ref.repository}:pull"}
                 tok = _request(params["realm"] + "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v}),
                                cancel=self.cancel)
                 if tok.status != 200:
-                    raise RegistryError(f"{ref.registry}: no anonymous access ({tok.status})")
+                    raise NotPublic(f"{ref.registry}: no anonymous access ({tok.status})")
                 try:
                     data = json.loads(tok.body)
                 except ValueError:
                     raise RegistryError(f"{ref.registry}: unreadable token answer") from None
                 token = data.get("token") or data.get("access_token")
                 if not token:
-                    raise RegistryError(f"{ref.registry}: no anonymous access")
+                    raise NotPublic(f"{ref.registry}: no anonymous access")
                 self._tokens[key] = token
                 continue
             return resp
-        raise RegistryError(f"{ref.registry}: access denied (private image?)")
+        raise NotPublic(f"{ref.registry}: access denied (private, or no such image)")
 
     def digest(self, ref: ImageRef) -> str:
         """The digest the tag points at now (the multi-platform index, if any)."""
         resp = self._get(ref, f"manifests/{ref.tag}", "HEAD", ACCEPT)
         if resp.status == 404:
-            raise RegistryError(f"{ref.familiar}:{ref.tag} is not in the registry (any more)")
+            raise NotPublic(f"{ref.familiar}:{ref.tag} is not in the registry")
         if resp.status == 429:
             raise RegistryError(f"{ref.registry}: rate limited")
         if resp.status != 200:
@@ -435,9 +440,11 @@ class GitHub:
         except ValueError:
             raise RegistryError("GitHub: unreadable answer") from None
 
-    def releases(self, repo: str, per_page: int = 100) -> List[dict]:
-        data = self._json(f"/repos/{repo}/releases?per_page={per_page}") or []
-        return [r for r in data if isinstance(r, dict) and not r.get("draft")]
+    def releases(self, repo: str, per_page: int = 100, page: int = 1) -> List[dict]:
+        """One page of releases, newest first (drafts included in the count,
+        left out of the result: a short page means the last one)."""
+        data = self._json(f"/repos/{repo}/releases?per_page={per_page}&page={page}") or []
+        return [r for r in data if isinstance(r, dict)]
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         q = urllib.parse.quote
