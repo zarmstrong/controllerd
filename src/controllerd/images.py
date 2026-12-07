@@ -153,10 +153,12 @@ def local_tag(docker: Docker, ref: str) -> Optional[dict]:
 
 def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: List[str]) -> List[str]:
     """Running services, other than names, that join the namespaces or
-    volumes of one of names (network_mode: service:x, volumes_from)."""
+    volumes of one of names (network_mode: service:x or container:<name>,
+    volumes_from)."""
+    targets = set(names) | {f"container:{c}" for n in names for c in running.get(n) or []}
     return sorted(
         s for s, entry in services.items()
-        if s in running and s not in names and set(entry.get("shares") or []) & set(names)
+        if s in running and s not in names and set(entry.get("shares") or []) & targets
     )
 
 
@@ -189,12 +191,14 @@ def _reaches(releases: List[dict], old: dict) -> bool:
     """Whether a newest-first release list goes back as far as the installed
     image (its version, or its creation time): earlier pages aren't needed."""
     old_v = _norm(old.get("version", ""))
-    wanted = [s for s in (tag_shape(old_v), tag_shape((re.match(r"\d+(?:\.\d+)*", old_v) or [""])[0])) if s]
+    core = (re.match(r"\d+(?:\.\d+)*", old_v) or [""])[0]
+    wanted = {v for v in (old_v, core) if v and tag_shape(v)}
     for r in releases:
-        s = tag_shape(_norm(r.get("tag_name", "")))
         if wanted:
-            # By version only: an old version can be rebuilt (and dated) recently.
-            if s and any(s[0] == w[0] and s[1] <= w[1] for w in wanted):
+            # The installed version's own release: other old versions can be
+            # listed earlier (maintenance releases of an older line), and an
+            # old version can be rebuilt (and dated) recently.
+            if _norm(r.get("tag_name", "")) in wanted:
                 return True
             continue
         published = parse_docker_time(r.get("published_at") or r.get("created_at") or "")
@@ -237,8 +241,11 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     i_old = tags.index(old_v) if old_v and old_v in tags else None
     how = ""
     if old_v and new_v and old_v == new_v:
-        moved = not old.get("revision") or old.get("revision") != new.get("revision")
-        if not (moved and tag_shape(old_v) is None and old.get("created") and new.get("created")):
+        # A moving label (main, latest) names no code: two builds of it can
+        # differ even with the same packaging revision (the build downloads
+        # the newest application), so they go by date.
+        rebuilt = bool(old.get("created") and new.get("created") and old["created"] != new["created"])
+        if not (tag_shape(old_v) is None and rebuilt):
             return [], "same version"
         # A moving label (main, latest, beta) on two different builds: by date.
         i_new = i_old = None
@@ -348,8 +355,8 @@ class _GitHubCache:
                 entry["pages"] += 1
                 entry["last"] = len(page) < RELEASES_PER_PAGE
                 entry["list"] = entry["list"] + [r for r in page if not r.get("draft")]
-        if entry["error"] is not None and not entry["list"]:
-            raise entry["error"]
+        if entry["error"] is not None and (not entry["list"] or (enough is not None and not enough(entry["list"]))):
+            raise entry["error"]  # a page that was needed couldn't be read
         return entry["list"]
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
@@ -468,9 +475,22 @@ def check_images(
         return []
     prev = {r.get("ref"): r for r in (previous or [])}
     containers = [c for g in groups.values() for cs in g["containers"].values() for c in cs]
-    by_container = docker.container_images(containers)
+    info = docker.container_info(containers)
+    by_container = {c: i["image"] for c, i in info.items()}
     ids = sorted({i for i in by_container.values() if i})
     details = {d["id"]: d for d in docker.image_details(ids)}
+
+    def running_image(container: str) -> dict:
+        """What a container runs. With the containerd image store, one image
+        ID can hold several platforms and inspect describes the daemon's
+        default one: for a container of another platform (emulated), its
+        labels and platform aren't known."""
+        d = details.get(by_container.get(container, ""), {"id": by_container.get(container, "")})
+        platform = (info.get(container) or {}).get("platform") or {}
+        if platform and d.get("architecture") and (platform.get("os"), platform.get("architecture")) != (d.get("os"), d.get("architecture")):
+            d = dict(d, labels={}, created=None, os=platform.get("os", ""), architecture=platform.get("architecture", ""),
+                     variant=platform.get("variant", ""), other_platform=True)
+        return d
     # What each reference is tagged as locally (a pull moves it before a restart).
     tagged: Dict[str, dict] = {}
     parsed: Dict[str, object] = {}
@@ -534,10 +554,9 @@ def check_images(
         assert isinstance(p, ImageRef)
         row.update(repository=p.familiar, tag=p.tag, pinned=bool(p.digest), web_url=p.web_url)
         # What runs, per service (replicas of one service may differ).
-        per_service: Dict[str, List[dict]] = {
-            s: [details.get(by_container.get(c, ""), {"id": by_container.get(c, "")}) for c in cs]
-            for s, cs in g["containers"].items()
-        }
+        per_service: Dict[str, List[dict]] = {s: [running_image(c) for c in cs] for s, cs in g["containers"].items()}
+        if any(d.get("other_platform") for ds in per_service.values() for d in ds):
+            row["notes"].append("Runs another platform than the daemon's default: its installed version isn't known")
         first = next((d for ds in per_service.values() for d in ds if d.get("id")), None)
         installed = _meta(first)
         installed["digest"] = (_digests(first, p) or [""])[0]
