@@ -1,0 +1,44 @@
+name: Release
+
+# release-please keeps a release PR open against main, built from the
+# Conventional Commit titles merged since the last release. Merging that PR
+# bumps `__version__` in src/controllerd/__init__.py (the version the console
+# shows), updates CHANGELOG.md, tags vX.Y.Z and creates the GitHub release.
+# Nothing is published: the live instance still updates only when the owner
+# pulls and runs ./build.sh.
+#
+# Secret:
+#   RELEASE_PLEASE_TOKEN  A fine-grained PAT for this repo (Contents and Pull
+#                         requests: read and write). This repo doesn't let
+#                         GITHUB_TOKEN open PRs, and a PR GITHUB_TOKEN opens
+#                         gets no CI run. Without the secret the job falls
+#                         back to GITHUB_TOKEN, which only works once
+#                         "Allow GitHub Actions to create and approve pull
+#                         requests" is turned on.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time, never cancelled half-way through creating a release.
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
