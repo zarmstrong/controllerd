@@ -498,6 +498,11 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
             (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()
             if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest):
                 old_v, new_v = o_core, n_core
+    # A label with build metadata the tags don't carry (2.0.0+build.1 for v2.0.0).
+    if new_v not in names and _vnorm(new_v) in names:
+        new_v = _vnorm(new_v)
+    if old_v not in names and _vnorm(old_v) in names:
+        old_v = _vnorm(old_v)
     tagged = new_v in names
     old_exact = old_v in names
     new_key = new_v
@@ -759,15 +764,14 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
             len(_numeric(_norm(t), pre=True)) > len(_numeric(_norm(new.get("version", "")), pre=True)) for t in picked[0]):
         # (An abbreviated version, `8-alpine`, is no tag of its own.)
         out["notes"].append(f"{new.get('version')} isn't tagged in {repo} (yet)")
-    # Complete once the new version's tag has its release with notes: notes
-    # (and releases) often go up after the tag, so the target without them,
-    # or a version in between without them, is asked again later, until the
-    # target's release is NOTES_GRACE old (by then, what's missing stays so).
-    settled = bool(target) and (_published_at(target) or time.time()) < time.time() - NOTES_GRACE
+    # Complete once the new version's tag has its release with notes, and
+    # every version in between has its release (tags carry no date, so one
+    # without a release may still get it: asked again later) and, when it's
+    # recent, its notes.
     recent = time.time() - NOTES_GRACE
     pending = [r for r in shown if r is not target and (
-        (r.get("tag_only") and not settled)
-        or (not r.get("tag_only") and not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent))]
+        r.get("tag_only")
+        or (not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent))]
     out["complete"] = bool(target) and not unresolved and not pending and not target.get("tag_only") \
         and not target.get("unresolved") and bool((target.get("body") or "").strip())
     if failed is not None:

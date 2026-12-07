@@ -2221,7 +2221,9 @@ def test_a_recent_tag_in_between_without_its_release_is_asked_again():
     assert not _cl(gh, "1.0.0", "1.2.0")["complete"]
     gh = FakeGitHub({"o/r": [rel("v1.2.0", "2026-02-01T00:00:00Z"), rel("v1.0.0", "2026-01-01T00:00:00Z")]},
                     tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
-    assert _cl(gh, "1.0.0", "1.2.0")["complete"]  # long after the target: v1.1.0 gets none
+    # (review r6) Not even long after the target: tags carry no date, and
+    # v1.1.0 may be a maintenance tag pushed today, its release still to come.
+    assert not _cl(gh, "1.0.0", "1.2.0")["complete"]
 
 
 def test_a_tag_list_outage_is_never_kept_for_good():
@@ -2372,3 +2374,13 @@ def test_dotted_and_platform_prerelease_targets_are_found(target):
 def test_integer_release_numbers_are_versions():
     gh = FakeGitHub({"o/r": [rel("124"), rel("123")]})
     assert [r["tag"] for r in _cl(gh, "123", "124")["releases"]] == ["124"]
+
+
+
+# -- tag-list review round 6 ---------------------------------------------------------------
+
+def test_a_label_with_build_metadata_finds_its_plain_tag():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body="two"), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0+build.1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0", "v1.5.0"] and cl["complete"]
+    assert not any("isn't tagged" in n for n in cl["notes"])
