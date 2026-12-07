@@ -444,15 +444,15 @@ def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str]]:
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
     itself). None for anything else (a stable version)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:-\d+|\.[0-9A-Za-z]+)*)((?:-[A-Za-z][\w.-]*)?)", v, re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)[-.]?(rc|beta|alpha|preview|pre|dev|snapshot|nightly|canary|insiders|b|a)(\d*)"
+                     r"((?:\.[0-9A-Za-z]+|-\d+)*)((?:-[A-Za-z][\w.-]*)?)", v, re.I)
     if not m:
         return None
-    # rc.1.123, rc1-123, rc.1.2a: the identifiers after the marker all
-    # count, in order (numbers before words, as in SemVer).
-    extra = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"[-.]", m.group(4))[1:])
-    return (tuple(int(x) for x in m.group(1).split(".")),
-            # (no number sorts before 0: alpha < alpha.0 < alpha.1, as in SemVer)
-            ((_PRE_RANK[m.group(2).lower()], int(m.group(3)) if m.group(3) else -1),) + extra, m.group(5).lower())
+    # The identifiers after the marker, compared as SemVer does: numbers
+    # before words, fewer before more (rc < rc.1 < rc.2 < rc.2a, rc1 = rc.1).
+    ids = ([m.group(3)] if m.group(3) else []) + [x for x in re.split(r"[-.]", m.group(4)) if x]
+    key = tuple((0, int(x), "") if x.isdigit() else (1, 0, x.lower()) for x in ids)
+    return tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[m.group(2).lower()],) + key, m.group(5).lower()
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -503,11 +503,15 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
                     if prefix not in newest or num > newest[prefix][0]:
                         newest[prefix] = (num, oid)
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
+    # An image tag (`8`) names its line: a git tag of that name is the line's
+    # moving alias when longer versions are tagged under it, wherever it points.
+    lines = {_vnorm(d.get("version", "")) for d in (old, new) if d.get("image_tag")}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
-                _moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed):
+                (m.group(1) in lines and m.group(1) in detailed)
+                or (_moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed)):
             continue
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
@@ -524,6 +528,10 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
             variant_tagged = bool(n_rest) and any(re.fullmatch(r"\d+(?:\.\d+)*" + re.escape(n_rest), k) for k in names)
             if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest) and not variant_tagged:
                 old_v, new_v = o_core, n_core
+            elif n_rest and o_rest.endswith(n_rest) and _PRERELEASE.match(o_rest[:-len(n_rest)] or "-") \
+                    and not _PRERELEASE.match(n_rest) and not variant_tagged:
+                # 1.0.0-rc1-alpine -> 1.0.0-alpine: the plain rc to the plain release.
+                old_v, new_v = o_core + o_rest[:-len(n_rest)], n_core
     # A label with build metadata the tags don't carry (2.0.0+build.1 for v2.0.0).
     if new_v not in names and _vnorm(new_v) in names:
         new_v = _vnorm(new_v)

@@ -2575,3 +2575,26 @@ def test_a_prerelease_variant_with_build_metadata_steps_through_plain_rcs():
     gh = FakeGitHub({"o/r": [rel("v1.0.0-rc3", pre=True), rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]})
     cl = _cl(gh, "1.0.0-rc1-alpine+build.1", "1.0.0-rc3-alpine+build.2")
     assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc3", "v1.0.0-rc2"]
+
+
+
+# -- tag-list review round 15 --------------------------------------------------------------
+
+def test_a_moving_image_tag_line_keeps_its_dot_zero_release():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
+                          {"version": "8", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.0.0"]
+
+
+def test_alphanumeric_prerelease_identifiers_sort_after_numbers():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc.2a", pre=True), rel("v2.0.0-rc.2", pre=True), rel("v2.0.0-rc.1", pre=True),
+                             rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc.2a")["releases"]] == ["v2.0.0-rc.2a", "v2.0.0-rc.2", "v2.0.0-rc.1"]
+
+
+def test_a_prerelease_variant_to_its_stable_variant_finds_the_plain_release():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0", body="final"), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0"] and cl["complete"]
