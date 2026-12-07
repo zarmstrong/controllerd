@@ -38,9 +38,9 @@
       {% if r.incoming %}
       <details class="incoming" data-key="in:{{ r.path }}">
         <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("commit") }}<span>{{ r.incoming|length }}{% if r.behind > r.incoming|length %} of {{ r.behind }}{% endif %} incoming commit{{ 's' if r.behind != 1 }}</span></summary>
-        <ol>
+        <ol data-paged="in:{{ r.path }}" data-per-page="15">
           {% for cmt in r.incoming %}
-          <li>
+          <li data-sha="{{ cmt.sha }}">
             {% if r.web_url %}<a href="{{ r.web_url }}/commit/{{ cmt.sha }}" target="_blank" rel="noopener noreferrer"><code>{{ cmt.sha[:8] }}</code></a>{% else %}<code>{{ cmt.sha[:8] }}</code>{% endif %}
             <span class="subject">{{ cmt.subject }}</span>
             <span class="muted">{{ cmt.author }} · <time data-ts="{{ cmt.time }}">{{ cmt.time|reltime }}</time></span>

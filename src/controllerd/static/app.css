@@ -307,6 +307,17 @@ details[open] > .disclosure { color: var(--text); border-color: #3b4a6b; backgro
 .incoming li { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: baseline; }
 .incoming .subject { color: var(--text); }
 .incoming .muted { font-size: 12px; grid-column: 2; }
+.pager { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 8px 0 0 12px; }
+.pager button {
+  min-width: 28px; border: 1px solid var(--border-2); background: transparent; color: var(--muted);
+  border-radius: 6px; padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.pager button:hover:not(:disabled) { color: var(--text); border-color: #3b4a6b; }
+.pager button:disabled { opacity: .45; cursor: default; }
+.pager button[aria-current="page"] { color: var(--text); background: var(--panel-2); border-color: var(--accent); opacity: 1; }
+.pager button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.pager .gap { color: var(--muted); padding: 0 2px; }
+.pager .range { color: var(--muted); font-size: 12px; margin-left: 6px; }
 
 /* ---------- tabs ---------- */
 .tabs {
