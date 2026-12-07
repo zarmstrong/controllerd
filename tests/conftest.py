@@ -99,12 +99,15 @@ class FakeDocker:
     def running(self):
         return dict(self.running_map)
 
-    def active(self):
+    def active(self, oneoff=False):
         """running() plus containers in restart backoff (self.restarting)."""
         out = {k: list(v) if isinstance(v, list) else [v] for k, v in self.running_map.items()}
         for svc, cs in getattr(self, "restarting", {}).items():
             out[svc] = out.get(svc, []) + list(cs)
-        if not getattr(self, "restarting", None):
+        if oneoff:
+            for svc, cs in getattr(self, "oneoffs", {}).items():  # `docker compose run` containers
+                out[svc] = out.get(svc, []) + list(cs)
+        if not getattr(self, "restarting", None) and not (oneoff and getattr(self, "oneoffs", None)):
             return dict(self.running_map)  # as running() gives it
         return out
 

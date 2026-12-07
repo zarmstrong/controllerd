@@ -237,17 +237,28 @@ class Docker:
         """Running services of the project: service -> its containers (every replica)."""
         return self._ps({"running"})
 
-    def active(self) -> Dict[str, List[str]]:
+    def active(self, oneoff: bool = False) -> Dict[str, List[str]]:
         """Like running(), with containers in restart backoff or paused: they
-        are still replicas of the service, and still hold what they joined."""
-        return self._ps({"running", "restarting", "paused"})
+        are still replicas of the service, and still hold what they joined.
+        oneoff: also `docker compose run` containers (not replicas, but they
+        join namespaces like the service's own)."""
+        return self._ps({"running", "restarting", "paused"}, oneoff=oneoff)
 
-    def _ps(self, states: set) -> Dict[str, List[str]]:
-        res = self._compose("ps", "--format", "json")
+    def _ps(self, states: set, oneoff: bool = False) -> Dict[str, List[str]]:
+        # One-off containers are listed only with --all.
+        res = self._compose("ps", *(["--all"] if oneoff else []), "--format", "json")
         if res.returncode != 0:
             raise DockerError("docker compose ps failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         result = {}
         for row in _json_lines(res.stdout):
+            labels = row.get("Labels")
+            if isinstance(labels, dict):
+                is_oneoff = str(labels.get("com.docker.compose.oneoff", ""))
+            else:  # "k=v,k=v"
+                is_oneoff = next((kv.partition("=")[2] for kv in str(labels or "").split(",")
+                                  if kv.startswith("com.docker.compose.oneoff=")), "")
+            if not oneoff and is_oneoff.lower() == "true":
+                continue
             if str(row.get("State", "")).lower() in states and row.get("Service"):
                 result.setdefault(row["Service"], []).append(row.get("Name") or row.get("Names") or "")
         return {svc: sorted(names) for svc, names in result.items()}

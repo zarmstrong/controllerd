@@ -207,7 +207,7 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        self._refuse_joined(ref, names, services, active_before)
+        self._refuse_joined(ref, names, services, self.docker.active(oneoff=True))
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
@@ -227,7 +227,7 @@ class Ops:
                               "run a check, then update")
         # And what runs now: a service that joins these may have (re)started
         # during the pull.
-        self._refuse_joined(ref, names, now, self.docker.active())
+        self._refuse_joined(ref, names, now, self.docker.active(oneoff=True))
         pulled = images.local_tag(self.docker, ref)
         if pulled is not None:
             # A pull asks the registry too: what it got is the newest answer,

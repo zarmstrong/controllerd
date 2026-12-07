@@ -505,7 +505,7 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         versioned = bool(tag_shape(_norm(old.get("version", ""))))
         releases = gh.releases(repo, enough=(lambda rels: False) if versioned else (lambda rels: _reaches(rels, old)))
         picked, how = pick_releases(releases, old, new)
-        gap = how == "tags" and not _settled(releases, old) and not gh.exhausted(repo)
+        gap = how in ("tags", "prefix") and not _settled(releases, old) and not gh.exhausted(repo)
         # Complete once the new version's release is there with its notes
         # (notes are often added after the release itself).
         out["complete"] = how == "same version" or (
@@ -560,8 +560,9 @@ def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
     # The installed labels too: one image ID (a multi-platform index) can
     # carry other labels for another platform.
     return "|".join([
-        ref, old.get("id", ""), old.get("version", ""), old.get("revision", ""),
+        ref, old.get("id", ""), old.get("version", ""), old.get("revision", ""), str(old.get("created") or ""),
         new.get("digest", "") or new.get("id", ""), new.get("version", ""), new.get("revision", ""),
+        str(new.get("created") or ""),  # date matching needs it
         json.dumps(new.get("platform") or {}, sort_keys=True), source,
     ])
 
@@ -670,6 +671,15 @@ def check_images(
         row.update(repository=p.familiar, tag=p.tag, pinned=bool(p.digest), web_url=p.web_url)
         # What runs, per service (replicas of one service may differ).
         per_service: Dict[str, List[dict]] = {s: [running_image(c) for c in cs] for s, cs in g["containers"].items()}
+        # A pull can leave the image that still runs dangling, and the
+        # containerd store drops a dangling image's digests (and a prune
+        # can remove the pulled one): the last check saw this very image
+        # with its registry digest, so it still came from the registry.
+        seen = old.get("installed") or {}
+        if seen.get("digest") and seen.get("id"):
+            per_service = {s: [{**d, "repo_digests": [f"{p.familiar}@{seen['digest']}"]}
+                               if d.get("id") == seen["id"] and not d.get("repo_digests") else d for d in ds]
+                           for s, ds in per_service.items()}
         if any(d.get("other_platform") for ds in per_service.values() for d in ds):
             row["notes"].append("Runs another platform than the daemon's default: its installed version isn't known")
         first = next((d for ds in per_service.values() for d in ds if d.get("id")), None)
