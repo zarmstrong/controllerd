@@ -458,10 +458,16 @@ def taggable(old: dict, new: dict) -> bool:
     return bool(old_v and new_v and old_v != new_v and tag_shape(old_v) and tag_shape(new_v))
 
 
-def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], bool]:
+def _vnorm(t: str) -> str:
+    """_norm, without semver build metadata (2.0.0-rc1+build.1: no part of
+    the version's order)."""
+    return re.sub(r"\+[0-9A-Za-z.-]+$", "", _norm(t))
+
+
+def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], Optional[List[str]]]:
     """The repo's tags after old's version up to new's, newest version first
-    (each as the tag names that normalize to it: v1.0 and 1.0), and whether
-    new's version is tagged at all. The tag list is complete (git's own),
+    (each as the tag names that normalize to it: v1.0 and 1.0), and new's
+    own entry among them (None: it isn't tagged). The tag list is complete (git's own),
     so this goes by version alone, never by date or list position:
     - Versions of the same shape compare in full (6.4.4-ls325 < 6.4.4-ls326).
     - Otherwise bare version numbers count (a suffix is another channel or
@@ -474,8 +480,8 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
     for t in sorted(tags):
         if re.fullmatch(r"[vV]?\d{1,3}", t):
             continue  # a moving major tag (`7`, `v8`), not a version
-        names.setdefault(_norm(t), []).append(t)
-    old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
+        names.setdefault(_vnorm(t), []).append(t)
+    old_v, new_v = _vnorm(old.get("version", "")), _vnorm(new.get("version", ""))
     if new_v not in names:
         # Image tags often add a variant the tags don't have (`0.53.0-alpine`
         # for v0.53.0, `8-alpine` for the 8.x versions): the version itself,
@@ -501,7 +507,7 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
         s = tag_shape(v)
         if shape and s and s[0] == shape:
             if s_old[1] < s[1] <= s_new[1]:  # type: ignore[index]
-                found.append(((s[1], 1, (0, 0)), v))
+                found.append(((s[1], 1, (0, 0), ()), v))
         elif shape and tagged:
             continue  # the target is a tag of that shape: only that shape counts
         elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
@@ -509,6 +515,7 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
             # A bare version, or one shaped like the target (1.0.0-rc1-alpine
             # -> 1.0.0-alpine: the target's own variant, not another channel).
             num = _numeric(v)
+            shaped = not re.fullmatch(r"\d+(?:\.\d+)*", v)  # like the target: its packaging counter counts
             if len(num) == 1 < len(n_num):
                 continue  # a moving major tag (`7`), not a version
             # An endpoint that is a tag of its own compares in full (1.0 ->
@@ -517,16 +524,18 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
             lo, o_cmp = _against(num, o_num, old_exact)
             hi, n_cmp = _against(num, n_num, tagged)
             # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
+            if shaped and s and s_new and s[1] > s_new[1]:
+                continue  # a later build of the target's version (7.0.3-ls331 after -ls330)
             if (lo >= o_cmp if o_pre else lo > o_cmp) and (hi < n_cmp if n_pre else hi <= n_cmp):
-                found.append(((num, 1, (0, 0)), v))
+                found.append(((num, 1, (0, 0), s[1] if shaped and s else ()), v))
         elif n_pk:
             pk = _prerelease_key(v)
             # Of the target's version and variant (1.0.0-beta2-alpine for 1.0.0-rc1-alpine).
             if pk and pk[0] == n_pk[0] and pk[2] == n_pk[2] and pk[1] <= n_pk[1] \
                     and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
-                found.append(((pk[0], 0, pk[1]), v))
+                found.append(((pk[0], 0, pk[1], ()), v))
     found.sort(key=lambda kv: kv[0], reverse=True)
-    return [names[v] for _, v in found], tagged
+    return [names[v] for _, v in found], (names[new_v] if tagged else None)
 
 
 def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -669,7 +678,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     """Fills out's releases from the repo's full tag list: the versions in
     between are known exactly, and only their notes are looked up (the
     newest page of releases first, then one request per tag)."""
-    picked, tagged = pick_tags(listed, old, new)
+    picked, target_names = pick_tags(listed, old, new)
+    tagged = target_names is not None
     new_pre = not _numeric(_norm(new.get("version", "")))
     failed: Optional[RegistryError] = None
     try:
@@ -680,9 +690,10 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         rels, every, failed = [], False, exc
     by_tag: Dict[str, Optional[dict]] = {r.get("tag_name") or "": r for r in rels}
     shown: List[dict] = []
+    target: Optional[dict] = None  # new's own entry, wherever it lands
     unresolved = left = 0
     lookups = 0
-    for i, names in enumerate(picked):
+    for names in picked:
         if len(shown) >= MAX_RELEASES:
             left += 1
             continue
@@ -711,7 +722,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                     break
         # A stable image's changes are stable releases' (GitHub's flag
         # counts too), except the target itself: the image is that version.
-        if r is not None and r.get("prerelease") and not new_pre and not (i == 0 and tagged):
+        own = names is target_names
+        if r is not None and r.get("prerelease") and not new_pre and not own:
             continue
         if r is None and not looked:
             # Not asked (the lookup limit): no claim either way.
@@ -720,6 +732,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                  "html_url": f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(names[-1], safe='')}"}
         shown.append(r or {"tag_name": names[-1], "tag_only": True,
                            "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[-1], safe='')}"})
+        if own:
+            target = shown[-1]
     out["releases"] = [_release(r) for r in shown]
     if left:
         out["notes"].append(f"{left} older version(s) not shown")
@@ -736,11 +750,11 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     # (and releases) often go up after the tag, so the target without them,
     # or a version in between without them, is asked again later, until the
     # target's release is NOTES_GRACE old (by then, what's missing stays so).
-    target = shown[0] if tagged and shown else None
     settled = bool(target) and (_published_at(target) or time.time()) < time.time() - NOTES_GRACE
     recent = time.time() - NOTES_GRACE
-    pending = [r for r in shown[1:] if (r.get("tag_only") and not settled)
-               or (not r.get("tag_only") and not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent)]
+    pending = [r for r in shown if r is not target and (
+        (r.get("tag_only") and not settled)
+        or (not r.get("tag_only") and not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent))]
     out["complete"] = bool(target) and not unresolved and not pending and not target.get("tag_only") \
         and not target.get("unresolved") and bool((target.get("body") or "").strip())
     if failed is not None:

@@ -2327,3 +2327,25 @@ def test_a_same_host_redirect_repeats_the_post(local_http):
     assert [p for p, _ in seen] == ["/old/r.git/git-upload-pack", "/new/r.git/git-upload-pack"]
     assert seen[1][1].startswith(b"0014command=ls-refs")
     assert registry  # (imported for local_http)
+
+
+
+# -- tag-list review round 4 ---------------------------------------------------------------
+
+def test_a_prerelease_target_with_build_metadata_is_found():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1+build.1", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1+build.1")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1+build.1", "v1.5.0"] and cl["complete"]
+
+
+def test_a_shape_change_never_takes_later_builds_of_the_target():
+    tags = ["6.4.4.10685-ls325", "7.0.3-ls329", "7.0.3-ls330", "7.0.3-ls331"]
+    gh = FakeGitHub({"o/r": [rel(t) for t in reversed(tags)]})
+    cl = _cl(gh, "6.4.4.10685-ls325", "7.0.3-ls330")
+    assert [r["tag"] for r in cl["releases"]] == ["7.0.3-ls330", "7.0.3-ls329"]
+
+
+def test_completeness_follows_the_targets_own_release_not_the_first_listed():
+    # The target's release has no notes yet; an older one with notes must not stand in for it.
+    gh = FakeGitHub({"o/r": [rel("v2.0.0", body=""), rel("v1.5.0", "2026-01-02T00:00:00Z"), rel("v1.0.0")]})
+    assert not _cl(gh, "1.0.0", "2.0.0")["complete"]
