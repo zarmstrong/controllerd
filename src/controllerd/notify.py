@@ -50,6 +50,11 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
         if not _announced(repo) and not repo.get("error"):
             continue
         key = _key(repo)
+        previous = str(notified.get(repo["path"], ""))
+        if repo.get("kind") == "image" and repo["state"] == engine.ERROR and previous.startswith("image:"):
+            # A failed check says nothing about the announced digest: keep it,
+            # so recovering to the same update isn't announced again.
+            key = previous
         record[repo["path"]] = key
         new = notified.get(repo["path"]) != key
         if repo.get("error"):

@@ -148,6 +148,7 @@ class ImageDocker(FakeDocker):
         self.local = local or {}  # ref -> details of what the tag points at locally
         self.pulls, self.ups, self.scales = [], [], []
         self.platforms = {}  # container -> platform of the manifest it runs
+        self.joins = {}  # container -> containers it joined when created (live HostConfig)
         self.pull_code = 0
         self.pulled = None  # details of the image a pull lands
         self.stuck = False  # up leaves the containers on their old image
@@ -164,7 +165,8 @@ class ImageDocker(FakeDocker):
         return {c: self.run_map[c]["id"] for c in containers if c in self.run_map}
 
     def container_info(self, containers):
-        return {c: {"id": f"{abs(hash(c)):x}0000", "image": self.run_map[c]["id"], "platform": self.platforms.get(c, {})}
+        return {c: {"id": f"{abs(hash(c)):x}0000", "image": self.run_map[c]["id"], "platform": self.platforms.get(c, {}),
+                    "joins": self.joins.get(c, [])}
                 for c in containers if c in self.run_map}
 
     def image_details(self, names):
@@ -1351,3 +1353,68 @@ def test_changelog_cache_follows_the_installed_labels():
     reg.configs[NEW] = dict(reg.configs[NEW])
     [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
     assert again["installed"].get("version", "") == "" and again["changelog"]["from"] == ""
+
+
+
+# -- review round 10 ---------------------------------------------------------------------
+
+def test_a_live_namespace_join_blocks_the_pull_whatever_the_compose_file_says(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    vpn_id = docker.container_info(["vpn_c"])["vpn_c"]["id"]
+    docker.joins = {"app_c": [vpn_id]}  # created with network_mode: service:vpn; the line is gone since
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert docker.pulls == []
+
+
+def test_a_compose_edit_during_the_pull_stops_the_restart(settings):
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run)
+    original_pull = docker.pull
+
+    def pull_then_edit(services, log, cancel=None):
+        code = original_pull(services, log, cancel)
+        docker.image_services["db"] = "mariadb:11"  # edited while the pull ran
+        return code
+
+    docker.pull = pull_then_edit
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("mariadb:10.11")
+    assert docker.ups == []
+
+
+def test_a_missing_target_release_never_shows_later_versions():
+    releases = [rel("v3.0.0", "2026-11-01T00:00:00Z"), rel("v2.4.0", "2026-09-01T00:00:00Z"),
+                rel("v1.0.0", "2026-01-01T00:00:00Z")]
+    built = time.mktime((2026, 11, 20, 0, 0, 0, 0, 0, 0))  # a 2.5.0 maintenance build after 3.0.0's release
+    picked, how = images.pick_releases(releases, {"version": "1.0.0", "created": time.mktime((2026, 2, 1, 0, 0, 0, 0, 0, 0))},
+                                       {"version": "2.5.0", "created": built})
+    assert [r["tag_name"] for r in picked] == ["v2.4.0"] and how != "tags"
+
+
+def test_a_failed_check_between_doesnt_re_announce_the_same_digest(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+
+    def send(snap):
+        return notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t))
+
+    assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 1
+    assert send({"repos": [], "images": [image_row(images.ERROR, error="registry check failed: rate limited")]}) == 1
+    assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 0
+
+
+def test_offline_refresh_keeps_the_newer_tag_count():
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run)
+    tags = ["10.11"] + [f"{m}.{n}" for m in range(11, 14) for n in range(0, 6)]
+    reg = FakeRegistry({"mariadb": OLD}, tags={"mariadb": tags})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["newer_count"] == 18 and len(row["newer_tags"]) == images.MAX_NEWER
+    [again] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False, registry=reg,
+                                  github=FakeGitHub())
+    assert again["newer_count"] == 18
