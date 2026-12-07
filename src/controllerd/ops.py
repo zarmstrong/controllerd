@@ -201,25 +201,62 @@ class Ops:
         names = group["services"]
         if self.settings.self_service in names:
             raise ActionError(f"{ref} runs this console ({self.settings.self_service}); update it by hand")
+        held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
+        if held:
+            raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
+        # --policy always: a service's pull_policy missing/if_not_present
+        # would otherwise skip a tag that is present locally, however old.
         code = self.docker.pull(names, self.log, cancel=self.cancel)
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
         self.cancel.check()
-        if expected:
-            now = [d for d in self.docker.image_details([ref]) if expected in " ".join(d["repo_digests"])]
-            if not now:
-                self.log(f"Note: the registry moved {ref} on since the check ({expected[:19]}...); "
-                         "the image pulled is newer than the changelog shown")
+        pulled = images.local_tag(self.docker, ref)
+        if pulled is not None:
+            # A pull asks the registry too: what it got is the newest answer,
+            # also when the tag moved on since the check.
+            self._note_pulled(ref, pulled)
+            digest = (images.digests_for(pulled, ref) or [""])[0]
+            if expected and digest and digest != expected:
+                self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
+                         "newer than the changelog shown")
         code = self.docker.up_no_deps(names, self.log, cancel=self.cancel)
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
+        self.cancel.check()
+        if pulled is not None:
+            running = self.docker.running()
+            on = self.docker.container_images([c for n in names for c in running.get(n, [])])
+            behind = sorted({n for n in names for c in running.get(n, []) if on.get(c) != pulled["id"]})
+            if behind:
+                self.log(f"Still running an older image after the restart: {', '.join(behind)}")
+                return False
         self.log(f"Pulled and restarted: {', '.join(names)}")
         return True
+
+    def _note_pulled(self, ref: str, pulled: dict) -> None:
+        """Record what a pull got as the registry's latest answer for ref."""
+        from . import images
+
+        snap = self.store.snapshot()
+        if not snap:
+            return
+        digest = (images.digests_for(pulled, ref) or [""])[0]
+        if not digest:
+            return
+        for row in snap.get("images") or []:
+            if row.get("ref") == ref:
+                meta = images.image_meta(pulled)
+                meta.pop("id", None)
+                row["remote"] = {"digest": digest, **meta}
+                row["remote_checked_at"] = int(time.time())
+                if row.get("state") == images.ERROR:
+                    row["error"] = ""  # the registry answered the pull
+        self.store.save_snapshot(snap)
 
     def refresh_images(self) -> None:
         """Re-read what the image services run (no registry requests) and

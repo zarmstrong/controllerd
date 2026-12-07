@@ -164,7 +164,8 @@ services:
       controllerd.source: https://github.com/supabase/auth
 ```
 
-GitHub answers are cached in the snapshot per installed/new pair, so a check
+Registry and GitHub requests go out directly (HTTP proxy variables are not
+used). GitHub answers are cached in the snapshot per installed/new pair, so a check
 asks again only when something changes. Without a token the GitHub API
 allows 60 requests an hour; set `CONTROLLERD_GITHUB_TOKEN` (a read-only token
 with no scopes is enough) if that runs out.

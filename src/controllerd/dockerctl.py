@@ -280,7 +280,9 @@ class Docker:
         ]
 
     def pull(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
-        cmd = ["docker", "compose", *ALL_PROFILES, "pull", "--", *services]
+        # --policy always: pull_policy missing/if_not_present would skip a
+        # tag that is present locally, however old.
+        cmd = ["docker", "compose", *ALL_PROFILES, "pull", "--policy", "always", "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 

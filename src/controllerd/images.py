@@ -16,12 +16,13 @@ Standard library only (the host CLI uses it).
 from __future__ import annotations
 
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .dockerctl import Docker, parse_docker_time
-from .procs import CancelToken
+from .procs import Cancelled, CancelToken
 from .registry import GitHub, ImageRef, Registry, RegistryError, github_repo, newer_tags, parse_ref, tag_shape
 
 UPDATE = "image-update"  # the tag points at a newer image than the one running
@@ -112,6 +113,37 @@ def _digests(details: Optional[dict], ref: ImageRef) -> List[str]:
     return out
 
 
+def image_meta(details: Optional[dict]) -> dict:
+    return _meta(details)
+
+
+def digests_for(details: Optional[dict], ref: str) -> List[str]:
+    """Registry digests of an image for ref's repository."""
+    try:
+        return _digests(details, parse_ref(ref))
+    except RegistryError:
+        return []
+
+
+def local_tag(docker: Docker, ref: str) -> Optional[dict]:
+    """Details of the image ref's tag points at locally, or None."""
+    try:
+        want = parse_ref(ref)
+    except RegistryError:
+        return None
+    if not want.tag:
+        return None
+    for d in docker.image_details([ref]):
+        for t in d.get("repo_tags") or []:
+            try:
+                p = parse_ref(t)
+            except RegistryError:
+                continue
+            if (p.familiar, p.tag) == (want.familiar, want.tag):
+                return d
+    return None
+
+
 def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[str]]) -> Dict[str, dict]:
     """Running services with an image and no build section, grouped by image
     reference: ref -> {services: [...], containers: {service: [...]}, source}."""
@@ -164,6 +196,20 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
     how = ""
     if old_v and new_v and old_v == new_v:
         return [], "same version"
+    s_old, s_new = tag_shape(old_v), tag_shape(new_v)
+    if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
+        # Both are versions of one shape: the releases in that interval by
+        # version, not by list position (maintenance branches interleave:
+        # v3.0.0 can be published between v2.2.0 and v2.2.1).
+        def version(r: dict) -> Tuple[int, ...]:
+            s = tag_shape(norm(r.get("tag_name", "")))
+            return s[1] if s and s[0] == s_new[0] else ()
+
+        picked = sorted((r for r in releases if version(r) and s_old[1] < version(r) <= s_new[1]),
+                        key=version, reverse=True)
+        listed = [version(r) for r in releases if version(r)]
+        how = "tags" if i_old is not None or (listed and min(listed) <= s_old[1]) else "partial"
+        return picked, how
     if i_new is not None and i_old is not None and i_new < i_old:
         picked, how = releases[i_new:i_old], "tags"
     elif i_new is not None and old.get("created"):
@@ -221,6 +267,9 @@ class _GitHubCache:
         self.gh = gh
         self._releases: Dict[str, object] = {}
         self._limited: Optional[RegistryError] = None
+        # Workers checking images of the same repo wait for one request.
+        self._guard = threading.Lock()
+        self._locks: Dict[str, threading.Lock] = {}
 
     def _call(self, fn, *args):
         if self._limited is not None:
@@ -233,11 +282,14 @@ class _GitHubCache:
             raise
 
     def releases(self, repo: str) -> List[dict]:
-        if repo not in self._releases:
-            try:
-                self._releases[repo] = self._call(self.gh.releases, repo)
-            except RegistryError as exc:
-                self._releases[repo] = exc
+        with self._guard:
+            lock = self._locks.setdefault(repo, threading.Lock())
+        with lock:
+            if repo not in self._releases:
+                try:
+                    self._releases[repo] = self._call(self.gh.releases, repo)
+                except RegistryError as exc:
+                    self._releases[repo] = exc
         got = self._releases[repo]
         if isinstance(got, Exception):
             raise got
@@ -309,7 +361,13 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
 
 
 def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
-    return "|".join([ref, old.get("id", "") or old.get("version", ""), new.get("digest", "") or new.get("id", "") or new.get("version", ""), source])
+    """Identifies what a changelog was compiled from. The new image's labels
+    are part of it: a changelog compiled while they couldn't be read is
+    compiled again once they can."""
+    return "|".join([
+        ref, old.get("id", "") or old.get("version", ""), new.get("digest", "") or new.get("id", ""),
+        new.get("version", ""), new.get("revision", ""), source,
+    ])
 
 
 def check_images(
@@ -361,6 +419,20 @@ def check_images(
     gh = _GitHubCache(github or GitHub(cancel=cancel))
 
     def one(ref: str) -> dict:
+        try:
+            return check_one(ref)
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one image's failure must not lose the others (or the repos)
+            row = {
+                "kind": "image", "path": row_path(ref), "name": ref, "ref": ref, "services": groups[ref]["services"],
+                "stale_services": [], "state": ERROR, "installed": {}, "remote": None, "newer_tags": [],
+                "newer_count": 0, "changelog": None, "tag_changelog": None, "notes": [], "blockers": [],
+                "error": f"check failed: {type(exc).__name__}: {exc}", "web_url": "", "source_url": "",
+            }
+            return row
+
+    def check_one(ref: str) -> dict:
         cancel.check()
         g = groups[ref]
         p = parsed[ref]
@@ -398,10 +470,18 @@ def check_images(
         known = KNOWN_SOURCES.get(p.familiar)
         source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
 
-        if not p.digest and not any(_digests(d, p) for ds in per_service.values() for d in ds):
+        if not p.digest and not any(d.get("repo_digests") for ds in per_service.values() for d in ds):
             row["state"] = LOCAL
             row["notes"].append("The running image has no registry digest (built or loaded on this host)")
             return row
+        elsewhere = sorted({
+            str(rd).partition("@")[0] for ds in per_service.values() for d in ds
+            if not _digests(d, p) for rd in d.get("repo_digests") or []
+        })
+        if elsewhere:
+            # The compose file names another repository than the one the
+            # containers were created from: they count as running an old image.
+            row["notes"].append(f"Runs an image from {', '.join(elsewhere)}, not {p.familiar}; pull and restart to switch")
 
         # -- the registry's answer -------------------------------------------------
         remote_digest = p.digest
@@ -466,10 +546,10 @@ def check_images(
             kept_cl = old.get("changelog") or {}
             if kept_cl.get("key") == key and not kept_cl.get("error"):
                 row["changelog"] = kept_cl
-            elif remote or pulled:
+            elif remote:
                 row["changelog"] = dict(changelog(gh, source, installed, new_meta), key=key)
             elif kept_cl.get("key") == key:
-                row["changelog"] = kept_cl
+                row["changelog"] = kept_cl  # offline: the last one, failed parts and all
         else:
             row["remote"] = new_meta
             row["state"] = NEWER_TAG if newer else OK
