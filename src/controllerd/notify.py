@@ -32,7 +32,8 @@ def _key(repo: dict) -> str:
     if repo.get("kind") == "image":
         if repo["state"] == engine.ERROR:
             return engine.ERROR
-        return f"{repo['state']}:{(repo.get('remote') or {}).get('digest', '')}"
+        # The digest alone: pulling it (RESTART) is not news once announced.
+        return f"image:{(repo.get('remote') or {}).get('digest', '')}"
     if repo["state"] == engine.REBUILD:
         return f"{repo['state']}:{repo['head']}:{','.join(sorted(repo['stale_services']))}"
     if repo["state"] == engine.ERROR:
@@ -112,9 +113,9 @@ def _state_line(repo: dict) -> str:
     name = f"`{repo['name']}`"
     state = repo["state"]
     if repo.get("kind") == "image":
-        if state == images.UPDATE:
+        if state in (images.UPDATE, images.RESTART):
             cl = repo.get("changelog") or {}
-            what = "new image"
+            what = "new image" if state == images.UPDATE else "new image pulled, restart needed:"
             if cl.get("from") and cl.get("to") and cl["from"] != cl["to"]:
                 what += f" {cl['from']} -> {cl['to']}"
             if cl.get("releases"):
