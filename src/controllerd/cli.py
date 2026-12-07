@@ -10,7 +10,7 @@ import signal
 import sys
 from typing import List, Optional
 
-from . import engine, images, procs, notify
+from . import __version__, engine, images, procs, notify
 from .config import Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -392,6 +392,7 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="controllerd", description=__doc__)
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, help_: str, lock: bool = True):

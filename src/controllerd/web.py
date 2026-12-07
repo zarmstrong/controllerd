@@ -250,6 +250,10 @@ def client_ip(request: Request) -> str:
     return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
 
 
+# The GitHub release release-please creates for each version (tag vX.Y.Z).
+RELEASE_URL = "https://github.com/zarmstrong/controllerd/releases/tag/v{version}"
+
+
 def asset_version() -> str:
     """A short hash of the console's stylesheet and script."""
     digest = hashlib.sha256()
@@ -265,6 +269,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
     templates.env.globals["version"] = __version__
+    templates.env.globals["release_url"] = RELEASE_URL.format(version=__version__)
     # Cache-busts the stylesheet and script by their content, not the package
     # version (which doesn't change between deploys): a browser holding the
     # old app.css would render the new markup unstyled.

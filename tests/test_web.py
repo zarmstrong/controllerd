@@ -188,6 +188,52 @@ def test_healthz(client):
     assert client.get("/healthz").text == "ok"
 
 
+def test_the_console_shows_its_version_linked_to_the_release(client):
+    from controllerd import __version__
+
+    release = f"https://github.com/zarmstrong/controllerd/releases/tag/v{__version__}"
+    login(client)
+    page = client.get("/").text
+    chip = re.search(r'<a class="version-chip"[^>]*>.*?</a>', page, re.S).group(0)
+    assert f'href="{release}"' in chip and f"<span>v{__version__}</span>" in chip
+    assert 'rel="noopener noreferrer"' in chip
+    client.post("/logout", data={"csrf": page_csrf(client)})
+    assert f'href="{release}"' in client.get("/login").text
+
+
+def test_phone_top_bar_makes_room_for_the_version_chip():
+    # (review r1) At 320px the logo, name, version chip and Sign out don't fit in
+    # one row: the chip ran under Sign out. Measured in headless Chromium:
+    # without the name the chip ends at 134px and Sign out starts at 207px.
+    from controllerd import web
+
+    css = (Path(web.__file__).parent / "static" / "app.css").read_text()
+    assert "@media (max-width: 440px) { .whoami { display: none; } }" in css
+    assert "@media (max-width: 380px) { .topbar .brand-name { display: none; } }" in css
+    # (review r2) Above 440px a long user name ran into the chip instead: the
+    # brand and Sign out keep their size and the name is cut short. A sweep of
+    # 300-1500px in headless Chromium with a 40-character name found no overlap.
+    assert ".topbar .brand, .topbar-right form { flex: none; }" in css
+    rule = re.search(r"^\.whoami \{([^}]*)\}", css, re.M).group(1)
+    assert all(d in rule for d in ("min-width: 0", "overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"))
+    assert re.search(r"^\.topbar-right \{[^}]*min-width: 0", css, re.M)
+
+
+def test_a_cut_short_user_name_is_readable_on_hover(client):
+    login(client)
+    assert '<span class="whoami" title="Signed in as zach">zach</span>' in client.get("/").text
+
+
+def test_cli_prints_its_version(capsys):
+    from controllerd import __version__
+    from controllerd.cli import build_parser
+
+    with pytest.raises(SystemExit) as exit_:
+        build_parser().parse_args(["--version"])
+    assert exit_.value.code == 0
+    assert capsys.readouterr().out.strip() == f"controllerd {__version__}"
+
+
 def test_branding_assets_are_served(client):
     for path, kind in [("/favicon.ico", "image/x-icon"), ("/static/favicon-32.png", "image/png"),
                        ("/static/logo.png", "image/png"), ("/static/logo-wordmark.png", "image/png"),
