@@ -285,8 +285,10 @@ class Registry:
                 query = {"service": params.get("service", ""), "scope": params.get("scope") or f"repository:{ref.repository}:pull"}
                 tok = _request(params["realm"] + "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v}),
                                cancel=self.cancel)
-                if tok.status != 200:
+                if tok.status in (401, 403):
                     raise NotPublic(f"{ref.registry}: no anonymous access ({tok.status})")
+                if tok.status != 200:
+                    raise RegistryError(f"{ref.registry}: token service answered HTTP {tok.status}")
                 try:
                     data = json.loads(tok.body)
                 except ValueError:
@@ -304,6 +306,10 @@ class Registry:
         resp = self._get(ref, f"manifests/{ref.tag}", "HEAD", ACCEPT)
         if resp.status == 404:
             raise NotPublic(f"{ref.familiar}:{ref.tag} is not in the registry")
+        if resp.status in (401, 403):
+            # Even with an anonymous token: private, or no such repository
+            # (Docker Hub answers that way for both).
+            raise NotPublic(f"{ref.registry}: access denied (private, or no such image)")
         if resp.status == 429:
             raise RegistryError(f"{ref.registry}: rate limited")
         if resp.status != 200:

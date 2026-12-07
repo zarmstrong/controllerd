@@ -151,6 +151,15 @@ def local_tag(docker: Docker, ref: str) -> Optional[dict]:
     return None
 
 
+def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: List[str]) -> List[str]:
+    """Running services, other than names, that join the namespaces or
+    volumes of one of names (network_mode: service:x, volumes_from)."""
+    return sorted(
+        s for s, entry in services.items()
+        if s in running and s not in names and set(entry.get("shares") or []) & set(names)
+    )
+
+
 def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[str]]) -> Dict[str, dict]:
     """Running services with an image and no build section, grouped by image
     reference: ref -> {services: [...], containers: {service: [...]}, source}."""
@@ -183,8 +192,11 @@ def _reaches(releases: List[dict], old: dict) -> bool:
     wanted = [s for s in (tag_shape(old_v), tag_shape((re.match(r"\d+(?:\.\d+)*", old_v) or [""])[0])) if s]
     for r in releases:
         s = tag_shape(_norm(r.get("tag_name", "")))
-        if s and any(s[0] == w[0] and s[1] <= w[1] for w in wanted):
-            return True
+        if wanted:
+            # By version only: an old version can be rebuilt (and dated) recently.
+            if s and any(s[0] == w[0] and s[1] <= w[1] for w in wanted):
+                return True
+            continue
         published = parse_docker_time(r.get("published_at") or r.get("created_at") or "")
         if old.get("created") and published and published <= old["created"]:
             return True
@@ -513,6 +525,9 @@ def check_images(
         held = sorted(x for x in g["pull_policy"] if x in ("never", "build"))
         if held:
             row["blockers"].append(f"pull_policy {'/'.join(held)} in the compose file: controllerd won't pull it")
+        joined = joined_by(services, running, g["services"])
+        if joined:
+            row["blockers"].append(f"{', '.join(joined)} share(s) its network, IPC/PID namespace or volumes: update them together by hand")
         if isinstance(p, Exception):
             row["state"], row["error"] = ERROR, str(p)
             return row
