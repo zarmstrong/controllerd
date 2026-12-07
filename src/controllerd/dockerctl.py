@@ -48,14 +48,20 @@ def _secret_files(build: dict, top: dict) -> List[str]:
 
 def _shared_with(svc: dict) -> List[str]:
     found = set()
+    """What this service joins: service names, and "container:<name>" for a
+    container joined by name (network_mode: container:gluetun)."""
     for key in ("network_mode", "ipc", "pid"):
         value = str(svc.get(key) or "")
         if value.startswith("service:"):
             found.add(value[len("service:"):])
+        elif value.startswith("container:"):
+            found.add(value)
     for item in svc.get("volumes_from") or []:
-        name = str(item).split(":", 1)[0]
-        if not str(item).startswith("container:") and name:
-            found.add(name)
+        item = str(item)
+        if item.startswith("container:"):
+            found.add("container:" + item[len("container:"):].split(":", 1)[0])
+        elif item.split(":", 1)[0]:
+            found.add(item.split(":", 1)[0])
     return sorted(found)
 
 
@@ -260,13 +266,26 @@ class Docker:
 
     def container_images(self, containers: Sequence[str]) -> Dict[str, str]:
         """container -> ID of the image it runs."""
+        return {name: info["image"] for name, info in self.container_info(containers).items()}
+
+    def container_info(self, containers: Sequence[str]) -> Dict[str, dict]:
+        """container -> {image: ID, platform: {os, architecture, variant} or {}}.
+        The platform is the image manifest the container runs (reported by
+        the containerd image store, where one image ID can hold several)."""
         containers = [c for c in containers if c]
         if not containers:
             return {}
         res = procs.run(["docker", "inspect", "--type", "container", "--", *containers], timeout=60, cancel=self.cancel)
         if res.returncode != 0 and not res.stdout.strip():
             raise DockerError("docker inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
-        return {item.get("Name", "").lstrip("/"): item.get("Image", "") for item in json.loads(res.stdout or "[]")}
+        out = {}
+        for item in json.loads(res.stdout or "[]"):
+            platform = ((item.get("ImageManifestDescriptor") or {}).get("platform") or {})
+            out[item.get("Name", "").lstrip("/")] = {
+                "image": item.get("Image", ""),
+                "platform": {k: platform.get(k, "") for k in ("os", "architecture", "variant")} if platform else {},
+            }
+        return out
 
     def image_details(self, names: Sequence[str]) -> List[dict]:
         """`docker image inspect` of image IDs or references; ones that don't

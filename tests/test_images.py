@@ -147,6 +147,7 @@ class ImageDocker(FakeDocker):
         self.run_map = run  # container -> image details
         self.local = local or {}  # ref -> details of what the tag points at locally
         self.pulls, self.ups, self.scales = [], [], []
+        self.platforms = {}  # container -> platform of the manifest it runs
         self.pull_code = 0
         self.pulled = None  # details of the image a pull lands
         self.stuck = False  # up leaves the containers on their old image
@@ -161,6 +162,10 @@ class ImageDocker(FakeDocker):
 
     def container_images(self, containers):
         return {c: self.run_map[c]["id"] for c in containers if c in self.run_map}
+
+    def container_info(self, containers):
+        return {c: {"image": self.run_map[c]["id"], "platform": self.platforms.get(c, {})}
+                for c in containers if c in self.run_map}
 
     def image_details(self, names):
         out = [d for d in self.run_map.values() if d["id"] in names]
@@ -999,7 +1004,9 @@ def test_a_service_sharing_the_namespace_blocks_the_pull(settings):
     assert rows["qmcgaw/gluetun:latest"]["blockers"]
     from controllerd.dockerctl import _shared_with
 
-    assert _shared_with({"network_mode": "service:vpn", "volumes_from": ["data:ro", "container:x"]}) == ["data", "vpn"]
+    # Round 6: containers joined by name count too.
+    assert _shared_with({"network_mode": "service:vpn", "volumes_from": ["data:ro", "container:x"]}) == [
+        "container:x", "data", "vpn"]
 
 
 def test_denied_with_an_anonymous_token_is_not_public_but_a_token_outage_is_an_error(monkeypatch):
@@ -1047,3 +1054,64 @@ def test_disabled_image_checks_say_so(client_factory):
                                             "images_error": error})
     page = client.get("/partials/repos").text
     assert "No running services run a registry image" not in page and "CONTROLLERD_CHECK_IMAGES" in page
+
+
+
+# -- review round 6 ----------------------------------------------------------------------
+
+def test_joining_a_container_by_name_blocks_the_pull(settings):
+    from controllerd.dockerctl import _shared_with
+
+    assert _shared_with({"network_mode": "container:gluetun"}) == ["container:gluetun"]
+    run = {"gluetun": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    docker.running_map["vpn"] = ["gluetun"]  # container_name: gluetun
+    original = docker.compose_services
+
+    def shared():
+        cfg = original()
+        cfg["app"]["shares"] = ["container:gluetun"]
+        return cfg
+
+    docker.compose_services = shared
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+
+
+def test_paging_goes_on_until_the_installed_version_itself():
+    maintenance = [rel(f"v1.0.{i}") for i in range(100, 0, -1)]  # page one: an older line's maintenance releases
+    gh = FakeGitHub({"o/r": maintenance + [rel("v3.0.0"), rel("v2.5.0"), rel("v2.0.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.0.0"}, {"version": "3.0.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v3.0.0", "v2.5.0"]
+
+
+def test_a_failed_later_page_is_an_error_not_a_short_history():
+    class Flaky(FakeGitHub):
+        def releases(self, repo, per_page=100, page=1):
+            self.calls += 1
+            if page > 1:
+                raise RegistryError("GitHub: HTTP 503")
+            return [rel(f"nightly-{i}") for i in range(per_page)]
+
+    cl = images.changelog(images._GitHubCache(Flaky()), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "2.0.0"})
+    assert "503" in cl["error"]
+
+
+def test_moving_label_with_the_same_packaging_revision_goes_by_date():
+    releases = [rel("v2.0.0", "2026-11-05T00:00:00Z"), rel("v1.0.0", "2026-10-01T00:00:00Z")]
+    old_t = time.mktime((2026, 11, 1, 0, 0, 0, 0, 0, 0))
+    new_t = time.mktime((2026, 11, 9, 0, 0, 0, 0, 0, 0))
+    picked, how = images.pick_releases(releases, {"version": "latest", "revision": "a" * 40, "created": old_t},
+                                       {"version": "latest", "revision": "a" * 40, "created": new_t})
+    assert how == "time" and [r["tag_name"] for r in picked] == ["v2.0.0"]
+
+
+def test_a_container_of_another_platform_doesnt_borrow_the_defaults_labels():
+    run = {"app_c": details("sha256:idx", "me/app", OLD, "2.0.0", "2" * 40)}  # inspect: the amd64 variant's labels
+    docker = ImageDocker({"app": "me/app:1"}, run)
+    docker.platforms = {"app_c": {"os": "linux", "architecture": "arm64", "variant": "v8"}}
+    reg = FakeRegistry({"me/app": NEW}, configs={NEW: {"created": "", "labels": {"org.opencontainers.image.version": "2.1.0"}}})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["installed"].get("version", "") == ""
+    assert any("platform" in n for n in row["notes"])
