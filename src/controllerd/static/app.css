@@ -220,7 +220,7 @@ h2 { font-size: 14px; }
 .state-ok { --edge: rgba(52, 211, 153, .5); }
 .state-image-update, .state-image-restart { --edge: var(--info); }
 .state-newer-tag { --edge: rgba(129, 140, 248, .55); }
-.state-local-image { --edge: var(--border-2); }
+.state-local-image, .state-not-public { --edge: var(--border-2); }
 .state-off-default { --edge: rgba(251, 191, 36, .35); }
 .repo-main { min-width: 0; flex: 1; }
 .repo-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 620; font-size: 15px; }
@@ -237,7 +237,7 @@ h2 { font-size: 14px; }
 .badge-ok { color: #6ee7b7; border-color: rgba(52, 211, 153, .35); background: rgba(52, 211, 153, .08); }
 .badge-image-update, .badge-image-restart { color: #7dd3fc; border-color: rgba(56, 189, 248, .4); background: rgba(56, 189, 248, .1); }
 .badge-newer-tag { color: #c7d2fe; border-color: rgba(129, 140, 248, .45); background: rgba(129, 140, 248, .1); }
-.badge-local-image { color: var(--muted); border-color: var(--border-2); background: transparent; }
+.badge-local-image, .badge-not-public { color: var(--muted); border-color: var(--border-2); background: transparent; }
 
 .branch, .pill, .svc, .sha {
   font-size: 12px; border-radius: 6px; padding: 2px 8px; border: 1px solid var(--border-2); color: var(--muted);

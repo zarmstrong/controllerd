@@ -61,7 +61,7 @@ def print_status(snap: dict) -> None:
 
 IMAGE_COLORS = {
     images.UPDATE: "36", images.RESTART: "36", images.ERROR: "31", images.NEWER_TAG: "35",
-    images.LOCAL: "2", images.OK: "32",
+    images.LOCAL: "2", images.NOT_PUBLIC: "2", images.OK: "32",
 }
 
 

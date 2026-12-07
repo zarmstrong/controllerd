@@ -1,6 +1,7 @@
 """Registry images: discovery, states, changelogs, pulls, notices and the console tabs."""
 
 import http.server
+import re
 import threading
 import time
 
@@ -112,7 +113,10 @@ def test_pick_releases_v_prefix_and_dates():
     # Labels that aren't release tags: by the images' creation times.
     old_t = time.mktime((2026, 11, 1, 0, 0, 0, 0, 0, 0))
     new_t = time.mktime((2026, 11, 9, 0, 0, 0, 0, 0, 0))
+    # Round 4: a moving label (main) on two builds goes by date, not "same version".
     picked, how = images.pick_releases(releases, {"version": "main", "created": old_t}, {"version": "main", "created": new_t})
+    assert how == "time" and [r["tag_name"] for r in picked] == ["v2.9.0"]
+    picked, how = images.pick_releases(releases, {"version": "2.9.0", "created": old_t}, {"version": "2.9.0", "created": new_t})
     assert how == "same version" and picked == []
     picked, how = images.pick_releases(releases, {"created": old_t}, {"created": new_t})
     assert how == "time" and [r["tag_name"] for r in picked] == ["v2.9.0"]
@@ -212,9 +216,10 @@ class FakeGitHub:
         self.rel, self.cmp = releases or {}, compare
         self.calls = 0
 
-    def releases(self, repo):
+    def releases(self, repo, per_page=100, page=1):
         self.calls += 1
-        return self.rel.get(repo, [])
+        rels = self.rel.get(repo, [])
+        return rels[(page - 1) * per_page: page * per_page]
 
     def compare(self, repo, a, b):
         self.calls += 1
@@ -440,7 +445,7 @@ def test_pick_releases_ignores_image_variant_suffix():
 
 def test_github_rate_limit_stops_asking_for_the_rest_of_the_check():
     class Limited(FakeGitHub):
-        def releases(self, repo):
+        def releases(self, repo, per_page=100, page=1):
             self.calls += 1
             raise RegistryError("GitHub API rate limit reached (set CONTROLLERD_GITHUB_TOKEN)")
 
@@ -638,7 +643,7 @@ def test_workers_share_one_releases_request_per_repo():
     started = threading.Event()
 
     class Slow(FakeGitHub):
-        def releases(self, repo):
+        def releases(self, repo, per_page=100, page=1):
             self.calls += 1
             started.set()
             time.sleep(0.3)
@@ -881,3 +886,72 @@ def test_release_notes_published_after_the_image_show_up_later():
     [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
     assert [r["tag"] for r in again["changelog"]["releases"]] == ["7.0.3-ls330"]
     assert again["changelog"].get("complete")
+
+
+
+# -- review round 4 ----------------------------------------------------------------------
+
+def test_an_image_the_registry_doesnt_have_is_not_an_error_or_an_update():
+    import controllerd.registry as registry
+
+    NotPublic = getattr(registry, "NotPublic", RegistryError)  # noqa: N806 - what the registry client raises
+    # containerd image store: a locally built tag gets RepoDigests too.
+    run = {"app_c": details("sha256:mine", "me/local", OLD)}
+    docker = ImageDocker({"app": "me/local:dev"}, run)
+
+    class Missing(FakeRegistry):
+        def digest(self, ref):
+            raise NotPublic("me/local:dev is not in the registry")
+
+    [row] = images.check_images(docker, docker.compose_services(), registry=Missing({}), github=FakeGitHub())
+    assert row["state"] not in (images.ERROR, images.UPDATE) and not row["error"]
+    assert row["state"] == images.NOT_PUBLIC
+    [again] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False,
+                                  registry=Missing({}), github=FakeGitHub())
+    assert again["state"] == images.NOT_PUBLIC
+
+
+def test_pull_policy_never_blocks_the_button(client_factory):
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run)
+    original = docker.compose_services
+
+    def never():
+        cfg = original()
+        cfg["db"]["pull_policy"] = "never"
+        return cfg
+
+    [row] = images.check_images(docker, never(), registry=FakeRegistry({"mariadb": NEW},
+                                configs={NEW: {"created": "", "labels": {}}}), github=FakeGitHub())
+    assert row["state"] == images.UPDATE and row["blockers"]
+    client, _, settings = client_factory()
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [],
+                                            "images": [dict(row, label="New image available")], "images_error": ""})
+    assert re.search(r'data-image="mariadb:10.11" disabled', client.get("/partials/repos").text)
+
+
+def test_release_notes_added_later_to_an_empty_release_show_up():
+    docker, reg, gh = radarr_setup()
+    full = gh.rel["linuxserver/docker-radarr"]
+    gh.rel["linuxserver/docker-radarr"] = [dict(full[0], body=""), full[1]]
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    gh.rel["linuxserver/docker-radarr"] = full
+    first["changelog"]["compiled_at"] = first["changelog"].get("compiled_at", time.time()) - 7 * 3600
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert "New: things" in again["changelog"]["releases"][0]["body"]
+
+
+def test_unchanged_packaging_revision_doesnt_claim_no_code_changes():
+    gh = images._GitHubCache(FakeGitHub())
+    cl = images.changelog(gh, "", {"version": "6.4.4-ls325", "revision": "a" * 40},
+                          {"version": "7.0.3-ls330", "revision": "a" * 40, "digest": NEW})
+    assert not any("no code changes" in n or "Same" in n for n in cl["notes"])
+
+
+def test_releases_are_read_past_a_page_of_nightlies():
+    stable = [rel("v2.0.0"), rel("v1.0.0")]
+    nightlies = [rel(f"nightly-{i}") for i in range(150)]
+    gh = FakeGitHub({"o/r": nightlies + stable})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "2.0.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0"]
+    assert gh.calls == 2
