@@ -206,11 +206,12 @@ def _platform_of(d: Optional[dict]) -> Dict[str, str]:
     return {k: (d or {}).get(k, "") or "" for k in ("os", "architecture", "variant")}
 
 
-def _numeric(v: str) -> Tuple[int, ...]:
+def _numeric(v: str, pre: bool = False) -> Tuple[int, ...]:
     """The version number of a version or tag (17-alpine -> (17,)), or ()
-    for a pre-release (1.0.0-rc1) or no version at all."""
+    for a pre-release (1.0.0-rc1; with pre=True its number, (1, 0, 0)) or
+    no version at all."""
     m = re.match(r"(\d+(?:\.\d+)*)(.*)$", v or "")
-    if not m or (m.group(2) and _PRERELEASE.match(m.group(2))):
+    if not m or (m.group(2) and _PRERELEASE.match(m.group(2)) and not pre):
         return ()
     return tuple(int(x) for x in m.group(1).split("."))
 
@@ -286,6 +287,8 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         # A moving label (main, latest, beta) on two different builds: by date.
         i_new = i_old = None
     o_num, n_num = _numeric(old_v), _numeric(new_v)
+    o_pre, n_pre = not o_num and bool(_numeric(old_v, pre=True)), not n_num and bool(_numeric(new_v, pre=True))
+    o_num, n_num = o_num or _numeric(old_v, pre=True), n_num or _numeric(new_v, pre=True)
     if i_new is None and o_num and n_num:
         # The new version isn't a listed release (yet), or the tags abbreviate
         # a version (`7` -> `8`, `17-alpine`): the releases above old's
@@ -295,8 +298,12 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
             v = _norm(r.get("tag_name", ""))
             return tuple(int(x) for x in v.split(".")) if re.fullmatch(r"\d+(?:\.\d+)*", v) else ()
 
-        picked = sorted((r for r in releases if full(r) and full(r)[:len(o_num)] > o_num and full(r)[:len(n_num)] <= n_num),
-                        key=full, reverse=True)
+        def within(v: Tuple[int, ...]) -> bool:
+            lo, hi = v[:len(o_num)], v[:len(n_num)]
+            # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
+            return (lo >= o_num if o_pre else lo > o_num) and (hi < n_num if n_pre else hi <= n_num)
+
+        picked = sorted((r for r in releases if full(r) and within(full(r))), key=full, reverse=True)
         return picked, "prefix"
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
@@ -713,6 +720,7 @@ def check_images(
             kept = old.get("remote") or {}
             if local_fits:
                 new_meta.update({k: v for k, v in _meta(local_d).items() if k != "id"})
+                new_meta["platform"] = want_platform  # as when read from the registry: same changelog key
             elif kept.get("digest") == remote_digest and "version" in kept and kept.get("platform") == want_platform:
                 new_meta = dict(kept)  # read for this digest and platform before
             elif remote:
