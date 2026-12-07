@@ -258,3 +258,20 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 
 The tests build throwaway git repos and use a fake Docker client; they never
 touch `/opt` checkouts or the running stack.
+
+## Releases
+
+[release-please](https://github.com/googleapis/release-please)
+(`.github/workflows/release-please.yml`) keeps a release PR open against
+`main`, built from the Conventional Commit titles merged since the last
+release: `feat:` raises the minor version, `fix:` the patch version (while the
+version is below 1.0.0, a breaking change raises the minor version too).
+Merging that PR bumps `__version__` in `src/controllerd/__init__.py` (shown in
+the console), updates `CHANGELOG.md`, tags `vX.Y.Z` and creates a GitHub
+release. A release publishes nothing; the live instance picks it up on the
+next pull and `./build.sh`.
+
+Don't edit `__version__`, `.release-please-manifest.json` or `CHANGELOG.md` by
+hand. The workflow needs a `RELEASE_PLEASE_TOKEN` secret (a fine-grained PAT
+with Contents and Pull requests read/write on this repo); see the workflow
+file for why.
