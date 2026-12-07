@@ -1451,8 +1451,12 @@ def test_a_failed_restart_after_a_pull_keeps_the_changelog(settings):
     [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
     assert row["changelog"]["releases"]
     # The pull lands the checked image; the restart then fails.
+    # (Round 15: the same image, so the same creation time as its registry config.)
+    from controllerd.dockerctl import parse_docker_time
+
     docker.local = {"linuxserver/radarr": details("sha256:pulled", "linuxserver/radarr", NEW, "7.0.3-ls330", "2" * 40,
-                                                  "https://github.com/linuxserver/docker-radarr")}
+                                                  "https://github.com/linuxserver/docker-radarr",
+                                                  created=parse_docker_time("2026-12-06T23:04:57Z"))}
     [after] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False, registry=reg, github=gh)
     assert after["state"] == images.RESTART and after["changelog"] == row["changelog"]
 
@@ -1606,3 +1610,68 @@ def test_an_announced_digest_survives_a_spell_of_refused_access(settings):
     assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 1
     send({"repos": [], "images": [image_row(images.NOT_PUBLIC, remote={})]})
     assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 0
+
+
+
+# -- review round 15 ---------------------------------------------------------------------
+
+def test_a_one_off_container_joining_the_service_blocks_the_pull(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_run_1": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    docker.running_map.pop("app")
+    docker.oneoffs = {"app": ["app_run_1"]}  # `docker compose run app`, network_mode: service:vpn
+    docker.joins = {"app_run_1": [docker.container_info(["vpn_c"])["vpn_c"]["id"]]}
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert docker.ups == []
+
+
+def test_compose_ps_one_offs_are_listed_only_when_asked(monkeypatch):
+    import json
+    import subprocess as sp
+    from controllerd import dockerctl
+
+    rows = [
+        {"Service": "app", "Name": "app_c", "State": "running", "Labels": "com.docker.compose.oneoff=False,x=y"},
+        {"Service": "app", "Name": "app_run_1", "State": "running", "Labels": "com.docker.compose.oneoff=True"},
+        {"Service": "web", "Name": "web_c", "State": "restarting", "Labels": "com.docker.compose.oneoff=False"},
+    ]
+    seen = []
+
+    def compose(self, *args, **kw):
+        seen.append(args)
+        listed = rows if "--all" in args else [r for r in rows if "oneoff=True" not in r["Labels"]]
+        return sp.CompletedProcess(args, 0, "\n".join(json.dumps(r) for r in listed), "")
+
+    monkeypatch.setattr(dockerctl.Docker, "_compose", compose)
+    d = dockerctl.Docker.__new__(dockerctl.Docker)
+    assert d.active() == {"app": ["app_c"], "web": ["web_c"]}
+    assert d.active(oneoff=True) == {"app": ["app_c", "app_run_1"], "web": ["web_c"]}
+
+
+def test_a_pruned_replacement_doesnt_make_the_running_image_local():
+    run = {"radarr_c": details("sha256:run", "linuxserver/radarr", OLD, "6.4.4-ls325")}
+    docker = ImageDocker({"radarr": "linuxserver/radarr"}, run)
+    reg = FakeRegistry({"linuxserver/radarr": NEW}, configs={NEW: {"created": "", "labels": {}}})
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert first["state"] == images.UPDATE
+    # Pulled without a restart, then pruned: the running image is dangling, digests dropped.
+    docker.run_map["radarr_c"] = {**run["radarr_c"], "repo_digests": []}
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=FakeGitHub())
+    assert again["state"] == images.UPDATE
+
+
+def test_a_changelog_cached_without_creation_dates_is_compiled_again_with_them():
+    old = {"id": "sha256:a", "version": "", "revision": ""}
+    new = {"digest": NEW, "version": "", "revision": ""}
+    assert images._cl_key("redis:7", old, new, "s") != images._cl_key("redis:7", {**old, "created": 1000.0},
+                                                                       {**new, "created": 2000.0}, "s")
+
+
+def test_the_page_limit_note_also_covers_a_missing_target(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel(f"v2.{i}.0") for i in range(99, -1, -1)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
+    assert any("may be missing" in n for n in cl["notes"]) and not cl["complete"]
