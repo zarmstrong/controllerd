@@ -107,6 +107,7 @@ class _Response:
     status: int
     headers: Dict[str, str]
     body: bytes
+    url: str = ""  # where the answer came from, after redirects
 
 
 class _Conn:
@@ -220,7 +221,7 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
                     if size > max_body:
                         raise RegistryError(f"{host}: answer too large")
                     chunks.append(chunk)
-            return _Response(status, headers_out, b"".join(chunks))
+            return _Response(status, headers_out, b"".join(chunks), url)
         except (OSError, http.client.HTTPException, ValueError) as exc:
             # Includes a truncated answer (IncompleteRead) and a cut socket.
             raise RegistryError(f"{host}: {type(exc).__name__}") from None
@@ -256,16 +257,23 @@ class Registry:
     def __init__(self, cancel: Optional[CancelToken] = None) -> None:
         self.cancel = cancel
         self._tokens: Dict[Tuple[str, str], str] = {}
+        self._bases: Dict[Tuple[str, str], str] = {}  # (host, repository) -> URL prefix after an alias redirect
 
     def _get(self, ref: ImageRef, path: str, method: str = "GET", accept: str = "") -> _Response:
-        url = f"https://{ref.api_host}/v2/{ref.repository}/{path}"
         key = (ref.api_host, ref.repository)
+        url = self._bases.get(key, f"https://{ref.api_host}/v2/{ref.repository}/") + path
         for attempt in range(2):
             headers = {"Accept": accept} if accept else {}
             if key in self._tokens:
                 headers["Authorization"] = "Bearer " + self._tokens[key]
             resp = _request(url, method, headers, cancel=self.cancel)
             if resp.status == 401 and attempt == 0:
+                if resp.url and resp.url != url and resp.url.endswith("/" + path):
+                    # An alias (lscr.io) redirected to the registry asking for
+                    # the token: ask that one directly from now on, so the
+                    # token goes where it is valid (redirects drop it).
+                    self._bases[key] = resp.url[: -len(path)]
+                    url = resp.url
                 params = _challenge(resp.headers.get("www-authenticate", ""))
                 if not params.get("realm"):
                     raise RegistryError(f"{ref.registry}: needs credentials")

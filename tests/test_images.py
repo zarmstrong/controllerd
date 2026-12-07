@@ -147,6 +147,7 @@ class ImageDocker(FakeDocker):
         self.pulled = None  # details of the image a pull lands
         self.stuck = False  # up leaves the containers on their old image
         self.exits = False  # the recreated containers exit right away
+        self.lose_replicas = False  # all but one replica exit right away
 
     def compose_services(self):
         result = super().compose_services()
@@ -181,6 +182,8 @@ class ImageDocker(FakeDocker):
                 self.run_map[f"{s}_c"] = new
             if self.exits:
                 self.running_map.pop(s, None)  # started, then exited at once
+            elif self.lose_replicas:
+                self.running_map[s] = self.running_map[s][:1]  # one replica survives
         return 0
 
 
@@ -768,3 +771,113 @@ def test_a_trickling_body_after_connection_close_is_cut_off():
     finally:
         stop.set()
         srv.close()
+
+
+
+# -- review round 3 ----------------------------------------------------------------------
+
+def test_a_dangling_running_image_without_digests_is_not_local():
+    # containerd image store: the image a container still runs lost its
+    # RepoDigests when a pull moved the tag on.
+    run = {"db_c": {**details("sha256:old", "mariadb", OLD), "repo_digests": []}}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:new", "mariadb", NEW)})
+    reg = FakeRegistry({"mariadb": NEW})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["state"] == images.RESTART
+
+
+def test_token_goes_to_the_registry_an_alias_redirects_to(monkeypatch):
+    import controllerd.registry as registry
+
+    # The real request code, against loopback servers (plain HTTP).
+    monkeypatch.setattr(registry, "_request", lambda url, *a, **kw: _request(url.replace("https://", "http://", 1), *a, **kw))
+    seen = []
+    dest_port = []
+
+    class Dest(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            seen.append(("dest", self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/token"):
+                body = b'{"token": "t0k"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.headers.get("Authorization") != "Bearer t0k":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", f'Bearer realm="http://127.0.0.1:{dest_port[0]}/token",service="dest"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Docker-Content-Digest", NEW)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_HEAD = _answer
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    class Alias(http.server.BaseHTTPRequestHandler):
+        def _answer(self):
+            seen.append(("alias", self.path, self.headers.get("Authorization")))
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{dest_port[0]}{self.path}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_HEAD = _answer
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    dest = http.server.HTTPServer(("127.0.0.1", 0), Dest)
+    alias = http.server.HTTPServer(("127.0.0.1", 0), Alias)
+    dest_port.append(dest.server_port)
+    for s in (dest, alias):
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    try:
+        reg = registry.Registry()
+        ref = parse_ref(f"127.0.0.1:{alias.server_port}/me/app:1")
+        assert reg.digest(ref) == NEW
+        assert reg.digest(ref) == NEW  # and again, straight to the registry with the token
+    finally:
+        dest.shutdown()
+        alias.shutdown()
+    assert all(auth is None for who, _, auth in seen if who == "alias")
+    assert [who for who, *_ in seen].count("alias") == 1
+
+
+def test_a_restart_that_loses_replicas_fails(settings):
+    run = {"web_c": details("sha256:w", "nginx", OLD), "web_c2": details("sha256:w", "nginx", OLD)}
+    docker = ImageDocker({"web": "nginx:1"}, run)
+    docker.running_map["web"] = ["web_c", "web_c2"]
+    docker.lose_replicas = True
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images("nginx:1") is False
+
+
+def test_confirmation_names_every_service_the_pull_restarts(client_factory):
+    client, docker, settings = client_factory()
+    row = image_row(images.UPDATE, services=["a", "b"], stale_services=["b"], label="New image available")
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": [row],
+                                            "images_error": ""})
+    repos = client.get("/partials/repos").text
+    assert "restart a, b (behind: b)?" in repos
+
+
+def test_release_notes_published_after_the_image_show_up_later():
+    docker, reg, gh = radarr_setup()
+    later = gh.rel["linuxserver/docker-radarr"]
+    gh.rel["linuxserver/docker-radarr"] = []  # the image is out, its release notes aren't yet
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert first["changelog"]["releases"] == []
+    gh.rel["linuxserver/docker-radarr"] = later
+    [soon] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert soon["changelog"]["releases"] == []  # not asked again right away
+    first["changelog"]["compiled_at"] = first["changelog"].get("compiled_at", time.time()) - 7 * 3600
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert [r["tag"] for r in again["changelog"]["releases"]] == ["7.0.3-ls330"]
+    assert again["changelog"].get("complete")

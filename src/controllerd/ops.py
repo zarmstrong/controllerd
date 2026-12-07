@@ -229,9 +229,11 @@ class Ops:
             return False
         self.cancel.check()
         running = self.docker.running()
-        down = [n for n in names if not running.get(n)]
+        # Every replica that ran before must run again.
+        down = [n for n in names if len(running.get(n) or []) < len(group["containers"].get(n) or [None])]
         if down:
-            self.log(f"Not running after the restart: {', '.join(down)}; check `docker compose logs {' '.join(down)}`")
+            self.log(f"Not (fully) running after the restart: {', '.join(down)}; "
+                     f"check `docker compose logs {' '.join(down)}`")
             return False
         if pulled is not None:
             on = self.docker.container_images([c for n in names for c in running.get(n, [])])
