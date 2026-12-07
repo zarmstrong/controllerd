@@ -212,10 +212,10 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
             status = resp.status
             headers_out = {k.lower(): v for k, v in resp.getheaders()}
             if status in (301, 302, 303, 307, 308) and headers_out.get("location"):
-                if body is not None and status not in (307, 308):
-                    # These turn a POST into a GET without its body.
-                    raise RegistryError(f"{host}: HTTP {status}")
                 nxt = urllib.parse.urljoin(url, headers_out["location"])
+                if body is not None and status not in (307, 308) and urllib.parse.urlsplit(nxt).netloc != parts.netloc:
+                    # A POST is repeated (with its body) only on the same host.
+                    raise RegistryError(f"{host}: HTTP {status}")
                 there = urllib.parse.urlsplit(nxt)
                 # The credentials go along only to the same scheme and host
                 # (a renamed GitHub repo redirects within api.github.com);

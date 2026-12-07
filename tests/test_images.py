@@ -2264,3 +2264,66 @@ def test_a_403_on_the_tag_list_is_an_outage_not_private(local_http):
     finally:
         server.shutdown()
     assert not isinstance(err.value, NotPublic)
+
+
+
+# -- tag-list review round 3 ---------------------------------------------------------------
+
+def test_prereleases_with_a_variant_step_through_their_rcs():
+    tags = ["v1.0.0-beta1-alpine", "v1.0.0-beta2-alpine", "v1.0.0-rc1-alpine", "v1.0.0-beta2", "v0.9.0"]
+    cl = _cl(FakeGitHub({}, tags={"o/r": tags}), "1.0.0-beta1-alpine", "1.0.0-rc1-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc1-alpine", "v1.0.0-beta2-alpine"]
+
+
+def test_endpoints_that_are_tags_compare_in_full():
+    gh = FakeGitHub({}, tags={"o/r": ["1.0", "1.0.1", "1.0.2"]})
+    assert [r["tag"] for r in _cl(gh, "1.0", "1.0.1")["releases"]] == ["1.0.1"]
+    gh = FakeGitHub({}, tags={"o/r": ["1.9.9", "2.0", "2.0.1"]})
+    assert [r["tag"] for r in _cl(gh, "1.9.9", "2.0")["releases"]] == ["2.0"]
+
+
+def test_a_failed_release_page_still_lists_the_versions_between():
+    class Down(FakeGitHub):
+        def releases(self, repo, per_page=100, page=1):
+            raise RegistryError("GitHub: HTTP 503")
+
+    cl = _cl(Down({}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]}), "1.0.0", "1.2.0")
+    assert [(r["tag"], r["unresolved"]) for r in cl["releases"]] == [("v1.2.0", True), ("v1.1.0", True)]
+    assert "503" in cl["error"] and not cl["complete"]
+
+
+def test_a_same_host_redirect_repeats_the_post(local_http):
+    from controllerd import registry
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.path, body[:20]))
+            if self.path.startswith("/old/"):
+                self.send_response(301)
+                self.send_header("Location", "/new/r.git/git-upload-pack")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            answer = _pkts(b"a" * 40 + b" refs/tags/v1.0.0\n")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(answer)))
+            self.end_headers()
+            self.wfile.write(answer)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        assert gh.tags("old/r") == ["v1.0.0"]
+    finally:
+        server.shutdown()
+    assert [p for p, _ in seen] == ["/old/r.git/git-upload-pack", "/new/r.git/git-upload-pack"]
+    assert seen[1][1].startswith(b"0014command=ls-refs")
+    assert registry  # (imported for local_http)

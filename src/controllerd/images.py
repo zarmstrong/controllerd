@@ -439,14 +439,16 @@ _PRE_RANK = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "insiders": 0,
              "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "rc": 4}
 
 
-def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, int]]]:
-    """A version plus one pre-release marker: 1.0.0-rc2 -> ((1, 0, 0), (4, 2)),
-    ordered alpha < beta < rc (all before the release itself). None for
-    anything else (a stable version, 1.0.0-rc1-alpine)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG, v, re.I)
+def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, int], str]]:
+    """A version plus one pre-release marker, and any variant after it:
+    1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
+    (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
+    itself). None for anything else (a stable version)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:[-.][A-Za-z][\w.]*)?)", v, re.I)
     if not m:
         return None
-    return tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0))
+    return (tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)),
+            m.group(4).lower())
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -484,6 +486,7 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
             if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest):
                 old_v, new_v = o_core, n_core
     tagged = new_v in names
+    old_exact = old_v in names
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     o_pk, n_pk = _prerelease_key(old_v), _prerelease_key(new_v)
     o_num, n_num = _numeric(old_v, pre=True), _numeric(new_v, pre=True)
@@ -508,16 +511,31 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
             num = _numeric(v)
             if len(num) == 1 < len(n_num):
                 continue  # a moving major tag (`7`), not a version
-            lo, hi = num[:len(o_num)], num[:len(n_num)]
+            # An endpoint that is a tag of its own compares in full (1.0 ->
+            # 1.0.1 takes 1.0.1; 1.9.9 -> 2.0 leaves 2.0.1 out); an
+            # abbreviated one (`8` for the 8.x versions: no tag) by its length.
+            lo, o_cmp = _against(num, o_num, old_exact)
+            hi, n_cmp = _against(num, n_num, tagged)
             # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
-            if (lo >= o_num if o_pre else lo > o_num) and (hi < n_num if n_pre else hi <= n_num):
+            if (lo >= o_cmp if o_pre else lo > o_cmp) and (hi < n_cmp if n_pre else hi <= n_cmp):
                 found.append(((num, 1, (0, 0)), v))
         elif n_pk:
             pk = _prerelease_key(v)
-            if pk and pk[0] == n_pk[0] and pk[1] <= n_pk[1] and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
+            # Of the target's version and variant (1.0.0-beta2-alpine for 1.0.0-rc1-alpine).
+            if pk and pk[0] == n_pk[0] and pk[2] == n_pk[2] and pk[1] <= n_pk[1] \
+                    and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
                 found.append(((pk[0], 0, pk[1]), v))
     found.sort(key=lambda kv: kv[0], reverse=True)
     return [names[v] for _, v in found], tagged
+
+
+def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """num and end made comparable: padded with zeros to one length when end
+    is a version of its own, else num cut to end's length (end abbreviates)."""
+    if not exact:
+        return num[:len(end)], end
+    n = max(len(num), len(end))
+    return num + (0,) * (n - len(num)), end + (0,) * (n - len(end))
 
 
 def plain_notes(text: str) -> str:
@@ -653,13 +671,17 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     newest page of releases first, then one request per tag)."""
     picked, tagged = pick_tags(listed, old, new)
     new_pre = not _numeric(_norm(new.get("version", "")))
-    rels, every = gh.release_list(repo)  # the newest page: most targets are on it
-    # (every: that page is all there is, so a tag not on it has no release)
+    failed: Optional[RegistryError] = None
+    try:
+        rels, every = gh.release_list(repo)  # the newest page: most targets are on it
+        # (every: that page is all there is, so a tag not on it has no release)
+    except RegistryError as exc:
+        # The versions in between are known all the same: listed, unresolved.
+        rels, every, failed = [], False, exc
     by_tag: Dict[str, Optional[dict]] = {r.get("tag_name") or "": r for r in rels}
     shown: List[dict] = []
     unresolved = left = 0
     lookups = 0
-    failed: Optional[RegistryError] = None
     for i, names in enumerate(picked):
         if len(shown) >= MAX_RELEASES:
             left += 1
