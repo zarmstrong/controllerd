@@ -13,6 +13,6 @@
   </div>
   <div class="stat stat-ok">
     <span class="stat-num">{{ counts.ok }}</span>
-    <span class="stat-label">up to date{% if counts.newer_tags %} ({{ counts.newer_tags }} with newer tags){% endif %}</span>
+    <span class="stat-label">up to date{% if counts.newer_tags %} ({{ counts.newer_tags }} with newer tags){% endif %}{% if counts.unchecked %}; {{ counts.unchecked }} image{{ 's' if counts.unchecked != 1 }} can't be checked{% endif %}</span>
   </div>
 </div>

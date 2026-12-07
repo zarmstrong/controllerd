@@ -1250,3 +1250,65 @@ def test_a_changelog_opened_while_a_refresh_loads_stays_open(tmp_path):
     out = subprocess.run([node, str(harness), str(app_js)], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     assert '"open":true' in out.stdout
+
+
+
+# -- review round 8 ----------------------------------------------------------------------
+
+def test_abbreviated_tags_pick_the_releases_of_their_lines():
+    releases = [rel("8.0.1"), rel("8.0.0"), rel("7.4.0"), rel("7.0.0"), rel("6.2.0")]
+    picked, _ = images.pick_releases(releases, {"version": "7"}, {"version": "8"})
+    assert [r["tag_name"] for r in picked] == ["8.0.1", "8.0.0"]
+    picked, _ = images.pick_releases(releases, {"version": "7-alpine"}, {"version": "8-alpine"})
+    assert [r["tag_name"] for r in picked] == ["8.0.1", "8.0.0"]
+
+
+def test_the_stale_services_platform_picks_the_new_labels():
+    run = {
+        "a_c": details("sha256:new", "me/app", NEW, "2.0.0"),  # amd64, current
+        "b_c": {**details("sha256:old", "me/app", OLD, "1.0.0"), "architecture": "arm64", "variant": "v8"},
+    }
+    docker = ImageDocker({"a": "me/app:1", "b": "me/app:1"}, run)
+
+    class PerPlatform(FakeRegistry):
+        def config(self, ref, digest, platform):
+            return {"created": "", "labels": {"org.opencontainers.image.version": f"2.0.0-{platform.get('architecture')}"}}
+
+    [row] = images.check_images(docker, docker.compose_services(), registry=PerPlatform({"me/app": NEW}), github=FakeGitHub())
+    assert row["stale_services"] == ["b"] and row["changelog"]["to"] == "2.0.0-arm64"
+
+
+def test_cached_new_labels_are_per_platform():
+    run = {"app_c": details("sha256:old", "me/app", OLD, "1.0.0")}
+    docker = ImageDocker({"app": "me/app:1"}, run)
+    asked = []
+
+    class PerPlatform(FakeRegistry):
+        def config(self, ref, digest, platform):
+            asked.append(platform.get("architecture"))
+            return {"created": "", "labels": {"org.opencontainers.image.version": f"2.0.0-{platform.get('architecture')}"}}
+
+    reg = PerPlatform({"me/app": NEW})
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    docker.run_map["app_c"] = {**details("sha256:old2", "me/app", OLD, "1.0.0"), "architecture": "arm64"}
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=FakeGitHub())
+    assert asked == ["amd64", "arm64"] and again["changelog"]["to"] == "2.0.0-arm64"
+
+
+def test_arm_variants_are_different_platforms():
+    run = {"app_c": {**details("sha256:idx", "me/app", OLD, "1.0.0"), "architecture": "arm", "variant": "v7"}}
+    docker = ImageDocker({"app": "me/app:1"}, run)
+    docker.platforms = {"app_c": {"os": "linux", "architecture": "arm", "variant": "v6"}}
+    reg = FakeRegistry({"me/app": NEW}, configs={NEW: {"created": "", "labels": {}}})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["installed"].get("version", "") == ""
+
+
+def test_uncheckable_images_are_not_counted_up_to_date(client_factory):
+    client, docker, settings = client_factory()
+    row = image_row(images.NOT_PUBLIC, label="Not in a public registry", stale_services=[])
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": [row],
+                                            "images_error": ""})
+    summary = client.get("/partials/summary").text
+    assert re.search(r'stat-ok">\s*<span class="stat-num">0<', summary)
+    assert 'data-group="ok"' not in client.get("/partials/repos").text
