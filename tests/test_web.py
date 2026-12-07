@@ -1,5 +1,6 @@
 import re
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -194,3 +195,26 @@ def test_branding_assets_are_served(client):
         assert r.status_code == 200 and r.headers["content-type"].startswith(kind), path
     page = client.get("/login").text
     assert "/static/favicon.ico" in page and "/static/logo-wordmark.png" in page
+
+
+
+def test_static_assets_are_versioned_by_their_content(client, monkeypatch):
+    import hashlib
+
+    from controllerd import web
+
+    static = Path(web.__file__).parent / "static"
+    expected = hashlib.sha256((static / "app.css").read_bytes() + (static / "app.js").read_bytes()).hexdigest()[:12]
+    page = client.get("/login").text
+    # Not the package version: it stays the same across deploys, and a browser
+    # holding an older app.css renders new markup unstyled.
+    assert f"/static/app.css?v={expected}" in page
+
+
+def test_the_images_tab_says_not_checked_before_the_first_image_check(client, settings):
+    login(client)
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": []})
+    tabs = client.get("/partials/tabs").text
+    assert "not checked" in tabs
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": []})
+    assert "not checked" not in client.get("/partials/tabs").text
