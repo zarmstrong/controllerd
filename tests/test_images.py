@@ -1774,3 +1774,75 @@ def test_a_restart_on_another_image_than_the_pulled_one_says_so(settings):
     ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
     assert ops.pull_images("mariadb:10.11") is False
     assert any("another image than the one pulled" in line and "tag was moved" in line for line in logs)
+
+
+
+# -- review round 18 ---------------------------------------------------------------------
+
+def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(settings):
+    run = {"server_c": details("sha256:s", "me/app", OLD), "worker_c": details("sha256:s", "me/app", OLD)}
+    docker = ImageDocker({"server": "me/app:1", "worker": "me/app:1"}, run)
+    original = docker.compose_services
+
+    def shared():
+        cfg = original()
+        cfg["worker"]["shares"] = ["container:server_c"]  # a fixed container, not service:server
+        return cfg
+
+    docker.compose_services = shared
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("me/app:1")
+    assert docker.ups == []
+    # service:server within the group is fine: compose recreates the joiner along.
+    cfg = original()
+    cfg["worker"]["shares"] = ["server"]
+    assert images.joined_by(cfg, docker.running(), ["server", "worker"]) == []
+
+
+def test_a_window_with_a_gap_in_the_version_line_is_incomplete(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v3.1.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
+    assert not cl["complete"] and any("may be missing" in n for n in cl["notes"])
+
+
+def test_a_continuous_window_stays_complete(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v3.1.0"), rel("v3.0.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
+    assert cl["complete"] and not any("may be missing" in n for n in cl["notes"])
+
+
+def test_a_recent_release_in_between_without_notes_is_asked_again():
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    gh = FakeGitHub({"o/r": [rel("v3.0.0", now), rel("v2.0.0", now, body=""), rel("v1.0.0", "2026-01-01T00:00:00Z")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v3.0.0", "v2.0.0"] and not cl["complete"]
+    old = FakeGitHub({"o/r": [rel("v3.0.0", "2026-03-01T00:00:00Z"), rel("v2.0.0", "2026-02-01T00:00:00Z", body=""),
+                              rel("v1.0.0", "2026-01-01T00:00:00Z")]})
+    cl = images.changelog(images._GitHubCache(old), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
+    assert cl["complete"]  # long published without notes: none are coming
+
+
+def test_a_source_build_refreshes_the_image_rows(settings, monkeypatch):
+    calls = []
+    ops = Ops(settings, Store(settings.data_dir), print, docker=ImageDocker({}, {}))
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [],
+                                            "images": [image_row(images.UPDATE)], "images_error": ""})
+    monkeypatch.setattr(ops, "repos", lambda refresh=False: [])
+    monkeypatch.setattr(ops, "refresh_images", lambda: calls.append("images"))
+    ops.refresh_snapshot()
+    assert calls == ["images"]
+
+
+def test_a_pinned_image_pulled_unchanged_says_nothing_restarted(settings):
+    ref = "mariadb@" + OLD
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": ref}, run)
+    logs = []
+    ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
+    assert ops.pull_images(ref) is True
+    assert not any(line.startswith("Pulled and restarted") for line in logs)
