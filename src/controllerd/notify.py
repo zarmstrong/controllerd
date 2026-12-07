@@ -45,8 +45,15 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     """Repos whose state is new since the last notice, and the updated notice record."""
     items = []
     record = {}
+    images_failed = bool(snapshot.get("images_error"))
     for repo in _rows(snapshot):
         previous = str(notified.get(repo["path"], ""))
+        if repo.get("kind") == "image" and images_failed:
+            # The image check failed: these rows are the last check's, kept
+            # for the dashboard; they are not news (they may be resolved).
+            if previous:
+                record[repo["path"]] = previous
+            continue
         if repo.get("kind") == "image" and repo["state"] == images.NOT_PUBLIC and previous.startswith("image:"):
             # The registry refusing anonymous access (for now) says nothing
             # about the announced digest either: keep it.

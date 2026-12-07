@@ -70,8 +70,10 @@ def test_redirects_drop_the_registry_token():
         def do_GET(self):  # noqa: N802
             seen.append((self.path, self.headers.get("Authorization")))
             if self.path == "/blob":
+                # Round 20: to another host (a blob store), as registries do;
+                # within the same host the token goes along, as in Go's client.
                 self.send_response(307)
-                self.send_header("Location", "/cdn")
+                self.send_header("Location", f"http://localhost:{self.server.server_port}/cdn")
                 self.end_headers()
                 return
             self.send_response(200)
@@ -1872,3 +1874,75 @@ def test_a_partial_group_update_names_only_what_restarted(settings):
     assert ops.pull_images("me/app:1") is True
     line = next(x for x in logs if x.startswith("Pulled and restarted"))
     assert line.startswith("Pulled and restarted: b;") and "left running: a" in line
+
+
+
+# -- review round 20 ---------------------------------------------------------------------
+
+def test_a_pinned_pull_that_leaves_another_digest_running_fails(settings):
+    ref = "mariadb@" + NEW
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}  # the compose file went back to OLD just before up
+    docker = ImageDocker({"db": ref}, run)
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images(ref) is False
+
+
+def test_a_failed_image_check_never_announces_the_rows_it_kept(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+    snap = {"repos": [], "images": [image_row(images.UPDATE)], "images_error": "images not checked: docker is down",
+            "started_at": time.time()}
+    assert notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t)) == 0 and sent == []
+
+
+def test_a_redirect_within_the_same_host_keeps_the_token(monkeypatch):
+    import controllerd.registry as registry
+
+    seen = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path == "/repos/old/name/releases":
+                self.send_response(301)
+                self.send_header("Location", "/repos/new/name/releases")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            seen[self.path] = self.headers.get("Authorization")
+            body = b"[]"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        _request(f"http://127.0.0.1:{server.server_port}/repos/old/name/releases", headers={"Authorization": "Bearer t"})
+    finally:
+        server.shutdown()
+    assert seen == {"/repos/new/name/releases": "Bearer t"}
+
+
+def test_a_comparison_github_cant_make_yet_is_asked_again():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v1.0.0")]}, compare=None)
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0", "revision": "a" * 40},
+                          {"version": "2.0.0", "revision": "b" * 40})
+    assert not cl["complete"]
+
+
+def test_a_tag_rolled_back_since_the_check_isnt_called_newer(settings):
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    store = Store(settings.data_dir)
+    store.save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images_error": "",
+                         "images": [image_row(images.UPDATE, digest=NEW)]})
+    rolled = "sha256:" + "c" * 64
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:back", "mariadb", rolled)})
+    logs = []
+    Ops(settings, store, logs.append, docker=docker).pull_images("mariadb:10.11")
+    note = next(x for x in logs if x.startswith("Note:"))
+    assert "newer than the changelog" not in note and "rolled back" in note
