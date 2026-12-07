@@ -1813,7 +1813,9 @@ def test_a_continuous_window_stays_complete(monkeypatch):
     page_one = [rel("v3.1.0"), rel("v3.0.0"), rel("v2.2.1"), rel("v2.2.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
     gh = FakeGitHub({"o/r": page_one + [rel("v2.1.0")]})
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
-    assert cl["complete"] and not any("may be missing" in n for n in cl["notes"])
+    # Round 19: no note for a continuous window, but a list not read to its
+    # end is never complete (asked again later), whatever it shows.
+    assert not any("may be missing" in n for n in cl["notes"]) and not cl["complete"]
 
 
 def test_a_recent_release_in_between_without_notes_is_asked_again():
@@ -1846,3 +1848,27 @@ def test_a_pinned_image_pulled_unchanged_says_nothing_restarted(settings):
     ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
     assert ops.pull_images(ref) is True
     assert not any(line.startswith("Pulled and restarted") for line in logs)
+
+
+
+# -- review round 19 ---------------------------------------------------------------------
+
+def test_a_list_not_read_to_its_end_is_never_complete(monkeypatch):
+    monkeypatch.setattr(images, "MAX_RELEASE_PAGES", 1)
+    page_one = [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(97)]
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.2"), rel("v1.0.1")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "1.0.3"})
+    assert not cl["complete"]
+    full = FakeGitHub({"o/r": [rel("v1.0.3"), rel("v1.0.0"), rel("v0.9.0")]})
+    assert images.changelog(images._GitHubCache(full), "https://github.com/o/r", {"version": "1.0.0"},
+                            {"version": "1.0.3"})["complete"]
+
+
+def test_a_partial_group_update_names_only_what_restarted(settings):
+    run = {"a_c": details("sha256:new", "me/app", NEW), "b_c": details("sha256:old", "me/app", OLD)}
+    docker = ImageDocker({"a": "me/app:1", "b": "me/app:1"}, run, local={"me/app:1": details("sha256:new", "me/app", NEW)})
+    logs = []
+    ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
+    assert ops.pull_images("me/app:1") is True
+    line = next(x for x in logs if x.startswith("Pulled and restarted"))
+    assert line.startswith("Pulled and restarted: b;") and "left running: a" in line

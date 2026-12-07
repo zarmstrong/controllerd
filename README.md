@@ -171,8 +171,9 @@ used). GitHub answers are cached in the snapshot per installed/new pair, so a ch
 asks again only when something changes, or every 6 hours while the new
 version's release (or its notes) isn't on GitHub yet. GitHub lists releases by
 publication date, not version, so a changelog reads up to the newest 300 releases
-(3 requests) of the image's repo; older releases in between are missed, and the
-changelog says so. A first check of this stack makes about 50 such requests: without
+(3 requests) of the image's repo; older releases in between are missed. The changelog
+says so when the versions it found leave a gap, and one from a list not read to its
+end is compiled again every 6 hours. A first check of this stack makes about 50 such requests: without
 a token the GitHub API allows 60 requests an hour, so set
 `CONTROLLERD_GITHUB_TOKEN` (a read-only token with no scopes is enough).
 

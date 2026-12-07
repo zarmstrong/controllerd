@@ -237,7 +237,7 @@ class Ops:
             if expected and digest and digest != expected:
                 self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
                          "newer than the changelog shown")
-        before_ids = set(self._container_ids(names, active_before))
+        before_ids = {n: set(self._container_ids([n], active_before)) for n in names}
         # Every replica, also one in restart backoff: --scale is what stays.
         active = self.docker.active()
         scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
@@ -264,12 +264,15 @@ class Ops:
                 self.log(f"After the restart, {', '.join(behind)} run(s) another image than the one pulled "
                          f"({pulled['id'][:19]}...): an older one, or the tag was moved meanwhile")
                 return False
-        if before_ids and not (set(self._container_ids(names, running)) - before_ids):
-            # up recreates only what changed: the pull got the image that
-            # already ran (say, after a failed check), so nothing restarted.
+        # up recreates only what changed: a service already on the pulled
+        # image (or all of them, when the pull got what ran) stays as it is.
+        restarted = [n for n in names if not before_ids[n] or set(self._container_ids([n], running)) - before_ids[n]]
+        kept = [n for n in names if n not in restarted]
+        if not restarted:
             self.log(f"{ref}: the pull got the image that already runs; nothing to restart ({', '.join(names)})")
             return True
-        self.log(f"Pulled and restarted: {', '.join(names)}")
+        self.log(f"Pulled and restarted: {', '.join(restarted)}"
+                 + (f"; already on it, left running: {', '.join(kept)}" if kept else ""))
         return True
 
     def _container_ids(self, names: List[str], running: dict) -> List[str]:

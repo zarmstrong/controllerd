@@ -550,7 +550,10 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         recent = time.time() - NOTES_GRACE
         unnoted = [r for i, r in enumerate(picked) if not (r.get("body") or "").strip()
                    and (i == 0 or (_published_at(r) or 0) > recent)]
-        out["complete"] = how == "same version" or (how == "tags" and not gap and bool(picked) and not unnoted)
+        # Only a list read to its end shows every release in between: GitHub
+        # lists by date, so one published earlier can be on a page not read.
+        out["complete"] = how == "same version" or (
+            how == "tags" and gh.exhausted(repo) and bool(picked) and not unnoted)
         if gap:
             out["notes"].append(f"Only the newest {MAX_RELEASE_PAGES * RELEASES_PER_PAGE} releases were read; "
                                 "some between these versions may be missing")
