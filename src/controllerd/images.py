@@ -481,14 +481,17 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     # A short number is a moving major tag (`7`, `v8`, pointing at the newest
     # 7.x) when longer versions of it are tagged too; otherwise it's a release
     # number of its own (`123`, `124`).
+    # (Never one the image's own labels name: `1 -> 2` with tags v1, v1.1, v2.)
     detailed = {m.group(1) for m in (re.match(r"[vV]?(\d+)\.\d", t) for t in tags) if m}
+    labelled = {_vnorm(old.get("version", "")), _vnorm(new.get("version", ""))}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3})", t)
-        if m and m.group(1) in detailed:
+        if m and m.group(1) in detailed and m.group(1) not in labelled:
             continue
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
+    variant_tagged = False
     if new_v not in names:
         # Image tags often add a variant the tags don't have (`0.53.0-alpine`
         # for v0.53.0, `8-alpine` for the 8.x versions): the version itself,
@@ -496,7 +499,10 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
         cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", v) for v in (old_v, new_v)]
         if cores[0] and cores[1]:
             (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()
-            if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest):
+            # Only when the repo doesn't tag that variant itself (then its
+            # own tags, v1.1.0-alpine, are the versions in between).
+            variant_tagged = bool(n_rest) and any(k.endswith(n_rest) for k in names)
+            if n_rest and o_rest == n_rest and not _PRERELEASE.match(n_rest) and not variant_tagged:
                 old_v, new_v = o_core, n_core
     # A label with build metadata the tags don't carry (2.0.0+build.1 for v2.0.0).
     if new_v not in names and _vnorm(new_v) in names:
@@ -526,8 +532,8 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
         if shape and s and s[0] == shape:
             if s_old[1] < s[1] <= s_new[1]:  # type: ignore[index]
                 found.append(((s[1], 1, (0, 0), ()), key))
-        elif shape and tagged:
-            continue  # the target is a tag of that shape: only that shape counts
+        elif shape and (tagged or variant_tagged):
+            continue  # the target's shape is tagged here: only that shape counts
         elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
                 tagged and s and s_new and s[0] == s_new[0] and _numeric(v))):
             # A bare version, or one shaped like the target (1.0.0-rc1-alpine

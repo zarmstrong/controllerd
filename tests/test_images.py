@@ -2384,3 +2384,18 @@ def test_a_label_with_build_metadata_finds_its_plain_tag():
     cl = _cl(gh, "1.0.0", "2.0.0+build.1")
     assert [r["tag"] for r in cl["releases"]] == ["v2.0.0", "v1.5.0"] and cl["complete"]
     assert not any("isn't tagged" in n for n in cl["notes"])
+
+
+
+# -- tag-list review round 7 ---------------------------------------------------------------
+
+def test_a_tagged_variant_stays_when_the_target_isnt_tagged_yet():
+    gh = FakeGitHub({}, tags={"o/r": ["v1.0.0-alpine", "v1.1.0-alpine", "v1.1.0"]})
+    cl = _cl(gh, "1.0.0-alpine", "1.2.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.1.0-alpine"] and any("isn't tagged" in n for n in cl["notes"])
+
+
+def test_integer_versions_the_labels_name_are_releases_not_moving_tags():
+    gh = FakeGitHub({"o/r": [rel("v2.1"), rel("v2", body="two"), rel("v1.1"), rel("v1")]})
+    cl = _cl(gh, "1", "2")
+    assert [r["tag"] for r in cl["releases"]][0] == "v2" and "v2.1" not in [r["tag"] for r in cl["releases"]]
