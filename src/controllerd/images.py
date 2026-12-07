@@ -19,7 +19,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .dockerctl import Docker, parse_docker_time
 from .procs import Cancelled, CancelToken
@@ -151,14 +151,24 @@ def local_tag(docker: Docker, ref: str) -> Optional[dict]:
     return None
 
 
-def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: List[str]) -> List[str]:
+def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: List[str],
+              ids: Sequence[str] = ()) -> List[str]:
     """Running services, other than names, that join the namespaces or
-    volumes of one of names (network_mode: service:x or container:<name>,
-    volumes_from)."""
-    targets = set(names) | {f"container:{c}" for n in names for c in running.get(n) or []}
+    volumes of one of names (network_mode: service:x, container:<name> or
+    container:<ID or ID prefix>, volumes_from). ids: container IDs of names."""
+    containers = {c for n in names for c in running.get(n) or []}
+
+    def joins(share: str) -> bool:
+        if share in names:
+            return True
+        if not share.startswith("container:"):
+            return False
+        target = share[len("container:"):]
+        return target in containers or (bool(target) and any(i.startswith(target) for i in ids if i))
+
     return sorted(
         s for s, entry in services.items()
-        if s in running and s not in names and set(entry.get("shares") or []) & targets
+        if s in running and s not in names and any(joins(x) for x in entry.get("shares") or [])
     )
 
 
@@ -181,6 +191,9 @@ def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[
     return groups
 
 
+_PRERELEASE = re.compile(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|b|a)\d*\b", re.I)
+
+
 def _norm(t: str) -> str:
     """A release tag or version label without a leading v (v1.2 -> 1.2)."""
     t = (t or "").strip()
@@ -191,7 +204,9 @@ def _reaches(releases: List[dict], old: dict) -> bool:
     """Whether a newest-first release list goes back as far as the installed
     image (its version, or its creation time): earlier pages aren't needed."""
     old_v = _norm(old.get("version", ""))
-    core = (re.match(r"\d+(?:\.\d+)*", old_v) or [""])[0]
+    m = re.match(r"(\d+(?:\.\d+)*)(.*)$", old_v)
+    # The bare number only for a variant suffix (-alpine): 1.0.0-rc1 isn't 1.0.0.
+    core = m.group(1) if m and m.group(2) and not _PRERELEASE.match(m.group(2)) else ""
     wanted = {v for v in (old_v, core) if v and tag_shape(v)}
     for r in releases:
         if wanted:
@@ -225,7 +240,7 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", v) for v in (old_v, new_v)]
         if all(cores):
             (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()  # type: ignore[union-attr]
-            prerelease = re.match(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|b|a)\d*\b", n_rest, re.I)
+            prerelease = _PRERELEASE.match(n_rest)
             if o_rest == n_rest and n_rest and not prerelease and n_core in tags:
                 old_v, new_v = o_core, n_core
     shape = tag_shape(new_v) or tag_shape(old_v)
@@ -545,7 +560,8 @@ def check_images(
         held = sorted(x for x in g["pull_policy"] if x in ("never", "build"))
         if held:
             row["blockers"].append(f"pull_policy {'/'.join(held)} in the compose file: controllerd won't pull it")
-        joined = joined_by(services, running, g["services"])
+        joined = joined_by(services, running, g["services"],
+                           [(info.get(c) or {}).get("id", "") for cs in g["containers"].values() for c in cs])
         if joined:
             row["blockers"].append(f"{', '.join(joined)} share(s) its network, IPC/PID namespace or volumes: update them together by hand")
         if isinstance(p, Exception):
@@ -642,10 +658,15 @@ def check_images(
                 source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
             pulled = local_d is not None and remote_digest in _digests(local_d, p)
             row["state"] = RESTART if pulled else UPDATE
+            # The local tag's labels describe the daemon's default platform
+            # (containerd store); for containers of another one, ask the
+            # registry for theirs instead.
+            local_fits = pulled and not (first or {}).get("other_platform") and (
+                not (first or {}).get("architecture") or (local_d or {}).get("architecture") in ("", (first or {}).get("architecture")))
             # The new image's labels: from the local pull, else the registry
             # (once per digest; kept in the row and reused by later checks).
             kept = old.get("remote") or {}
-            if pulled:
+            if local_fits:
                 new_meta.update({k: v for k, v in _meta(local_d).items() if k != "id"})
             elif kept.get("digest") == remote_digest and "version" in kept:
                 new_meta = dict(kept)

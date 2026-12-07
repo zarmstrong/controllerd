@@ -59,9 +59,11 @@
     if (res.status === 401) { location.href = "/login"; return; }
     if (!res.ok) return;
     const el = $("#" + name);
-    // Changelogs and commit lists the reader opened stay open across refreshes.
+    const html = await res.text();
+    // Changelogs and commit lists the reader opened stay open across refreshes
+    // (read once the new HTML is in hand: the reader may toggle one meanwhile).
     const open = new Set(Array.from(el.querySelectorAll("details[open][data-key]"), (d) => d.dataset.key));
-    el.innerHTML = await res.text();
+    el.innerHTML = html;
     el.querySelectorAll("details[data-key]").forEach((d) => { if (open.has(d.dataset.key)) d.open = true; });
     if (name === "repos" || name === "tabs") applyFilter();
     if (name === "jobs") markActiveJob();
