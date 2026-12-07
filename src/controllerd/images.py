@@ -507,7 +507,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
-                oids[t] == newest.get(m.group(1), ((), ""))[1] if oids is not None else m.group(1) in detailed):
+                _moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed):
             continue
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
@@ -535,11 +535,12 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     n_pk0 = _prerelease_key(_vnorm(new_v))
     if n_pk0 and n_pk0[2] and not any((_prerelease_key(_vnorm(k)) or ((), (), None))[2] == n_pk0[2] for k in names):
         plain_pre = True
+        new_v = _vnorm(new_v)  # (+build.2 after the variant: off first)
         if new_v.lower().endswith(n_pk0[2]):
             new_v = new_v[:len(new_v) - len(n_pk0[2])]
         o_pk0 = _prerelease_key(_vnorm(old_v))
-        if o_pk0 and o_pk0[2] == n_pk0[2] and old_v.lower().endswith(o_pk0[2]):
-            old_v = old_v[:len(old_v) - len(o_pk0[2])]
+        if o_pk0 and o_pk0[2] == n_pk0[2] and _vnorm(old_v).lower().endswith(o_pk0[2]):
+            old_v = _vnorm(old_v)[:len(_vnorm(old_v)) - len(o_pk0[2])]
     tagged = new_v in names
     old_exact = old_v in names
     new_key, old_key = new_v, old_v
@@ -602,6 +603,16 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     if tagged:
         found.insert(0, ((), new_key))
     return [names[k] for _, k in found], (names[new_key] if tagged else None)
+
+
+def _moves(short: str, oid: str, newest: Dict[str, Tuple[Tuple[int, ...], str]]) -> bool:
+    """Whether tag `short` (7, 7.4) is a moving alias: it points at the
+    newest version under it, and that version is a later one than short
+    itself (7.4.2 for 7.4). One at short's own release (v2 and v2.0 on one
+    commit) is that release, whatever it does later."""
+    num, commit = newest.get(short, ((), ""))
+    own = tuple(int(x) for x in short.split("."))
+    return oid == commit and any(num[len(own):])
 
 
 def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
@@ -746,6 +757,12 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
     """Fills out's releases from the repo's full tag list: the versions in
     between are known exactly, and only their notes are looked up (the
     newest page of releases first, then one request per tag)."""
+    if _vnorm(_norm(old.get("version", ""))) == _vnorm(_norm(new.get("version", ""))):
+        # Only the build metadata differs (1.0.0+build.1 -> +build.2): the
+        # same version, rebuilt; no release in between.
+        out["notes"].append("Same version (another build of it): no releases in between")
+        out["complete"] = True
+        return
     picked, target_names = pick_tags(listed, old, new)
     tagged = target_names is not None
     new_pre = not _numeric(_norm(new.get("version", "")))

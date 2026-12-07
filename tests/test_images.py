@@ -2554,3 +2554,24 @@ def test_a_stable_spelling_of_the_target_on_an_older_page_unflags_it():
 def test_an_unnumbered_prerelease_comes_before_its_number_zero():
     gh = FakeGitHub({"o/r": [rel("v1.0.0-alpha.1", pre=True), rel("v1.0.0-alpha.0", pre=True), rel("v1.0.0-alpha", pre=True)]})
     assert [r["tag"] for r in _cl(gh, "1.0.0-alpha", "1.0.0-alpha.1")["releases"]] == ["v1.0.0-alpha.1", "v1.0.0-alpha.0"]
+
+
+
+# -- tag-list review round 14 --------------------------------------------------------------
+
+def test_a_short_tag_on_its_own_dot_zero_release_is_that_release():
+    gh = FakeGitHub({"o/r": [rel("v3"), rel("v2", body="two"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40, "v3": "d" * 40}})
+    assert [r["tag"] for r in _cl(gh, "1", "3")["releases"]] == ["v3", "v2"]
+
+
+def test_a_build_metadata_only_change_lists_nothing_new():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0"), rel("v0.9.0")]})
+    cl = _cl(gh, "1.0.0+build.1", "1.0.0+build.2")
+    assert cl["releases"] == [] and cl["complete"]
+
+
+def test_a_prerelease_variant_with_build_metadata_steps_through_plain_rcs():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc3", pre=True), rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine+build.1", "1.0.0-rc3-alpine+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc3", "v1.0.0-rc2"]
