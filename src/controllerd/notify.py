@@ -139,7 +139,7 @@ def _state_line(repo: dict) -> str:
             if cl.get("from") and cl.get("to") and cl["from"] != cl["to"]:
                 what += f" {cl['from']} -> {cl['to']}"
             if cl.get("releases"):
-                what += f", {len(cl['releases'])} release(s)"
+                what += f", {len(cl['releases'])} version(s)"  # (tags without a release count too)
             return f"- {name}: {what} ({', '.join(repo.get('stale_services') or repo['services'])})"
         return f"- {name}: {repo['error'] or 'check failed'}"
     if state == engine.UPDATE:

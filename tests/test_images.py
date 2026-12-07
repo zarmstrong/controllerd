@@ -2675,3 +2675,22 @@ def test_a_lagging_moving_line_tag_still_names_its_line():
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
                           {"version": "8", "image_tag": True})
     assert [r["tag"] for r in cl["releases"]] == ["v8.1.0", "v8.0.0"]
+
+
+
+# -- tag-list review round 20 --------------------------------------------------------------
+
+def test_notes_under_a_moving_alias_reach_the_version_on_its_commit():
+    gh = FakeGitHub({"o/r": [rel("v2", body="migration notes"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v1.0": "a" * 40, "v2": "b" * 40, "v2.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1", "image_tag": True},
+                          {"version": "2", "image_tag": True})
+    assert [r["body"] for r in cl["releases"]] == ["migration notes"]
+
+
+def test_summaries_count_versions_not_releases(settings):
+    row = image_row(images.UPDATE)
+    row["changelog"] = {"from": "1.0.0", "to": "1.2.0", "releases": [{"tag": "v1.2.0", "tag_only": True},
+                                                                      {"tag": "v1.1.0", "tag_only": True}]}
+    line = notify._state_line(row)
+    assert "2 version(s)" in line and "release(s)" not in line

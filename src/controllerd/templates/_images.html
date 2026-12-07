@@ -60,7 +60,7 @@
       <details class="incoming changelog" data-key="cl:{{ i.ref }}">
         <summary>
           Changelog{% if cl.from or cl.to %}: {{ cl.from or '?' }} → {{ cl.to or '?' }}{% endif %}
-          {% if cl.releases %} · {{ cl.releases|length }} release{{ 's' if cl.releases|length != 1 }}{% endif %}
+          {% if cl.releases %} · {{ cl.releases|length }} version{{ 's' if cl.releases|length != 1 }}{% endif %}
           {% if cl.total_commits %} · {{ cl.total_commits }} commit{{ 's' if cl.total_commits != 1 }}{% endif %}
         </summary>
         {% if cl.notes or cl.error %}
@@ -91,7 +91,7 @@
       <details class="incoming changelog" data-key="tags:{{ i.ref }}">
         <summary>
           Newer tag{{ 's' if i.newer_count != 1 }}: {{ i.newer_tags[:4]|join(', ') }}{% if i.newer_count > 4 %} (+{{ i.newer_count - 4 }}){% endif %}
-          {% if tc and tc.releases %} · {{ tc.releases|length }} release{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}
+          {% if tc and tc.releases %} · {{ tc.releases|length }} version{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}
         </summary>
         <p class="muted pad">Moving to another tag means changing <code>image:</code> in the compose file; controllerd only pulls the tag it is given.</p>
         {% if tc %}

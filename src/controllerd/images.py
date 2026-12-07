@@ -510,6 +510,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     # moving alias when longer versions are tagged under it, wherever it points.
     lines = {line for line in (_line_of(old), _line_of(new)) if line}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
+    aliases: List[str] = []  # moving tags left out: spellings of the version on their commit
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
@@ -519,8 +520,16 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
                 (m.group(1) in lines and (oids[t] in under.get(m.group(1), ()) if oids is not None
                                           else m.group(1) in detailed))
                 or (_moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed)):
+            aliases.append(t)
             continue
         names.setdefault(_norm(t), []).append(t)
+    if oids is not None:
+        # Its release notes can be under the alias (v2 and v2.0 on one commit,
+        # notes under v2): the alias is another spelling of that version.
+        for t in aliases:
+            same = [k for k, ts in names.items() if any(oids.get(x) == oids[t] for x in ts)]
+            if same:
+                names[max(same, key=lambda k: (len(k), k))].append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
     variant_tagged = False
     if new_v not in names:
