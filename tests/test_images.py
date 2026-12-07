@@ -469,3 +469,22 @@ def test_check_and_refresh_through_ops(settings, monkeypatch):
     assert store.snapshot()["images"][0]["state"] == images.OK
     settings.check_images = False
     assert ops.check(fetch=True)["images"] == []
+
+
+def test_a_stalled_registry_answer_is_given_up_on_cancel():
+    import socket
+
+    from controllerd.procs import Cancelled, CancelToken
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)  # accepts the connection, never answers
+    cancel = CancelToken()
+    threading.Timer(0.5, cancel.cancel).start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(Cancelled):
+            _request(f"http://127.0.0.1:{srv.getsockname()[1]}/v2/", "HEAD", cancel=cancel)
+    finally:
+        srv.close()
+    assert time.monotonic() - started < 3
