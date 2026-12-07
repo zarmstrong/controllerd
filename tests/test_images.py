@@ -2472,3 +2472,32 @@ def test_a_prerelease_spelling_past_the_lookup_limit_makes_no_claim(monkeypatch)
     cl = _cl(gh, "1.0.0", "1.3.0")
     tags = [(r["tag"], r["unresolved"]) for r in cl["releases"]]
     assert len(tags) == 3 and tags[2][1] and not cl["complete"]
+
+
+
+# -- tag-list review round 11 --------------------------------------------------------------
+
+def test_the_targets_flag_is_read_from_any_of_its_spellings():
+    newest = [rel("v2.0.0")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(99)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1", pre=True), rel("v1.0.0")]},
+                    tags={"o/r": ["v1.0.0", "2.0.0-1", "v2.0.0-1", "v2.0.0"]})
+    cl = _cl(gh, "1.0.0", "2.0.0-1")
+    assert "v2.0.0" not in [r["tag"] for r in cl["releases"]]
+
+
+def test_moving_minor_image_tags_take_their_patch_releases():
+    gh = FakeGitHub({"o/r": [rel("v7.4.2"), rel("v7.4.1"), rel("v7.4.0"), rel("v7.2.3")]},
+                    tags={"o/r": ["7.2", "7.4", "v7.2.3", "v7.4.0", "v7.4.1", "v7.4.2"]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7.2", "image_tag": True},
+                          {"version": "7.4", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v7.4.2", "v7.4.1", "v7.4.0"]
+
+
+def test_alphanumeric_prerelease_identifiers_are_found():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc.1.2a", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc.1.2a")["releases"]] == ["v2.0.0-rc.1.2a", "v1.5.0"]
+
+
+def test_flagged_numbered_prereleases_keep_the_stable_versions_between():
+    gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0"), rel("v2.0.0-1", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0", "v2.0.0"]

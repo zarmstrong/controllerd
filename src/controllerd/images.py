@@ -439,18 +439,19 @@ _PRE_RANK = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "insiders": 0,
              "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "rc": 4}
 
 
-def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], str]]:
+def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str]]:
     """A version plus one pre-release marker, and any variant after it:
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
     itself). None for anything else (a stable version)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:[-.]\d+)*)((?:[-.][A-Za-z][\w.-]*)?)", v, re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:-\d+|\.[0-9A-Za-z]+)*)((?:-[A-Za-z][\w.-]*)?)", v, re.I)
     if not m:
         return None
-    # rc.1.123, rc1-123: the numbers after the marker all count, in order.
-    extra = tuple(int(x) for x in re.findall(r"\d+", m.group(4)))
+    # rc.1.123, rc1-123, rc.1.2a: the identifiers after the marker all
+    # count, in order (numbers before words, as in SemVer).
+    extra = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"[-.]", m.group(4))[1:])
     return (tuple(int(x) for x in m.group(1).split(".")),
-            (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)) + extra, m.group(5).lower())
+            ((_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)),) + extra, m.group(5).lower())
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -482,11 +483,14 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     # 7.x) when longer versions of it are tagged too; otherwise it's a release
     # number of its own (`123`, `124`).
     # (Never one the image's own labels name: `1 -> 2` with tags v1, v1.1, v2.)
-    detailed = {m.group(1) for m in (re.match(r"[vV]?(\d+)\.\d", t) for t in tags) if m}
+    # The same for a moving minor tag (`7.4` for the newest 7.4.x): a version
+    # of one or two numbers with longer versions under it.
+    plain = {_norm(t) for t in tags if re.fullmatch(r"[vV]?\d+(?:\.\d+)*", t)}
+    detailed = {".".join(p.split(".")[:k]) for p in plain for k in range(1, p.count(".") + 1)}
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
-        m = re.fullmatch(r"[vV]?(\d{1,3})", t)
+        m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) in detailed and m.group(1) not in labelled:
             continue
         names.setdefault(_norm(t), []).append(t)
@@ -522,13 +526,20 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
             old_v = old_v[:len(old_v) - len(o_pk0[2])]
     tagged = new_v in names
     old_exact = old_v in names
-    new_key = new_v
+    new_key, old_key = new_v, old_v
     # Build metadata (+build.1) is no part of the order: compared without it.
     old_v, new_v = _vnorm(old_v), _vnorm(new_v)
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     o_pk, n_pk = _prerelease_key(old_v), _prerelease_key(new_v)
     o_num, n_num = _numeric(old_v, pre=True), _numeric(new_v, pre=True)
     o_pre, n_pre = not _numeric(old_v), not _numeric(new_v)
+    # GitHub calls new (and old) a pre-release though the names don't say so
+    # (2.0.0-1 -> 3.0.0-1): stable versions in between count, the release of
+    # new's own version doesn't.
+    flagged = bool(new.get("flagged_pre"))
+    if flagged:
+        n_pre = True
+        o_pre = o_pre or bool(old.get("flagged_pre")) or bool(s_old and s_new and s_old[0] == s_new[0])
     # Versions of one shape compare in full; not for pre-releases, whose
     # stable versions in between have another shape.
     shape = s_new[0] if (s_old and s_new and s_old[0] == s_new[0] and s_new[1] and not (o_pk or n_pk)) else ""
@@ -537,13 +548,15 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     found: List[Tuple[tuple, str]] = []
     for key in names:
         v = _vnorm(key)
-        if v == new_v and key != new_key:
-            continue  # another build of the target's version: not the image's
+        if key == old_key or (v == new_v and key != new_key):
+            continue  # the installed version, or another build of the target's: not the image's
+        if key == new_key:
+            continue  # the target itself: always, first (below)
         s = tag_shape(v)
         if shape and s and s[0] == shape:
             if s_old[1] < s[1] <= s_new[1]:  # type: ignore[index]
                 found.append(((s[1], 1, (0, 0), ()), key))
-        elif shape and (tagged or variant_tagged):
+        elif shape and (tagged or variant_tagged) and not flagged:
             continue  # the target's shape is tagged here: only that shape counts
         elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
                 tagged and s and s_new and s[0] == s_new[0] and _numeric(v))):
@@ -570,6 +583,8 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
                     and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
                 found.append(((pk[0], 0, pk[1], ()), key))
     found.sort(key=lambda kv: kv[0], reverse=True)
+    if tagged:
+        found.insert(0, ((), new_key))
     return [names[k] for _, k in found], (names[new_key] if tagged else None)
 
 
@@ -731,15 +746,21 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         # say so (2.0.0-1, 2.0.0-3): then pre-releases in between count too.
         # (Not for a plain version, 3.0.0: the flag is more likely a slip.)
         own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
-        if not own_rels and not every and not failed:
+        for t in target_names:  # every spelling: the release can be on any
+            if own_rels or every or failed or t in by_tag:
+                continue
             lookups += 1
             try:
-                by_tag[target_names[0]] = gh.release(repo, target_names[0])
+                by_tag[t] = gh.release(repo, t)
             except RegistryError as exc:
                 failed = exc
-            own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
+            own_rels = [by_tag[x] for x in target_names if by_tag.get(x)]
         flagged_pre = bool(own_rels) and all(x.get("prerelease") for x in own_rels)
-        new_pre = new_pre or flagged_pre
+        if flagged_pre:
+            # Picked again as a pre-release: the stable versions in between
+            # count, the later release of its own version doesn't.
+            new_pre = True
+            picked, target_names = pick_tags(listed, old, dict(new, flagged_pre=True))
     shown: List[dict] = []
     target: Optional[dict] = None  # new's own entry, wherever it lands
     unresolved = left = 0
