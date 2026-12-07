@@ -444,11 +444,11 @@ def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], 
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
     itself). None for anything else (a stable version)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:\.\d+)*)((?:[-.][\w.-]+)?)", v, re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:[-.]\d+)*)((?:[-.][A-Za-z][\w.-]*)?)", v, re.I)
     if not m:
         return None
-    # rc.1.123: the numbers after the marker all count, in order.
-    extra = tuple(int(x) for x in m.group(4).split(".")[1:])
+    # rc.1.123, rc1-123: the numbers after the marker all count, in order.
+    extra = tuple(int(x) for x in re.findall(r"\d+", m.group(4)))
     return (tuple(int(x) for x in m.group(1).split(".")),
             (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)) + extra, m.group(5).lower())
 
@@ -722,11 +722,15 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
             left += 1
             continue
         # Of its spellings' releases, a stable one first for a stable image
-        # (1.1.0 flagged pre-release, v1.1.0 not).
+        # (1.1.0 flagged pre-release, v1.1.0 not): the others are looked up
+        # while only a pre-release was found.
+        def usable(x: Optional[dict]) -> bool:
+            return bool(x) and (new_pre or not x.get("prerelease"))  # type: ignore[union-attr]
+
         found_rels = [by_tag[t] for t in names if by_tag.get(t)]
-        r = next((x for x in found_rels if new_pre or not x.get("prerelease")), found_rels[0] if found_rels else None)
+        r = next((x for x in found_rels if usable(x)), found_rels[0] if found_rels else None)
         looked = every
-        if r is None and not every:
+        if not usable(r) and not every:
             # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
             looked = True
             for t in names:
@@ -744,8 +748,9 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                     failed = failed or exc
                     looked = False
                     break
-                if by_tag[t]:
+                if usable(by_tag[t]) or (by_tag[t] and r is None):
                     r = by_tag[t]
+                if usable(r):
                     break
         # A stable image's changes are stable releases' (GitHub's flag
         # counts too), except the target itself: the image is that version.
@@ -761,6 +766,12 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                            "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[-1], safe='')}"})
         if own:
             target = shown[-1]
+    if target is not None and target.get("prerelease") and not new_pre:
+        # GitHub calls the target a pre-release though its name doesn't say
+        # so (2.0.0-1): the release of its version comes after it.
+        core = _numeric(_vnorm(_norm(target.get("tag_name", ""))), pre=True)
+        shown = [r for r in shown if r is target or _numeric(_vnorm(_norm(r.get("tag_name", ""))), pre=True) != core
+                 or not re.fullmatch(r"\d+(?:\.\d+)*", _vnorm(_norm(r.get("tag_name", ""))))]
     out["releases"] = [_release(r) for r in shown]
     if left:
         out["notes"].append(f"{left} older version(s) not shown")

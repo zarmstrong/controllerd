@@ -2426,3 +2426,24 @@ def test_a_newer_image_tag_names_its_line_not_the_moving_git_tag():
 def test_a_prerelease_with_a_numeric_suffix_is_found():
     gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1-123", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
     assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-rc1-123")["releases"]] == ["v2.0.0-rc1-123", "v1.5.0"]
+
+
+
+# -- tag-list review round 9 ---------------------------------------------------------------
+
+def test_a_stable_spelling_on_an_older_page_is_looked_up_past_a_prerelease_one():
+    newest = [rel("v1.2.0"), rel("1.1.0", pre=True)] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.1.0", body="stable"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [r["body"] for r in cl["releases"]] == ["notes", "stable"]
+
+
+def test_numbered_rc_builds_step_through():
+    tags = ["v2.0.0-rc1-122", "v2.0.0-rc1-123", "v2.0.0-rc1-124", "v2.0.0-rc1-125"]
+    gh = FakeGitHub({"o/r": [rel(t, pre=True) for t in reversed(tags)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-rc1-122", "2.0.0-rc1-124")["releases"]] == ["v2.0.0-rc1-124", "v2.0.0-rc1-123"]
+
+
+def test_a_target_github_calls_a_prerelease_leaves_its_later_release_out():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v2.0.0-1", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-1")["releases"]] == ["v2.0.0-1", "v1.5.0"]
