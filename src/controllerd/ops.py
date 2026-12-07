@@ -204,7 +204,7 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        self._refuse_joined(ref, names, services, running)
+        self._refuse_joined(ref, names, services, self.docker.active())
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
@@ -224,7 +224,7 @@ class Ops:
                               "run a check, then update")
         # And what runs now: a service that joins these may have (re)started
         # during the pull.
-        self._refuse_joined(ref, names, now, self.docker.running())
+        self._refuse_joined(ref, names, now, self.docker.active())
         pulled = images.local_tag(self.docker, ref)
         if pulled is not None:
             # A pull asks the registry too: what it got is the newest answer,
@@ -234,7 +234,9 @@ class Ops:
             if expected and digest and digest != expected:
                 self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
                          "newer than the changelog shown")
-        scales = {n: len(group["containers"].get(n) or []) for n in names}
+        # Every replica, also one in restart backoff: --scale is what stays.
+        active = self.docker.active()
+        scales = {n: max(len(group["containers"].get(n) or []), len(active.get(n) or [])) for n in names}
         code = self.docker.up_no_deps(names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c})
         if code != 0:
             self.log(f"docker compose exited with {code}")
@@ -288,9 +290,19 @@ class Ops:
             return
         for row in snap.get("images") or []:
             if row.get("ref") == ref:
-                meta = images.image_meta(pulled)
-                meta.pop("id", None)
-                row["remote"] = {"digest": digest, **meta}
+                remote = row.get("remote") or {}
+                want = remote.get("platform") or {}
+                mine = images._platform_of(pulled)
+                if want.get("architecture") and mine.get("architecture") and not images._same_platform(want, mine):
+                    # The labels pulled are the daemon's platform's; the row
+                    # describes another (an emulated container's). Same image:
+                    # those stand; a moved tag: unknown until the next check.
+                    if remote.get("digest") != digest:
+                        row["remote"] = {"digest": digest, "platform": want}
+                else:
+                    meta = images.image_meta(pulled)
+                    meta.pop("id", None)
+                    row["remote"] = {"digest": digest, **meta, "platform": want or mine}
                 row["remote_checked_at"] = int(time.time())
                 if row.get("state") == images.ERROR:
                     row["error"] = ""  # the registry answered the pull

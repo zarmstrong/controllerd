@@ -1464,3 +1464,69 @@ def test_a_prerelease_install_never_shows_releases_past_the_target():
     picked, _ = images.pick_releases(releases, {"version": "1.0.0-rc1", "created": time.mktime((2025, 12, 1, 0, 0, 0, 0, 0, 0))},
                                      {"version": "2.5.0", "created": built})
     assert [r["tag_name"] for r in picked] == ["v2.4.0", "v1.0.0"]
+
+
+
+# -- review round 12 ---------------------------------------------------------------------
+
+def test_a_joiner_in_restart_backoff_blocks_the_pull(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    vpn_id = docker.container_info(["vpn_c"])["vpn_c"]["id"]
+    docker.running_map.pop("app")
+    docker.restarting = {"app": ["app_c"]}  # in backoff through both checks
+    docker.joins = {"app_c": [vpn_id]}
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert docker.ups == []
+
+
+def test_a_replica_in_restart_backoff_keeps_its_place_in_the_scale(settings):
+    run = {c: details("sha256:w", "me/web", OLD) for c in ("web_c", "web_c2", "web_c3")}
+    docker = ImageDocker({"web": "me/web:1"}, run)
+    docker.running_map["web"] = ["web_c", "web_c2"]
+    docker.restarting = {"web": ["web_c3"]}
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    ops.pull_images("me/web:1")
+    assert docker.scales[-1] == {"web": 3}
+
+
+def test_an_older_page_with_the_newer_lines_first_release_is_read():
+    # 2.2.1 is a recent maintenance release: page 1 has it and 3.1.0, 3.0.0 is on page 2.
+    page_one = [rel("v3.1.0")] + [rel(f"v2.2.1-nightly.{i}") for i in range(98)] + [rel("v2.2.1")]
+    gh = FakeGitHub({"o/r": page_one + [rel("v3.0.0"), rel("v2.2.0")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "2.2.1"}, {"version": "3.1.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v3.1.0", "v3.0.0"]
+
+
+def test_a_missing_target_keeps_suffixed_release_tags():
+    releases = [rel("7.0.3-ls329"), rel("6.4.4-ls326"), rel("6.4.4-ls325"), rel("6.4.3-ls320")]
+    picked, _ = images.pick_releases(releases, {"version": "6.4.4-ls325"}, {"version": "7.0.3-ls330"})
+    assert [r["tag_name"] for r in picked] == ["7.0.3-ls329", "6.4.4-ls326"]
+
+
+def test_recording_a_pull_keeps_another_platforms_labels(settings):
+    store = Store(settings.data_dir)
+    arm = {"os": "linux", "architecture": "arm64", "variant": "v8"}
+    row = image_row(images.UPDATE)
+    row["remote"] = {"digest": "sha256:" + "d" * 64, "version": "2.0.0-arm64", "platform": arm}
+    store.save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": [row], "images_error": ""})
+    ops = Ops(settings, store, print, docker=ImageDocker({}, {}))
+    pulled = {**details("sha256:pulled", "mariadb", "sha256:" + "d" * 64, "2.0.0-amd64"), "architecture": "amd64", "os": "linux"}
+    assert images.digests_for(pulled, row["ref"]) == ["sha256:" + "d" * 64]  # the pull is recorded at all
+    ops._note_pulled(row["ref"], pulled)
+    remote = store.snapshot()["images"][0]["remote"]
+    assert remote["version"] == "2.0.0-arm64" and remote["platform"] == arm
+    # The same platform's pull does record its labels.
+    pulled_arm = {**pulled, "architecture": "arm64", "variant": "v8", "labels": {"org.opencontainers.image.version": "2.0.1-arm64"}}
+    ops._note_pulled(row["ref"], pulled_arm)
+    assert store.snapshot()["images"][0]["remote"]["version"] == "2.0.1-arm64"
+
+
+def test_date_tags_with_a_suffix_are_versions_not_hashes():
+    from controllerd import registry
+
+    assert registry.tag_shape("20261206-alpine") is not None
+    assert registry.newer_tags("20261206-alpine", ["20261207-alpine", "20261205-alpine"]) == ["20261207-alpine"]
+    assert registry.tag_shape("sha-478bd88") is None and registry.tag_shape("1.2.0-g1a2b3c4") is None
