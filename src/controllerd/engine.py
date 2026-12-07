@@ -44,6 +44,10 @@ INCOMPLETE = "build-incomplete"
 # Build record of a build whose inputs changed while docker read them.
 CHANGED_DURING_BUILD = "changed-during-build"
 
+# Incoming commits kept per repo for the console, which pages through them.
+# A checkout further behind lists the newest ones and says how many in total.
+INCOMING_LIMIT = 300
+
 @dataclass
 class ServiceInfo:
     name: str
@@ -452,7 +456,7 @@ def inspect_repo(
         st.behind = git.count(f"HEAD..{upstream}")
         st.ahead = git.count(f"{upstream}..HEAD")
         if st.behind:
-            st.incoming = git.log(f"HEAD..{upstream}", limit=15)
+            st.incoming = git.log(f"HEAD..{upstream}", limit=INCOMING_LIMIT)
         stale, assume = stale_services(git, repo, st.head or "", built)
         st.stale_services = stale
         if not st.on_default:

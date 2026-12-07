@@ -65,6 +65,7 @@
     const open = new Set(Array.from(el.querySelectorAll("details[open][data-key]"), (d) => d.dataset.key));
     el.innerHTML = html;
     el.querySelectorAll("details[data-key]").forEach((d) => { if (open.has(d.dataset.key)) d.open = true; });
+    paginate(el);
     if (name === "repos" || name === "tabs") applyFilter();
     if (name === "jobs") markActiveJob();
     tickTimes();
@@ -91,6 +92,111 @@
       if (el.classList.contains("section-title")) { el.hidden = tab !== "all"; return; }
       el.hidden = kindOff || (el.classList.contains("repo") && filter !== "all" && el.dataset.group !== filter);
     });
+  }
+
+  // ---------- paged lists ----------
+  // Long lists (incoming commits) show one page at a time. A page the reader
+  // picked is remembered by its first commit, and only a page turn moves that
+  // anchor: each refresh shows whichever page holds it.
+  const pageAt = new Map();  // list key -> sha of the first commit on the picked page
+
+  function pageNumbers(page, count) {
+    // First, last, and two either side of the current page; null is a gap.
+    const keep = [];
+    for (let p = 0; p < count; p++) {
+      if (p === 0 || p === count - 1 || Math.abs(p - page) <= 2) keep.push(p);
+    }
+    const out = [];
+    keep.forEach((p, i) => {
+      const prev = i ? keep[i - 1] : p;
+      if (p - prev === 2) out.push(prev + 1);  // a one-page gap shows the page itself
+      else if (p - prev > 2) out.push(null);
+      out.push(p);
+    });
+    return out;
+  }
+
+  function perPage(ol) { return Math.max(1, Math.floor(Number(ol.dataset.perPage)) || 15); }
+
+  // Shows one page of the list (clamped) with its pager; returns the page shown.
+  function showPage(ol, wanted) {
+    const items = Array.from(ol.children);
+    const per = perPage(ol);
+    const count = Math.ceil(items.length / per);
+    let nav = ol.nextElementSibling;
+    if (!nav || !nav.classList.contains("pager")) {
+      nav = document.createElement("nav");
+      nav.className = "pager";
+      ol.parentNode.insertBefore(nav, ol.nextSibling);
+    }
+    nav.textContent = "";
+    if (count <= 1) {
+      // The pick is kept, so the list growing again goes back to it.
+      items.forEach((li) => { li.hidden = false; });
+      nav.hidden = true;
+      return 0;
+    }
+    const page = Math.min(Math.max(0, Math.floor(Number(wanted)) || 0), count - 1);
+    items.forEach((li, i) => { li.hidden = Math.floor(i / per) !== page; });
+    nav.hidden = false;
+    nav.setAttribute("aria-label", "Pages");
+    const add = (text, target, role, label, disabled) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = text;
+      b.dataset.goto = String(target);
+      b.dataset.role = role;
+      b.setAttribute("aria-label", label);
+      if (role === "page" && target === page) b.setAttribute("aria-current", "page");
+      b.disabled = !!disabled;
+      nav.appendChild(b);
+    };
+    add("‹ Newer", page - 1, "prev", "Newer commits", page === 0);
+    pageNumbers(page, count).forEach((p) => {
+      if (p === null) {
+        const gap = document.createElement("span");
+        gap.className = "gap";
+        gap.textContent = "…";
+        nav.appendChild(gap);
+      } else {
+        add(String(p + 1), p, "page", "Page " + (p + 1) + " of " + count, false);
+      }
+    });
+    add("Older ›", page + 1, "next", "Older commits", page === count - 1);
+    const range = document.createElement("span");
+    range.className = "range";
+    range.textContent = (page * per + 1) + "–" + Math.min(items.length, (page + 1) * per) + " of " + items.length;
+    nav.appendChild(range);
+    return page;
+  }
+
+  function paginate(root) {
+    root.querySelectorAll("ol[data-paged]").forEach((ol) => {
+      // A list without the picked commit (pulled, or a new batch) opens on its
+      // newest page. The pick is kept, not dropped: refreshes can arrive out
+      // of order, and the next one that lists the commit goes back to it.
+      const at = pageAt.has(ol.dataset.paged)
+        ? Array.from(ol.children).findIndex((li) => li.dataset.sha === pageAt.get(ol.dataset.paged))
+        : -1;
+      showPage(ol, at < 0 ? 0 : Math.floor(at / perPage(ol)));
+    });
+  }
+
+  function turnPage(btn) {
+    const nav = btn.parentNode;
+    const ol = nav.previousElementSibling;
+    if (!ol || !ol.dataset.paged) return;
+    const role = btn.dataset.role;
+    const before = nav.getBoundingClientRect().top;
+    const page = showPage(ol, Number(btn.dataset.goto));
+    if (page > 0) pageAt.set(ol.dataset.paged, ol.children[page * perPage(ol)].dataset.sha || "");
+    else pageAt.delete(ol.dataset.paged);
+    // A shorter last page would pull the pager out from under the pointer.
+    const moved = nav.getBoundingClientRect().top - before;
+    if (moved) window.scrollBy(0, moved);
+    const again = role === "page" ? null : nav.querySelector('button[data-role="' + role + '"]:not(:disabled)');
+    const focus = again || nav.querySelector('button[aria-current="page"]');
+    if (focus) focus.focus();
   }
 
   function markActiveJob() {
@@ -180,6 +286,8 @@
       }
       return;
     }
+    const pg = ev.target.closest(".pager button[data-goto]");
+    if (pg) { if (!pg.disabled) turnPage(pg); return; }
     const job = ev.target.closest("button[data-job]");
     if (job) { showJob(job.dataset.job, job.dataset.title, job.dataset.status); return; }
     const tabBtn = ev.target.closest(".tab[data-tab]");
@@ -210,6 +318,7 @@
     showJob(current, btn ? btn.dataset.title : "Running job", "running");
   }
   applyFilter();
+  paginate(document);
   tickTimes();
   setInterval(tickTimes, 30000);
   // Pick up scheduled checks and jobs started from another tab.
