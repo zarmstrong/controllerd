@@ -99,6 +99,15 @@ class FakeDocker:
     def running(self):
         return dict(self.running_map)
 
+    def active(self):
+        """running() plus containers in restart backoff (self.restarting)."""
+        out = {k: list(v) if isinstance(v, list) else [v] for k, v in self.running_map.items()}
+        for svc, cs in getattr(self, "restarting", {}).items():
+            out[svc] = out.get(svc, []) + list(cs)
+        if not getattr(self, "restarting", None):
+            return dict(self.running_map)  # as running() gives it
+        return out
+
     def images(self, containers):
         return {c: (self.image_ids.get(c, f"sha256:{c}"), self.created.get(c, time.time() + 3600)) for c in containers}
 

@@ -222,6 +222,22 @@ def _norm(t: str) -> str:
     return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
 
 
+def _gap(releases: List[dict], old: dict, new: dict) -> bool:
+    """Whether the releases picked for old -> new may lack the start of a
+    newer line: the oldest one picked is of another major version and not
+    its X.0.0 (a recent maintenance release of old's line can list before
+    older releases of the newer line, on a later page)."""
+    picked, how = pick_releases(releases, old, new)
+    o = tag_shape(_norm(old.get("version", "")))
+    if how != "tags" or not picked or not o:
+        return False
+    nums = [s[1] for s in (tag_shape(_norm(r.get("tag_name", ""))) for r in picked) if s and s[1]]
+    if not nums:
+        return False
+    low = min(nums)
+    return low[0] != o[1][0] and any(low[1:3])
+
+
 def _reaches(releases: List[dict], old: dict) -> bool:
     """Whether a newest-first release list goes back as far as the installed
     image (its version, or its creation time): earlier pages aren't needed."""
@@ -294,9 +310,19 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         # a version (`7` -> `8`, `17-alpine`): the releases above old's
         # line, up to the end of new's line, by number (never by date: a
         # rebuild of an old line postdates newer releases).
+        # Versions of one shape compare in full (6.4.4-ls325 < 6.4.4-ls326);
+        # other release tags by their version number (7.0.3-ls329, v7.0.3).
+        shape_o, shape_n = tag_shape(_norm(old_v)), tag_shape(_norm(new_v))
+        shape = ""
+        if not (o_pre or n_pre) and shape_o and shape_n and shape_o[0] == shape_n[0] and shape_o[1] and shape_n[1]:
+            shape, o_num, n_num, o_pre, n_pre = shape_o[0], shape_o[1], shape_n[1], False, False
+
         def full(r: dict) -> Tuple[int, ...]:
             v = _norm(r.get("tag_name", ""))
-            return tuple(int(x) for x in v.split(".")) if re.fullmatch(r"\d+(?:\.\d+)*", v) else ()
+            s = tag_shape(v) if shape else None
+            if s and s[0] == shape:
+                return s[1]
+            return _numeric(v)
 
         def within(v: Tuple[int, ...]) -> bool:
             lo, hi = v[:len(o_num)], v[:len(n_num)]
@@ -415,6 +441,11 @@ class _GitHubCache:
             raise entry["error"]  # a page that was needed couldn't be read
         return entry["list"]
 
+    def exhausted(self, repo: str) -> bool:
+        """Whether every release of repo was read (the last page reached)."""
+        entry = self._releases.get(repo) or {}
+        return bool(entry.get("last"))
+
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         return self._call(self.gh.compare, repo, base, head)
 
@@ -453,11 +484,15 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     try:
-        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old))
+        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old) and not _gap(rels, old, new))
         picked, how = pick_releases(releases, old, new)
+        gap = _gap(releases, old, new) and not gh.exhausted(repo)
         # Complete once the new version's release is there with its notes
         # (notes are often added after the release itself).
-        out["complete"] = how == "same version" or (how == "tags" and bool(picked) and bool((picked[0].get("body") or "").strip()))
+        out["complete"] = how == "same version" or (
+            how == "tags" and not gap and bool(picked) and bool((picked[0].get("body") or "").strip()))
+        if gap:
+            out["notes"].append("Releases further back weren't read; some between these versions may be missing")
         out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
         if len(picked) > MAX_RELEASES:
             out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")

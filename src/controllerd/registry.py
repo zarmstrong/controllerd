@@ -399,8 +399,8 @@ def tag_shape(tag: str) -> Optional[Tuple[str, Tuple[int, ...]]]:
     None for tags that aren't versions (latest, main, a hash)."""
     if not re.match(r"^v?\d+(?:\.\d+)*", tag):
         return None
-    if re.search(r"[0-9a-f]{7,}", tag) and re.search(r"[a-f]", tag):
-        return None  # carries a commit hash: no order
+    if any(re.fullmatch(r"g?(?=[0-9a-f]*[a-f])[0-9a-f]{7,}", part) for part in re.split(r"[^0-9A-Za-z]+", tag)):
+        return None  # carries a commit hash (sha-478bd88, 1.2-g1a2b3c4): no order
     nums = tuple(int(n) for n in _NUM.findall(tag))
     return _NUM.sub("N", tag), nums
 
