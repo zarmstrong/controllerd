@@ -501,8 +501,11 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
                 found.append(((s[1], 1, (0, 0)), v))
         elif shape and tagged:
             continue  # the target is a tag of that shape: only that shape counts
-        elif o_num and n_num and re.fullmatch(r"\d+(?:\.\d+)*", v):
-            num = tuple(int(x) for x in v.split("."))
+        elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
+                tagged and s and s_new and s[0] == s_new[0] and _numeric(v))):
+            # A bare version, or one shaped like the target (1.0.0-rc1-alpine
+            # -> 1.0.0-alpine: the target's own variant, not another channel).
+            num = _numeric(v)
             if len(num) == 1 < len(n_num):
                 continue  # a moving major tag (`7`), not a version
             lo, hi = num[:len(o_num)], num[:len(n_num)]
@@ -656,6 +659,7 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     shown: List[dict] = []
     unresolved = left = 0
     lookups = 0
+    failed: Optional[RegistryError] = None
     for i, names in enumerate(picked):
         if len(shown) >= MAX_RELEASES:
             left += 1
@@ -668,11 +672,18 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
             for t in names:
                 if t in by_tag:
                     continue
-                if lookups >= MAX_LOOKUPS:
+                if lookups >= MAX_LOOKUPS or failed:
                     looked = False
                     break
                 lookups += 1
-                by_tag[t] = gh.release(repo, t)
+                try:
+                    by_tag[t] = gh.release(repo, t)
+                except RegistryError as exc:
+                    # Keep what was found; the rest isn't claimed either way,
+                    # and the error makes the next check compile it again.
+                    failed = failed or exc
+                    looked = False
+                    break
                 if by_tag[t]:
                     r = by_tag[t]
                     break
@@ -691,7 +702,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     if left:
         out["notes"].append(f"{left} older version(s) not shown")
     if unresolved:
-        out["notes"].append(f"Release notes of {unresolved} older version(s) weren't looked up (at most {MAX_LOOKUPS} per check)")
+        out["notes"].append(f"Release notes of {unresolved} older version(s) weren't looked up"
+                            + ("" if failed else f" (at most {MAX_LOOKUPS} per check)"))
     if not picked:
         out["notes"].append(f"No tags of {repo} found between these versions")
     elif not tagged and _numeric(_norm(new.get("version", "")), pre=True) and not any(
@@ -709,6 +721,8 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                or (not r.get("tag_only") and not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent)]
     out["complete"] = bool(target) and not unresolved and not pending and not target.get("tag_only") \
         and not target.get("unresolved") and bool((target.get("body") or "").strip())
+    if failed is not None:
+        raise failed
 
 
 def _from_releases(gh: _GitHubCache, repo: str, old: dict, new: dict, out: dict) -> None:

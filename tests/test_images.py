@@ -2230,3 +2230,37 @@ def test_a_tag_list_outage_is_never_kept_for_good():
     assert [r["tag"] for r in cl["releases"]] == ["v1.1.0"] and not cl["complete"]
     private = FakeGitHub({"o/r": [rel("v1.1.0"), rel("v1.0.0")]}, tags={"o/r": NotPublic("GitHub: no tag list (HTTP 401)")})
     assert _cl(private, "1.0.0", "1.1.0")["complete"]
+
+
+
+# -- tag-list review round 2 ---------------------------------------------------------------
+
+def test_an_rc_variant_to_its_release_finds_the_variant_tag():
+    gh = FakeGitHub({"o/r": [rel("1.0.0-alpine"), rel("1.0.0-rc1-alpine", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["1.0.0-alpine"] and cl["complete"]
+
+
+def test_a_failed_older_lookup_keeps_what_was_found():
+    class Flaky(FakeGitHub):
+        def release(self, repo, tag):
+            raise RegistryError("GitHub: HTTP 503")
+
+    newest = [rel("v1.2.0", body="target notes")] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(99)]
+    gh = Flaky({"o/r": newest + [rel("v1.1.0")]}, tags={"o/r": ["v1.0.0", "v1.1.0", "v1.2.0"]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.2.0", "v1.1.0"] and cl["releases"][0]["body"] == "target notes"
+    assert cl["releases"][1]["unresolved"] and not cl["releases"][1]["tag_only"]
+    assert "503" in cl["error"] and not cl["complete"]
+
+
+def test_a_403_on_the_tag_list_is_an_outage_not_private(local_http):
+    server, _ = _git_server(b"slow down", 403)
+    try:
+        gh = GitHub()
+        gh.GIT = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(RegistryError) as err:
+            gh.tags("o/r")
+    finally:
+        server.shutdown()
+    assert not isinstance(err.value, NotPublic)

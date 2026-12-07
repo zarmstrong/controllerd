@@ -10,7 +10,7 @@
         {% if rel.published %}<span class="muted">· <time data-ts="{{ rel.published|int }}" title="{{ rel.published|clocktime }}">{{ rel.published|reltime }}</time></span>{% endif %}
       </summary>
       {% if rel.body %}<pre class="release-notes">{{ rel.body }}{% if rel.truncated %}
-…{% endif %}</pre>{% elif rel.tag_only %}<p class="muted pad">No GitHub release for this tag (yet).</p>{% elif rel.unresolved %}<p class="muted pad">Not looked up this time (request limit); open it on GitHub.</p>{% else %}<p class="muted pad">No release notes.</p>{% endif %}
+…{% endif %}</pre>{% elif rel.tag_only %}<p class="muted pad">No GitHub release for this tag (yet).</p>{% elif rel.unresolved %}<p class="muted pad">Not looked up this time; open it on GitHub.</p>{% else %}<p class="muted pad">No release notes.</p>{% endif %}
     </details>
     {% endfor %}
   </div>
