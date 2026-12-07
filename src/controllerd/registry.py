@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -118,9 +119,39 @@ class _Response:
 
 def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
              cancel: Optional[CancelToken] = None, max_body: int = MAX_BODY) -> _Response:
-    """One HTTP request, bounded as a whole by DEADLINE and checked for
-    cancellation while the body arrives. Redirects (registries send blob
-    reads to a CDN) are followed without the Authorization header."""
+    """One HTTP request, bounded as a whole by DEADLINE and given up on as
+    soon as the job is cancelled. urlopen's timeout bounds each socket
+    operation, not the request: a server trickling its status line or
+    headers would otherwise hold the check (and the run lock) indefinitely.
+    So the request runs in a daemon thread that is waited on in short slices;
+    one given up on finishes (or times out) on its own, unread.
+    Redirects (registries send blob reads to a CDN) are followed without the
+    Authorization header."""
+    done = threading.Event()
+    result: list = []
+
+    def run() -> None:
+        try:
+            result.append(_request_sync(url, method, headers, cancel, max_body))
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            result.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True, name="registry-request").start()
+    deadline = time.monotonic() + DEADLINE + 1
+    while not done.wait(0.2):
+        if cancel is not None:
+            cancel.check()
+        if time.monotonic() > deadline:
+            raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: no complete answer within {DEADLINE:.0f}s")
+    if isinstance(result[0], BaseException):
+        raise result[0]
+    return result[0]
+
+
+def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Optional[CancelToken],
+                  max_body: int) -> _Response:
     deadline = time.monotonic() + DEADLINE
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     for _hop in range(5):
