@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Question
+    url: https://github.com/zarmstrong/controllerd/discussions/categories/q-a
+    about: How something works, or whether what you're seeing is expected
+  - name: Idea
+    url: https://github.com/zarmstrong/controllerd/discussions/categories/ideas
+    about: Something to think through before it becomes a feature request
