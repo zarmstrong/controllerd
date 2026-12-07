@@ -204,20 +204,7 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        live = self.docker.container_info([c for cs in running.values() for c in cs])
-        targets = {c for n in names for c in running.get(n) or []}
-        ids = [live[c].get("id", "") for c in targets if c in live]
-        joined = images.joined_by(services, running, names, ids)
-        # As the containers were created, too: a compose edit since doesn't
-        # detach a running container from what it joined.
-        joined += sorted({
-            s for s, cs in running.items() if s not in names and s not in joined
-            for c in cs for j in (live.get(c) or {}).get("joins") or []
-            if j in targets or any(i.startswith(j) for i in ids if i)
-        })
-        if joined:
-            raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
-                              f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")
+        self._refuse_joined(ref, names, services, running)
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
@@ -235,6 +222,9 @@ class Ops:
         if moved:
             raise ActionError(f"the compose file changed during the pull ({', '.join(moved)} no longer run {ref}); "
                               "run a check, then update")
+        # And what runs now: a service that joins these may have (re)started
+        # during the pull.
+        self._refuse_joined(ref, names, now, self.docker.running())
         pulled = images.local_tag(self.docker, ref)
         if pulled is not None:
             # A pull asks the registry too: what it got is the newest answer,
@@ -265,6 +255,26 @@ class Ops:
                 return False
         self.log(f"Pulled and restarted: {', '.join(names)}")
         return True
+
+    def _refuse_joined(self, ref: str, names: List[str], services: dict, running: dict) -> None:
+        """Refuse when another running service shares the network, IPC/PID
+        namespace or volumes of names: recreating names alone cuts it off."""
+        from . import images
+
+        live = self.docker.container_info([c for cs in running.values() for c in cs])
+        targets = {c for n in names for c in running.get(n) or []}
+        ids = [live[c].get("id", "") for c in targets if c in live]
+        joined = images.joined_by(services, running, names, ids)
+        # As the containers were created, too: a compose edit since doesn't
+        # detach a running container from what it joined.
+        joined += sorted({
+            s for s, cs in running.items() if s not in names and s not in joined
+            for c in cs for j in (live.get(c) or {}).get("joins") or []
+            if j in targets or any(i.startswith(j) for i in ids if i)
+        })
+        if joined:
+            raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
+                              f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")
 
     def _note_pulled(self, ref: str, pulled: dict) -> None:
         """Record what a pull got as the registry's latest answer for ref."""

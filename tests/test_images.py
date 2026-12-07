@@ -744,9 +744,11 @@ def test_changelog_starts_from_what_the_stale_service_runs():
 def test_prerelease_suffixes_stay_part_of_the_version():
     releases = [rel("v1.1.0"), rel("v1.0.0"), rel("v1.0.0-rc1")]
     picked, _ = images.pick_releases(releases, {"version": "1.0.0-rc1"}, {"version": "1.1.0-alpine"})
-    assert picked == []  # stripping -rc1 would show 1.1.0 alone and drop the 1.0.0 release in between
+    # Round 11: by number, an rc comes before its release: 1.0.0 is in between
+    # (stripping -rc1 would have shown 1.1.0 alone).
+    assert [r["tag_name"] for r in picked] == ["v1.1.0", "v1.0.0"]
     picked, _ = images.pick_releases([rel("v2.0.0"), rel("v1.0.0")], {"version": "1.0.0-rc1"}, {"version": "2.0.0-rc1"})
-    assert picked == []  # an rc image is not the stable release's notes
+    assert [r["tag_name"] for r in picked] == ["v1.0.0"]  # never the stable 2.0.0 for an rc image
 
 
 def test_a_trickling_body_after_connection_close_is_cut_off():
@@ -1418,3 +1420,47 @@ def test_offline_refresh_keeps_the_newer_tag_count():
     [again] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False, registry=reg,
                                   github=FakeGitHub())
     assert again["newer_count"] == 18
+
+
+
+# -- review round 11 ---------------------------------------------------------------------
+
+def test_a_service_joining_during_the_pull_stops_the_restart(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    vpn_id = docker.container_info(["vpn_c"])["vpn_c"]["id"]
+    docker.running_map.pop("app")  # restarting (backoff) when the pull starts
+    original_pull = docker.pull
+
+    def pull_while_app_recovers(services, log, cancel=None):
+        code = original_pull(services, log, cancel)
+        docker.running_map["app"] = ["app_c"]
+        docker.joins = {"app_c": [vpn_id]}
+        return code
+
+    docker.pull = pull_while_app_recovers
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert docker.ups == []
+
+
+def test_a_failed_restart_after_a_pull_keeps_the_changelog(settings):
+    docker, reg, gh = radarr_setup()
+    store = Store(settings.data_dir)
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert row["changelog"]["releases"]
+    # The pull lands the checked image; the restart then fails.
+    docker.local = {"linuxserver/radarr": details("sha256:pulled", "linuxserver/radarr", NEW, "7.0.3-ls330", "2" * 40,
+                                                  "https://github.com/linuxserver/docker-radarr")}
+    [after] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False, registry=reg, github=gh)
+    assert after["state"] == images.RESTART and after["changelog"] == row["changelog"]
+
+
+def test_a_prerelease_install_never_shows_releases_past_the_target():
+    releases = [rel("v3.0.0", "2026-11-01T00:00:00Z"), rel("v2.4.0", "2026-09-01T00:00:00Z"),
+                rel("v1.0.0", "2026-01-01T00:00:00Z")]
+    built = time.mktime((2026, 11, 20, 0, 0, 0, 0, 0, 0))
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0-rc1", "created": time.mktime((2025, 12, 1, 0, 0, 0, 0, 0, 0))},
+                                     {"version": "2.5.0", "created": built})
+    assert [r["tag_name"] for r in picked] == ["v2.4.0", "v1.0.0"]
