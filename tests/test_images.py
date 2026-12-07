@@ -2447,3 +2447,28 @@ def test_numbered_rc_builds_step_through():
 def test_a_target_github_calls_a_prerelease_leaves_its_later_release_out():
     gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v2.0.0-1", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
     assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-1")["releases"]] == ["v2.0.0-1", "v1.5.0"]
+
+
+
+# -- tag-list review round 10 --------------------------------------------------------------
+
+def test_a_prerelease_image_variant_steps_through_plain_upstream_rcs():
+    gh = FakeGitHub({"o/r": [rel("v1.0.0-rc3", pre=True), rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]})
+    cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-rc3-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc3", "v1.0.0-rc2"] and cl["complete"]
+    cl = _cl(FakeGitHub({"o/r": [rel("v1.0.0-rc2", pre=True), rel("v1.0.0-rc1", pre=True)]}), "1.0.0-rc1-alpine", "1.0.0-rc3-alpine")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc2"] and not cl["complete"]
+
+
+def test_unmarked_prereleases_github_flags_keep_the_ones_between():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-3", pre=True), rel("v2.0.0-2", pre=True), rel("v2.0.0-1", pre=True)]})
+    assert [r["tag"] for r in _cl(gh, "2.0.0-1", "2.0.0-3")["releases"]] == ["v2.0.0-3", "v2.0.0-2"]
+
+
+def test_a_prerelease_spelling_past_the_lookup_limit_makes_no_claim(monkeypatch):
+    monkeypatch.setattr(images, "MAX_LOOKUPS", 1)
+    newest = [rel("v1.3.0"), rel("1.1.0", pre=True)] + [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(98)]
+    gh = FakeGitHub({"o/r": newest + [rel("v1.2.0"), rel("v1.1.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.3.0")
+    tags = [(r["tag"], r["unresolved"]) for r in cl["releases"]]
+    assert len(tags) == 3 and tags[2][1] and not cl["complete"]

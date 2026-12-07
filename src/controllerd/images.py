@@ -509,6 +509,17 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
         new_v = _vnorm(new_v)
     if old_v not in names and _vnorm(old_v) in names:
         old_v = _vnorm(old_v)
+    # A pre-release image variant (1.0.0-rc3-alpine) of a repo that tags its
+    # pre-releases plain (v1.0.0-rc3): compared without the variant.
+    plain_pre = False
+    n_pk0 = _prerelease_key(_vnorm(new_v))
+    if n_pk0 and n_pk0[2] and not any((_prerelease_key(_vnorm(k)) or ((), (), None))[2] == n_pk0[2] for k in names):
+        plain_pre = True
+        if new_v.lower().endswith(n_pk0[2]):
+            new_v = new_v[:len(new_v) - len(n_pk0[2])]
+        o_pk0 = _prerelease_key(_vnorm(old_v))
+        if o_pk0 and o_pk0[2] == n_pk0[2] and old_v.lower().endswith(o_pk0[2]):
+            old_v = old_v[:len(old_v) - len(o_pk0[2])]
     tagged = new_v in names
     old_exact = old_v in names
     new_key = new_v
@@ -706,6 +717,7 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     tagged = target_names is not None
     new_pre = not _numeric(_norm(new.get("version", "")))
     failed: Optional[RegistryError] = None
+    lookups = 0
     try:
         rels, every = gh.release_list(repo)  # the newest page: most targets are on it
         # (every: that page is all there is, so a tag not on it has no release)
@@ -713,10 +725,24 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         # The versions in between are known all the same: listed, unresolved.
         rels, every, failed = [], False, exc
     by_tag: Dict[str, Optional[dict]] = {r.get("tag_name") or "": r for r in rels}
+    flagged_pre = False
+    if target_names and not new_pre and not re.fullmatch(r"\d+(?:\.\d+)*", _vnorm(_norm(target_names[0]))):
+        # GitHub may call the target a pre-release though its name doesn't
+        # say so (2.0.0-1, 2.0.0-3): then pre-releases in between count too.
+        # (Not for a plain version, 3.0.0: the flag is more likely a slip.)
+        own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
+        if not own_rels and not every and not failed:
+            lookups += 1
+            try:
+                by_tag[target_names[0]] = gh.release(repo, target_names[0])
+            except RegistryError as exc:
+                failed = exc
+            own_rels = [by_tag[t] for t in target_names if by_tag.get(t)]
+        flagged_pre = bool(own_rels) and all(x.get("prerelease") for x in own_rels)
+        new_pre = new_pre or flagged_pre
     shown: List[dict] = []
     target: Optional[dict] = None  # new's own entry, wherever it lands
     unresolved = left = 0
-    lookups = 0
     for names in picked:
         if len(shown) >= MAX_RELEASES:
             left += 1
@@ -756,7 +782,11 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         # counts too), except the target itself: the image is that version.
         own = names is target_names
         if r is not None and r.get("prerelease") and not new_pre and not own:
-            continue
+            if looked:
+                continue
+            # Only a pre-release spelling found, the others not asked (the
+            # lookup limit): no claim either way.
+            r = None
         if r is None and not looked:
             # Not asked (the lookup limit): no claim either way.
             unresolved += 1
@@ -766,7 +796,7 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
                            "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[-1], safe='')}"})
         if own:
             target = shown[-1]
-    if target is not None and target.get("prerelease") and not new_pre:
+    if target is not None and flagged_pre:
         # GitHub calls the target a pre-release though its name doesn't say
         # so (2.0.0-1): the release of its version comes after it.
         core = _numeric(_vnorm(_norm(target.get("tag_name", ""))), pre=True)
