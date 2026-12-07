@@ -60,6 +60,7 @@
     ".": {
       "release-type": "python",
       "package-name": "controllerd",
+      "bump-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md"
     }
   }
