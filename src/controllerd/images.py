@@ -439,16 +439,18 @@ _PRE_RANK = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "insiders": 0,
              "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "rc": 4}
 
 
-def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, int], str]]:
+def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], Tuple[int, ...], str]]:
     """A version plus one pre-release marker, and any variant after it:
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
     itself). None for anything else (a stable version)."""
-    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:[-.][A-Za-z][\w.]*)?)", v, re.I)
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)" + _PRE_TAG + r"((?:\.\d+)*)((?:[-.][A-Za-z][\w.-]*)?)", v, re.I)
     if not m:
         return None
-    return (tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)),
-            m.group(4).lower())
+    # rc.1.123: the numbers after the marker all count, in order.
+    extra = tuple(int(x) for x in m.group(4).split(".")[1:])
+    return (tuple(int(x) for x in m.group(1).split(".")),
+            (_PRE_RANK[m.group(2).lower()], int(m.group(3) or 0)) + extra, m.group(5).lower())
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -476,12 +478,17 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     - Pre-releases count only for a pre-release image, and only of its own
       version: 1.0.0-rc1 -> 1.0.0-rc3 takes rc2 and rc3; 1.0.0 -> 2.0.0-rc1
       takes 1.5.0 and 2.0.0's betas up to rc1."""
-    names: Dict[str, List[str]] = {}
+    # A short number is a moving major tag (`7`, `v8`, pointing at the newest
+    # 7.x) when longer versions of it are tagged too; otherwise it's a release
+    # number of its own (`123`, `124`).
+    detailed = {m.group(1) for m in (re.match(r"[vV]?(\d+)\.\d", t) for t in tags) if m}
+    names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
-        if re.fullmatch(r"[vV]?\d{1,3}", t):
-            continue  # a moving major tag (`7`, `v8`), not a version
-        names.setdefault(_vnorm(t), []).append(t)
-    old_v, new_v = _vnorm(old.get("version", "")), _vnorm(new.get("version", ""))
+        m = re.fullmatch(r"[vV]?(\d{1,3})", t)
+        if m and m.group(1) in detailed:
+            continue
+        names.setdefault(_norm(t), []).append(t)
+    old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
     if new_v not in names:
         # Image tags often add a variant the tags don't have (`0.53.0-alpine`
         # for v0.53.0, `8-alpine` for the 8.x versions): the version itself,
@@ -493,6 +500,9 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
                 old_v, new_v = o_core, n_core
     tagged = new_v in names
     old_exact = old_v in names
+    new_key = new_v
+    # Build metadata (+build.1) is no part of the order: compared without it.
+    old_v, new_v = _vnorm(old_v), _vnorm(new_v)
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     o_pk, n_pk = _prerelease_key(old_v), _prerelease_key(new_v)
     o_num, n_num = _numeric(old_v, pre=True), _numeric(new_v, pre=True)
@@ -503,11 +513,14 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     if not shape and not (o_num and n_num):
         return [], tagged
     found: List[Tuple[tuple, str]] = []
-    for v in names:
+    for key in names:
+        v = _vnorm(key)
+        if v == new_v and key != new_key:
+            continue  # another build of the target's version: not the image's
         s = tag_shape(v)
         if shape and s and s[0] == shape:
             if s_old[1] < s[1] <= s_new[1]:  # type: ignore[index]
-                found.append(((s[1], 1, (0, 0), ()), v))
+                found.append(((s[1], 1, (0, 0), ()), key))
         elif shape and tagged:
             continue  # the target is a tag of that shape: only that shape counts
         elif o_num and n_num and (re.fullmatch(r"\d+(?:\.\d+)*", v) or (
@@ -527,15 +540,15 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
             if shaped and s and s_new and s[1] > s_new[1]:
                 continue  # a later build of the target's version (7.0.3-ls331 after -ls330)
             if (lo >= o_cmp if o_pre else lo > o_cmp) and (hi < n_cmp if n_pre else hi <= n_cmp):
-                found.append(((num, 1, (0, 0), s[1] if shaped and s else ()), v))
+                found.append(((num, 1, (0, 0), s[1] if shaped and s else ()), key))
         elif n_pk:
             pk = _prerelease_key(v)
             # Of the target's version and variant (1.0.0-beta2-alpine for 1.0.0-rc1-alpine).
             if pk and pk[0] == n_pk[0] and pk[2] == n_pk[2] and pk[1] <= n_pk[1] \
                     and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
-                found.append(((pk[0], 0, pk[1], ()), v))
+                found.append(((pk[0], 0, pk[1], ()), key))
     found.sort(key=lambda kv: kv[0], reverse=True)
-    return [names[v] for _, v in found], (names[new_v] if tagged else None)
+    return [names[k] for _, k in found], (names[new_key] if tagged else None)
 
 
 def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:

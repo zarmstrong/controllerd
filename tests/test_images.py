@@ -2349,3 +2349,26 @@ def test_completeness_follows_the_targets_own_release_not_the_first_listed():
     # The target's release has no notes yet; an older one with notes must not stand in for it.
     gh = FakeGitHub({"o/r": [rel("v2.0.0", body=""), rel("v1.5.0", "2026-01-02T00:00:00Z"), rel("v1.0.0")]})
     assert not _cl(gh, "1.0.0", "2.0.0")["complete"]
+
+
+
+# -- tag-list review round 5 ---------------------------------------------------------------
+
+def test_another_build_of_the_target_never_stands_in_for_it():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-rc1+build.2", body="", pre=True), rel("v2.0.0-rc1+build.1", body="b1", pre=True),
+                             rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "2.0.0-rc1+build.2")
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0-rc1+build.2"] and not cl["complete"]
+
+
+@pytest.mark.parametrize("target", ["2.0.0-rc.1.123", "2.0.0-rc1-linux-amd64"])
+def test_dotted_and_platform_prerelease_targets_are_found(target):
+    gh = FakeGitHub({"o/r": [rel("v" + target, pre=True), rel("v2.0.0-rc.1.100", pre=True), rel("v1.5.0"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", target)
+    tags = [r["tag"] for r in cl["releases"]]
+    assert tags[0] == "v" + target and "v1.5.0" in tags and cl["complete"]
+
+
+def test_integer_release_numbers_are_versions():
+    gh = FakeGitHub({"o/r": [rel("124"), rel("123")]})
+    assert [r["tag"] for r in _cl(gh, "123", "124")["releases"]] == ["124"]
