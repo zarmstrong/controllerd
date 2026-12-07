@@ -15,6 +15,7 @@ Standard library only (the host CLI uses it).
 
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
@@ -45,9 +46,9 @@ STATE_LABELS = {
     NOT_PUBLIC: "Not in a public registry",
     OK: "Up to date",
 }
-# States announced on Discord (once per new digest). Newer version tags are
+# States announced on Discord (once per new digest, pulled or not). Newer version tags are
 # only shown: they need a compose edit, and appear for every upstream release.
-NOTIFY_STATES = {UPDATE, ERROR}
+NOTIFY_STATES = {UPDATE, RESTART, ERROR}
 
 VERSION_LABELS = ("org.opencontainers.image.version", "org.label-schema.version")
 REVISION_LABELS = ("org.opencontainers.image.revision", "org.label-schema.vcs-ref")
@@ -493,9 +494,12 @@ def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
     """Identifies what a changelog was compiled from. The new image's labels
     are part of it: a changelog compiled while they couldn't be read is
     compiled again once they can."""
+    # The installed labels too: one image ID (a multi-platform index) can
+    # carry other labels for another platform.
     return "|".join([
-        ref, old.get("id", "") or old.get("version", ""), new.get("digest", "") or new.get("id", ""),
-        new.get("version", ""), new.get("revision", ""), source,
+        ref, old.get("id", ""), old.get("version", ""), old.get("revision", ""),
+        new.get("digest", "") or new.get("id", ""), new.get("version", ""), new.get("revision", ""),
+        json.dumps(new.get("platform") or {}, sort_keys=True), source,
     ])
 
 

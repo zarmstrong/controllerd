@@ -384,8 +384,9 @@ def _pick_platform(manifests: List[dict], want: Dict[str, str]) -> Optional[str]
             continue
         if not variant or p.get("variant", "") == variant:
             return m.get("digest")
-        fallback = fallback or m.get("digest")
-    return fallback
+        if not p.get("variant"):
+            fallback = fallback or m.get("digest")  # no variant given: any of the architecture
+    return fallback  # never another named variant: arm/v7 doesn't run on arm/v6
 
 
 # -- version tags --------------------------------------------------------------

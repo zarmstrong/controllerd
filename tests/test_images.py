@@ -1312,3 +1312,42 @@ def test_uncheckable_images_are_not_counted_up_to_date(client_factory):
     summary = client.get("/partials/summary").text
     assert re.search(r'stat-ok">\s*<span class="stat-num">0<', summary)
     assert 'data-group="ok"' not in client.get("/partials/repos").text
+
+
+
+# -- review round 9 ----------------------------------------------------------------------
+
+def test_a_new_image_pulled_by_hand_is_announced_once(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+    snap = {"repos": [], "images": [image_row(images.RESTART)]}
+    assert notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t)) == 1
+    assert "restart needed" in sent[0]
+    # Announced as an update first, then pulled: no second notice for the digest.
+    store2 = Store(settings.data_dir / "other")
+    assert notify.notify(settings, store2, {"repos": [], "images": [image_row(images.UPDATE)]}, print,
+                         sender=lambda u, t: sent.append(t)) == 1
+    assert notify.notify(settings, store2, {"repos": [], "images": [image_row(images.RESTART)]}, print,
+                         sender=lambda u, t: sent.append(t)) == 0
+
+
+def test_manifest_of_another_arm_variant_is_never_picked():
+    from controllerd.registry import _pick_platform
+
+    index = [{"digest": "sha256:v7", "platform": {"os": "linux", "architecture": "arm", "variant": "v7"}},
+             {"digest": "sha256:amd", "platform": {"os": "linux", "architecture": "amd64"}}]
+    assert _pick_platform(index, {"os": "linux", "architecture": "arm", "variant": "v6"}) is None
+    assert _pick_platform(index, {"os": "linux", "architecture": "arm", "variant": "v7"}) == "sha256:v7"
+    assert _pick_platform(index, {"os": "linux", "architecture": "arm", "variant": ""}) == "sha256:v7"
+
+
+def test_changelog_cache_follows_the_installed_labels():
+    docker, reg, gh = radarr_setup()
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert first["changelog"]["from"] == "6.4.4-ls325"
+    # Same image ID, now inspected as another platform: its labels are unknown.
+    docker.platforms = {"radarr_c": {"os": "linux", "architecture": "arm64", "variant": "v8"}}
+    reg.configs[NEW] = dict(reg.configs[NEW])
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert again["installed"].get("version", "") == "" and again["changelog"]["from"] == ""
