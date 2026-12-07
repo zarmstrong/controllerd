@@ -17,6 +17,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 
 - `src/controllerd/engine.py`: discovery and per-repo status (stdlib only)
 - `src/controllerd/ops.py`: pull / switch / build actions (stdlib only)
+- `src/controllerd/images.py`, `registry.py`: registry-image checks, changelogs
+  from GitHub (stdlib only; tests use fake registries and never the network)
 - `src/controllerd/cli.py`: CLI; everything except `serve` must keep working on
   the host's system python3 with no third-party packages
 - `src/controllerd/web.py`, `jobs.py`, `auth.py`, `templates/`, `static/`: console

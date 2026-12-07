@@ -5,8 +5,10 @@
 # controllerd
 
 Keeps the source-built containers in the `zachs_stack` Compose project
-(`/opt/docker`) in step with their repos' `main`/`master` branches. It has a
-CLI that runs on the host and a web console that runs in the stack.
+(`/opt/docker`) in step with their repos' `main`/`master` branches, and tells
+you when the registry images the other containers run have newer versions,
+with a changelog to decide on. It has a CLI that runs on the host and a web
+console that runs in the stack.
 
 For every **running** Compose service whose `build.context` is a git checkout,
 controllerd fetches `origin` and puts the repo in one of these states:
@@ -119,6 +121,63 @@ stop or start the daemon already began still completes after the job ends, so
 an action started right after a cancelled build may find a service mid-restart
 (Compose then fails or waits; nothing is corrupted).
 
+## Registry images
+
+Every **running** service without a `build:` section (postgres, linuxserver
+images, Supabase, ...) is checked too. controllerd asks the image's registry
+which digest the tag points at now (an anonymous `HEAD` request, which Docker
+Hub doesn't count against its pull limit) and compares it with what the
+containers run:
+
+| State | Meaning | Action |
+|---|---|---|
+| New image available | The tag points at a newer image than the running one | Pull & restart |
+| Pulled, restart needed | The newer image is already pulled; containers still run the old one | Restart on new image |
+| Newer version tag | Current for its tag, but newer tags of the same shape exist (`v2.197.0` → `v2.199.0`, `17-alpine` → `18-alpine`) | None: change `image:` in the compose file |
+| Local image | Built or loaded on this host (no registry digest) | None |
+| Error | The registry couldn't be asked (rate limit, private image, offline) | Pull & restart anyway |
+
+**Changelog.** For a new image, controllerd reads its labels
+(`org.opencontainers.image.version`, `.revision`, `.source`) from the
+registry (once per digest) and compiles:
+
+- the version change, installed → new;
+- the GitHub releases between the two versions, with their notes (matched by
+  tag name, or by date when the version labels aren't release tags; only
+  releases of the same tag shape, so nightly/develop releases of a stable
+  image are left out). linuxserver.io releases include the upstream app's
+  changes;
+- the commits between the two source revisions, with a compare link;
+- a note when the source revision is the same (a base-image or package
+  rebuild, no code change), or when the image has no version labels at all.
+
+For newer version tags it shows the release notes up to the newest tag.
+Images that don't label their source get it from a short built-in list
+(Supabase, PostgREST, Redis, memcached), or from a `controllerd.source`
+label on the service, which always wins:
+
+```yaml
+services:
+  auth:
+    image: supabase/gotrue:v2.197.0
+    labels:
+      controllerd.source: https://github.com/supabase/auth
+```
+
+GitHub answers are cached in the snapshot per installed/new pair, so a check
+asks again only when something changes. Without a token the GitHub API
+allows 60 requests an hour; set `CONTROLLERD_GITHUB_TOKEN` (a read-only token
+with no scopes is enough) if that runs out.
+
+**Pull & restart** runs `docker compose pull -- <services>` and
+`docker compose up -d --no-deps -- <services>` for every running service that
+uses the image (dependencies are left alone). The console never pulls its own
+image. Discord announces each new image once per digest; newer version tags
+are only shown in the console.
+
+The console's tabs split the list: **All**, **Built from source** and
+**Images**.
+
 ## CLI
 
 Runs on the host's `python3` with only the standard library:
@@ -130,7 +189,12 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd build micro-sites  # rebuild a repo's running services as checked out
 /opt/controllerd/bin/controllerd switch tfd_recruit # switch to main/master, pull, build
 /opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
+/opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
+/opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
 ```
+
+`status` lists registry images below the repos; `pull` takes an image
+reference as written in the compose file, or a service name.
 
 Repos can be named by path, by path under `/opt`, or by directory name.
 Inside the container the same commands are available as
@@ -170,6 +234,8 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_PUBLIC_URL` | `https://controllerd.revolution.dyn.xenolax.com` | link in notices |
 | `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
 | `CONTROLLERD_SESSION_MAX_AGE` | `604800` | session lifetime in seconds |
+| `CONTROLLERD_CHECK_IMAGES` | `1` | also check services that run registry images |
+| `CONTROLLERD_GITHUB_TOKEN` | empty | GitHub token for image changelogs (raises the 60/hour API limit) |
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot and job logs. It must be the same path on the host and in the

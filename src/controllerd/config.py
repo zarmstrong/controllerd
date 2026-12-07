@@ -209,6 +209,10 @@ class Settings:
     # Only checkouts under this directory are managed (build contexts elsewhere
     # are skipped), so actions can never target a repo outside it.
     repo_root: Path = Path("/opt")
+    # Also check services that run a registry image (no build section).
+    check_images: bool = True
+    # Optional GitHub token for image changelogs (raises the API's 60/hour limit).
+    github_token: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -229,4 +233,6 @@ class Settings:
             cookie_secure=_env_bool("CONTROLLERD_COOKIE_SECURE", True),
             session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600),
             remote=_get("CONTROLLERD_REMOTE", "origin"),
+            check_images=_env_bool("CONTROLLERD_CHECK_IMAGES", True),
+            github_token=_get("CONTROLLERD_GITHUB_TOKEN", "").strip(),
         )

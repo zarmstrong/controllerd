@@ -18,6 +18,13 @@ def git_env(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     # Never the real .env: it holds the live Discord webhook.
     monkeypatch.setenv("CONTROLLERD_ENV_FILE", str(home / "no.env"))
+    # Never a real registry or GitHub: tests use fakes (test_images.py).
+    import controllerd.registry
+
+    def no_network(url, *a, **kw):
+        raise AssertionError(f"test tried to reach {url}")
+
+    monkeypatch.setattr(controllerd.registry, "_request", no_network)
 
 
 def git(path, *args):

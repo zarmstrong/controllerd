@@ -509,7 +509,8 @@ def check_all(
     cancel = cancel or CancelToken()
     cancel.check()
     started = time.time()
-    repos, skipped = discover(docker, str(settings.repo_root), cancel=cancel)
+    services = docker.compose_services()  # one read for the repos and the images
+    repos, skipped = discover(docker, str(settings.repo_root), services, cancel=cancel)
     built = store.built()
     # Linked worktrees share remote-tracking refs: concurrent fetches into
     # one git dir fail each other's ref updates, so they take turns.
@@ -540,15 +541,43 @@ def check_all(
             )
     statuses = [st for st, _ in results]
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
+    image_rows, images_error = check_images(settings, docker, store, services, remote=fetch, cancel=cancel)
+    cancel.check()
     snapshot = {
         "checked_at": int(time.time()),
         "started_at": started,
         "fetched": fetch,
         "repos": [s.to_dict() for s in statuses],
         "skipped": [asdict(s) for s in skipped],
+        "images": image_rows,
+        "images_error": images_error,
     }
     store.save_snapshot(snapshot)
     return snapshot
+
+
+def check_images(
+    settings: Settings, docker: Docker, store, services: Optional[dict] = None, remote: bool = True,
+    cancel: Optional[CancelToken] = None,
+) -> Tuple[List[dict], str]:
+    """Rows of the services that run registry images (see images.py), and an
+    error that kept them from being checked. remote=False asks no registry:
+    the last check's answers are compared with what runs now."""
+    from . import images
+    from .dockerctl import DockerError
+    from .registry import GitHub
+
+    if not settings.check_images:
+        return [], ""
+    previous = (store.snapshot() or {}).get("images") or []
+    try:
+        rows = images.check_images(
+            docker, docker.compose_services() if services is None else services, previous=previous, remote=remote,
+            cancel=cancel, github=GitHub(settings.github_token, cancel=cancel), self_service=settings.self_service,
+        )
+    except DockerError as exc:
+        return previous, f"images not checked: {exc}"
+    return rows, ""
 
 
 def status_from_dict(data: dict) -> RepoStatus:

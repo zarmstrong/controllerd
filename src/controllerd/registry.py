@@ -1,0 +1,357 @@
+"""Read-only container registry and GitHub queries (standard library only).
+
+Registries: the OCI distribution API with anonymous bearer tokens, as Docker
+Hub, GHCR, Quay and most others hand out for public images. Asking for a
+tag's digest is a HEAD request, which Docker Hub doesn't count against its
+pull limit; manifests and configs (for labels) are only read for an image
+that changed, and the caller caches them by digest.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+from .procs import CancelToken
+
+DOCKER_HUB = "docker.io"
+DOCKER_HUB_API = "registry-1.docker.io"
+USER_AGENT = "controllerd (+https://github.com/zarmstrong/controllerd)"
+TIMEOUT = 15.0  # per socket operation
+DEADLINE = 30.0  # for one whole request, the body included
+MAX_BODY = 8 * 1024 * 1024
+
+INDEX_TYPES = (
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+)
+MANIFEST_TYPES = (
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+)
+ACCEPT = ", ".join(INDEX_TYPES + MANIFEST_TYPES)
+
+
+class RegistryError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class ImageRef:
+    registry: str  # docker.io, ghcr.io, ...
+    repository: str  # library/postgres, linuxserver/radarr, ...
+    tag: str  # "" when pinned by digest only
+    digest: str = ""
+
+    @property
+    def api_host(self) -> str:
+        return DOCKER_HUB_API if self.registry == DOCKER_HUB else self.registry
+
+    @property
+    def familiar(self) -> str:
+        """The repository as docker names it in RepoDigests (mariadb, ghcr.io/x/y)."""
+        if self.registry == DOCKER_HUB:
+            return self.repository[len("library/"):] if self.repository.startswith("library/") else self.repository
+        return f"{self.registry}/{self.repository}"
+
+    @property
+    def web_url(self) -> str:
+        if self.registry == DOCKER_HUB:
+            if self.repository.startswith("library/"):
+                return f"https://hub.docker.com/_/{self.repository[len('library/'):]}"
+            return f"https://hub.docker.com/r/{self.repository}"
+        if self.registry == "quay.io":
+            return f"https://quay.io/repository/{self.repository}"
+        return ""
+
+
+def parse_ref(ref: str) -> ImageRef:
+    """Docker's reference normalization: `postgres:17` is
+    docker.io/library/postgres:17; a first component with a dot or colon, or
+    `localhost`, is a registry host."""
+    ref = ref.strip()
+    if not ref or any(c.isspace() for c in ref):
+        raise RegistryError(f"not an image reference: {ref!r}")
+    digest = ""
+    if "@" in ref:
+        ref, digest = ref.split("@", 1)
+    first, _, rest = ref.partition("/")
+    if rest and ("." in first or ":" in first or first == "localhost"):
+        registry, path = first, rest
+    else:
+        registry, path = DOCKER_HUB, ref
+    tag = ""
+    last = path.rsplit("/", 1)[-1]
+    if ":" in last:
+        path, tag = path.rsplit(":", 1)
+    if not tag and not digest:
+        tag = "latest"
+    if registry in ("index.docker.io", "registry-1.docker.io"):
+        registry = DOCKER_HUB
+    if registry == DOCKER_HUB and "/" not in path:
+        path = "library/" + path
+    if not re.fullmatch(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*", path):
+        raise RegistryError(f"not an image reference: {ref!r}")
+    return ImageRef(registry, path, tag, digest)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - urllib hook
+        return None  # followed by hand, without the registry's token
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+@dataclass
+class _Response:
+    status: int
+    headers: Dict[str, str]
+    body: bytes
+
+
+def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
+             cancel: Optional[CancelToken] = None, max_body: int = MAX_BODY) -> _Response:
+    """One HTTP request, bounded as a whole by DEADLINE and checked for
+    cancellation while the body arrives. Redirects (registries send blob
+    reads to a CDN) are followed without the Authorization header."""
+    deadline = time.monotonic() + DEADLINE
+    hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
+    for _hop in range(5):
+        if cancel is not None:
+            cancel.check()
+        req = urllib.request.Request(url, method=method, headers=hdrs)
+        try:
+            resp = _opener.open(req, timeout=TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            resp = exc
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: {type(reason).__name__}: {reason}") from None
+        try:
+            status = int(getattr(resp, "status", None) or getattr(resp, "code", 0) or 0)
+            headers_out = {k.lower(): v for k, v in resp.headers.items()}
+            if status in (301, 302, 303, 307, 308) and headers_out.get("location"):
+                url = urllib.parse.urljoin(url, headers_out["location"])
+                hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                continue
+            chunks, size = [], 0
+            if method != "HEAD":
+                while True:
+                    if cancel is not None:
+                        cancel.check()
+                    if time.monotonic() > deadline:
+                        raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: no complete answer within {DEADLINE:.0f}s")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_body:
+                        raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: answer too large")
+                    chunks.append(chunk)
+            return _Response(status, headers_out, b"".join(chunks))
+        except (OSError, ValueError) as exc:
+            raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: {type(exc).__name__}") from None
+        finally:
+            resp.close()
+    raise RegistryError("too many redirects")
+
+
+def _challenge(header: str) -> Dict[str, str]:
+    """Parameters of a `Bearer realm="...",service="...",scope="..."` challenge."""
+    if not header.lower().startswith("bearer "):
+        return {}
+    return dict(re.findall(r'(\w+)="([^"]*)"', header[len("bearer "):]))
+
+
+class Registry:
+    """Anonymous, read-only access to one image repository's registry.
+    Tokens are kept per (host, repository) for the life of the object."""
+
+    def __init__(self, cancel: Optional[CancelToken] = None) -> None:
+        self.cancel = cancel
+        self._tokens: Dict[Tuple[str, str], str] = {}
+
+    def _get(self, ref: ImageRef, path: str, method: str = "GET", accept: str = "") -> _Response:
+        url = f"https://{ref.api_host}/v2/{ref.repository}/{path}"
+        key = (ref.api_host, ref.repository)
+        for attempt in range(2):
+            headers = {"Accept": accept} if accept else {}
+            if key in self._tokens:
+                headers["Authorization"] = "Bearer " + self._tokens[key]
+            resp = _request(url, method, headers, cancel=self.cancel)
+            if resp.status == 401 and attempt == 0:
+                params = _challenge(resp.headers.get("www-authenticate", ""))
+                if not params.get("realm"):
+                    raise RegistryError(f"{ref.registry}: needs credentials")
+                query = {"service": params.get("service", ""), "scope": params.get("scope") or f"repository:{ref.repository}:pull"}
+                tok = _request(params["realm"] + "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v}),
+                               cancel=self.cancel)
+                if tok.status != 200:
+                    raise RegistryError(f"{ref.registry}: no anonymous access ({tok.status})")
+                try:
+                    data = json.loads(tok.body)
+                except ValueError:
+                    raise RegistryError(f"{ref.registry}: unreadable token answer") from None
+                token = data.get("token") or data.get("access_token")
+                if not token:
+                    raise RegistryError(f"{ref.registry}: no anonymous access")
+                self._tokens[key] = token
+                continue
+            return resp
+        raise RegistryError(f"{ref.registry}: access denied (private image?)")
+
+    def digest(self, ref: ImageRef) -> str:
+        """The digest the tag points at now (the multi-platform index, if any)."""
+        resp = self._get(ref, f"manifests/{ref.tag}", "HEAD", ACCEPT)
+        if resp.status == 404:
+            raise RegistryError(f"{ref.familiar}:{ref.tag} is not in the registry (any more)")
+        if resp.status == 429:
+            raise RegistryError(f"{ref.registry}: rate limited")
+        if resp.status != 200:
+            raise RegistryError(f"{ref.registry}: HTTP {resp.status}")
+        digest = resp.headers.get("docker-content-digest", "")
+        if not digest.startswith("sha256:"):
+            # Some registries leave it off HEAD answers: hash the manifest.
+            import hashlib
+
+            got = self._get(ref, f"manifests/{ref.tag}", "GET", ACCEPT)
+            if got.status != 200:
+                raise RegistryError(f"{ref.registry}: HTTP {got.status}")
+            digest = "sha256:" + hashlib.sha256(got.body).hexdigest()
+        return digest
+
+    def _json(self, ref: ImageRef, path: str, accept: str = "") -> dict:
+        resp = self._get(ref, path, "GET", accept)
+        if resp.status != 200:
+            raise RegistryError(f"{ref.registry}: HTTP {resp.status} for {path.split('/')[0]}")
+        try:
+            return json.loads(resp.body)
+        except ValueError:
+            raise RegistryError(f"{ref.registry}: unreadable answer") from None
+
+    def config(self, ref: ImageRef, digest: str, platform: Dict[str, str]) -> dict:
+        """The image config (created, labels) of digest for platform
+        ({os, architecture, variant}); an index is resolved to that platform."""
+        manifest = self._json(ref, f"manifests/{digest}", ACCEPT)
+        if manifest.get("manifests"):
+            pick = _pick_platform(manifest["manifests"], platform)
+            if pick is None:
+                raise RegistryError(f"no {platform.get('os', 'linux')}/{platform.get('architecture', '?')} image in {ref.familiar}")
+            manifest = self._json(ref, f"manifests/{pick}", ACCEPT)
+        cfg = (manifest.get("config") or {}).get("digest", "")
+        if not cfg:
+            raise RegistryError(f"{ref.familiar}: manifest without a config")
+        blob = self._json(ref, f"blobs/{cfg}")
+        inner = blob.get("config") or {}
+        return {"created": blob.get("created", ""), "labels": inner.get("Labels") or {}}
+
+    def tags(self, ref: ImageRef, max_pages: int = 10) -> List[str]:
+        """Every tag of the repository (paginated by the registry's Link header)."""
+        tags: List[str] = []
+        path = "tags/list?n=1000"
+        for _ in range(max_pages):
+            resp = self._get(ref, path)
+            if resp.status != 200:
+                raise RegistryError(f"{ref.registry}: HTTP {resp.status} listing tags")
+            try:
+                tags += json.loads(resp.body).get("tags") or []
+            except ValueError:
+                raise RegistryError(f"{ref.registry}: unreadable tag list") from None
+            m = re.search(r"<([^>]+)>\s*;\s*rel=\"?next\"?", resp.headers.get("link", ""))
+            if not m:
+                break
+            nxt = urllib.parse.urlsplit(m.group(1))
+            path = "tags/list?" + nxt.query
+        return tags
+
+
+def _pick_platform(manifests: List[dict], want: Dict[str, str]) -> Optional[str]:
+    os_, arch, variant = want.get("os") or "linux", want.get("architecture") or "amd64", want.get("variant") or ""
+    fallback = None
+    for m in manifests:
+        p = m.get("platform") or {}
+        if p.get("os") != os_ or p.get("architecture") != arch:
+            continue
+        if not variant or p.get("variant", "") == variant:
+            return m.get("digest")
+        fallback = fallback or m.get("digest")
+    return fallback
+
+
+# -- version tags --------------------------------------------------------------
+
+_NUM = re.compile(r"\d+")
+
+
+def tag_shape(tag: str) -> Optional[Tuple[str, Tuple[int, ...]]]:
+    """(shape, numbers) of a version-like tag: `v2.197.0` -> ("vN.N.N", (2, 197, 0)).
+    None for tags that aren't versions (latest, main, a hash)."""
+    if not re.match(r"^v?\d+(?:\.\d+)*", tag):
+        return None
+    if re.search(r"[0-9a-f]{7,}", tag) and re.search(r"[a-f]", tag):
+        return None  # carries a commit hash: no order
+    nums = tuple(int(n) for n in _NUM.findall(tag))
+    return _NUM.sub("N", tag), nums
+
+
+def newer_tags(current: str, tags: List[str]) -> List[str]:
+    """Tags of the same shape as current (same prefix, suffix and number of
+    parts: `17-alpine` only competes with `N-alpine`) with a higher version,
+    newest first."""
+    mine = tag_shape(current)
+    if mine is None:
+        return []
+    found = []
+    for t in set(tags):
+        s = tag_shape(t)
+        if s and s[0] == mine[0] and s[1] > mine[1]:
+            found.append((s[1], t))
+    return [t for _, t in sorted(found, reverse=True)]
+
+
+# -- GitHub ------------------------------------------------------------------------
+
+def github_repo(url: str) -> str:
+    """owner/name of a GitHub URL (source labels), or ""."""
+    m = re.match(r"^(?:git\+)?(?:https?://|git@|ssh://git@)(?:www\.)?github\.com[/:]([^/\s]+)/([^/\s#?]+?)(?:\.git)?/?(?:[#?].*)?$",
+                 (url or "").strip())
+    return f"{m.group(1)}/{m.group(2)}" if m else ""
+
+
+class GitHub:
+    API = "https://api.github.com"
+
+    def __init__(self, token: str = "", cancel: Optional[CancelToken] = None) -> None:
+        self.token = token.strip()
+        self.cancel = cancel
+
+    def _json(self, path: str):
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        resp = _request(self.API + path, headers=headers, cancel=self.cancel)
+        if resp.status == 404:
+            return None
+        if resp.status in (403, 429) and resp.headers.get("x-ratelimit-remaining") == "0":
+            raise RegistryError("GitHub API rate limit reached (set CONTROLLERD_GITHUB_TOKEN)")
+        if resp.status != 200:
+            raise RegistryError(f"GitHub: HTTP {resp.status}")
+        try:
+            return json.loads(resp.body)
+        except ValueError:
+            raise RegistryError("GitHub: unreadable answer") from None
+
+    def releases(self, repo: str, per_page: int = 100) -> List[dict]:
+        data = self._json(f"/repos/{repo}/releases?per_page={per_page}") or []
+        return [r for r in data if isinstance(r, dict) and not r.get("draft")]
+
+    def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
+        q = urllib.parse.quote
+        return self._json(f"/repos/{repo}/compare/{q(base, safe='')}...{q(head, safe='')}")

@@ -1,12 +1,15 @@
-{% if not repos %}
+{% if not snap %}
 <div class="empty">
-  <p>No snapshot yet. Run <strong>Check now</strong> to fetch every repo.</p>
+  <p>No snapshot yet. Run <strong>Check now</strong> to fetch every repo and image.</p>
 </div>
+{% else %}
+<h2 class="section-title" data-kind="source">Built from source <span class="muted">{{ repos|length }}</span></h2>
+{% if not repos %}<p class="empty" data-kind="source">No running services are built from a checkout under /opt.</p>{% endif %}
 {% endif %}
 <div class="repo-list">
 {% for r in repos %}
   {% set attention = r.state not in ('ok', 'off-default') %}
-  <article class="repo state-{{ r.state }}" data-group="{{ 'attention' if attention else 'ok' }}">
+  <article class="repo state-{{ r.state }}" data-kind="source" data-group="{{ 'attention' if attention else 'ok' }}">
     <div class="repo-main">
       <div class="repo-title">
         {% if r.web_url %}<a href="{{ r.web_url }}" target="_blank" rel="noopener noreferrer">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}
@@ -32,7 +35,7 @@
       </ul>
       {% endif %}
       {% if r.incoming %}
-      <details class="incoming">
+      <details class="incoming" data-key="in:{{ r.path }}">
         <summary>{{ r.incoming|length }}{% if r.behind > r.incoming|length %} of {{ r.behind }}{% endif %} incoming commit{{ 's' if r.behind != 1 }}</summary>
         <ol>
           {% for cmt in r.incoming %}
@@ -65,7 +68,8 @@
 {% endfor %}
 </div>
 {% if snap and snap.skipped %}
-<p class="muted skipped">Not managed:
+<p class="muted skipped" data-kind="source">Not managed:
   {% for s in snap.skipped %}<code>{{ s.service }}</code> ({{ s.reason }}){{ ', ' if not loop.last }}{% endfor %}
 </p>
 {% endif %}
+{% if snap %}{% include "_images.html" %}{% endif %}

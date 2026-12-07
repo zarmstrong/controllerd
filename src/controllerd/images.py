@@ -1,0 +1,501 @@
+"""Services that run a registry image instead of being built from a checkout.
+
+For every running Compose service without a `build:` section, controllerd
+asks the image's registry which digest its tag points at now (a HEAD request)
+and compares it with the image the containers run. When a newer image is out
+it reads the new image's labels (version, source repo, revision) and compiles
+a changelog from GitHub: the releases between the installed and the new
+version, and the commits between the two source revisions. Version-pinned
+tags (`v2.197.0`, `17-alpine`) also get a list of newer tags of the same
+shape, with the release notes up to the newest one.
+
+Everything here is read-only; pulling and restarting is Ops.pull_images.
+Standard library only (the host CLI uses it).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .dockerctl import Docker, parse_docker_time
+from .procs import CancelToken
+from .registry import GitHub, ImageRef, Registry, RegistryError, github_repo, newer_tags, parse_ref, tag_shape
+
+UPDATE = "image-update"  # the tag points at a newer image than the one running
+RESTART = "image-restart"  # the newer image is pulled already; containers still run the old one
+NEWER_TAG = "newer-tag"  # current for its tag, but newer version tags exist
+ERROR = "error"
+LOCAL = "local-image"  # not from a registry (built or loaded here): nothing to compare
+OK = "ok"
+
+STATE_ORDER = [UPDATE, RESTART, ERROR, NEWER_TAG, LOCAL, OK]
+STATE_LABELS = {
+    UPDATE: "New image available",
+    RESTART: "Pulled, restart needed",
+    NEWER_TAG: "Newer version tag",
+    ERROR: "Error",
+    LOCAL: "Local image",
+    OK: "Up to date",
+}
+# States announced on Discord (once per new digest). Newer version tags are
+# only shown: they need a compose edit, and appear for every upstream release.
+NOTIFY_STATES = {UPDATE, ERROR}
+
+VERSION_LABELS = ("org.opencontainers.image.version", "org.label-schema.version")
+REVISION_LABELS = ("org.opencontainers.image.revision", "org.label-schema.vcs-ref")
+SOURCE_LABELS = ("org.opencontainers.image.source", "org.label-schema.vcs-url", "org.opencontainers.image.url")
+
+MAX_RELEASES = 12
+MAX_BODY = 6000  # characters of one release's notes
+
+# Where well-known images keep their releases when their labels don't say.
+# A service's `controllerd.source` label and the image's own source label win.
+KNOWN_SOURCES = {
+    "supabase/gotrue": "supabase/auth",
+    "supabase/realtime": "supabase/realtime",
+    "supabase/storage-api": "supabase/storage",
+    "supabase/postgres-meta": "supabase/postgres-meta",
+    "supabase/edge-runtime": "supabase/edge-runtime",
+    "supabase/logflare": "Logflare/logflare",
+    "supabase/supavisor": "supabase/supavisor",
+    "supabase/postgres": "supabase/postgres",
+    "postgrest/postgrest": "PostgREST/postgrest",
+    "redis": "redis/redis",
+    "memcached": "memcached/memcached",
+}
+MAX_COMMITS = 30
+MAX_NEWER = 10
+WORKERS = 6
+
+
+def row_path(ref: str) -> str:
+    """The key an image row is tracked by (notices, actions)."""
+    return "image:" + ref
+
+
+def _label(labels: dict, names) -> str:
+    for n in names:
+        v = str(labels.get(n) or "").strip()
+        if v:
+            return v
+    return ""
+
+
+def _meta(details: Optional[dict]) -> dict:
+    """What the changelog needs from an image: version, revision, source, created."""
+    if not details:
+        return {}
+    labels = details.get("labels") or {}
+    return {
+        "id": details.get("id", ""),
+        "created": details.get("created"),
+        "version": _label(labels, VERSION_LABELS),
+        "revision": _label(labels, REVISION_LABELS),
+        "source": _label(labels, SOURCE_LABELS),
+    }
+
+
+def _digests(details: Optional[dict], ref: ImageRef) -> List[str]:
+    """Registry digests of an image for ref's repository (RepoDigests)."""
+    out = []
+    for rd in (details or {}).get("repo_digests") or []:
+        name, _, digest = str(rd).partition("@")
+        try:
+            same = parse_ref(name).familiar == ref.familiar
+        except RegistryError:
+            same = False
+        if same and digest:
+            out.append(digest)
+    return out
+
+
+def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[str]]) -> Dict[str, dict]:
+    """Running services with an image and no build section, grouped by image
+    reference: ref -> {services: [...], containers: {service: [...]}, source}."""
+    groups: Dict[str, dict] = {}
+    for name in sorted(services):
+        entry = services[name]
+        if name not in running or entry.get("build") or entry.get("remote_build"):
+            continue
+        ref = (entry.get("image") or "").strip()
+        if not ref:
+            continue
+        g = groups.setdefault(ref, {"services": [], "containers": {}, "source": "", "pull_policy": set()})
+        g["services"].append(name)
+        g["containers"][name] = list(running[name])
+        g["source"] = g["source"] or entry.get("source") or ""  # the service's controllerd.source label
+        g["pull_policy"].add(entry.get("pull_policy") or "")
+    return groups
+
+
+def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict], str]:
+    """Releases after old's version up to new's, newest first (GitHub lists
+    them that way). Matched by tag name when both versions are release tags,
+    otherwise by publication time between the two images' creation.
+    Only releases of the same tag shape count, so a stable image's notes
+    leave out nightly or develop releases."""
+
+    def norm(t: str) -> str:
+        t = (t or "").strip()
+        return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
+
+    old_v, new_v = norm(old.get("version", "")), norm(new.get("version", ""))
+    tags = [norm(r.get("tag_name", "")) for r in releases]
+    if new_v and new_v not in tags:
+        # Image tags often add a variant the release tags don't have
+        # (`0.53.0-alpine` for release v0.53.0): match on the version itself.
+        cores = [re.match(r"\d+(?:\.\d+)*", v) for v in (old_v, new_v)]
+        if all(cores) and cores[1].group(0) in tags:  # type: ignore[union-attr]
+            old_v, new_v = cores[0].group(0), cores[1].group(0)  # type: ignore[union-attr]
+    shape = tag_shape(new_v) or tag_shape(old_v)
+
+    def published(r: dict) -> float:
+        return parse_docker_time(r.get("published_at") or r.get("created_at") or "") or 0.0
+
+    def same_line(r: dict) -> bool:
+        s = tag_shape(norm(r.get("tag_name", "")))
+        return shape is None or (s is not None and s[0] == shape[0])
+
+    i_new = tags.index(new_v) if new_v and new_v in tags else None
+    i_old = tags.index(old_v) if old_v and old_v in tags else None
+    how = ""
+    if old_v and new_v and old_v == new_v:
+        return [], "same version"
+    if i_new is not None and i_old is not None and i_new < i_old:
+        picked, how = releases[i_new:i_old], "tags"
+    elif i_new is not None and old.get("created"):
+        picked, how = [r for r in releases[i_new:] if published(r) > old["created"]], "tags+time"
+    elif i_new is not None:
+        # The installed version is older than every release listed.
+        picked, how = releases[i_new:], "partial"
+    elif old.get("created") and new.get("created"):
+        # Images are usually built right after the release they ship.
+        picked, how = [r for r in releases if old["created"] < published(r) <= new["created"] + 6 * 3600], "time"
+    else:
+        picked = []
+    picked = [r for r in picked if same_line(r)]
+    return picked, how
+
+
+def plain_notes(text: str) -> str:
+    """Release notes (GitHub markdown) as readable plain text: the console
+    and CLI show them as text, never as HTML. Drops emphasis markers and
+    heading hashes, and writes links as `text (url)`."""
+    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = re.sub(r"<br\s*/?>|</(?:summary|p|div|li|h[1-6])>", "\n", text, flags=re.I)
+    text = re.sub(r"</?(?:details|summary|b|i|em|strong|p|div|span|sub|sup|kbd|code|h[1-6]|ul|ol|li)\b[^>]*>", "", text, flags=re.I)
+    text = re.sub(r"!?\[([^\]\n]*)\]\((\S+?)\)", lambda m: m.group(1) if m.group(1) == m.group(2) or not m.group(1) else f"{m.group(1)} ({m.group(2)})", text)
+    text = re.sub(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1", r"\2", text)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.M)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _release(r: dict) -> dict:
+    body = plain_notes(r.get("body") or "")
+    return {
+        "tag": r.get("tag_name", ""),
+        "name": r.get("name") or r.get("tag_name", ""),
+        "url": r.get("html_url", ""),
+        "published": parse_docker_time(r.get("published_at") or "") or None,
+        "prerelease": bool(r.get("prerelease")),
+        "body": body[:MAX_BODY],
+        "truncated": len(body) > MAX_BODY,
+    }
+
+
+def _is_sha(value: str) -> bool:
+    return 7 <= len(value) <= 64 and all(c in "0123456789abcdef" for c in value.lower())
+
+
+class _GitHubCache:
+    """One check's GitHub answers, shared by images from the same repo. Once
+    the API's rate limit is hit, the rest of the check asks no more (each
+    request would fail the same way and count against the limit)."""
+
+    def __init__(self, gh: GitHub) -> None:
+        self.gh = gh
+        self._releases: Dict[str, object] = {}
+        self._limited: Optional[RegistryError] = None
+
+    def _call(self, fn, *args):
+        if self._limited is not None:
+            raise self._limited
+        try:
+            return fn(*args)
+        except RegistryError as exc:
+            if "rate limit" in str(exc):
+                self._limited = exc
+            raise
+
+    def releases(self, repo: str) -> List[dict]:
+        if repo not in self._releases:
+            try:
+                self._releases[repo] = self._call(self.gh.releases, repo)
+            except RegistryError as exc:
+                self._releases[repo] = exc
+        got = self._releases[repo]
+        if isinstance(got, Exception):
+            raise got
+        return got  # type: ignore[return-value]
+
+    def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
+        return self._call(self.gh.compare, repo, base, head)
+
+
+def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
+    """What changed from the installed image (old) to the new one: version,
+    GitHub releases in between and source commits. Never raises; a failure
+    lands in "error"."""
+    repo = github_repo(source)
+    out: dict = {
+        "from": old.get("version", ""), "to": new.get("version", ""),
+        "from_revision": old.get("revision", ""), "to_revision": new.get("revision", ""),
+        "source": f"https://github.com/{repo}" if repo else source,
+        "releases": [], "commits": [], "total_commits": 0, "compare_url": "", "notes": [], "error": "",
+    }
+    if old.get("revision") and old.get("revision") == new.get("revision"):
+        out["notes"].append("Same source revision: a rebuild (base image or packages), no code changes")
+    elif old.get("version") and old.get("version") == new.get("version") and not (old.get("revision") or new.get("revision")):
+        out["notes"].append("Same version: a rebuild of the tag (base image or packages)")
+    elif not (old.get("version") or new.get("version")) and "digest" in new:
+        out["notes"].append("The image has no version labels: the tag was rebuilt (often base-image or security updates)")
+    if not repo:
+        if not source:
+            out["notes"].append(
+                "The image doesn't say where its source is; add a `controllerd.source: https://github.com/<owner>/<repo>` "
+                "label to the service for release notes"
+            )
+        return out
+    errors = []
+    try:
+        releases = gh.releases(repo)
+        picked, how = pick_releases(releases, old, new)
+        out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
+        if len(picked) > MAX_RELEASES:
+            out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")
+        if how == "time":
+            out["notes"].append("Releases matched by date (the version labels aren't release tags)")
+        if how == "partial":
+            out["notes"].append(f"{old.get('version') or 'The installed version'} is older than the releases GitHub lists; showing the newest")
+        if not picked and old.get("version") != new.get("version"):
+            out["notes"].append(f"No GitHub releases of {repo} found between these versions")
+    except RegistryError as exc:
+        errors.append(str(exc))
+    a, b = old.get("revision", ""), new.get("revision", "")
+    if _is_sha(a) and _is_sha(b) and a != b:
+        try:
+            cmp = gh.compare(repo, a, b)
+            if cmp:
+                commits = cmp.get("commits") or []
+                out["total_commits"] = int(cmp.get("total_commits") or len(commits))
+                out["compare_url"] = cmp.get("html_url") or f"https://github.com/{repo}/compare/{a}...{b}"
+                for c in reversed(commits[-MAX_COMMITS:]):
+                    info = c.get("commit") or {}
+                    out["commits"].append({
+                        "sha": c.get("sha", ""),
+                        "subject": (info.get("message") or "").splitlines()[0][:200] if info.get("message") else "",
+                        "author": ((info.get("author") or {}).get("name") or ""),
+                        "url": c.get("html_url", ""),
+                    })
+        except RegistryError as exc:
+            errors.append(str(exc))
+    out["error"] = "; ".join(errors)
+    return out
+
+
+def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
+    return "|".join([ref, old.get("id", "") or old.get("version", ""), new.get("digest", "") or new.get("id", "") or new.get("version", ""), source])
+
+
+def check_images(
+    docker: Docker,
+    services: Dict[str, dict],
+    previous: Optional[List[dict]] = None,
+    remote: bool = True,
+    cancel: Optional[CancelToken] = None,
+    registry: Optional[Registry] = None,
+    github: Optional[GitHub] = None,
+    self_service: str = "",
+    log: Callable[[str], None] = lambda _l: None,
+) -> List[dict]:
+    """A row per image reference that running services use.
+
+    remote=False asks no registry or GitHub: what the registry said last
+    (from previous rows) is compared with what runs now, as after a pull.
+    """
+    cancel = cancel or CancelToken()
+    running = docker.running()
+    groups = discover(docker, services, running)
+    if not groups:
+        return []
+    prev = {r.get("ref"): r for r in (previous or [])}
+    containers = [c for g in groups.values() for cs in g["containers"].values() for c in cs]
+    by_container = docker.container_images(containers)
+    ids = sorted({i for i in by_container.values() if i})
+    details = {d["id"]: d for d in docker.image_details(ids)}
+    # What each reference is tagged as locally (a pull moves it before a restart).
+    tagged: Dict[str, dict] = {}
+    parsed: Dict[str, object] = {}
+    for ref in groups:
+        try:
+            parsed[ref] = parse_ref(ref)
+        except RegistryError as exc:
+            parsed[ref] = exc
+    local = docker.image_details([r for r, p in parsed.items() if isinstance(p, ImageRef) and p.tag])
+    for d in local:
+        for t in d["repo_tags"]:
+            try:
+                p = parse_ref(t)
+            except RegistryError:
+                continue
+            for ref, want in parsed.items():
+                if isinstance(want, ImageRef) and (p.familiar, p.tag) == (want.familiar, want.tag):
+                    tagged[ref] = d
+
+    reg = registry or Registry(cancel)
+    gh = _GitHubCache(github or GitHub(cancel=cancel))
+
+    def one(ref: str) -> dict:
+        cancel.check()
+        g = groups[ref]
+        p = parsed[ref]
+        old = prev.get(ref) or {}
+        row: dict = {
+            "kind": "image", "path": row_path(ref), "name": ref, "ref": ref,
+            "repository": "", "tag": "", "pinned": False, "web_url": "", "source_url": "",
+            "services": g["services"], "stale_services": [], "state": OK,
+            "installed": {}, "local_id": "", "remote": None, "remote_checked_at": old.get("remote_checked_at"),
+            "newer_tags": [], "newer_count": 0, "changelog": None, "tag_changelog": None,
+            "error": "", "notes": [], "blockers": [],
+        }
+        if self_service and self_service in g["services"]:
+            row["blockers"].append(f"{self_service} is this console; update it by hand")
+        if "build" in g["pull_policy"] or "never" in g["pull_policy"]:
+            row["notes"].append("pull_policy " + "/".join(sorted(x for x in g["pull_policy"] if x)) + ": compose won't pull it")
+        if isinstance(p, Exception):
+            row["state"], row["error"] = ERROR, str(p)
+            return row
+        assert isinstance(p, ImageRef)
+        row.update(repository=p.familiar, tag=p.tag, pinned=bool(p.digest), web_url=p.web_url)
+        # What runs, per service (replicas of one service may differ).
+        per_service: Dict[str, List[dict]] = {
+            s: [details.get(by_container.get(c, ""), {"id": by_container.get(c, "")}) for c in cs]
+            for s, cs in g["containers"].items()
+        }
+        first = next((d for ds in per_service.values() for d in ds if d.get("id")), None)
+        installed = _meta(first)
+        installed["digest"] = (_digests(first, p) or [""])[0]
+        row["installed"] = installed
+        if len({d.get("id") for ds in per_service.values() for d in ds}) > 1:
+            row["notes"].append("Its containers run different images")
+        local_d = tagged.get(ref)
+        row["local_id"] = (local_d or {}).get("id", "")
+        known = KNOWN_SOURCES.get(p.familiar)
+        source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
+
+        if not p.digest and not any(_digests(d, p) for ds in per_service.values() for d in ds):
+            row["state"] = LOCAL
+            row["notes"].append("The running image has no registry digest (built or loaded on this host)")
+            return row
+
+        # -- the registry's answer -------------------------------------------------
+        remote_digest = p.digest
+        newer: List[str] = []
+        if remote and not p.digest:
+            try:
+                remote_digest = reg.digest(p)
+                row["remote_checked_at"] = int(time.time())
+            except RegistryError as exc:
+                row["state"], row["error"] = ERROR, f"registry check failed: {exc}"
+            if not row["error"] and tag_shape(p.tag):
+                try:
+                    newer = newer_tags(p.tag, reg.tags(p))
+                except RegistryError as exc:
+                    row["notes"].append(f"Couldn't list newer tags: {exc}")
+                    newer = list(old.get("newer_tags") or [])
+        elif not remote:
+            remote_digest = p.digest or (old.get("remote") or {}).get("digest", "")
+            newer = list(old.get("newer_tags") or [])
+            if old.get("error") and not p.digest:
+                row["state"], row["error"] = ERROR, old["error"]
+        if p.digest:
+            row["notes"].append("Pinned to a digest: it changes only when the compose file does")
+        row["newer_tags"], row["newer_count"] = newer[:MAX_NEWER], len(newer)
+        if row["error"]:
+            return row
+        if not remote_digest:
+            row["state"] = ERROR
+            row["error"] = "never checked against the registry; run a check"
+            return row
+
+        # -- compare --------------------------------------------------------------
+        stale = [s for s, ds in per_service.items() if any(remote_digest not in _digests(d, p) for d in ds)]
+        row["stale_services"] = stale
+        new_meta: dict = {"digest": remote_digest}
+        if stale:
+            pulled = local_d is not None and remote_digest in _digests(local_d, p)
+            row["state"] = RESTART if pulled else UPDATE
+            # The new image's labels: from the local pull, else the registry
+            # (once per digest; kept in the row and reused by later checks).
+            kept = old.get("remote") or {}
+            if pulled:
+                new_meta.update({k: v for k, v in _meta(local_d).items() if k != "id"})
+            elif kept.get("digest") == remote_digest and "version" in kept:
+                new_meta = dict(kept)
+            elif remote:
+                platform = {k: (first or {}).get(k, "") for k in ("os", "architecture", "variant")}
+                try:
+                    cfg = reg.config(p, remote_digest, platform)
+                    labels = cfg.get("labels") or {}
+                    new_meta.update(
+                        created=parse_docker_time(cfg.get("created", "")),
+                        version=_label(labels, VERSION_LABELS),
+                        revision=_label(labels, REVISION_LABELS),
+                        source=_label(labels, SOURCE_LABELS),
+                    )
+                except RegistryError as exc:
+                    row["notes"].append(f"Couldn't read the new image's labels: {exc}")
+            row["remote"] = new_meta
+            source = g["source"] or new_meta.get("source") or source
+            key = _cl_key(ref, installed, new_meta, source)
+            kept_cl = old.get("changelog") or {}
+            if kept_cl.get("key") == key and not kept_cl.get("error"):
+                row["changelog"] = kept_cl
+            elif remote or pulled:
+                row["changelog"] = dict(changelog(gh, source, installed, new_meta), key=key)
+            elif kept_cl.get("key") == key:
+                row["changelog"] = kept_cl
+        else:
+            row["remote"] = new_meta
+            row["state"] = NEWER_TAG if newer else OK
+        if newer:
+            want = {"version": newer[0]}
+            have = {"version": p.tag}
+            key = _cl_key(ref, have, want, source)
+            kept_cl = old.get("tag_changelog") or {}
+            if kept_cl.get("key") == key and (not kept_cl.get("error") or not remote):
+                row["tag_changelog"] = kept_cl
+            elif remote:
+                row["tag_changelog"] = dict(changelog(gh, source, have, want), key=key)
+        row["source_url"] = (row["changelog"] or row["tag_changelog"] or {}).get("source") or (
+            f"https://github.com/{github_repo(source)}" if github_repo(source) else "")
+        return row
+
+    pool = ThreadPoolExecutor(max_workers=WORKERS)
+    try:
+        rows = list(pool.map(one, sorted(groups)))
+    except BaseException:
+        cancel.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    cancel.check()
+    for r in rows:
+        r["label"] = STATE_LABELS.get(r["state"], r["state"])
+    rows.sort(key=lambda r: (STATE_ORDER.index(r["state"]), r["ref"].lower()))
+    return rows

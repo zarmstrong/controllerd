@@ -8,7 +8,7 @@ import time
 import urllib.request
 from typing import Optional, List, Tuple
 
-from . import engine
+from . import engine, images
 from .config import Settings
 from .procs import CancelToken, LogFn
 from .store import Store
@@ -18,7 +18,21 @@ SEEN_AT = "__snapshot_started_at__"  # when the check behind the saved record be
 NOTIFY_STATES = {engine.UPDATE, engine.REBUILD, engine.OFF_DEFAULT_UPDATES, engine.DIVERGED, engine.ERROR}
 
 
+def _rows(snapshot: dict) -> List[dict]:
+    """Repo rows and image rows (whose path is images.row_path(ref))."""
+    return list(snapshot.get("repos") or []) + list(snapshot.get("images") or [])
+
+
+def _announced(row: dict) -> bool:
+    states = images.NOTIFY_STATES if row.get("kind") == "image" else NOTIFY_STATES
+    return row["state"] in states
+
+
 def _key(repo: dict) -> str:
+    if repo.get("kind") == "image":
+        if repo["state"] == engine.ERROR:
+            return engine.ERROR
+        return f"{repo['state']}:{(repo.get('remote') or {}).get('digest', '')}"
     if repo["state"] == engine.REBUILD:
         return f"{repo['state']}:{repo['head']}:{','.join(sorted(repo['stale_services']))}"
     if repo["state"] == engine.ERROR:
@@ -30,9 +44,9 @@ def pending(snapshot: dict, notified: dict) -> Tuple[List[dict], dict]:
     """Repos whose state is new since the last notice, and the updated notice record."""
     items = []
     record = {}
-    for repo in snapshot["repos"]:
+    for repo in _rows(snapshot):
         # A failed check is news in any state (say, on a feature branch).
-        if repo["state"] not in NOTIFY_STATES and not repo.get("error"):
+        if not _announced(repo) and not repo.get("error"):
             continue
         key = _key(repo)
         record[repo["path"]] = key
@@ -64,13 +78,13 @@ def outdate(store: Store, cancel: Optional[CancelToken] = None, timeout: Optiona
 def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[CancelToken] = None) -> None:
     """Drop notice records of the given repos whose announced state (or
     check failure) is gone from the snapshot, as notify() does for a check."""
-    rows = {r["path"]: r for r in snapshot["repos"]}
+    rows = {r["path"]: r for r in _rows(snapshot)}
     now = time.time()
 
     def prune(notified: dict) -> dict:
         for path in paths:
             row = rows.get(path)
-            if row is None or (row["state"] not in NOTIFY_STATES and not row.get("error")):
+            if row is None or (not _announced(row) and not row.get("error")):
                 notified.pop(path, None)
                 notified.pop(path + ERROR_SUFFIX, None)
             elif not row.get("error"):
@@ -97,6 +111,16 @@ def _line(repo: dict) -> str:
 def _state_line(repo: dict) -> str:
     name = f"`{repo['name']}`"
     state = repo["state"]
+    if repo.get("kind") == "image":
+        if state == images.UPDATE:
+            cl = repo.get("changelog") or {}
+            what = "new image"
+            if cl.get("from") and cl.get("to") and cl["from"] != cl["to"]:
+                what += f" {cl['from']} -> {cl['to']}"
+            if cl.get("releases"):
+                what += f", {len(cl['releases'])} release(s)"
+            return f"- {name}: {what} ({', '.join(repo.get('stale_services') or repo['services'])})"
+        return f"- {name}: {repo['error'] or 'check failed'}"
     if state == engine.UPDATE:
         what = f"{repo['behind']} new commit(s) on {repo['default_branch']}"
         if repo["blockers"]:

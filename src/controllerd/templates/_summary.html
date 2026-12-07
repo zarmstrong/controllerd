@@ -1,7 +1,7 @@
 <div class="stats">
   <div class="stat stat-update">
-    <span class="stat-num">{{ counts.updates }}</span>
-    <span class="stat-label">ready to build</span>
+    <span class="stat-num">{{ counts.updates + counts.images }}</span>
+    <span class="stat-label">ready to update{% if counts.images %} ({{ counts.updates }} source · {{ counts.images }} image{{ 's' if counts.images != 1 }}){% endif %}</span>
   </div>
   <div class="stat stat-off">
     <span class="stat-num">{{ counts.off_main }}</span>
@@ -13,6 +13,6 @@
   </div>
   <div class="stat stat-ok">
     <span class="stat-num">{{ counts.ok }}</span>
-    <span class="stat-label">up to date</span>
+    <span class="stat-label">up to date{% if counts.newer_tags %} ({{ counts.newer_tags }} with newer tags){% endif %}</span>
   </div>
 </div>

@@ -74,7 +74,7 @@ def test_login_page_and_security_headers(client):
 def test_login_flow_and_logout(client):
     r = login(client)
     assert r.status_code == 303 and r.headers["location"] == "/"
-    assert "Source-built services" in client.get("/").text
+    assert "Built from source" in client.get("/").text
     client.post("/logout", data={"csrf": page_csrf(client)})
     assert client.get("/", follow_redirects=False).status_code == 303
 
