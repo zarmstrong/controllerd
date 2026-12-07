@@ -289,7 +289,9 @@ class Docker:
     def up_no_deps(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         """Recreate just these services on the image their tag points at now
         (dependencies are left as they are)."""
-        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--", *services]
+        # --pull never: exactly the image just pulled, even for a service
+        # whose pull_policy (always) would pull the tag again, maybe newer.
+        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--pull", "never", "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 

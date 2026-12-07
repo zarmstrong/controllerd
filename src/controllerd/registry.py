@@ -110,35 +110,36 @@ class _Response:
 
 
 class _Conn:
-    """The connection a request is using, so the waiting thread can cut it."""
+    """The socket a request is using, so the waiting thread can cut it. The
+    socket itself is kept, not the connection: for a `Connection: close`
+    answer, http.client hands the socket to the response and clears
+    `conn.sock`, while the body is still being read from it."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.conn: Optional[http.client.HTTPConnection] = None
+        self.sock: Optional[socket.socket] = None
         self.abandoned = False
 
-    def set(self, conn: Optional[http.client.HTTPConnection]) -> None:
+    def set(self, sock: Optional[socket.socket]) -> None:
         with self.lock:
-            self.conn = conn
-            if conn is not None and self.abandoned:
-                self._cut(conn)
+            self.sock = sock
+            if sock is not None and self.abandoned:
+                self._cut(sock)
 
     def abandon(self) -> None:
         with self.lock:
             self.abandoned = True
-            if self.conn is not None:
-                self._cut(self.conn)
+            if self.sock is not None:
+                self._cut(self.sock)
 
     @staticmethod
-    def _cut(conn: http.client.HTTPConnection) -> None:
+    def _cut(sock: socket.socket) -> None:
         # shutdown() wakes a thread blocked in recv on this socket; close()
         # alone doesn't.
-        sock = conn.sock
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
@@ -197,7 +198,7 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
             # Connected first, so the socket exists when the holder sees it
             # (and is cut right away if the request was given up meanwhile).
             conn.connect()
-            holder.set(conn)
+            holder.set(conn.sock)
             target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
             conn.request(method, target, headers=hdrs)
             resp = conn.getresponse()
