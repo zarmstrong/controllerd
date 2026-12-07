@@ -235,8 +235,8 @@ class Ops:
             self._note_pulled(ref, pulled)
             digest = (images.digests_for(pulled, ref) or [""])[0]
             if expected and digest and digest != expected:
-                self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
-                         "newer than the changelog shown")
+                self.log(f"Note: {ref} changed on the registry since the check; pulled {digest[:19]}..., "
+                         "not the image the changelog shown describes (newer, or rolled back)")
         before_ids = {n: set(self._container_ids([n], active_before)) for n in names}
         # Every replica, also one in restart backoff: --scale is what stays.
         active = self.docker.active()
@@ -254,9 +254,18 @@ class Ops:
             self.log(f"Not (fully) running after the restart: {', '.join(down)}; "
                      f"check `docker compose logs {' '.join(down)}`")
             return False
-        if pulled is not None:
+        pinned = images.pinned_digest(ref)
+        if pulled is not None or pinned:
             on = self.docker.container_images([c for n in names for c in running.get(n, [])])
-            behind = sorted({n for n in names for c in running.get(n, []) if on.get(c) != pulled["id"]})
+            if pulled is not None:
+                behind = sorted({n for n in names for c in running.get(n, []) if on.get(c) != pulled["id"]})
+            else:
+                # Pinned by digest: what runs must carry that digest (the
+                # compose file may have changed again just before up).
+                details = {d["id"]: d for d in self.docker.image_details(sorted({i for i in on.values() if i}))}
+                behind = sorted({n for n in names for c in running.get(n, [])
+                                 if pinned not in images.digests_for(details.get(on.get(c) or ""), ref)})
+                pulled = {"id": pinned}
             if behind:
                 # Compose starts what the tag names when it creates the
                 # containers; there is no pinning it to an image ID. Another

@@ -211,8 +211,14 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
             status = resp.status
             headers_out = {k.lower(): v for k, v in resp.getheaders()}
             if status in (301, 302, 303, 307, 308) and headers_out.get("location"):
-                url = urllib.parse.urljoin(url, headers_out["location"])
-                hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                nxt = urllib.parse.urljoin(url, headers_out["location"])
+                there = urllib.parse.urlsplit(nxt)
+                # The credentials go along only to the same scheme and host
+                # (a renamed GitHub repo redirects within api.github.com);
+                # a blob store elsewhere must not see them.
+                if (there.scheme, there.netloc) != (parts.scheme, parts.netloc):
+                    hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                url = nxt
                 continue
             chunks, size = [], 0
             if method != "HEAD":

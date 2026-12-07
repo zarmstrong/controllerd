@@ -134,6 +134,14 @@ def digests_for(details: Optional[dict], ref: str) -> List[str]:
         return []
 
 
+def pinned_digest(ref: str) -> str:
+    """The digest ref pins (image@sha256:...), or ""."""
+    try:
+        return parse_ref(ref).digest or ""
+    except RegistryError:
+        return ""
+
+
 def local_tag(docker: Docker, ref: str) -> Optional[dict]:
     """Details of the image ref's tag points at locally, or None."""
     try:
@@ -572,6 +580,11 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
     if _is_sha(a) and _is_sha(b) and a != b:
         try:
             cmp = gh.compare(repo, a, b)
+            if not cmp:
+                # Not (yet) comparable on GitHub (a revision not pushed, a
+                # private fork): asked again later, never cached for good.
+                out["complete"] = False
+                out["notes"].append("GitHub can't compare these source revisions (yet)")
             if cmp:
                 commits = cmp.get("commits") or []
                 out["total_commits"] = int(cmp.get("total_commits") or len(commits))
