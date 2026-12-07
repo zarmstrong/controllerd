@@ -568,7 +568,7 @@ def check_images(
     from .registry import GitHub
 
     if not settings.check_images:
-        return [], ""
+        return [], "Registry images aren't checked (CONTROLLERD_CHECK_IMAGES=0)"
     previous = (store.snapshot() or {}).get("images") or []
     try:
         rows = images.check_images(

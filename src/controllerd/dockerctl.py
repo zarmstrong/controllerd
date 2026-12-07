@@ -46,6 +46,19 @@ def _secret_files(build: dict, top: dict) -> List[str]:
     return sorted(set(files))
 
 
+def _shared_with(svc: dict) -> List[str]:
+    found = set()
+    for key in ("network_mode", "ipc", "pid"):
+        value = str(svc.get(key) or "")
+        if value.startswith("service:"):
+            found.add(value[len("service:"):])
+    for item in svc.get("volumes_from") or []:
+        name = str(item).split(":", 1)[0]
+        if not str(item).startswith("container:") and name:
+            found.add(name)
+    return sorted(found)
+
+
 class DockerError(Exception):
     pass
 
@@ -151,6 +164,10 @@ class Docker:
                 "image": _unescape(svc.get("image") or ""),
                 "pull_policy": str(svc.get("pull_policy") or ""),
                 "source": _unescape(str(labels.get("controllerd.source") or "")),
+                # Services whose namespaces or volumes this one joins
+                # (network_mode: service:x, volumes_from: [x]): recreating x
+                # alone leaves this one attached to x's old container.
+                "shares": _shared_with(svc),
             }
             build = svc.get("build")
             if isinstance(build, str):
@@ -286,12 +303,16 @@ class Docker:
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 
-    def up_no_deps(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
+    def up_no_deps(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None,
+                   scales: Optional[Dict[str, int]] = None) -> int:
         """Recreate just these services on the image their tag points at now
-        (dependencies are left as they are)."""
+        (dependencies are left as they are). scales: service -> how many
+        replicas run now, kept as they are (one started with `up --scale`
+        would otherwise go back to the compose file's count)."""
         # --pull never: exactly the image just pulled, even for a service
         # whose pull_policy (always) would pull the tag again, maybe newer.
-        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--pull", "never", "--", *services]
+        scale_args = [a for s, n in sorted((scales or {}).items()) for a in ("--scale", f"{s}={n}")]
+        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--pull", "never", *scale_args, "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 

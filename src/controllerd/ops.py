@@ -204,6 +204,10 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
+        joined = images.joined_by(services, running, names)
+        if joined:
+            raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
+                              f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
@@ -223,7 +227,8 @@ class Ops:
             if expected and digest and digest != expected:
                 self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
                          "newer than the changelog shown")
-        code = self.docker.up_no_deps(names, self.log, cancel=self.cancel)
+        scales = {n: len(group["containers"].get(n) or []) for n in names}
+        code = self.docker.up_no_deps(names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c})
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False

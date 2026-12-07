@@ -146,7 +146,7 @@ class ImageDocker(FakeDocker):
         self.image_services = image_services
         self.run_map = run  # container -> image details
         self.local = local or {}  # ref -> details of what the tag points at locally
-        self.pulls, self.ups = [], []
+        self.pulls, self.ups, self.scales = [], [], []
         self.pull_code = 0
         self.pulled = None  # details of the image a pull lands
         self.stuck = False  # up leaves the containers on their old image
@@ -178,8 +178,9 @@ class ImageDocker(FakeDocker):
             self.local[self.image_services[services[0]]] = self.pulled
         return self.pull_code
 
-    def up_no_deps(self, services, log, cancel=None):
+    def up_no_deps(self, services, log, cancel=None, scales=None):
         self.ups.append(list(services))
+        self.scales.append(dict(scales or {}))
         for s in services:  # compose recreates them on what the tag points at
             new = self.local.get(self.image_services[s])
             if new is not None and not self.stuck:
@@ -955,3 +956,94 @@ def test_releases_are_read_past_a_page_of_nightlies():
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "2.0.0"})
     assert [r["tag"] for r in cl["releases"]] == ["v2.0.0"]
     assert gh.calls == 2
+
+
+
+# -- review round 5 ----------------------------------------------------------------------
+
+def test_restart_keeps_the_replica_count(settings, monkeypatch):
+    from pathlib import Path
+
+    from controllerd import dockerctl
+
+    run = {"web_c": details("sha256:w", "nginx", OLD), "web_c2": details("sha256:w", "nginx", OLD),
+           "web_c3": details("sha256:w", "nginx", OLD)}
+    docker = ImageDocker({"web": "nginx:1"}, run)
+    docker.running_map["web"] = ["web_c", "web_c2", "web_c3"]
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images("nginx:1") is True
+    assert docker.scales == [{"web": 3}]
+    seen = []
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    dockerctl.Docker(Path("/tmp")).up_no_deps(["web"], print, scales={"web": 3})
+    assert seen[0][-4:] == ["--scale", "web=3", "--", "web"]
+
+
+def test_a_service_sharing_the_namespace_blocks_the_pull(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    original = docker.compose_services
+
+    def shared():
+        cfg = original()
+        cfg["app"]["shares"] = ["vpn"]
+        return cfg
+
+    docker.compose_services = shared
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert docker.pulls == []
+    reg = FakeRegistry({"qmcgaw/gluetun": NEW, "me/app": OLD}, configs={NEW: {"created": "", "labels": {}}})
+    rows = {r["ref"]: r for r in images.check_images(docker, shared(), registry=reg, github=FakeGitHub())}
+    assert rows["qmcgaw/gluetun:latest"]["blockers"]
+    from controllerd.dockerctl import _shared_with
+
+    assert _shared_with({"network_mode": "service:vpn", "volumes_from": ["data:ro", "container:x"]}) == ["data", "vpn"]
+
+
+def test_denied_with_an_anonymous_token_is_not_public_but_a_token_outage_is_an_error(monkeypatch):
+    import controllerd.registry as registry
+
+    NotPublic = getattr(registry, "NotPublic", None)  # noqa: N806
+    answers = {}
+
+    def fake(url, method="GET", headers=None, cancel=None, max_body=0):
+        if "/token" in url:
+            status = answers["token"]
+            return registry._Response(status, {}, b'{"token": "anon"}' if status == 200 else b"", url)
+        return registry._Response(401, {"www-authenticate": 'Bearer realm="https://auth.example/token",service="r"'}, b"", url)
+
+    monkeypatch.setattr(registry, "_request", fake)
+    ref = parse_ref("me/private:1")
+    answers["token"] = 200  # anonymous token, no rights on the repository
+    with pytest.raises(RegistryError) as denied:
+        registry.Registry().digest(ref)
+    assert NotPublic is not None and isinstance(denied.value, NotPublic)
+    answers["token"] = 503  # the token service is down: a real error
+    with pytest.raises(RegistryError) as down:
+        registry.Registry().digest(ref)
+    assert not isinstance(down.value, NotPublic)
+
+
+def test_a_recently_rebuilt_old_version_still_reads_past_nightlies():
+    stable = [rel("v2.0.0", "2026-01-01T00:00:00Z"), rel("v1.0.0", "2025-06-01T00:00:00Z")]
+    nightlies = [rel(f"nightly-{i}", "2025-01-01T00:00:00Z") for i in range(150)]  # older than the rebuild
+    gh = FakeGitHub({"o/r": nightlies + stable})
+    rebuilt = time.mktime((2026, 6, 1, 0, 0, 0, 0, 0, 0))
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0", "created": rebuilt},
+                          {"version": "2.0.0"})
+    assert [r["tag"] for r in cl["releases"]] == ["v2.0.0"]
+
+
+def test_disabled_image_checks_say_so(client_factory):
+    client, docker, settings = client_factory()
+    settings.check_images = False
+    from controllerd import engine
+
+    rows, error = engine.check_images(settings, docker, Store(settings.data_dir))
+    assert rows == [] and "CONTROLLERD_CHECK_IMAGES" in error
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": rows,
+                                            "images_error": error})
+    page = client.get("/partials/repos").text
+    assert "No running services run a registry image" not in page and "CONTROLLERD_CHECK_IMAGES" in page
