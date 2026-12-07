@@ -2654,3 +2654,24 @@ def test_the_installed_versions_stable_spelling_on_an_older_page_is_found():
         [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
     gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1")]})
     assert "v2.0.0" not in [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]]
+
+
+
+# -- tag-list review round 19 --------------------------------------------------------------
+
+def test_a_flagged_numbered_prerelease_from_stable_keeps_its_earlier_builds():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0-3", pre=True), rel("v2.0.0-2", pre=True), rel("v2.0.0-1", pre=True), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0-3")["releases"]] == ["v2.0.0-3", "v2.0.0-2", "v2.0.0-1"]
+
+
+def test_build_metadata_never_makes_a_stable_image_a_prerelease():
+    gh = FakeGitHub({"o/r": [rel("v2.0.0"), rel("v1.5.0", pre=True), rel("v1.2.0"), rel("v1.0.0")]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0", "2.0.0+dev.1")["releases"]] == ["v2.0.0", "v1.2.0"]
+
+
+def test_a_lagging_moving_line_tag_still_names_its_line():
+    gh = FakeGitHub({"o/r": [rel("v8.1.0"), rel("v8.0.0"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40, "v8.1.0": "c" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7", "image_tag": True},
+                          {"version": "8", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.1.0", "v8.0.0"]

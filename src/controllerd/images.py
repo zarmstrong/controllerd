@@ -494,6 +494,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     plain = {_norm(t) for t in tags if re.fullmatch(r"[vV]?\d+(?:\.\d+)*", t)}
     detailed = {".".join(p.split(".")[:k]) for p in plain for k in range(1, p.count(".") + 1)}
     newest: Dict[str, Tuple[Tuple[int, ...], str]] = {}  # prefix -> (version, commit) of its newest version
+    under: Dict[str, set] = {}  # prefix -> the commits of the versions under it
     if oids is not None:
         for t, oid in oids.items():
             n = _norm(t)
@@ -503,6 +504,7 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
                     prefix = ".".join(n.split(".")[:k])
                     if prefix not in newest or num > newest[prefix][0]:
                         newest[prefix] = (num, oid)
+                    under.setdefault(prefix, set()).add(oid)
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     # An image tag (`8`) names its line: a git tag of that name is the line's
     # moving alias when longer versions are tagged under it, wherever it points.
@@ -511,9 +513,10 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
-                # A line's tag: moving when it points at the newest version
-                # under it, any (with commits known); a fixed `v2` keeps its own.
-                (m.group(1) in lines and (oids[t] == newest.get(m.group(1), ((), ""))[1] if oids is not None
+                # A line's tag: moving when it points at a version under it
+                # (the newest, or one it lags behind); a fixed `v2` on a
+                # commit of its own is a release.
+                (m.group(1) in lines and (oids[t] in under.get(m.group(1), ()) if oids is not None
                                           else m.group(1) in detailed))
                 or (_moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed)):
             continue
@@ -603,6 +606,12 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
             # 1.0.0-rc1 comes before 1.0.0, 2.0.0-rc1 before 2.0.0.
             if shaped and s and s_new and s[1] > s_new[1]:
                 continue  # a later build of the target's version (7.0.3-ls331 after -ls330)
+            if flagged and shaped and s and s_new and num == n_num:
+                # An earlier pre-release build of the target's version (2.0.0-1, -2 for 2.0.0-3).
+                lo, o_cmp = _against(num, o_num, old_exact)
+                if s[1] < s_new[1] and (lo >= o_cmp if o_pre else lo > o_cmp):
+                    found.append(((num, 1, (0, 0), s[1]), key))
+                continue
             if (lo >= o_cmp if o_pre else lo > o_cmp) and (hi < n_cmp if n_pre else hi <= n_cmp):
                 found.append(((num, 1, (0, 0), s[1] if shaped and s else ()), key))
         elif n_pk:
@@ -794,7 +803,7 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
         return
     picked, target_names = pick_tags(listed, old, new)
     tagged = target_names is not None
-    new_pre = not _numeric(_norm(new.get("version", "")))
+    new_pre = not _numeric(_vnorm(_norm(new.get("version", ""))))  # (+dev.1 is build metadata, not a pre-release)
     failed: Optional[RegistryError] = None
     lookups = 0
     try:
