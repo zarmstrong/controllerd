@@ -1,15 +1,16 @@
+{% from "_icons.html" import icon %}
 {% if not snap %}
 <div class="empty">
-  <p>No snapshot yet. Run <strong>Check now</strong> to fetch every repo and image.</p>
+  <p>No snapshot yet. Run <strong>Check for updates</strong> to fetch every repo and image.</p>
 </div>
 {% else %}
-<h2 class="section-title" data-kind="source">Built from source <span class="muted">{{ repos|length }}</span></h2>
+<h2 class="section-title" data-kind="source">{{ icon("code") }}Built from source <span class="muted">{{ repos|length }}</span></h2>
 {% if not repos %}<p class="empty" data-kind="source">No running services are built from a checkout under /opt.</p>{% endif %}
 {% endif %}
 <div class="repo-list">
 {% for r in repos %}
   {% set attention = r.state not in ('ok', 'off-default') %}
-  <article class="repo state-{{ r.state }}" data-kind="source" data-group="{{ 'attention' if attention else 'ok' }}">
+  <article class="repo state-{{ r.state }}{{ ' repo-quiet' if not attention else '' }}" data-kind="source" data-group="{{ 'attention' if attention else 'ok' }}">
     <div class="repo-main">
       <div class="repo-title">
         {% if r.web_url %}<a href="{{ r.web_url }}" target="_blank" rel="noopener noreferrer">{{ r.name }}</a>{% else %}{{ r.name }}{% endif %}
@@ -36,7 +37,7 @@
       {% endif %}
       {% if r.incoming %}
       <details class="incoming" data-key="in:{{ r.path }}">
-        <summary>{{ r.incoming|length }}{% if r.behind > r.incoming|length %} of {{ r.behind }}{% endif %} incoming commit{{ 's' if r.behind != 1 }}</summary>
+        <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("commit") }}<span>{{ r.incoming|length }}{% if r.behind > r.incoming|length %} of {{ r.behind }}{% endif %} incoming commit{{ 's' if r.behind != 1 }}</span></summary>
         <ol>
           {% for cmt in r.incoming %}
           <li>
@@ -52,17 +53,18 @@
     <div class="repo-actions">
       {% set blocked = r.blockers|length > 0 %}
       {% if r.state == 'update' %}
-        <button class="btn btn-primary" data-action="update" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% endif %}
-                data-confirm="Pull {{ r.behind }} commit(s) into {{ r.name }} and rebuild what changed?">Pull &amp; build</button>
+        <button class="btn btn-primary" data-action="update" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% else %}title="git pull, then rebuild and restart the services whose code changed"{% endif %}
+                data-confirm="Pull {{ r.behind }} commit(s) into {{ r.name }} and rebuild what changed?">{{ icon("download") }}<span class="btn-text"><span>Pull &amp; build</span><small>{{ r.behind }} new commit{{ 's' if r.behind != 1 }}</small></span></button>
       {% elif r.state == 'rebuild' %}
-        <button class="btn btn-primary" data-action="update" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% endif %}
-                data-confirm="Rebuild {{ r.stale_services|join(', ') }}?">Rebuild stale</button>
+        <button class="btn btn-primary" data-action="update" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% else %}title="Rebuild and restart the services whose image is older than the code"{% endif %}
+                data-confirm="Rebuild {{ r.stale_services|join(', ') }}?">{{ icon("build") }}<span class="btn-text"><span>Rebuild stale</span><small>{{ r.stale_services|join(', ') }}</small></span></button>
       {% elif r.state in ('off-default-updates', 'off-default') %}
-        <button class="btn {{ 'btn-warn' if r.state == 'off-default-updates' else 'btn-ghost' }}" data-action="switch" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% endif %}
-                data-confirm="Switch {{ r.name }} from {{ r.branch or 'detached HEAD' }} to {{ r.default_branch }}, pull and rebuild?">Switch to {{ r.default_branch or 'main' }} &amp; build</button>
+        <button class="btn {{ 'btn-warn' if r.state == 'off-default-updates' else 'btn-secondary' }}" data-action="switch" data-repo="{{ r.path }}" {% if blocked %}disabled title="{{ r.blockers|join('; ') }}"{% else %}title="Check out {{ r.default_branch or 'main' }}, pull and rebuild"{% endif %}
+                data-confirm="Switch {{ r.name }} from {{ r.branch or 'detached HEAD' }} to {{ r.default_branch }}, pull and rebuild?">{{ icon("switch") }}<span class="btn-text"><span>Switch to {{ r.default_branch or 'main' }} &amp; build</span><small>now on {{ r.branch or 'detached' }}</small></span></button>
       {% endif %}
-      <button class="btn btn-ghost btn-sm" data-action="build" data-repo="{{ r.path }}"
-              data-confirm="Rebuild {{ r.services|join(', ') }} from the current checkout of {{ r.name }} ({{ r.branch or 'detached' }}{% if r.tracked_changes %}, including uncommitted changes{% endif %})?">Rebuild</button>
+      <button class="btn btn-secondary btn-sm" data-action="build" data-repo="{{ r.path }}"
+              title="Rebuild and restart {{ r.services|join(', ') }} from the code checked out now, without pulling"
+              data-confirm="Rebuild {{ r.services|join(', ') }} from the current checkout of {{ r.name }} ({{ r.branch or 'detached' }}{% if r.tracked_changes %}, including uncommitted changes{% endif %})?">{{ icon("build") }}<span>Rebuild</span></button>
     </div>
   </article>
 {% endfor %}
