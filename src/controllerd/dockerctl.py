@@ -282,6 +282,7 @@ class Docker:
         for item in json.loads(res.stdout or "[]"):
             platform = ((item.get("ImageManifestDescriptor") or {}).get("platform") or {})
             out[item.get("Name", "").lstrip("/")] = {
+                "id": item.get("Id", ""),
                 "image": item.get("Image", ""),
                 "platform": {k: platform.get(k, "") for k in ("os", "architecture", "variant")} if platform else {},
             }

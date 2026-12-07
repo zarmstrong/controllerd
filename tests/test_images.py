@@ -164,7 +164,7 @@ class ImageDocker(FakeDocker):
         return {c: self.run_map[c]["id"] for c in containers if c in self.run_map}
 
     def container_info(self, containers):
-        return {c: {"image": self.run_map[c]["id"], "platform": self.platforms.get(c, {})}
+        return {c: {"id": f"{abs(hash(c)):x}0000", "image": self.run_map[c]["id"], "platform": self.platforms.get(c, {})}
                 for c in containers if c in self.run_map}
 
     def image_details(self, names):
@@ -1115,3 +1115,138 @@ def test_a_container_of_another_platform_doesnt_borrow_the_defaults_labels():
     [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
     assert row["installed"].get("version", "") == ""
     assert any("platform" in n for n in row["notes"])
+
+
+
+# -- review round 7 ----------------------------------------------------------------------
+
+def test_joining_a_container_by_id_blocks_the_pull(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD), "app_c": details("sha256:a", "me/app", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest", "app": "me/app:1"}, run)
+    vpn_id = docker.container_info(["vpn_c"])["vpn_c"]["id"]
+    original = docker.compose_services
+
+    def shared():
+        cfg = original()
+        cfg["app"]["shares"] = ["container:" + vpn_id[:6]]  # an ID prefix
+        return cfg
+
+    docker.compose_services = shared
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("qmcgaw/gluetun:latest")
+
+
+def test_a_body_shorter_than_its_content_length_is_an_error():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b'{"partial": ')
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(RegistryError):
+            _request(f"http://127.0.0.1:{server.server_port}/manifest")
+    finally:
+        server.shutdown()
+
+
+def test_paging_for_a_prerelease_doesnt_stop_at_the_stable_release():
+    page_one = [rel(f"v2.0.{i}") for i in range(99, 0, -1)] + [rel("v1.0.0")]
+    gh = FakeGitHub({"o/r": page_one + [rel("v1.0.0-rc2"), rel("v1.0.0-rc1")]})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0-rc1"},
+                          {"version": "1.0.0-rc2"})
+    assert [r["tag"] for r in cl["releases"]] == ["v1.0.0-rc2"]
+
+
+def test_a_pulled_image_of_the_default_platform_doesnt_label_another_platforms_service():
+    run = {"app_c": details("sha256:idx", "me/app", OLD)}
+    docker = ImageDocker({"app": "me/app:1"}, run, local={"me/app:1": details("sha256:new", "me/app", NEW, "9.9.9-amd64")})
+    docker.platforms = {"app_c": {"os": "linux", "architecture": "arm64", "variant": "v8"}}
+
+    class PerPlatform(FakeRegistry):
+        def config(self, ref, digest, platform):
+            self.calls.append(("config", platform.get("architecture")))
+            return {"created": "", "labels": {"org.opencontainers.image.version": f"2.1.0-{platform.get('architecture')}"}}
+
+    reg = PerPlatform({"me/app": NEW})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["changelog"]["to"] == "2.1.0-arm64"
+
+
+def test_more_tags_than_were_read_is_an_error_not_up_to_date(monkeypatch):
+    import controllerd.registry as registry
+
+    def endless(url, method="GET", headers=None, cancel=None, max_body=0):
+        return registry._Response(200, {"link": '</v2/me/app/tags/list?n=1000&last=x>; rel="next"'}, b'{"tags": ["1.0"]}', url)
+
+    monkeypatch.setattr(registry, "_request", endless)
+    with pytest.raises(RegistryError):
+        registry.Registry().tags(parse_ref("me/app:1.0"), max_pages=3)
+
+
+@pytest.mark.skipif(not (__import__("shutil").which("node") or list(__import__("pathlib").Path("/root/.nvm/versions/node").glob("*/bin/node"))),
+                    reason="node not installed")
+def test_a_changelog_opened_while_a_refresh_loads_stays_open(tmp_path):
+    import shutil
+    import subprocess
+    import textwrap
+    from pathlib import Path
+
+    node = shutil.which("node") or str(sorted(Path("/root/.nvm/versions/node").glob("*/bin/node"))[-1])
+    app_js = Path(__file__).resolve().parent.parent / "src" / "controllerd" / "static" / "app.js"
+    harness = tmp_path / "run.js"
+    harness.write_text(textwrap.dedent("""
+        const fs = require("fs");
+        const els = {};
+        function el(id) {
+          return els[id] || (els[id] = {id, dataset: {}, hidden: false, textContent: "", scrollTop: 0, scrollHeight: 0,
+            clientHeight: 0, classList: {toggle() {}, add() {}, remove() {}}, addEventListener() {}, setAttribute() {},
+            querySelectorAll() { return []; }, querySelector() { return null; }, appendChild() {}, set innerHTML(v) {}});
+        }
+        // #repos: one changelog, replaced by a fresh element when the HTML is set.
+        const repos = el("#repos");
+        let current = {dataset: {key: "cl:x"}, open: false};
+        repos.querySelectorAll = (sel) => {
+          if (sel.includes("[open]")) return current.open ? [current] : [];
+          if (sel.includes("details[data-key]")) return [current];
+          return [];
+        };
+        Object.defineProperty(repos, "innerHTML", {set(v) { current = {dataset: {key: "cl:x"}, open: false}; }});
+        let release;
+        const body = new Promise((r) => { release = r; });
+        let intervals = [];
+        global.window = {confirm: () => true};
+        global.location = {href: "", hash: "", pathname: "/"};
+        global.history = {replaceState() {}};
+        global.CSS = {escape: (s) => s};
+        global.document = {
+          visibilityState: "visible",
+          querySelector: (s) => el(s), querySelectorAll: () => [], addEventListener() {},
+          getElementById: (s) => el("#" + s), createElement: () => el("tmp" + Math.random()),
+          body: el("body"),
+        };
+        global.setInterval = (fn) => intervals.push(fn);
+        global.fetch = async (url) => ({status: 200, ok: true, json: async () => ({}),
+          text: async () => (String(url).includes("repos") ? body : "")});
+        global.EventSource = class { constructor() { this.readyState = 1; } addEventListener() {} close() {} };
+        global.EventSource.CLOSED = 2;
+        eval(fs.readFileSync(process.argv[2], "utf8"));
+        intervals.forEach((fn) => fn());          // the periodic refresh starts loading
+        setTimeout(() => {
+          current.open = true;                     // the reader opens the changelog meanwhile
+          release("<details>");                    // then the new HTML arrives
+          setTimeout(() => console.log(JSON.stringify({open: current.open})), 50);
+        }, 20);
+    """))
+    out = subprocess.run([node, str(harness), str(app_js)], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert '"open":true' in out.stdout

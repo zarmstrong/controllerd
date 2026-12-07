@@ -204,7 +204,9 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        joined = images.joined_by(services, running, names)
+        ids = [i.get("id", "") for i in self.docker.container_info(
+            [c for n in names for c in running.get(n) or []]).values()]
+        joined = images.joined_by(services, running, names, ids)
         if joined:
             raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
                               f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")

@@ -226,6 +226,10 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
                     if size > max_body:
                         raise RegistryError(f"{host}: answer too large")
                     chunks.append(chunk)
+                expected = headers_out.get("content-length", "")
+                if expected.isdigit() and int(expected) != size:
+                    # http.client returns a short body at EOF without complaint.
+                    raise RegistryError(f"{host}: answer cut short ({size} of {expected} bytes)")
             return _Response(status, headers_out, b"".join(chunks), url)
         except (OSError, http.client.HTTPException, ValueError) as exc:
             # Includes a truncated answer (IncompleteRead) and a cut socket.
@@ -350,7 +354,7 @@ class Registry:
         inner = blob.get("config") or {}
         return {"created": blob.get("created", ""), "labels": inner.get("Labels") or {}}
 
-    def tags(self, ref: ImageRef, max_pages: int = 10) -> List[str]:
+    def tags(self, ref: ImageRef, max_pages: int = 25) -> List[str]:
         """Every tag of the repository (paginated by the registry's Link header)."""
         tags: List[str] = []
         path = "tags/list?n=1000"
@@ -364,10 +368,11 @@ class Registry:
                 raise RegistryError(f"{ref.registry}: unreadable tag list") from None
             m = re.search(r"<([^>]+)>\s*;\s*rel=\"?next\"?", resp.headers.get("link", ""))
             if not m:
-                break
+                return tags
             nxt = urllib.parse.urlsplit(m.group(1))
             path = "tags/list?" + nxt.query
-        return tags
+        # Tags come in lexical order: a newer version may be on a page not read.
+        raise RegistryError(f"{ref.familiar} has more than {max_pages * 1000} tags; not all were read")
 
 
 def _pick_platform(manifests: List[dict], want: Dict[str, str]) -> Optional[str]:
