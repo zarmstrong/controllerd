@@ -498,7 +498,12 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     try:
-        releases = gh.releases(repo, enough=lambda rels: _reaches(rels, old) and _settled(rels, old))
+        # A release list is newest-first by publication, not by version: a
+        # newer version can be listed after any older one (maintenance
+        # releases of an older line go up later). So with a version to
+        # look for, read every page there is, up to MAX_RELEASE_PAGES.
+        versioned = bool(tag_shape(_norm(old.get("version", ""))))
+        releases = gh.releases(repo, enough=(lambda rels: False) if versioned else (lambda rels: _reaches(rels, old)))
         picked, how = pick_releases(releases, old, new)
         gap = how == "tags" and not _settled(releases, old) and not gh.exhausted(repo)
         # Complete once the new version's release is there with its notes
@@ -506,7 +511,8 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         out["complete"] = how == "same version" or (
             how == "tags" and not gap and bool(picked) and bool((picked[0].get("body") or "").strip()))
         if gap:
-            out["notes"].append("Releases further back weren't read; some between these versions may be missing")
+            out["notes"].append(f"Only the newest {MAX_RELEASE_PAGES * RELEASES_PER_PAGE} releases were read; "
+                                "some between these versions may be missing")
         out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
         if len(picked) > MAX_RELEASES:
             out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")

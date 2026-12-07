@@ -195,6 +195,9 @@ class Ops:
         services = self.docker.compose_services()
         self._services = services
         running = self.docker.running()
+        # Replicas as the action starts, also those in restart backoff: one
+        # that gives up during the pull is still one to bring back.
+        active_before = self.docker.active()
         group = images.discover(self.docker, services, running).get(ref)
         if not group:
             raise ActionError(f"no running service uses {ref} as its image now; run a check")
@@ -204,7 +207,7 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        self._refuse_joined(ref, names, services, self.docker.active())
+        self._refuse_joined(ref, names, services, active_before)
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         self.log(f"{ref}: pulling for {', '.join(names)}")
@@ -236,7 +239,8 @@ class Ops:
                          "newer than the changelog shown")
         # Every replica, also one in restart backoff: --scale is what stays.
         active = self.docker.active()
-        scales = {n: max(len(group["containers"].get(n) or []), len(active.get(n) or [])) for n in names}
+        scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
+                  for n in names}
         code = self.docker.up_no_deps(names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c})
         if code != 0:
             self.log(f"docker compose exited with {code}")
