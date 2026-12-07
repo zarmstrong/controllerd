@@ -287,7 +287,11 @@ class Registry:
                 if not params.get("realm"):
                     raise NotPublic(f"{ref.registry}: needs credentials")
                 query = {"service": params.get("service", ""), "scope": params.get("scope") or f"repository:{ref.repository}:pull"}
-                tok = _request(params["realm"] + "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v}),
+                # Keep a query the realm already has (?tenant=...).
+                realm = urllib.parse.urlsplit(params["realm"])
+                pairs = urllib.parse.parse_qsl(realm.query, keep_blank_values=True)
+                pairs += [(k, v) for k, v in query.items() if v]
+                tok = _request(urllib.parse.urlunsplit(realm._replace(query=urllib.parse.urlencode(pairs))),
                                cancel=self.cancel)
                 if tok.status in (401, 403):
                     raise NotPublic(f"{ref.registry}: no anonymous access ({tok.status})")

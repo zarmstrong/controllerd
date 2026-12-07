@@ -258,7 +258,11 @@ class Ops:
             on = self.docker.container_images([c for n in names for c in running.get(n, [])])
             behind = sorted({n for n in names for c in running.get(n, []) if on.get(c) != pulled["id"]})
             if behind:
-                self.log(f"Still running an older image after the restart: {', '.join(behind)}")
+                # Compose starts what the tag names when it creates the
+                # containers; there is no pinning it to an image ID. Another
+                # client retagging meanwhile shows up here.
+                self.log(f"After the restart, {', '.join(behind)} run(s) another image than the one pulled "
+                         f"({pulled['id'][:19]}...): an older one, or the tag was moved meanwhile")
                 return False
         if pulled is not None and before_ids and not (set(self._container_ids(names, running)) - before_ids):
             # up recreates only what changed: the pull got the image that

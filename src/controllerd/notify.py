@@ -95,6 +95,9 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
     def prune(notified: dict) -> dict:
         for path in paths:
             row = rows.get(path)
+            if row is not None and row.get("kind") == "image" and row["state"] == images.NOT_PUBLIC \
+                    and str(notified.get(path, "")).startswith("image:"):
+                continue  # refused access says nothing about the announced digest (as in pending())
             if row is None or (not _announced(row) and not row.get("error")):
                 notified.pop(path, None)
                 notified.pop(path + ERROR_SUFFIX, None)

@@ -1710,3 +1710,67 @@ def test_a_pull_of_the_running_image_says_nothing_restarted(settings):
     assert ops.pull_images("mariadb:10.11") is True
     assert not any(line.startswith("Pulled and restarted") for line in logs)
     assert any("nothing to restart" in line for line in logs)
+
+
+
+# -- review round 17 ---------------------------------------------------------------------
+
+def test_a_missing_target_skips_suffixed_releases_of_other_channels():
+    releases = [rel("v1.8.0-develop"), rel("v1.7.0-alpine"), rel("v1.6.0"), rel("v1.0.0")]
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0"}, {"version": "2.0.0"})
+    assert [r["tag_name"] for r in picked] == ["v1.6.0"]
+    releases = [rel("7.0.3-ls329-debug"), rel("7.0.3-ls329"), rel("6.4.4-ls325")]
+    picked, _ = images.pick_releases(releases, {"version": "6.4.4-ls325"}, {"version": "7.0.3-ls330"})
+    assert [r["tag_name"] for r in picked] == ["7.0.3-ls329"]
+
+
+def test_an_action_refresh_during_refused_access_keeps_the_announced_digest(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+
+    def send(snap):
+        return notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t))
+
+    assert send({"repos": [], "images": [image_row(images.UPDATE)]}) == 1
+    refused = {"repos": [], "images": [image_row(images.NOT_PUBLIC, remote={})]}
+    send(refused)
+    notify.forget_resolved(store, refused, [image_row(images.UPDATE)["path"]])  # another image's action refreshes all rows
+    # A check started after that action (an earlier one is held back anyway).
+    assert send({"repos": [], "images": [image_row(images.UPDATE)], "started_at": time.time() + 5}) == 0
+    assert send({"repos": [], "images": [image_row("ok", remote={})], "started_at": time.time() + 6}) == 0
+    assert send({"repos": [], "images": [image_row(images.UPDATE, digest="sha256:" + "9" * 64)],
+                 "started_at": time.time() + 7}) == 1  # a new digest still is news
+
+
+def test_a_token_realm_with_a_query_keeps_it(monkeypatch):
+    import urllib.parse
+
+    import controllerd.registry as registry
+
+    asked = []
+
+    def fake(url, method="GET", headers=None, cancel=None, max_body=0):
+        if "/token" in url:
+            asked.append(url)
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            ok = q.get("tenant") == ["public"] and q.get("service") == ["r"]
+            return registry._Response(200 if ok else 400, {}, b'{"token": "anon"}' if ok else b"", url)
+        if (headers or {}).get("Authorization") == "Bearer anon":
+            return registry._Response(200, {"docker-content-digest": NEW}, b"", url)
+        return registry._Response(401, {"www-authenticate": 'Bearer realm="https://auth.example/token?tenant=public",service="r"'},
+                                  b"", url)
+
+    monkeypatch.setattr(registry, "_request", fake)
+    assert registry.Registry().digest(parse_ref("me/app:1")) == NEW
+
+
+
+def test_a_restart_on_another_image_than_the_pulled_one_says_so(settings):
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:new", "mariadb", NEW)})
+    docker.stuck = True  # what runs after up isn't the image pulled (here: the old one; or a retagged one)
+    logs = []
+    ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
+    assert ops.pull_images("mariadb:10.11") is False
+    assert any("another image than the one pulled" in line and "tag was moved" in line for line in logs)

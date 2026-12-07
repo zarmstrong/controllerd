@@ -355,8 +355,10 @@ class Docker:
         (dependencies are left as they are). scales: service -> how many
         replicas run now, kept as they are (one started with `up --scale`
         would otherwise go back to the compose file's count)."""
-        # --pull never: exactly the image just pulled, even for a service
-        # whose pull_policy (always) would pull the tag again, maybe newer.
+        # --pull never: the image the tag points at locally (just pulled), not
+        # a newer one a service's pull_policy (always) would fetch again.
+        # Compose resolves the tag when it creates the containers; another
+        # client retagging meanwhile is caught by the check afterwards.
         scale_args = [a for s, n in sorted((scales or {}).items()) for a in ("--scale", f"{s}={n}")]
         cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--pull", "never", *scale_args, "--", *services]
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
