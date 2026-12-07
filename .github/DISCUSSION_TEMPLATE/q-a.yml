@@ -1,0 +1,24 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [README](https://github.com/zarmstrong/controllerd#readme) first: it covers the repo states, how "needs rebuild" is decided, registry images and the settings.
+        If controllerd is clearly doing something wrong, open a [bug report](https://github.com/zarmstrong/controllerd/issues/new?template=bug_report.yml) instead. Redact webhook URLs, tokens and passwords from anything you paste.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What you want to know. Name the repo, Compose service or image if it's about one.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: What you see
+      description: The state, notice or output that prompted the question.
+      render: shell
+  - type: input
+    id: commit
+    attributes:
+      label: controllerd commit
+      description: "`git -C /opt/controllerd log -1 --oneline`, if it may matter."

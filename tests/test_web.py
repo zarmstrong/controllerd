@@ -1,5 +1,7 @@
+import html
 import re
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -194,3 +196,47 @@ def test_branding_assets_are_served(client):
         assert r.status_code == 200 and r.headers["content-type"].startswith(kind), path
     page = client.get("/login").text
     assert "/static/favicon.ico" in page and "/static/logo-wordmark.png" in page
+
+
+
+def test_static_assets_are_versioned_by_their_content(client, monkeypatch):
+    import hashlib
+
+    from controllerd import web
+
+    static = Path(web.__file__).parent / "static"
+    expected = hashlib.sha256((static / "app.css").read_bytes() + (static / "app.js").read_bytes()).hexdigest()[:12]
+    page = client.get("/login").text
+    # Not the package version: it stays the same across deploys, and a browser
+    # holding an older app.css renders new markup unstyled.
+    assert f"/static/app.css?v={expected}" in page
+
+
+def test_the_images_tab_says_not_checked_before_the_first_image_check(client, settings):
+    login(client)
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": []})
+    tabs = client.get("/partials/tabs").text
+    assert "not checked" in tabs
+    Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": []})
+    assert "not checked" not in client.get("/partials/tabs").text
+
+
+
+def test_update_all_says_it_also_rebuilds_stale_services(client):
+    # (review r1) update-all also picks repos whose services are only stale (state rebuild).
+    login(client)
+    page = client.get("/").text
+    button = re.search(r'<button[^>]*data-endpoint="/api/update-all".*?</button>', page, re.S).group(0)
+    assert "stale" in button and "restart" in button
+
+
+
+def test_a_failed_or_disabled_image_check_isnt_zero_images(client, settings):
+    # (review r2) engine.check_all saves an error and no rows when docker can't be read or checks are off.
+    login(client)
+    for error in ("images not checked: docker is down", "Registry images aren't checked (CONTROLLERD_CHECK_IMAGES=0)"):
+        Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [],
+                                                "images": [], "images_error": error})
+        tabs = client.get("/partials/tabs").text
+        assert "not checked" in tabs and "Images<span" not in tabs.replace("\n", "")
+        assert html.unescape(tabs).count(error) == 1  # the reason, on hover

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -249,6 +250,14 @@ def client_ip(request: Request) -> str:
     return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
 
 
+def asset_version() -> str:
+    """A short hash of the console's stylesheet and script."""
+    digest = hashlib.sha256()
+    for name in ("app.css", "app.js"):
+        digest.update((HERE / "static" / name).read_bytes())
+    return digest.hexdigest()[:12]
+
+
 def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True) -> FastAPI:
     settings = settings or Settings.from_env()
     console = Console(settings, ops_factory)
@@ -256,6 +265,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
     templates.env.globals["version"] = __version__
+    # Cache-busts the stylesheet and script by their content, not the package
+    # version (which doesn't change between deploys): a browser holding the
+    # old app.css would render the new markup unstyled.
+    templates.env.globals["asset_version"] = asset_version()
     templates.env.globals["labels"] = engine.STATE_LABELS
 
     @asynccontextmanager
@@ -401,6 +414,12 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "all": len(repos) + len(image_rows),
             "source": len(repos),
             "images": len(image_rows),
+            # Before the first image check (right after a deploy that added
+            # it), the tab says "not checked yet" rather than 0.
+            # A failed or disabled image check saves an error and no rows
+            # (or the last check's): that isn't "0 images" either.
+            "images_checked": bool(snap) and snap.get("images") is not None and bool(image_rows or not snap.get("images_error")),
+            "images_error": (snap or {}).get("images_error") or "",
             # Rows with something to act on, per tab (the badge on each tab).
             "source_todo": sum(1 for r in repos if r["state"] not in (engine.OK, engine.OFF_DEFAULT)),
             "images_todo": sum(1 for r in image_rows if r["state"] in (images.UPDATE, images.RESTART, images.ERROR)),

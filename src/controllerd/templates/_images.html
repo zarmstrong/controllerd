@@ -1,9 +1,11 @@
+{% from "_icons.html" import icon %}
 {% macro releases_list(cl, key) %}
   {% if cl.releases %}
   <div class="releases">
     {% for rel in cl.releases %}
     <details class="release" data-key="{{ key }}:{{ rel.tag }}">
       <summary>
+        {{ icon("chevron", "chev") }}
         {% if rel.url %}<a href="{{ rel.url }}" target="_blank" rel="noopener noreferrer">{{ rel.name or rel.tag }}</a>{% else %}{{ rel.name or rel.tag }}{% endif %}
         {% if rel.prerelease %}<span class="pill">pre-release</span>{% endif %}
         {% if rel.tag_only %}<span class="pill">tag only</span>{% endif %}
@@ -16,10 +18,10 @@
   </div>
   {% endif %}
 {% endmacro %}
-<h2 class="section-title" data-kind="image">Registry images <span class="muted">{{ images|length }}</span></h2>
+<h2 class="section-title" data-kind="image">{{ icon("box") }}Registry images <span class="muted">{{ images|length }}</span></h2>
 {% if snap.images_error %}<p class="empty" data-kind="image">{{ snap.images_error }}</p>{% endif %}
 {% if not images and not snap.images_error %}
-<p class="empty" data-kind="image">{% if 'images' in snap %}No running services run a registry image.{% else %}Images haven't been checked yet. Run <strong>Check now</strong>.{% endif %}</p>
+<p class="empty" data-kind="image">{% if 'images' in snap %}No running services run a registry image.{% else %}Images haven't been checked yet. Run <strong>Check for updates</strong>.{% endif %}</p>
 {% endif %}
 <div class="repo-list">
 {% for i in images %}
@@ -28,12 +30,12 @@
   {% set new = i.remote or {} %}
   {% set inst = i.installed or {} %}
   {% set group = 'attention' if attention else ('unchecked' if i.state in ('local-image', 'not-public') else 'ok') %}
-  <article class="repo image state-{{ i.state }}" data-kind="image" data-group="{{ group }}">
+  <article class="repo image state-{{ i.state }}{{ ' repo-quiet' if not attention else '' }}" data-kind="image" data-group="{{ group }}">
     <div class="repo-main">
       <div class="repo-title">
         {% if i.web_url %}<a href="{{ i.web_url }}" target="_blank" rel="noopener noreferrer">{{ i.ref }}</a>{% else %}{{ i.ref }}{% endif %}
         <span class="badge badge-{{ i.state }}">{{ i.label }}</span>
-        {% if i.source_url %}<a class="pill" href="{{ i.source_url }}" target="_blank" rel="noopener noreferrer" title="source repository">source</a>{% endif %}
+        {% if i.source_url %}<a class="pill pill-link" href="{{ i.source_url }}" target="_blank" rel="noopener noreferrer" title="source repository">source {{ icon("external") }}</a>{% endif %}
       </div>
       <div class="repo-meta">
         <span class="ver" title="installed{% if inst.digest %}: {{ inst.digest }}{% endif %}">
@@ -58,10 +60,10 @@
       {% endif %}
       {% if cl %}
       <details class="incoming changelog" data-key="cl:{{ i.ref }}">
-        <summary>
-          Changelog{% if cl.from or cl.to %}: {{ cl.from or '?' }} → {{ cl.to or '?' }}{% endif %}
+        <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("notes") }}<span>
+          What changed{% if cl.from or cl.to %}: {{ cl.from or '?' }} → {{ cl.to or '?' }}{% endif %}
           {% if cl.releases %} · {{ cl.releases|length }} version{{ 's' if cl.releases|length != 1 }}{% endif %}
-          {% if cl.total_commits %} · {{ cl.total_commits }} commit{{ 's' if cl.total_commits != 1 }}{% endif %}
+          {% if cl.total_commits %} · {{ cl.total_commits }} commit{{ 's' if cl.total_commits != 1 }}{% endif %}</span>
         </summary>
         {% if cl.notes or cl.error %}
         <ul class="repo-notes">
@@ -89,9 +91,9 @@
       {% if i.newer_tags %}
       {% set tc = i.tag_changelog %}
       <details class="incoming changelog" data-key="tags:{{ i.ref }}">
-        <summary>
+        <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("tag") }}<span>
           Newer tag{{ 's' if i.newer_count != 1 }}: {{ i.newer_tags[:4]|join(', ') }}{% if i.newer_count > 4 %} (+{{ i.newer_count - 4 }}){% endif %}
-          {% if tc and tc.releases %} · {{ tc.releases|length }} version{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}
+          {% if tc and tc.releases %} · {{ tc.releases|length }} version{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}</span>
         </summary>
         <p class="muted pad">Moving to another tag means changing <code>image:</code> in the compose file; controllerd only pulls the tag it is given.</p>
         {% if tc %}
@@ -108,15 +110,16 @@
     </div>
     <div class="repo-actions">
       {% set blocked = (i.blockers or [])|length > 0 %}
+      {% set svcs = (i.services or [])|join(', ') %}
       {% if i.state == 'image-update' %}
-        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
-                data-confirm="Pull {{ i.ref }} and restart {{ (i.services or [])|join(', ') }}{% if i.stale_services and i.stale_services|length < (i.services or [])|length %} (behind: {{ i.stale_services|join(', ') }}){% endif %}?">Pull &amp; restart</button>
+        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% else %}title="docker compose pull, then recreate {{ svcs }} on the new image"{% endif %}
+                data-confirm="Pull {{ i.ref }} and restart {{ svcs }}{% if i.stale_services and i.stale_services|length < (i.services or [])|length %} (behind: {{ i.stale_services|join(', ') }}){% endif %}?">{{ icon("download") }}<span class="btn-text"><span>Pull &amp; restart</span><small>{{ svcs }}</small></span></button>
       {% elif i.state == 'image-restart' %}
-        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
-                data-confirm="Restart {{ (i.services or [])|join(', ') }} on the newer {{ i.ref }} already pulled (pulling again first){% if i.stale_services and i.stale_services|length < (i.services or [])|length %}; behind: {{ i.stale_services|join(', ') }}{% endif %}?">Restart on new image</button>
+        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% else %}title="The new image is pulled already: recreate {{ svcs }} on it"{% endif %}
+                data-confirm="Restart {{ svcs }} on the newer {{ i.ref }} already pulled (pulling again first){% if i.stale_services and i.stale_services|length < (i.services or [])|length %}; behind: {{ i.stale_services|join(', ') }}{% endif %}?">{{ icon("restart") }}<span class="btn-text"><span>Restart on new image</span><small>{{ svcs }}</small></span></button>
       {% elif i.state == 'error' %}
-        <button class="btn btn-ghost btn-sm" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
-                data-confirm="The registry couldn't be checked. Pull {{ i.ref }} anyway and restart {{ i.services|join(', ') }}?">Pull &amp; restart</button>
+        <button class="btn btn-secondary btn-sm" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% else %}title="The registry couldn't be checked: pull anyway and recreate {{ svcs }}"{% endif %}
+                data-confirm="The registry couldn't be checked. Pull {{ i.ref }} anyway and restart {{ svcs }}?">{{ icon("download") }}<span>Pull &amp; restart anyway</span></button>
       {% endif %}
     </div>
   </article>

@@ -1,0 +1,84 @@
+name: Bug report
+description: controllerd did something wrong, or told you something untrue
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions and "is this expected?" go to [Q&A](https://github.com/zarmstrong/controllerd/discussions/categories/q-a) instead.
+        **Redact secrets** before pasting anything: the Discord webhook URL, `CONTROLLERD_GITHUB_TOKEN`, registry tokens, `.env` values and anything from `data/users.json` or `data/session.key`.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Repo status (update available, needs rebuild, diverged, ...)
+        - Pull, switch or rebuild
+        - Registry images and changelogs
+        - Pull & restart of registry images
+        - Discord notices
+        - Web console
+        - Sign-in and users
+        - CLI
+        - Scheduled checks
+        - Deploy (build.sh, helper container)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What controllerd did or showed. Name the repo, Compose service or image it was about.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: What it should have done or shown instead, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands run or buttons clicked, and the repo's git state at the time (branch, ahead/behind, uncommitted changes) if it matters.
+      placeholder: |
+        1. On `/opt/foo`, commit a change to `Dockerfile` without building
+        2. `bin/controllerd status`
+        3. foo shows "Up to date"
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or job log
+      description: CLI output, the console job log (`data/logs/`), or `docker logs controllerd`. Redact secrets.
+      render: shell
+  - type: input
+    id: commit
+    attributes:
+      label: controllerd commit
+      description: "`git -C /opt/controllerd log -1 --oneline`. Note it if the running container was built from an older commit."
+      placeholder: "9ab0291 fix: a failed or disabled image check shows images as not checked, not 0"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it ran
+      multiple: true
+      options:
+        - Web console (container)
+        - CLI on the host (bin/controllerd)
+        - CLI in the container (docker exec)
+        - Scheduled check
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched open and closed issues for this.
+          required: true
+        - label: I removed webhook URLs, tokens and passwords from everything above.
+          required: true

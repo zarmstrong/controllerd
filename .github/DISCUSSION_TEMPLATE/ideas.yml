@@ -1,0 +1,31 @@
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For ideas still being shaped. Once it's clear what should change, open a [feature request](https://github.com/zarmstrong/controllerd/issues/new?template=feature_request.yml) and link this discussion.
+  - type: textarea
+    id: idea
+    attributes:
+      label: Idea
+      description: What controllerd could do differently, and the problem behind it.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Repo status and rebuilds
+        - Registry images and changelogs
+        - Discord notices
+        - Web console
+        - CLI
+        - Settings (.env)
+        - Deploy
+        - Other
+  - type: textarea
+    id: open-questions
+    attributes:
+      label: Open questions
+      description: What's undecided, and the trade-offs you see (safety, GitHub or registry rate limits, noise in Discord).

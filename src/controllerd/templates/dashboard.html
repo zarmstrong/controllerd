@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_icons.html" import icon %}
 {% block body %}
 <header class="topbar">
   <div class="brand">
@@ -9,7 +10,7 @@
     <span class="whoami">{{ user }}</span>
     <form method="post" action="/logout">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <button class="btn btn-ghost btn-sm" type="submit">Sign out</button>
+      <button class="btn btn-secondary btn-sm" type="submit">{{ icon("logout") }}<span>Sign out</span></button>
     </form>
   </div>
 </header>
@@ -19,25 +20,32 @@
     <div id="tabs">{% include "_tabs.html" %}</div>
 
     <div class="toolbar">
-      <div>
-        <h1 id="tab-title" data-all="Services" data-source="Built from source" data-image="Registry images">Services</h1>
+      <div class="toolbar-text">
+        <h1 id="tab-title" data-all="All services" data-source="Built from source" data-image="Registry images">All services</h1>
         <p class="muted" id="checked-at">{% include "_checked-at.html" %}</p>
       </div>
       <div class="toolbar-actions">
-        <button class="btn btn-ghost" data-endpoint="/api/check">Check now</button>
+        <button class="btn btn-secondary" data-endpoint="/api/check"
+                title="Fetch every repo and ask the registries for new images. Changes nothing.">
+          {{ icon("refresh") }}<span class="btn-text"><span>Check for updates</span><small>fetch only, changes nothing</small></span>
+        </button>
         <button class="btn btn-primary" data-endpoint="/api/update-all" data-tabs="all source"
-                data-confirm="Pull and rebuild every repo that is on main/master and has updates?">
-          Update all on main
+                title="For every repo on main/master: pull new commits, and rebuild and restart its services that are behind the code (stale ones too, with no new commits)"
+                data-confirm="For every repo on main/master: pull new commits and rebuild and restart the services that are behind (including stale ones)?">
+          {{ icon("download") }}<span class="btn-text"><span>Update all on main</span><small>pull, rebuild &amp; restart what's behind</small></span>
         </button>
       </div>
     </div>
 
     <div id="summary">{% include "_summary.html" %}</div>
 
-    <div class="filters" role="group" aria-label="Filter">
-      <button class="chip active" data-filter="all">All</button>
-      <button class="chip" data-filter="attention">Needs action</button>
-      <button class="chip" data-filter="ok">Up to date</button>
+    <div class="filters" role="group" aria-label="Show">
+      <span class="filters-label">Show</span>
+      <div class="segmented">
+        <button class="chip active" data-filter="all">Everything</button>
+        <button class="chip" data-filter="attention">{{ icon("alert") }}Needs action</button>
+        <button class="chip" data-filter="ok">{{ icon("check") }}Up to date</button>
+      </div>
     </div>
 
     <div id="repos">{% include "_repos.html" %}</div>
@@ -47,12 +55,12 @@
     <section class="panel console" id="console" data-current="{{ current.id if current else '' }}">
       <header class="panel-head">
         <div>
-          <h2 id="console-title">Console</h2>
-          <p class="muted" id="console-sub">Pick a job to see its output</p>
+          <h2><span class="h-icon">{{ icon("terminal") }}</span><span id="console-title">Console</span></h2>
+          <p class="muted" id="console-sub">Pick a job below to see its output</p>
         </div>
         <div class="console-actions">
           <span class="status-dot" id="console-status" data-status="idle"></span>
-          <button class="btn btn-danger btn-sm" id="cancel-job" hidden>Cancel</button>
+          <button class="btn btn-danger btn-sm" id="cancel-job" hidden>{{ icon("stop") }}<span>Cancel job</span></button>
         </div>
       </header>
       <pre class="log" id="log" aria-live="polite"></pre>
@@ -67,4 +75,4 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 {% endblock %}
-{% block scripts %}<script src="/static/app.js?v={{ version }}" defer></script>{% endblock %}
+{% block scripts %}<script src="/static/app.js?v={{ asset_version }}" defer></script>{% endblock %}
