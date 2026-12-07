@@ -511,7 +511,10 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
         if m and m.group(1) not in labelled and (
-                (m.group(1) in lines and m.group(1) in detailed)
+                # A line's tag: moving when it points at the newest version
+                # under it, any (with commits known); a fixed `v2` keeps its own.
+                (m.group(1) in lines and (oids[t] == newest.get(m.group(1), ((), ""))[1] if oids is not None
+                                          else m.group(1) in detailed))
                 or (_moves(m.group(1), oids[t], newest) if oids is not None else m.group(1) in detailed)):
             continue
         names.setdefault(_norm(t), []).append(t)
@@ -825,8 +828,9 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
             old_v = _vnorm(_norm(old.get("version", "")))
             old_names = [t for t in listed if _vnorm(_norm(t)) == old_v]
             old_rels = [by_tag[t] for t in old_names if by_tag.get(t)]
-            for t in old_names:
-                if old_rels or every or failed or t in by_tag or lookups >= MAX_LOOKUPS:
+            for t in old_names:  # until a stable spelling turns up
+                if any(not x.get("prerelease") for x in old_rels) or every or failed or t in by_tag \
+                        or lookups >= MAX_LOOKUPS:
                     continue
                 lookups += 1
                 try:

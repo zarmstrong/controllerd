@@ -2636,3 +2636,21 @@ def test_a_stable_variant_with_build_metadata_finds_its_plain_tag():
 def test_a_stable_installed_package_release_keeps_its_version_behind_it():
     gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0-1"), rel("v2.0.0")]})
     assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0"]
+
+
+
+# -- tag-list review round 18 --------------------------------------------------------------
+
+def test_a_fixed_integer_image_tag_keeps_its_own_release():
+    gh = FakeGitHub({"o/r": [rel("v2.1"), rel("v2", body="two"), rel("v1.1"), rel("v1")]},
+                    tags={"o/r": {"v1": "a" * 40, "v1.1": "b" * 40, "v2": "c" * 40, "v2.1": "d" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1", "image_tag": True},
+                          {"version": "2", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v2"]
+
+
+def test_the_installed_versions_stable_spelling_on_an_older_page_is_found():
+    newest = [rel("v3.0.0-1", pre=True), rel("2.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0")] + \
+        [rel(f"v9.0.0-nightly.{i}", pre=True) for i in range(96)]
+    gh = FakeGitHub({"o/r": newest + [rel("v2.0.0-1")]})
+    assert "v2.0.0" not in [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]]
