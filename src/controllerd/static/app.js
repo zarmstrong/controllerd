@@ -11,6 +11,9 @@
   let source = null;
   let shownJob = null;
   let filter = "all";
+  const TABS = ["all", "source", "image"];
+  const wanted = String(location.hash || "").slice(1);
+  let tab = TABS.includes(wanted) ? wanted : "all";
 
   // ---------- helpers ----------
   function toast(message, isError) {
@@ -55,19 +58,36 @@
     const res = await fetch("/partials/" + name, { credentials: "same-origin" });
     if (res.status === 401) { location.href = "/login"; return; }
     if (!res.ok) return;
-    $("#" + name).innerHTML = await res.text();
-    if (name === "repos") applyFilter();
+    const el = $("#" + name);
+    // Changelogs and commit lists the reader opened stay open across refreshes.
+    const open = new Set(Array.from(el.querySelectorAll("details[open][data-key]"), (d) => d.dataset.key));
+    el.innerHTML = await res.text();
+    el.querySelectorAll("details[data-key]").forEach((d) => { if (open.has(d.dataset.key)) d.open = true; });
+    if (name === "repos" || name === "tabs") applyFilter();
     if (name === "jobs") markActiveJob();
     tickTimes();
   }
 
   function refreshAll() {
-    return Promise.all([refresh("repos"), refresh("summary"), refresh("jobs"), refresh("checked-at")]);
+    return Promise.all([refresh("repos"), refresh("summary"), refresh("tabs"), refresh("jobs"), refresh("checked-at")]);
   }
 
   function applyFilter() {
-    document.querySelectorAll(".repo").forEach((r) => {
-      r.hidden = filter !== "all" && r.dataset.group !== filter;
+    document.querySelectorAll(".tab[data-tab]").forEach((t) => {
+      const on = t.dataset.tab === tab;
+      t.classList.toggle("active", on);
+      t.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const title = $("#tab-title");
+    if (title) title.textContent = title.dataset[tab] || title.dataset.all;
+    document.querySelectorAll("[data-tabs]").forEach((el) => {
+      el.hidden = !el.dataset.tabs.split(" ").includes(tab);
+    });
+    document.querySelectorAll("#repos [data-kind]").forEach((el) => {
+      const kindOff = tab !== "all" && el.dataset.kind !== tab;
+      // Section titles only help when both kinds are listed together.
+      if (el.classList.contains("section-title")) { el.hidden = tab !== "all"; return; }
+      el.hidden = kindOff || (el.classList.contains("repo") && filter !== "all" && el.dataset.group !== filter);
     });
   }
 
@@ -138,13 +158,15 @@
 
   // ---------- events ----------
   document.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("button[data-endpoint], button[data-action]");
+    const btn = ev.target.closest("button[data-endpoint], button[data-action], button[data-image]");
     if (btn && !btn.disabled) {
       if (btn.dataset.confirm && !window.confirm(btn.dataset.confirm)) return;
-      const url = btn.dataset.endpoint || "/api/repo/" + btn.dataset.action;
+      let url = btn.dataset.endpoint || "/api/repo/" + btn.dataset.action;
+      let body = btn.dataset.repo ? { repo: btn.dataset.repo } : {};
+      if (btn.dataset.image) { url = "/api/image/pull"; body = { ref: btn.dataset.image }; }
       btn.disabled = true;
       try {
-        const data = await post(url, btn.dataset.repo ? { repo: btn.dataset.repo } : {});
+        const data = await post(url, body);
         if (data && data.job) {
           showJob(data.job.id, data.job.title, "running");
           refresh("jobs");
@@ -158,6 +180,13 @@
     }
     const job = ev.target.closest("button[data-job]");
     if (job) { showJob(job.dataset.job, job.dataset.title, job.dataset.status); return; }
+    const tabBtn = ev.target.closest(".tab[data-tab]");
+    if (tabBtn) {
+      tab = tabBtn.dataset.tab;
+      history.replaceState(null, "", tab === "all" ? location.pathname : "#" + tab);
+      applyFilter();
+      return;
+    }
     const chip = ev.target.closest(".chip[data-filter]");
     if (chip) {
       filter = chip.dataset.filter;
@@ -178,6 +207,7 @@
     const btn = document.querySelector('.job[data-job="' + CSS.escape(current) + '"]');
     showJob(current, btn ? btn.dataset.title : "Running job", "running");
   }
+  applyFilter();
   tickTimes();
   setInterval(tickTimes, 30000);
   // Pick up scheduled checks and jobs started from another tab.

@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, notify
+from . import __version__, engine, images, notify
 from .auth import MAX_USERNAME, RateLimiter, Users
 from .config import Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
@@ -136,7 +136,11 @@ class Console:
         ops = self.ops_factory(ctx)
         snap = ops.check(fetch=True)
         notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
-        return f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
+        summary = f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
+        new_images = sum(1 for r in snap.get("images") or [] if r["state"] in (images.UPDATE, images.RESTART))
+        if new_images:
+            summary += f", {new_images} new image(s)"
+        return summary
 
     def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
@@ -171,6 +175,44 @@ class Console:
             return ok if not ok else None
 
         return fn
+
+    def job_image(self, ref: str):
+        def fn(ctx: JobContext):
+            ops = self.ops_factory(ctx)
+            try:
+                ok = ops.pull_images(ref)
+            finally:
+                self._refresh_images_after(ctx, ops)
+            return ok if not ok else None
+
+        return fn
+
+    def _refresh_images_after(self, ctx: JobContext, ops: Ops) -> None:
+        """Like _refresh_after, for the image rows (no registry requests)."""
+        try:
+            if not ctx.cancel.cancelled:
+                ops.refresh_images()
+                return
+        except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
+            if not ctx.cancel.cancelled:
+                ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
+        if self._stop.is_set():
+            return
+
+        class _Fresh:
+            def __init__(self, ctx):
+                self.job, self.log, self.cancel = ctx.job, ctx.log, CancelToken()
+
+        fresh = _Fresh(ctx)
+        timer = threading.Timer(30, fresh.cancel.cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.ops_factory(fresh).refresh_images()
+        except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
+            ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
+        finally:
+            timer.cancel()
 
     # -- scheduler -------------------------------------------------------------
     def scheduler(self) -> None:
@@ -340,19 +382,35 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     def page_context(request: Request, user: str) -> dict:
         snap = console.store.snapshot()
         repos = snap["repos"] if snap else []
+        image_rows = (snap or {}).get("images") or []
+        image_updates = [r for r in image_rows if r["state"] in (images.UPDATE, images.RESTART)]
         counts = {
             # Ready means actionable: blocked ones are counted under attention.
             "updates": sum(1 for r in repos if r.get("auto")),
+            "images": sum(1 for r in image_updates if not r.get("blockers")),
             "off_main": sum(1 for r in repos if r["state"] == engine.OFF_DEFAULT_UPDATES),
-            "attention": sum(1 for r in repos if r["state"] in (engine.DIVERGED, engine.ERROR) or (r["blockers"] and r["state"] != engine.OK)),
-            "ok": sum(1 for r in repos if r["state"] in (engine.OK, engine.OFF_DEFAULT)),
+            "attention": sum(1 for r in repos if r["state"] in (engine.DIVERGED, engine.ERROR) or (r["blockers"] and r["state"] != engine.OK))
+            + sum(1 for r in image_rows if r["state"] == images.ERROR or (r.get("blockers") and r in image_updates)),
+            "ok": sum(1 for r in repos if r["state"] in (engine.OK, engine.OFF_DEFAULT))
+            + sum(1 for r in image_rows if r["state"] in (images.OK, images.NEWER_TAG, images.LOCAL)),
+            "newer_tags": sum(1 for r in image_rows if r.get("newer_tags")),
+        }
+        tabs = {
+            "all": len(repos) + len(image_rows),
+            "source": len(repos),
+            "images": len(image_rows),
+            # Rows with something to act on, per tab (the badge on each tab).
+            "source_todo": sum(1 for r in repos if r["state"] not in (engine.OK, engine.OFF_DEFAULT)),
+            "images_todo": sum(1 for r in image_rows if r["state"] in (images.UPDATE, images.RESTART, images.ERROR)),
         }
         current = console.jobs.current()
         return {
             "user": user,
             "snap": snap,
             "repos": repos,
+            "images": image_rows,
             "counts": counts,
+            "tabs": tabs,
             "auto_count": sum(1 for r in repos if r["auto"]),
             "jobs": console.jobs.list(),
             "current": current,
@@ -371,7 +429,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     @app.get("/partials/{name}", response_class=HTMLResponse)
     def partial(request: Request, name: str):
         user = require_user(request)
-        if name not in {"repos", "jobs", "summary", "checked-at"}:
+        if name not in {"repos", "jobs", "summary", "checked-at", "tabs"}:
             raise HTTPException(status_code=404)
         return templates.TemplateResponse(request, f"_{name}.html", page_context(request, user))
 
@@ -413,6 +471,24 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
             verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
             return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"])
+
+        return await asyncio.to_thread(act)
+
+    @app.post("/api/image/pull")
+    async def api_image_pull(request: Request):
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            body = {}
+
+        def act():
+            require_user(request)
+            ref = str(body.get("ref", "")) if isinstance(body, dict) else ""
+            snap = console.store.snapshot() or {}
+            row = next((r for r in snap.get("images") or [] if r.get("ref") == ref), None)
+            if row is None:
+                return JSONResponse({"error": "Unknown image; run a check first"}, status_code=404)
+            return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"])
 
         return await asyncio.to_thread(act)
 

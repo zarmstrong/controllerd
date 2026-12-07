@@ -10,7 +10,7 @@ import signal
 import sys
 from typing import List, Optional
 
-from . import engine, procs, notify
+from . import engine, images, procs, notify
 from .config import Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -56,6 +56,60 @@ def print_status(snap: dict) -> None:
         print(f"{r['name']:<{width}}  {label} {branch:<12} {'; '.join(extra)}")
     for s in snap["skipped"]:
         print(c(f"skipped {s['service']}: {s['reason']}", "2"))
+    print_images(snap)
+
+
+IMAGE_COLORS = {
+    images.UPDATE: "36", images.RESTART: "36", images.ERROR: "31", images.NEWER_TAG: "35",
+    images.LOCAL: "2", images.OK: "32",
+}
+
+
+def print_images(snap: dict) -> None:
+    rows = snap.get("images") or []
+    if snap.get("images_error"):
+        print()
+        print(c(snap["images_error"], "31"))
+    if not rows:
+        return
+    print()
+    print(c("Registry images:", "1"))
+    width = max([len(r["ref"]) for r in rows] + [4])
+    for r in rows:
+        extra = []
+        cl = r.get("changelog") or {}
+        if r["state"] in (images.UPDATE, images.RESTART):
+            if cl.get("from") or cl.get("to"):
+                extra.append(f"{cl.get('from') or '?'} -> {cl.get('to') or '?'}")
+            if cl.get("releases"):
+                extra.append(f"{len(cl['releases'])} release(s)")
+            if cl.get("total_commits"):
+                extra.append(f"{cl['total_commits']} commit(s)")
+            extra.append("services: " + ", ".join(r.get("stale_services") or r["services"]))
+        if r.get("newer_tags"):
+            extra.append("newer tags: " + ", ".join(r["newer_tags"][:3]) + (" ..." if r.get("newer_count", 0) > 3 else ""))
+        extra += r.get("blockers") or []
+        if r.get("error"):
+            extra.append(r["error"])
+        label = c(f"{r['label']:<29}", IMAGE_COLORS.get(r["state"], "0"))
+        print(f"{r['ref']:<{width}}  {label} {'; '.join(extra)}")
+
+
+def print_changelog(row: dict) -> None:
+    for title, cl in (("Changelog", row.get("changelog")), (f"Up to {(row.get('newer_tags') or ['?'])[0]}", row.get("tag_changelog"))):
+        if not cl:
+            continue
+        print(c(f"{title}: {cl.get('from') or '?'} -> {cl.get('to') or '?'}", "1"))
+        for n in ([cl["error"]] if cl.get("error") else []) + cl.get("notes", []):
+            print(f"  ({n})")
+        for rel in cl.get("releases", []):
+            print(c(f"  == {rel['name'] or rel['tag']}  {rel.get('url', '')}", "36"))
+            for line in (rel.get("body") or "").splitlines()[:40]:
+                print("     " + line)
+        if cl.get("commits"):
+            print(f"  {cl.get('total_commits')} commit(s) in the image's source: {cl.get('compare_url', '')}")
+            for cmt in cl["commits"][:15]:
+                print(f"    {cmt['sha'][:8]} {cmt['subject']}")
 
 
 def cmd_status(settings: Settings, store: Store, args) -> int:
@@ -238,6 +292,41 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
                 _after_action(ops, store, [args.repo])
 
 
+def cmd_pull(settings: Settings, store: Store, args) -> int:
+    """Pull a registry image and restart the services that run it."""
+    ops = Ops(settings, store, log)
+    if args.changelog:  # read-only: the last check's answer, no lock needed
+        row = ops.find_image(args.image)
+        print(f"{row['ref']}: {row['label']}")
+        print_changelog(row)
+        return 0
+    interrupted = False
+    with store.run_lock(timeout=args.wait_lock):
+        try:
+            if not store.snapshot():
+                ops.check(fetch=True)
+            row = ops.find_image(args.image)
+            if not args.yes:
+                print(f"{row['ref']}: {row['label']}")
+                print_changelog(row)
+                if sys.stdin.isatty() and not ask(f"Pull {row['ref']} and restart {', '.join(row['services'])}?"):
+                    return 1
+            return 0 if ops.pull_images(row["ref"]) else 1
+        except (KeyboardInterrupt, SystemExit):
+            interrupted = True
+            raise
+        finally:
+            # As after the other actions: the dashboard shows what runs now,
+            # and checks that started earlier don't announce what this resolved.
+            if interrupted:
+                _outdate_quickly(store)
+            else:
+                try:
+                    ops.refresh_images()
+                except Exception:  # noqa: BLE001 - the pull's own outcome stands
+                    notify.outdate(store)
+
+
 def cmd_check(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     with store.run_lock(timeout=args.wait_lock):
@@ -337,6 +426,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("repo")
     sp.add_argument("--yes", "-y", action="store_true")
     sp.set_defaults(fn=cmd_switch)
+
+    sp = add("pull", "Pull a registry image and restart the services that run it (see `status` for images)")
+    sp.add_argument("image", help="image reference as in the compose file, or a service name")
+    sp.add_argument("--yes", "-y", action="store_true")
+    sp.add_argument("--changelog", action="store_true", help="only show the changelog of the last check")
+    sp.set_defaults(fn=cmd_pull)
 
     sp = add("check", "Fetch and save a snapshot for the console (and optionally notify Discord)")
     sp.add_argument("--notify", action="store_true")

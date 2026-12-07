@@ -1,0 +1,7 @@
+<nav class="tabs" role="tablist" aria-label="Services">
+  <button class="tab" role="tab" data-tab="all">All <span class="tab-count">{{ tabs.all }}</span></button>
+  <button class="tab" role="tab" data-tab="source">Built from source <span class="tab-count">{{ tabs.source }}</span>
+    {% if tabs.source_todo %}<span class="tab-todo" title="{{ tabs.source_todo }} need action">{{ tabs.source_todo }}</span>{% endif %}</button>
+  <button class="tab" role="tab" data-tab="image">Images <span class="tab-count">{{ tabs.images }}</span>
+    {% if tabs.images_todo %}<span class="tab-todo" title="{{ tabs.images_todo }} need action">{{ tabs.images_todo }}</span>{% endif %}</button>
+</nav>

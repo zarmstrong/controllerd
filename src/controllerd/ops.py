@@ -150,7 +150,92 @@ class Ops:
         self.log(f"Checked {len(snap['repos'])} repos: {summary or 'none found'}")
         for s in snap["skipped"]:
             self.log(f"  skipped {s['service']}: {s['reason']} ({s['context']})")
+        self._log_images(snap)
         return snap
+
+    def _log_images(self, snap: dict) -> None:
+        from . import images
+
+        rows = snap.get("images") or []
+        if snap.get("images_error"):
+            self.log(snap["images_error"])
+        if not rows:
+            return
+        counts: dict = {}
+        for r in rows:
+            counts[r["state"]] = counts.get(r["state"], 0) + 1
+            if r["state"] in (images.UPDATE, images.RESTART, images.ERROR):
+                what = r["error"] or ""
+                cl = r.get("changelog") or {}
+                if cl.get("from") or cl.get("to"):
+                    what = f"{cl.get('from') or '?'} -> {cl.get('to') or '?'}"
+                self.log(f"  {r['ref']}: {r['label']}" + (f" ({what})" if what else ""))
+        summary = ", ".join(
+            f"{n} {images.STATE_LABELS[s].lower()}"
+            for s, n in sorted(counts.items(), key=lambda kv: images.STATE_ORDER.index(kv[0]))
+        )
+        self.log(f"Checked {len(rows)} images: {summary}")
+
+    # -- registry images ---------------------------------------------------------
+    def find_image(self, ref: str) -> dict:
+        """An image row of the last check, by image reference or service name."""
+        rows = (self.store.snapshot() or {}).get("images") or []
+        for key in ("ref", "services"):
+            hits = [r for r in rows if (ref in r[key] if key == "services" else r[key] == ref)]
+            if len(hits) == 1:
+                return hits[0]
+        raise ActionError(f"{ref!r} is not an image of a running service in the last check; run a check first")
+
+    def pull_images(self, ref: str) -> bool:
+        """docker compose pull, then recreate the services that run ref
+        (only those: --no-deps), so they start on the image the tag points at now."""
+        from . import images
+
+        self.cancel.check()
+        services = self.docker.compose_services()
+        self._services = services
+        running = self.docker.running()
+        group = images.discover(self.docker, services, running).get(ref)
+        if not group:
+            raise ActionError(f"no running service uses {ref} as its image now; run a check")
+        names = group["services"]
+        if self.settings.self_service in names:
+            raise ActionError(f"{ref} runs this console ({self.settings.self_service}); update it by hand")
+        row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
+        expected = ((row or {}).get("remote") or {}).get("digest", "")
+        self.log(f"{ref}: pulling for {', '.join(names)}")
+        code = self.docker.pull(names, self.log, cancel=self.cancel)
+        if code != 0:
+            self.log(f"docker compose pull exited with {code}")
+            return False
+        self.cancel.check()
+        if expected:
+            now = [d for d in self.docker.image_details([ref]) if expected in " ".join(d["repo_digests"])]
+            if not now:
+                self.log(f"Note: the registry moved {ref} on since the check ({expected[:19]}...); "
+                         "the image pulled is newer than the changelog shown")
+        code = self.docker.up_no_deps(names, self.log, cancel=self.cancel)
+        if code != 0:
+            self.log(f"docker compose exited with {code}")
+            return False
+        self.log(f"Pulled and restarted: {', '.join(names)}")
+        return True
+
+    def refresh_images(self) -> None:
+        """Re-read what the image services run (no registry requests) and
+        save it to the snapshot, as after a pull."""
+        from . import notify
+
+        snap = self.store.snapshot()
+        if not snap:
+            self.check(fetch=False)
+            return
+        rows, error = engine.check_images(self.settings, self.docker, self.store, remote=False, cancel=self.cancel)
+        self.cancel.check()
+        old_paths = {r["path"] for r in snap.get("images") or []}
+        snap["images"], snap["images_error"] = rows, error
+        self.store.save_snapshot(snap)
+        notify.forget_resolved(self.store, snap, old_paths | {r["path"] for r in rows}, cancel=self.cancel)
 
     # -- building -------------------------------------------------------------
     def _check_dependencies(self, repo: RepoInfo, names: Sequence[str]) -> set:

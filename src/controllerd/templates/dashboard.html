@@ -16,14 +16,16 @@
 
 <main class="layout">
   <section class="main-col">
+    <div id="tabs">{% include "_tabs.html" %}</div>
+
     <div class="toolbar">
       <div>
-        <h1>Source-built services</h1>
+        <h1 id="tab-title" data-all="Services" data-source="Built from source" data-image="Registry images">Services</h1>
         <p class="muted" id="checked-at">{% include "_checked-at.html" %}</p>
       </div>
       <div class="toolbar-actions">
         <button class="btn btn-ghost" data-endpoint="/api/check">Check now</button>
-        <button class="btn btn-primary" data-endpoint="/api/update-all"
+        <button class="btn btn-primary" data-endpoint="/api/update-all" data-tabs="all source"
                 data-confirm="Pull and rebuild every repo that is on main/master and has updates?">
           Update all on main
         </button>
@@ -32,7 +34,7 @@
 
     <div id="summary">{% include "_summary.html" %}</div>
 
-    <div class="filters" role="tablist">
+    <div class="filters" role="group" aria-label="Filter">
       <button class="chip active" data-filter="all">All</button>
       <button class="chip" data-filter="attention">Needs action</button>
       <button class="chip" data-filter="ok">Up to date</button>

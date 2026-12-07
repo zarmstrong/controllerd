@@ -136,11 +136,21 @@ class Docker:
         result = {}
         for name, svc in services.items():
             deps = svc.get("depends_on") or {}
+            labels = svc.get("labels") or {}
+            if isinstance(labels, list):  # ["key=value", ...]
+                pairs = [str(x).partition("=") for x in labels]
+                labels = {k: v for k, _, v in pairs}
+            if not isinstance(labels, dict):
+                labels = {}
             entry = {
                 "build": None,
                 "remote_build": False,
                 "config_hash": "",
                 "depends_on": sorted(deps if isinstance(deps, (dict, list)) else []),
+                # For services that run a registry image (see images.py).
+                "image": _unescape(svc.get("image") or ""),
+                "pull_policy": str(svc.get("pull_policy") or ""),
+                "source": _unescape(str(labels.get("controllerd.source") or "")),
             }
             build = svc.get("build")
             if isinstance(build, str):
@@ -230,6 +240,56 @@ class Docker:
         for item in json.loads(res.stdout or "[]"):
             created[item.get("Id")] = parse_docker_time(item.get("Created", ""))
         return {name: (img, created.get(img)) for name, img in images.items() if img}
+
+    def container_images(self, containers: Sequence[str]) -> Dict[str, str]:
+        """container -> ID of the image it runs."""
+        containers = [c for c in containers if c]
+        if not containers:
+            return {}
+        res = procs.run(["docker", "inspect", "--type", "container", "--", *containers], timeout=60, cancel=self.cancel)
+        if res.returncode != 0 and not res.stdout.strip():
+            raise DockerError("docker inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+        return {item.get("Name", "").lstrip("/"): item.get("Image", "") for item in json.loads(res.stdout or "[]")}
+
+    def image_details(self, names: Sequence[str]) -> List[dict]:
+        """`docker image inspect` of image IDs or references; ones that don't
+        exist locally are left out. Each: id, repo_tags, repo_digests,
+        created (epoch), labels, os, architecture, variant."""
+        names = sorted({n for n in names if n})
+        if not names:
+            return []
+        res = procs.run(["docker", "image", "inspect", "--", *names], timeout=60, cancel=self.cancel)
+        try:
+            items = json.loads(res.stdout or "[]")
+        except ValueError:
+            items = []
+        if res.returncode != 0 and not items and "no such image" not in res.stderr.lower():
+            raise DockerError("docker image inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+        return [
+            {
+                "id": item.get("Id", ""),
+                "repo_tags": item.get("RepoTags") or [],
+                "repo_digests": item.get("RepoDigests") or [],
+                "created": parse_docker_time(item.get("Created", "")),
+                "labels": (item.get("Config") or {}).get("Labels") or {},
+                "os": item.get("Os", ""),
+                "architecture": item.get("Architecture", ""),
+                "variant": item.get("Variant", ""),
+            }
+            for item in items
+        ]
+
+    def pull(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
+        cmd = ["docker", "compose", *ALL_PROFILES, "pull", "--", *services]
+        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+
+    def up_no_deps(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
+        """Recreate just these services on the image their tag points at now
+        (dependencies are left as they are)."""
+        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--", *services]
+        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # "--" keeps a service name from ever being read as an option.

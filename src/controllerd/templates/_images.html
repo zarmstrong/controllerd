@@ -1,0 +1,122 @@
+{% macro releases_list(cl, key) %}
+  {% if cl.releases %}
+  <div class="releases">
+    {% for rel in cl.releases %}
+    <details class="release" data-key="{{ key }}:{{ rel.tag }}">
+      <summary>
+        {% if rel.url %}<a href="{{ rel.url }}" target="_blank" rel="noopener noreferrer">{{ rel.name or rel.tag }}</a>{% else %}{{ rel.name or rel.tag }}{% endif %}
+        {% if rel.prerelease %}<span class="pill">pre-release</span>{% endif %}
+        {% if rel.published %}<span class="muted">· <time data-ts="{{ rel.published|int }}" title="{{ rel.published|clocktime }}">{{ rel.published|reltime }}</time></span>{% endif %}
+      </summary>
+      {% if rel.body %}<pre class="release-notes">{{ rel.body }}{% if rel.truncated %}
+…{% endif %}</pre>{% else %}<p class="muted pad">No release notes.</p>{% endif %}
+    </details>
+    {% endfor %}
+  </div>
+  {% endif %}
+{% endmacro %}
+<h2 class="section-title" data-kind="image">Registry images <span class="muted">{{ images|length }}</span></h2>
+{% if snap.images_error %}<p class="empty" data-kind="image">{{ snap.images_error }}</p>{% endif %}
+{% if not images and not snap.images_error %}
+<p class="empty" data-kind="image">{% if 'images' in snap %}No running services run a registry image.{% else %}Images haven't been checked yet. Run <strong>Check now</strong>.{% endif %}</p>
+{% endif %}
+<div class="repo-list">
+{% for i in images %}
+  {% set attention = i.state in ('image-update', 'image-restart', 'error') %}
+  {% set cl = i.changelog %}
+  {% set new = i.remote or {} %}
+  {% set inst = i.installed or {} %}
+  <article class="repo image state-{{ i.state }}" data-kind="image" data-group="{{ 'attention' if attention else 'ok' }}">
+    <div class="repo-main">
+      <div class="repo-title">
+        {% if i.web_url %}<a href="{{ i.web_url }}" target="_blank" rel="noopener noreferrer">{{ i.ref }}</a>{% else %}{{ i.ref }}{% endif %}
+        <span class="badge badge-{{ i.state }}">{{ i.label }}</span>
+        {% if i.source_url %}<a class="pill" href="{{ i.source_url }}" target="_blank" rel="noopener noreferrer" title="source repository">source</a>{% endif %}
+      </div>
+      <div class="repo-meta">
+        <span class="ver" title="installed{% if inst.digest %}: {{ inst.digest }}{% endif %}">
+          {{ inst.version or (inst.digest[7:19] if inst.digest else (inst.id[7:19] if inst.id else '?')) }}
+        </span>
+        {% if i.state in ('image-update', 'image-restart') %}
+          <span class="arrow" aria-hidden="true">→</span>
+          <span class="ver ver-new" title="new: {{ new.digest }}">{{ new.version if new.version and new.version != inst.version else (new.digest[7:19] if new.digest else '?') }}</span>
+        {% endif %}
+        {% if inst.created %}<span class="pill" title="installed image built {{ inst.created|clocktime }}">built <time data-ts="{{ inst.created|int }}">{{ inst.created|reltime }}</time></span>{% endif %}
+        {% if new.created and i.state in ('image-update', 'image-restart') %}<span class="pill pill-info" title="new image built {{ new.created|clocktime }}">new built <time data-ts="{{ new.created|int }}">{{ new.created|reltime }}</time></span>{% endif %}
+        {% for s in i.services or [] %}
+          <span class="svc {{ 'svc-stale' if s in i.stale_services else '' }}" title="{{ 'runs an older image' if s in i.stale_services else 'compose service' }}">{{ s }}</span>
+        {% endfor %}
+      </div>
+      {% if i.blockers or i.notes or i.error %}
+      <ul class="repo-notes">
+        {% for b in i.blockers or [] %}<li class="note-block">{{ b }}</li>{% endfor %}
+        {% if i.error %}<li class="note-block">{{ i.error }}</li>{% endif %}
+        {% for n in i.notes or [] %}<li>{{ n }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+      {% if cl %}
+      <details class="incoming changelog" data-key="cl:{{ i.ref }}">
+        <summary>
+          Changelog{% if cl.from or cl.to %}: {{ cl.from or '?' }} → {{ cl.to or '?' }}{% endif %}
+          {% if cl.releases %} · {{ cl.releases|length }} release{{ 's' if cl.releases|length != 1 }}{% endif %}
+          {% if cl.total_commits %} · {{ cl.total_commits }} commit{{ 's' if cl.total_commits != 1 }}{% endif %}
+        </summary>
+        {% if cl.notes or cl.error %}
+        <ul class="repo-notes">
+          {% if cl.error %}<li class="note-block">{{ cl.error }}</li>{% endif %}
+          {% for n in cl.notes %}<li>{{ n }}</li>{% endfor %}
+        </ul>
+        {% endif %}
+        {{ releases_list(cl, "rel:" ~ i.ref) }}
+        {% if cl.commits %}
+        <p class="sub-head">Commits in the image's source{% if cl.compare_url %} · <a href="{{ cl.compare_url }}" target="_blank" rel="noopener noreferrer">compare on GitHub</a>{% endif %}</p>
+        <ol>
+          {% for cmt in cl.commits %}
+          <li>
+            {% if cmt.url %}<a href="{{ cmt.url }}" target="_blank" rel="noopener noreferrer"><code>{{ cmt.sha[:8] }}</code></a>{% else %}<code>{{ cmt.sha[:8] }}</code>{% endif %}
+            <span class="subject">{{ cmt.subject }}</span>
+            {% if cmt.author %}<span class="muted">{{ cmt.author }}</span>{% endif %}
+          </li>
+          {% endfor %}
+        </ol>
+        {% if cl.total_commits > cl.commits|length %}<p class="muted pad">… {{ cl.total_commits - cl.commits|length }} older commit(s) on GitHub.</p>{% endif %}
+        {% endif %}
+        {% if not cl.releases and not cl.commits and not cl.notes and not cl.error %}<p class="muted pad">No changelog found for this image.</p>{% endif %}
+      </details>
+      {% endif %}
+      {% if i.newer_tags %}
+      {% set tc = i.tag_changelog %}
+      <details class="incoming changelog" data-key="tags:{{ i.ref }}">
+        <summary>
+          Newer tag{{ 's' if i.newer_count != 1 }}: {{ i.newer_tags[:4]|join(', ') }}{% if i.newer_count > 4 %} (+{{ i.newer_count - 4 }}){% endif %}
+          {% if tc and tc.releases %} · {{ tc.releases|length }} release{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}
+        </summary>
+        <p class="muted pad">Moving to another tag means changing <code>image:</code> in the compose file; controllerd only pulls the tag it is given.</p>
+        {% if tc %}
+          {% if tc.notes or tc.error %}
+          <ul class="repo-notes">
+            {% if tc.error %}<li class="note-block">{{ tc.error }}</li>{% endif %}
+            {% for n in tc.notes %}<li>{{ n }}</li>{% endfor %}
+          </ul>
+          {% endif %}
+          {{ releases_list(tc, "tagrel:" ~ i.ref) }}
+        {% endif %}
+      </details>
+      {% endif %}
+    </div>
+    <div class="repo-actions">
+      {% set blocked = (i.blockers or [])|length > 0 %}
+      {% if i.state == 'image-update' %}
+        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
+                data-confirm="Pull {{ i.ref }} and restart {{ (i.stale_services or i.services or [])|join(', ') }}?">Pull &amp; restart</button>
+      {% elif i.state == 'image-restart' %}
+        <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
+                data-confirm="Restart {{ (i.stale_services or i.services or [])|join(', ') }} on the newer {{ i.ref }} already pulled (pulling again first)?">Restart on new image</button>
+      {% elif i.state == 'error' %}
+        <button class="btn btn-ghost btn-sm" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
+                data-confirm="The registry couldn't be checked. Pull {{ i.ref }} anyway and restart {{ i.services|join(', ') }}?">Pull &amp; restart</button>
+      {% endif %}
+    </div>
+  </article>
+{% endfor %}
+</div>

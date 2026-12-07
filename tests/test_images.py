@@ -1,0 +1,471 @@
+"""Registry images: discovery, states, changelogs, pulls, notices and the console tabs."""
+
+import http.server
+import threading
+import time
+
+import pytest
+
+from controllerd import images, notify
+from controllerd.ops import ActionError, Ops
+from controllerd.registry import (
+    ImageRef, RegistryError, _challenge, _request, github_repo, newer_tags, parse_ref, tag_shape,
+)
+from controllerd.store import Store
+
+from conftest import FakeDocker
+
+OLD = "sha256:" + "a" * 64
+NEW = "sha256:" + "b" * 64
+
+
+# -- references and tags ---------------------------------------------------------
+
+@pytest.mark.parametrize("ref,registry,repo,tag,familiar", [
+    ("postgres:17-alpine", "docker.io", "library/postgres", "17-alpine", "postgres"),
+    ("linuxserver/radarr", "docker.io", "linuxserver/radarr", "latest", "linuxserver/radarr"),
+    ("ghcr.io/linuxserver/sabnzbd", "ghcr.io", "linuxserver/sabnzbd", "latest", "ghcr.io/linuxserver/sabnzbd"),
+    ("localhost:5000/app:1", "localhost:5000", "app", "1", "localhost:5000/app"),
+    ("docker.io/library/redis:7", "docker.io", "library/redis", "7", "redis"),
+    ("index.docker.io/kong/kong:3.9.5", "docker.io", "kong/kong", "3.9.5", "kong/kong"),
+])
+def test_parse_ref_normalizes_like_docker(ref, registry, repo, tag, familiar):
+    p = parse_ref(ref)
+    assert (p.registry, p.repository, p.tag, p.familiar) == (registry, repo, tag, familiar)
+
+
+def test_parse_ref_digest_and_garbage():
+    p = parse_ref("postgres@" + OLD)
+    assert (p.tag, p.digest) == ("", OLD)
+    for bad in ("", "Upper/Case", "a b"):
+        with pytest.raises(RegistryError):
+            parse_ref(bad)
+
+
+def test_newer_tags_keep_the_tag_shape():
+    tags = ["v2.197.0", "v2.198.0", "v2.199.0", "v2.199.0-rc1", "2.200.0", "latest", "v2.196.9"]
+    assert newer_tags("v2.197.0", tags) == ["v2.199.0", "v2.198.0"]
+    assert newer_tags("17-alpine", ["18-alpine", "18", "17.1-alpine", "16-alpine"]) == ["18-alpine"]
+    assert newer_tags("latest", tags) == []
+    assert tag_shape("2026.10.26-sha-478bd88") is None  # a commit hash has no order
+
+
+def test_github_repo_from_labels():
+    assert github_repo("https://github.com/linuxserver/docker-radarr") == "linuxserver/docker-radarr"
+    assert github_repo("git@github.com:o/r.git") == "o/r"
+    assert github_repo("https://github.com/o/r/tree/main") == ""  # not a repository URL
+    assert github_repo("https://gitlab.com/o/r") == ""
+
+
+def test_bearer_challenge():
+    params = _challenge('Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:x:pull"')
+    assert params == {"realm": "https://auth.docker.io/token", "service": "registry.docker.io", "scope": "repository:x:pull"}
+
+
+def test_redirects_drop_the_registry_token():
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/blob":
+                self.send_response(307)
+                self.send_header("Location", "/cdn")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"ok": 1}')
+
+        def log_message(self, format, *args):  # noqa: A002 - quiet
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        resp = _request(f"http://127.0.0.1:{server.server_port}/blob", headers={"Authorization": "Bearer secret"})
+    finally:
+        server.shutdown()
+    assert resp.status == 200 and resp.body == b'{"ok": 1}'
+    assert seen == [("/blob", "Bearer secret"), ("/cdn", None)]
+
+
+# -- picking releases -------------------------------------------------------------
+
+def rel(tag, published="2026-11-01T00:00:00Z", body="notes", pre=False):
+    return {"tag_name": tag, "name": tag, "html_url": f"https://github.com/o/r/releases/tag/{tag}",
+            "published_at": published, "body": body, "prerelease": pre}
+
+
+def test_pick_releases_between_version_tags_skips_other_channels():
+    releases = [rel("7.0.3-ls330"), rel("nightly-7.1.1-ls40"), rel("7.0.3-ls329"), rel("develop-7.1-ls2"),
+                rel("6.4.4-ls326"), rel("6.4.4-ls325"), rel("6.4.4-ls324")]
+    picked, how = images.pick_releases(releases, {"version": "6.4.4-ls325"}, {"version": "7.0.3-ls330"})
+    assert how == "tags"
+    assert [r["tag_name"] for r in picked] == ["7.0.3-ls330", "7.0.3-ls329", "6.4.4-ls326"]
+
+
+def test_pick_releases_v_prefix_and_dates():
+    releases = [rel("v3.0.0", "2026-11-10T00:00:00Z"), rel("v2.9.0", "2026-11-05T00:00:00Z"), rel("v2.8.0", "2026-10-01T00:00:00Z")]
+    picked, _ = images.pick_releases(releases, {"version": "2.8.0"}, {"version": "3.0.0"})
+    assert [r["tag_name"] for r in picked] == ["v3.0.0", "v2.9.0"]
+    # Labels that aren't release tags: by the images' creation times.
+    old_t = time.mktime((2026, 11, 1, 0, 0, 0, 0, 0, 0))
+    new_t = time.mktime((2026, 11, 9, 0, 0, 0, 0, 0, 0))
+    picked, how = images.pick_releases(releases, {"version": "main", "created": old_t}, {"version": "main", "created": new_t})
+    assert how == "same version" and picked == []
+    picked, how = images.pick_releases(releases, {"created": old_t}, {"created": new_t})
+    assert how == "time" and [r["tag_name"] for r in picked] == ["v2.9.0"]
+    picked, how = images.pick_releases(releases, {"version": "v1.0.0"}, {"version": "v3.0.0"})
+    assert how == "partial" and [r["tag_name"] for r in picked] == ["v3.0.0", "v2.9.0", "v2.8.0"]
+
+
+# -- checking ------------------------------------------------------------------------
+
+def details(image_id, repo, digest, version="", revision="", source="", created=1000.0):
+    labels = {}
+    if version:
+        labels["org.opencontainers.image.version"] = version
+    if revision:
+        labels["org.opencontainers.image.revision"] = revision
+    if source:
+        labels["org.opencontainers.image.source"] = source
+    return {"id": image_id, "repo_tags": [], "repo_digests": [f"{repo}@{digest}"] if digest else [],
+            "created": created, "labels": labels, "os": "linux", "architecture": "amd64", "variant": ""}
+
+
+class ImageDocker(FakeDocker):
+    """FakeDocker plus image-only services (service -> image ref) and what they run."""
+
+    def __init__(self, image_services, run, local=None, **kw):
+        super().__init__({}, running={s: [f"{s}_c"] for s in image_services}, **kw)
+        self.image_services = image_services
+        self.run_map = run  # container -> image details
+        self.local = local or {}  # ref -> details of what the tag points at locally
+        self.pulls, self.ups = [], []
+        self.pull_code = 0
+
+    def compose_services(self):
+        result = super().compose_services()
+        for n, ref in self.image_services.items():
+            result[n] = {"build": None, "depends_on": [], "image": ref, "pull_policy": "", "source": ""}
+        return result
+
+    def container_images(self, containers):
+        return {c: self.run_map[c]["id"] for c in containers if c in self.run_map}
+
+    def image_details(self, names):
+        out = [d for d in self.run_map.values() if d["id"] in names]
+        for ref in names:
+            if ref in self.local:
+                d = dict(self.local[ref])
+                p = parse_ref(ref)
+                d["repo_tags"] = [f"{p.familiar}:{p.tag}"]
+                out.append(d)
+        return out
+
+    def pull(self, services, log, cancel=None):
+        self.pulls.append(list(services))
+        return self.pull_code
+
+    def up_no_deps(self, services, log, cancel=None):
+        self.ups.append(list(services))
+        return 0
+
+
+class FakeRegistry:
+    def __init__(self, digests, tags=None, configs=None, fail=()):
+        self.digests, self.tag_map, self.configs, self.fail = digests, tags or {}, configs or {}, set(fail)
+        self.calls = []
+
+    def digest(self, ref: ImageRef):
+        self.calls.append(("digest", ref.familiar))
+        if ref.familiar in self.fail:
+            raise RegistryError("registry-1.docker.io: rate limited")
+        return self.digests[ref.familiar]
+
+    def tags(self, ref):
+        self.calls.append(("tags", ref.familiar))
+        return self.tag_map.get(ref.familiar, [])
+
+    def config(self, ref, digest, platform):
+        self.calls.append(("config", ref.familiar))
+        return self.configs[digest]
+
+
+class FakeGitHub:
+    def __init__(self, releases=None, compare=None):
+        self.rel, self.cmp = releases or {}, compare
+        self.calls = 0
+
+    def releases(self, repo):
+        self.calls += 1
+        return self.rel.get(repo, [])
+
+    def compare(self, repo, a, b):
+        self.calls += 1
+        return self.cmp
+
+
+def radarr_setup():
+    run = {"radarr_c": details("sha256:run", "linuxserver/radarr", OLD, "6.4.4-ls325", "1" * 40,
+                               "https://github.com/linuxserver/docker-radarr")}
+    docker = ImageDocker({"radarr": "linuxserver/radarr"}, run)
+    reg = FakeRegistry(
+        {"linuxserver/radarr": NEW},
+        configs={NEW: {"created": "2026-12-06T23:04:57Z", "labels": {
+            "org.opencontainers.image.version": "7.0.3-ls330",
+            "org.opencontainers.image.revision": "2" * 40,
+            "org.opencontainers.image.source": "https://github.com/linuxserver/docker-radarr"}}},
+    )
+    gh = FakeGitHub(
+        {"linuxserver/docker-radarr": [rel("7.0.3-ls330", body="<script>alert(1)</script> New: things"), rel("6.4.4-ls325")]},
+        {"total_commits": 2, "html_url": "https://github.com/x/compare", "commits": [
+            {"sha": "c1" * 20, "html_url": "u1", "commit": {"message": "first\n\nbody", "author": {"name": "bot"}}},
+            {"sha": "c2" * 20, "html_url": "u2", "commit": {"message": "second", "author": {"name": "bot"}}}]},
+    )
+    return docker, reg, gh
+
+
+def test_new_image_with_changelog():
+    docker, reg, gh = radarr_setup()
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert row["state"] == images.UPDATE and row["stale_services"] == ["radarr"]
+    assert row["path"] == "image:linuxserver/radarr" and row["label"] == "New image available"
+    cl = row["changelog"]
+    assert (cl["from"], cl["to"]) == ("6.4.4-ls325", "7.0.3-ls330")
+    assert [r["tag"] for r in cl["releases"]] == ["7.0.3-ls330"]
+    assert [c["subject"] for c in cl["commits"]] == ["second", "first"]  # newest first
+    assert cl["source"] == "https://github.com/linuxserver/docker-radarr"
+
+
+def test_changelog_and_labels_are_reused_by_later_checks():
+    docker, reg, gh = radarr_setup()
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    calls = gh.calls
+    [again] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert gh.calls == calls and ("config", "linuxserver/radarr") not in reg.calls[reg.calls.index(("digest", "linuxserver/radarr"), 1):]
+    assert again["changelog"] == first["changelog"]
+
+
+def test_up_to_date_newer_tags_and_local_images():
+    run = {
+        "auth_c": details("sha256:auth", "supabase/gotrue", OLD),
+        "kong_c": details("sha256:kong", "kong/kong", OLD),
+        "mine_c": details("sha256:mine", "me/app", ""),  # built here: no RepoDigests
+    }
+    docker = ImageDocker({"auth": "supabase/gotrue:v2.197.0", "kong": "kong/kong:3.9.5", "mine": "me/app:dev"}, run)
+    reg = FakeRegistry({"supabase/gotrue": OLD, "kong/kong": OLD},
+                       tags={"supabase/gotrue": ["v2.197.0", "v2.198.0", "v2.199.0"], "kong/kong": ["3.9.5"]})
+    gh = FakeGitHub({"supabase/auth": [rel("v2.199.0"), rel("v2.198.0"), rel("v2.197.0")]})
+    rows = {r["ref"]: r for r in images.check_images(docker, docker.compose_services(), registry=reg, github=gh)}
+    auth = rows["supabase/gotrue:v2.197.0"]
+    assert auth["state"] == images.NEWER_TAG and auth["newer_tags"] == ["v2.199.0", "v2.198.0"]
+    # Known source for an image without labels: release notes up to the newest tag.
+    assert [r["tag"] for r in auth["tag_changelog"]["releases"]] == ["v2.199.0", "v2.198.0"]
+    assert rows["kong/kong:3.9.5"]["state"] == images.OK
+    assert rows["me/app:dev"]["state"] == images.LOCAL
+    assert ("digest", "me/app") not in reg.calls  # nothing to ask a registry about
+
+
+def test_already_pulled_is_restart_needed():
+    docker, reg, gh = radarr_setup()
+    docker.local = {"linuxserver/radarr": details("sha256:pulled", "linuxserver/radarr", NEW, "7.0.3-ls330", "2" * 40)}
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert row["state"] == images.RESTART
+    assert ("config", "linuxserver/radarr") not in reg.calls  # labels read from the local pull
+    assert row["changelog"]["to"] == "7.0.3-ls330"
+
+
+def test_registry_failure_is_an_error_row_and_offline_refresh_keeps_answers():
+    docker, reg, gh = radarr_setup()
+    reg.fail = {"linuxserver/radarr"}
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    assert row["state"] == images.ERROR and "rate limited" in row["error"]
+    reg.fail = set()
+    [ok] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    calls = len(reg.calls)
+    # After a pull: no registry requests, the last answer against what runs now.
+    docker.run_map["radarr_c"] = details("sha256:new", "linuxserver/radarr", NEW, "7.0.3-ls330")
+    [after] = images.check_images(docker, docker.compose_services(), previous=[ok], remote=False, registry=reg, github=gh)
+    assert len(reg.calls) == calls
+    assert after["state"] == images.OK
+
+
+def test_console_service_is_blocked():
+    run = {"controllerd_c": details("sha256:x", "me/controllerd", OLD)}
+    docker = ImageDocker({"controllerd": "me/controllerd:1"}, run)
+    reg = FakeRegistry({"me/controllerd": NEW}, configs={NEW: {"created": "", "labels": {}}})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub(), self_service="controllerd")
+    assert row["blockers"]
+
+
+# -- pulling -------------------------------------------------------------------------
+
+def test_pull_images_pulls_and_recreates_only_its_services(settings):
+    run = {"a_c": details("sha256:m", "mariadb", OLD), "b_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"a": "mariadb:10.11", "b": "mariadb:10.11"}, run)
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    assert ops.pull_images("mariadb:10.11") is True
+    assert docker.pulls == [["a", "b"]] and docker.ups == [["a", "b"]]
+    with pytest.raises(ActionError):
+        ops.pull_images("redis:7")
+    docker.pull_code = 1
+    assert ops.pull_images("mariadb:10.11") is False
+    assert len(docker.ups) == 1  # nothing restarted after a failed pull
+
+
+def test_pull_images_refuses_the_console(settings):
+    run = {"controllerd_c": details("sha256:x", "me/controllerd", OLD)}
+    docker = ImageDocker({"controllerd": "me/controllerd:1"}, run)
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("me/controllerd:1")
+    assert docker.pulls == []
+
+
+# -- notices ---------------------------------------------------------------------------
+
+def image_row(state, digest=NEW, **kw):
+    row = {"kind": "image", "ref": "mariadb:10.11", "name": "mariadb:10.11", "path": "image:mariadb:10.11",
+           "state": state, "remote": {"digest": digest}, "services": ["db"], "stale_services": ["db"],
+           "error": "", "blockers": [], "changelog": {"from": "10.11.19", "to": "10.11.20", "releases": []}}
+    row.update(kw)
+    return row
+
+
+def test_image_updates_are_announced_once_per_digest(settings):
+    store = Store(settings.data_dir)
+    settings.discord_webhook_url = "https://discord.example/hook"
+    sent = []
+    snap = {"repos": [], "images": [image_row(images.UPDATE)]}
+    assert notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t)) == 1
+    assert notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t)) == 0
+    assert "`mariadb:10.11`: new image 10.11.19 -> 10.11.20 (db)" in sent[0]
+    snap = {"repos": [], "images": [image_row(images.UPDATE, digest="sha256:" + "c" * 64)]}
+    assert notify.notify(settings, store, snap, print, sender=lambda u, t: sent.append(t)) == 1
+
+
+def test_newer_tags_are_not_announced():
+    items, _ = notify.pending({"repos": [], "images": [image_row(images.NEWER_TAG)]}, {})
+    assert items == []
+
+
+# -- console ---------------------------------------------------------------------------
+
+def test_console_tabs_and_image_rows(client_factory):
+    client, docker, settings = client_factory()
+    store = Store(settings.data_dir)
+    row = image_row(images.UPDATE, label="New image available", installed={"version": "10.11.19"}, newer_tags=["11.4"],
+                    newer_count=1, tag_changelog=None, web_url="", source_url="", notes=[], services=["db"])
+    row["changelog"].update(releases=[{"tag": "10.11.20", "name": "10.11.20", "url": "", "published": None,
+                                       "prerelease": False, "body": "<script>alert(1)</script>", "truncated": False}],
+                            commits=[], total_commits=0, notes=[], error="")
+    store.save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [], "images": [row], "images_error": ""})
+    page = client.get("/").text
+    for tab in ('data-tab="all"', 'data-tab="source"', 'data-tab="image"'):
+        assert tab in page
+    repos = client.get("/partials/repos").text
+    assert 'data-kind="image"' in repos and "10.11.19" in repos and "10.11.20" in repos
+    assert "<script>alert(1)</script>" not in repos and "&lt;script&gt;" in repos  # notes are text, never HTML
+    assert 'data-image="mariadb:10.11"' in repos
+    assert "Images" in client.get("/partials/tabs").text
+
+
+def test_image_pull_api(client_factory):
+    client, docker, settings = client_factory(images_={"db": "mariadb:10.11"})
+    from test_web import page_csrf, wait_job
+
+    store = Store(settings.data_dir)
+    store.save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [],
+                         "images": [image_row(images.UPDATE)], "images_error": ""})
+    token = page_csrf(client)
+    assert client.post("/api/image/pull", json={"ref": "redis:7"}, headers={"X-CSRF-Token": token}).status_code == 404
+    assert client.post("/api/image/pull", json={"ref": "mariadb:10.11"}).status_code == 403  # CSRF
+    r = client.post("/api/image/pull", json={"ref": "mariadb:10.11"}, headers={"X-CSRF-Token": token})
+    assert r.status_code == 202
+    job = wait_job(client, r.json()["job"]["id"])
+    assert job["status"] == "succeeded", client.get(f"/api/jobs/{job['id']}/log").text
+    assert docker.pulls == [["db"]] and docker.ups == [["db"]]
+
+
+@pytest.fixture
+def client_factory(settings):
+    from fastapi.testclient import TestClient
+
+    from controllerd.auth import Users
+    from controllerd.web import create_app
+
+    from test_web import PASSWORD, login
+
+    made = []
+
+    def make(images_=None):
+        run = {f"{s}_c": details(f"sha256:{s}", parse_ref(ref).familiar, OLD) for s, ref in (images_ or {}).items()}
+        docker = ImageDocker(images_ or {}, run)
+        # Never a registry: the refresh after a pull asks none (remote=False).
+        Users(Store(settings.data_dir)).set_password("zach", PASSWORD)
+        app = create_app(settings, ops_factory=lambda ctx: Ops(settings, Store(settings.data_dir), ctx.log, docker=docker,
+                                                                cancel=ctx.cancel), start_scheduler=False)
+        client = TestClient(app, base_url="http://testserver")
+        client.__enter__()
+        made.append(client)
+        login(client)
+        return client, docker, settings
+
+    yield make
+    for c in made:
+        c.__exit__(None, None, None)
+
+
+def test_pick_releases_ignores_image_variant_suffix():
+    releases = [rel("v0.63.0"), rel("v0.62.0"), rel("v0.53.0")]
+    picked, how = images.pick_releases(releases, {"version": "0.53.0-alpine"}, {"version": "0.63.0-alpine"})
+    assert how == "tags" and [r["tag_name"] for r in picked] == ["v0.63.0", "v0.62.0"]
+
+
+def test_github_rate_limit_stops_asking_for_the_rest_of_the_check():
+    class Limited(FakeGitHub):
+        def releases(self, repo):
+            self.calls += 1
+            raise RegistryError("GitHub API rate limit reached (set CONTROLLERD_GITHUB_TOKEN)")
+
+    gh = images._GitHubCache(Limited())
+    first = images.changelog(gh, "https://github.com/o/a", {"version": "1"}, {"version": "2"})
+    second = images.changelog(gh, "https://github.com/o/b", {"version": "1", "revision": "a" * 40},
+                              {"version": "2", "revision": "b" * 40})
+    assert "rate limit" in first["error"] and "rate limit" in second["error"]
+    assert gh.gh.calls == 1
+
+
+def test_release_notes_become_plain_text():
+    md = "## Changes:\r\n\r\n**CI Report:**\r\n* [af772b](https://github.com/R/R/commit/af772b) New: thing\r\n<!-- hidden -->\r\n\r\n\r\n\r\nend"
+    assert images.plain_notes(md) == "Changes:\n\nCI Report:\n* af772b (https://github.com/R/R/commit/af772b) New: thing\n\nend"
+
+
+def test_release_notes_drop_simple_html():
+    assert images.plain_notes("<details><summary><b>See More</b></summary>a<br>b</details>") == "See More\na\nb"
+
+
+def test_check_and_refresh_through_ops(settings, monkeypatch):
+    docker, reg, gh = radarr_setup()
+    monkeypatch.setattr(images, "Registry", lambda cancel=None: reg)
+    import controllerd.registry
+
+    monkeypatch.setattr(controllerd.registry, "GitHub", lambda token="", cancel=None: gh)
+    store = Store(settings.data_dir)
+    lines = []
+    ops = Ops(settings, store, lines.append, docker=docker)
+    snap = ops.check(fetch=True)
+    [row] = snap["images"]
+    assert row["state"] == images.UPDATE and store.snapshot()["images"][0]["state"] == images.UPDATE
+    assert any("linuxserver/radarr: New image available (6.4.4-ls325 -> 7.0.3-ls330)" in l for l in lines)
+    # The pull lands; the refresh asks no registry and shows it current.
+    docker.run_map["radarr_c"] = details("sha256:new", "linuxserver/radarr", NEW, "7.0.3-ls330")
+    calls = len(reg.calls)
+    assert ops.pull_images("linuxserver/radarr") is True
+    ops.refresh_images()
+    assert len(reg.calls) == calls
+    assert store.snapshot()["images"][0]["state"] == images.OK
+    settings.check_images = False
+    assert ops.check(fetch=True)["images"] == []
