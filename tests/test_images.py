@@ -165,7 +165,8 @@ class ImageDocker(FakeDocker):
         return {c: self.run_map[c]["id"] for c in containers if c in self.run_map}
 
     def container_info(self, containers):
-        return {c: {"id": f"{abs(hash(c)):x}0000", "image": self.run_map[c]["id"], "platform": self.platforms.get(c, {}),
+        # A container's ID changes when up recreates it (on another image).
+        return {c: {"id": f"{abs(hash((c, self.run_map[c]['id']))):x}0000", "image": self.run_map[c]["id"], "platform": self.platforms.get(c, {}),
                     "joins": self.joins.get(c, [])}
                 for c in containers if c in self.run_map}
 
@@ -1675,3 +1676,37 @@ def test_the_page_limit_note_also_covers_a_missing_target(monkeypatch):
     gh = FakeGitHub({"o/r": page_one + [rel("v1.5.0"), rel("v1.0.0")]})
     cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "1.0.0"}, {"version": "3.0.0"})
     assert any("may be missing" in n for n in cl["notes"]) and not cl["complete"]
+
+
+
+# -- review round 16 ---------------------------------------------------------------------
+
+def test_a_one_off_of_a_recreated_service_joining_it_blocks_the_pull(settings):
+    run = {"server_c": details("sha256:s", "me/app", OLD), "worker_c": details("sha256:s", "me/app", OLD),
+           "worker_run_1": details("sha256:s", "me/app", OLD)}
+    docker = ImageDocker({"server": "me/app:1", "worker": "me/app:1"}, run)
+    server_id = docker.container_info(["server_c"])["server_c"]["id"]
+    docker.oneoffs = {"worker": ["worker_run_1"]}  # `docker compose run worker`, network_mode: service:server
+    docker.joins = {"worker_c": [server_id], "worker_run_1": [server_id]}
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError, match="docker compose run"):
+        ops.pull_images("me/app:1")
+    assert docker.ups == []
+
+
+def test_an_unversioned_install_never_shows_releases_past_the_target():
+    releases = [rel("v2.2.1", "2026-11-20T00:00:00Z"), rel("v3.0.0", "2026-10-01T00:00:00Z"),
+                rel("v2.2.0", "2026-09-01T00:00:00Z")]
+    picked, _ = images.pick_releases(releases, {"version": "", "created": time.mktime((2026, 8, 1, 0, 0, 0, 0, 0, 0))},
+                                     {"version": "2.2.1", "created": time.mktime((2026, 11, 21, 0, 0, 0, 0, 0, 0))})
+    assert [r["tag_name"] for r in picked] == ["v2.2.1", "v2.2.0"]
+
+
+def test_a_pull_of_the_running_image_says_nothing_restarted(settings):
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:m", "mariadb", OLD)})
+    logs = []
+    ops = Ops(settings, Store(settings.data_dir), logs.append, docker=docker)
+    assert ops.pull_images("mariadb:10.11") is True
+    assert not any(line.startswith("Pulled and restarted") for line in logs)
+    assert any("nothing to restart" in line for line in logs)

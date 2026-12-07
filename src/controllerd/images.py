@@ -371,7 +371,14 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         picked, how = [r for r in releases if old["created"] < published(r) <= new["created"] + 6 * 3600], "time"
     else:
         picked = []
-    picked = [r for r in picked if same_line(r)]
+
+    def past_target(r: dict) -> bool:
+        # Never a version above the target's, whatever its date (a newer
+        # line's release can be listed after a maintenance release).
+        s = tag_shape(norm(r.get("tag_name", "")))
+        return bool(s_new and s and s[0] == s_new[0] and s_new[1] and s[1] > s_new[1])
+
+    picked = [r for r in picked if same_line(r) and not past_target(r)]
     return picked, how
 
 
