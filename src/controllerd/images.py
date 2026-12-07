@@ -69,6 +69,7 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
+RECOMPILE_AFTER = 6 * 3600  # seconds before an incomplete changelog is compiled again
 WORKERS = 6
 
 
@@ -314,6 +315,11 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         "from_revision": old.get("revision", ""), "to_revision": new.get("revision", ""),
         "source": f"https://github.com/{repo}" if repo else source,
         "releases": [], "commits": [], "total_commits": 0, "compare_url": "", "notes": [], "error": "",
+        # Complete: nothing more can appear (the new version's release was
+        # found, or there's nothing to look up). Otherwise compiled again
+        # after a while: release notes often go up after the image.
+        "complete": not repo or old.get("version", "") == new.get("version", "") != "",
+        "compiled_at": int(time.time()),
     }
     if old.get("revision") and old.get("revision") == new.get("revision"):
         out["notes"].append("Same source revision: a rebuild (base image or packages), no code changes")
@@ -332,6 +338,7 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
     try:
         releases = gh.releases(repo)
         picked, how = pick_releases(releases, old, new)
+        out["complete"] = out["complete"] or how == "tags"
         out["releases"] = [_release(r) for r in picked[:MAX_RELEASES]]
         if len(picked) > MAX_RELEASES:
             out["notes"].append(f"{len(picked) - MAX_RELEASES} older release(s) not shown")
@@ -363,6 +370,13 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
             errors.append(str(exc))
     out["error"] = "; ".join(errors)
     return out
+
+
+def _reusable(kept: dict, key: str) -> bool:
+    """Whether a changelog from an earlier check still stands."""
+    if kept.get("key") != key or kept.get("error"):
+        return False
+    return bool(kept.get("complete")) or time.time() - (kept.get("compiled_at") or 0) < RECOMPILE_AFTER
 
 
 def _cl_key(ref: str, old: dict, new: dict, source: str) -> str:
@@ -475,7 +489,12 @@ def check_images(
         known = KNOWN_SOURCES.get(p.familiar)
         source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
 
-        if not p.digest and not any(d.get("repo_digests") for ds in per_service.values() for d in ds):
+        if not p.digest and not any(d.get("repo_digests") for ds in per_service.values() for d in ds) \
+                and not _digests(local_d, p):
+            # Neither what runs nor what the tag points at came from a
+            # registry. (A pull can leave the image that still runs dangling,
+            # and the containerd image store drops a dangling image's
+            # digests: that one is just old.)
             row["state"] = LOCAL
             row["notes"].append("The running image has no registry digest (built or loaded on this host)")
             return row
@@ -558,7 +577,7 @@ def check_images(
             source = g["source"] or new_meta.get("source") or source
             key = _cl_key(ref, installed, new_meta, source)
             kept_cl = old.get("changelog") or {}
-            if kept_cl.get("key") == key and not kept_cl.get("error"):
+            if _reusable(kept_cl, key):
                 row["changelog"] = kept_cl
             elif remote:
                 row["changelog"] = dict(changelog(gh, source, installed, new_meta), key=key)
@@ -572,7 +591,7 @@ def check_images(
             have = {"version": p.tag}
             key = _cl_key(ref, have, want, source)
             kept_cl = old.get("tag_changelog") or {}
-            if kept_cl.get("key") == key and (not kept_cl.get("error") or not remote):
+            if (kept_cl.get("key") == key and not remote) or _reusable(kept_cl, key):
                 row["tag_changelog"] = kept_cl
             elif remote:
                 row["tag_changelog"] = dict(changelog(gh, source, have, want), key=key)

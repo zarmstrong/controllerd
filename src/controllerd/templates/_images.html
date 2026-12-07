@@ -108,10 +108,10 @@
       {% set blocked = (i.blockers or [])|length > 0 %}
       {% if i.state == 'image-update' %}
         <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
-                data-confirm="Pull {{ i.ref }} and restart {{ (i.stale_services or i.services or [])|join(', ') }}?">Pull &amp; restart</button>
+                data-confirm="Pull {{ i.ref }} and restart {{ (i.services or [])|join(', ') }}{% if i.stale_services and i.stale_services|length < (i.services or [])|length %} (behind: {{ i.stale_services|join(', ') }}){% endif %}?">Pull &amp; restart</button>
       {% elif i.state == 'image-restart' %}
         <button class="btn btn-primary" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
-                data-confirm="Restart {{ (i.stale_services or i.services or [])|join(', ') }} on the newer {{ i.ref }} already pulled (pulling again first)?">Restart on new image</button>
+                data-confirm="Restart {{ (i.services or [])|join(', ') }} on the newer {{ i.ref }} already pulled (pulling again first){% if i.stale_services and i.stale_services|length < (i.services or [])|length %}; behind: {{ i.stale_services|join(', ') }}{% endif %}?">Restart on new image</button>
       {% elif i.state == 'error' %}
         <button class="btn btn-ghost btn-sm" data-image="{{ i.ref }}" {% if blocked %}disabled title="{{ i.blockers|join('; ') }}"{% endif %}
                 data-confirm="The registry couldn't be checked. Pull {{ i.ref }} anyway and restart {{ i.services|join(', ') }}?">Pull &amp; restart</button>
