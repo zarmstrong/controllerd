@@ -323,11 +323,14 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         # when both carry the same variant and it isn't a pre-release marker
         # (`-rc1` is part of the version).
         cores = [re.match(r"(\d+(?:\.\d+)*)(.*)$", v) for v in (old_v, new_v)]
-        if all(cores):
-            (o_core, o_rest), (n_core, n_rest) = cores[0].groups(), cores[1].groups()  # type: ignore[union-attr]
+        if cores[1]:
+            n_core, n_rest = cores[1].groups()
             prerelease = _PRERELEASE.match(n_rest)
-            if o_rest == n_rest and n_rest and not prerelease and n_core in tags:
-                old_v, new_v = o_core, n_core
+            if n_rest and not prerelease and n_core in tags:
+                if cores[0] and cores[0].group(2) == n_rest:
+                    old_v, new_v = cores[0].group(1), n_core
+                elif not old_v:
+                    new_v = n_core  # installed labels unknown (another platform): match by date below
     shape = tag_shape(new_v) or tag_shape(old_v)
 
     def published(r: dict) -> float:
@@ -391,7 +394,9 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
             s = tag_shape(norm(r.get("tag_name", "")))
             return s[1] if s and s[0] == s_new[0] else ()
 
-        picked = sorted((r for r in releases if version(r) and s_old[1] < version(r) <= s_new[1]),
+        # A stable image's changes are stable releases' (GitHub's flag too).
+        picked = sorted((r for r in releases if version(r) and s_old[1] < version(r) <= s_new[1]
+                         and (n_pre or not r.get("prerelease"))),
                         key=version, reverse=True)
         listed = [version(r) for r in releases if version(r)]
         how = "tags" if i_old is not None or (listed and min(listed) <= s_old[1]) else "partial"
@@ -415,7 +420,15 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         s = tag_shape(norm(r.get("tag_name", "")))
         return bool(s_new and s and s[0] == s_new[0] and s_new[1] and s[1] > s_new[1])
 
-    picked = [r for r in picked if same_line(r) and not past_target(r)]
+    def before_installed(r: dict) -> bool:
+        # Nor one below the installed version, whatever its date (a
+        # maintenance release of an older line published later); an rc
+        # comes before its release.
+        v = _numeric(norm(r.get("tag_name", "")))
+        return bool(o_num and v and (v < o_num if o_pre else v <= o_num))
+
+    picked = [r for r in picked if same_line(r) and not past_target(r) and not before_installed(r)
+              and (n_pre or not r.get("prerelease"))]
     return picked, how
 
 

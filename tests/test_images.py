@@ -1946,3 +1946,29 @@ def test_a_tag_rolled_back_since_the_check_isnt_called_newer(settings):
     Ops(settings, store, logs.append, docker=docker).pull_images("mariadb:10.11")
     note = next(x for x in logs if x.startswith("Note:"))
     assert "newer than the changelog" not in note and "rolled back" in note
+
+
+
+# -- review round 21 ---------------------------------------------------------------------
+
+def test_a_stable_upgrade_skips_releases_github_marks_as_prereleases():
+    releases = [rel("v3.0.0"), rel("v2.0.0", pre=True), rel("v1.5.0"), rel("v1.0.0")]
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0"}, {"version": "3.0.0"})
+    assert [r["tag_name"] for r in picked] == ["v3.0.0", "v1.5.0"]
+
+
+def test_an_rc_install_never_shows_older_maintenance_releases():
+    t = lambda *d: time.mktime((*d, 0, 0, 0, 0, 0, 0))  # noqa: E731
+    releases = [rel("v2.0.0", "2026-11-01T00:00:00Z"), rel("v0.9.9", "2026-10-01T00:00:00Z"),
+                rel("v1.0.0", "2026-08-01T00:00:00Z"), rel("v1.0.0-rc1", "2026-07-01T00:00:00Z")]
+    picked, _ = images.pick_releases(releases, {"version": "1.0.0-rc1", "created": t(2026, 7, 2)},
+                                     {"version": "2.0.0", "created": t(2026, 11, 2)})
+    assert "v0.9.9" not in [r["tag_name"] for r in picked] and "v2.0.0" in [r["tag_name"] for r in picked]
+
+
+def test_a_variant_tag_with_unknown_installed_labels_still_matches_by_date():
+    t = lambda *d: time.mktime((*d, 0, 0, 0, 0, 0, 0))  # noqa: E731
+    releases = [rel("v2.0.0", "2026-11-01T00:00:00Z"), rel("v1.0.0", "2026-01-01T00:00:00Z")]
+    picked, _ = images.pick_releases(releases, {"version": "", "created": t(2026, 6, 1)},
+                                     {"version": "2.0.0-alpine", "created": t(2026, 11, 2)})
+    assert [r["tag_name"] for r in picked] == ["v2.0.0"]
