@@ -286,17 +286,18 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
         # A moving label (main, latest, beta) on two different builds: by date.
         i_new = i_old = None
     o_num, n_num = _numeric(old_v), _numeric(new_v)
-    if i_new is None and i_old is None and o_num and n_num:
-        # Tags that abbreviate a version (`7` -> `8`, `17-alpine`): the
-        # releases above old's line, up to the end of new's line.
+    if i_new is None and o_num and n_num:
+        # The new version isn't a listed release (yet), or the tags abbreviate
+        # a version (`7` -> `8`, `17-alpine`): the releases above old's
+        # line, up to the end of new's line, by number (never by date: a
+        # rebuild of an old line postdates newer releases).
         def full(r: dict) -> Tuple[int, ...]:
             v = _norm(r.get("tag_name", ""))
             return tuple(int(x) for x in v.split(".")) if re.fullmatch(r"\d+(?:\.\d+)*", v) else ()
 
         picked = sorted((r for r in releases if full(r) and full(r)[:len(o_num)] > o_num and full(r)[:len(n_num)] <= n_num),
                         key=full, reverse=True)
-        if picked:
-            return picked, "prefix"
+        return picked, "prefix"
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
         # Both are versions of one shape: the releases in that interval by
@@ -641,6 +642,7 @@ def check_images(
         # -- the registry's answer -------------------------------------------------
         remote_digest = p.digest
         newer: List[str] = []
+        newer_count: Optional[int] = None  # all of them, when only the first few are kept
         if remote and not p.digest:
             try:
                 remote_digest = reg.digest(p)
@@ -659,6 +661,7 @@ def check_images(
                 except RegistryError as exc:
                     row["notes"].append(f"Couldn't list newer tags: {exc}")
                     newer = list(old.get("newer_tags") or [])
+                    newer_count = old.get("newer_count", len(newer))
         elif not remote:
             if old.get("state") == NOT_PUBLIC and not p.digest:
                 row["state"] = NOT_PUBLIC
@@ -666,11 +669,13 @@ def check_images(
                 return row
             remote_digest = p.digest or (old.get("remote") or {}).get("digest", "")
             newer = list(old.get("newer_tags") or [])
+            newer_count = old.get("newer_count", len(newer))
             if old.get("error") and not p.digest:
                 row["state"], row["error"] = ERROR, old["error"]
         if p.digest:
             row["notes"].append("Pinned to a digest: it changes only when the compose file does")
-        row["newer_tags"], row["newer_count"] = newer[:MAX_NEWER], len(newer)
+        row["newer_tags"] = newer[:MAX_NEWER]
+        row["newer_count"] = len(newer) if newer_count is None else newer_count
         if row["error"]:
             return row
         if not remote_digest:

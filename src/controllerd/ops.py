@@ -204,9 +204,17 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        ids = [i.get("id", "") for i in self.docker.container_info(
-            [c for n in names for c in running.get(n) or []]).values()]
+        live = self.docker.container_info([c for cs in running.values() for c in cs])
+        targets = {c for n in names for c in running.get(n) or []}
+        ids = [live[c].get("id", "") for c in targets if c in live]
         joined = images.joined_by(services, running, names, ids)
+        # As the containers were created, too: a compose edit since doesn't
+        # detach a running container from what it joined.
+        joined += sorted({
+            s for s, cs in running.items() if s not in names and s not in joined
+            for c in cs for j in (live.get(c) or {}).get("joins") or []
+            if j in targets or any(i.startswith(j) for i in ids if i)
+        })
         if joined:
             raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
                               f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")
@@ -220,6 +228,13 @@ class Ops:
             self.log(f"docker compose pull exited with {code}")
             return False
         self.cancel.check()
+        # The compose file may have changed while the pull ran: `up` reads it
+        # again, so it must still say ref for every one of these services.
+        now = self.docker.compose_services()
+        moved = [n for n in names if (now.get(n) or {}).get("image") != ref or (now.get(n) or {}).get("build")]
+        if moved:
+            raise ActionError(f"the compose file changed during the pull ({', '.join(moved)} no longer run {ref}); "
+                              "run a check, then update")
         pulled = images.local_tag(self.docker, ref)
         if pulled is not None:
             # A pull asks the registry too: what it got is the newest answer,

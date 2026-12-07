@@ -281,9 +281,16 @@ class Docker:
         out = {}
         for item in json.loads(res.stdout or "[]"):
             platform = ((item.get("ImageManifestDescriptor") or {}).get("platform") or {})
+            host = item.get("HostConfig") or {}
+            joins = [str(host.get(k) or "") for k in ("NetworkMode", "IpcMode", "PidMode")]
+            joins = [j[len("container:"):] for j in joins if j.startswith("container:")]
+            joins += [str(v).split(":", 1)[0] for v in host.get("VolumesFrom") or []]
             out[item.get("Name", "").lstrip("/")] = {
                 "id": item.get("Id", ""),
                 "image": item.get("Image", ""),
+                # Containers (ID or name) whose namespaces or volumes this one
+                # joined when it was created, whatever the compose file says now.
+                "joins": [j for j in joins if j],
                 "platform": {k: platform.get(k, "") for k in ("os", "architecture", "variant")} if platform else {},
             }
         return out
