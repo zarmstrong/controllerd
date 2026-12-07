@@ -264,7 +264,7 @@ class Ops:
                 self.log(f"After the restart, {', '.join(behind)} run(s) another image than the one pulled "
                          f"({pulled['id'][:19]}...): an older one, or the tag was moved meanwhile")
                 return False
-        if pulled is not None and before_ids and not (set(self._container_ids(names, running)) - before_ids):
+        if before_ids and not (set(self._container_ids(names, running)) - before_ids):
             # up recreates only what changed: the pull got the image that
             # already ran (say, after a failed check), so nothing restarted.
             self.log(f"{ref}: the pull got the image that already runs; nothing to restart ({', '.join(names)})")
@@ -732,6 +732,10 @@ class Ops:
         # What an action resolved is no longer "announced": a relapse to the
         # same state before the next scheduled check is news again.
         notify.forget_resolved(self.store, snap, paths, cancel=self.cancel)
+        # `up --build` can recreate image-only services it depends on: their
+        # rows are re-read too (no registry requests).
+        if snap.get("images") is not None:
+            self.refresh_images()
 
     def _self_update(self, repo: RepoInfo, require_clean: bool = False, approved: str = "") -> bool:
         """Rebuild this console from a helper container that outlives it.

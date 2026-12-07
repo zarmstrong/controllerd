@@ -75,6 +75,7 @@ KNOWN_SOURCES = {
 MAX_COMMITS = 30
 MAX_NEWER = 10
 MAX_RELEASE_PAGES = 3
+NOTES_GRACE = 7 * 24 * 3600  # a release without notes this recent may get them still
 RELEASES_PER_PAGE = 100
 RECOMPILE_AFTER = 6 * 3600  # seconds before an incomplete changelog is compiled again
 WORKERS = 6
@@ -167,9 +168,14 @@ def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: L
         target = share[len("container:"):]
         return target in containers or (bool(target) and any(i.startswith(target) for i in ids if i))
 
+    def explicit(share: str) -> bool:
+        # container:<name or ID>: compose re-resolves service:x when it
+        # recreates x's joiners along with x, but not a fixed container.
+        return share.startswith("container:") and joins(share)
+
     return sorted(
         s for s, entry in services.items()
-        if s in running and s not in names and any(joins(x) for x in entry.get("shares") or [])
+        if s in running and any((explicit(x) if s in names else joins(x)) for x in entry.get("shares") or [])
     )
 
 
@@ -220,6 +226,27 @@ def _norm(t: str) -> str:
     """A release tag or version label without a leading v (v1.2 -> 1.2)."""
     t = (t or "").strip()
     return t[1:] if t[:1] in "vV" and t[1:2].isdigit() else t
+
+
+def _published_at(r: dict) -> Optional[float]:
+    return parse_docker_time(r.get("published_at") or r.get("created_at") or "")
+
+
+def _continuous(picked: List[dict], old: dict) -> bool:
+    """Whether the oldest release picked can follow the installed version
+    directly: the same minor line, the next minor's .0, or the next major's
+    .0.0. Otherwise releases in between are likely on pages not read
+    (or were never published: skipped versions)."""
+    o = _numeric(_norm(old.get("version", "")), pre=True)
+    nums = [n for n in (_numeric(_norm(r.get("tag_name", "")), pre=True) for r in picked) if len(n) >= 2]
+    if len(o) < 2 or not nums:
+        return True
+    low = min(nums)
+    pad = lambda v: tuple(v[:3]) + (0,) * (3 - len(v[:3]))  # noqa: E731
+    (om, on, _), (lm, ln, lp) = pad(o), pad(low)
+    if lm == om:
+        return ln <= on + 1 and (ln == on or lp == 0)
+    return lm == om + 1 and ln == 0 and lp == 0
 
 
 def _settled(releases: List[dict], old: dict) -> bool:
@@ -514,11 +541,16 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         versioned = bool(tag_shape(_norm(old.get("version", ""))))
         releases = gh.releases(repo, enough=(lambda rels: False) if versioned else (lambda rels: _reaches(rels, old)))
         picked, how = pick_releases(releases, old, new)
-        gap = how in ("tags", "prefix") and not _settled(releases, old) and not gh.exhausted(repo)
-        # Complete once the new version's release is there with its notes
-        # (notes are often added after the release itself).
-        out["complete"] = how == "same version" or (
-            how == "tags" and not gap and bool(picked) and bool((picked[0].get("body") or "").strip()))
+        gap = how in ("tags", "prefix") and not gh.exhausted(repo) and (
+            not _settled(releases, old) or not _continuous(picked, old))
+        # Complete once the new version's release is there with its notes:
+        # notes are often added after a release, so the target's without
+        # them, or a recent one's in between, is asked again later (an
+        # older release in between without notes keeps none).
+        recent = time.time() - NOTES_GRACE
+        unnoted = [r for i, r in enumerate(picked) if not (r.get("body") or "").strip()
+                   and (i == 0 or (_published_at(r) or 0) > recent)]
+        out["complete"] = how == "same version" or (how == "tags" and not gap and bool(picked) and not unnoted)
         if gap:
             out["notes"].append(f"Only the newest {MAX_RELEASE_PAGES * RELEASES_PER_PAGE} releases were read; "
                                 "some between these versions may be missing")
