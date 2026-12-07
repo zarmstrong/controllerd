@@ -144,6 +144,8 @@ class ImageDocker(FakeDocker):
         self.local = local or {}  # ref -> details of what the tag points at locally
         self.pulls, self.ups = [], []
         self.pull_code = 0
+        self.pulled = None  # details of the image a pull lands
+        self.stuck = False  # up leaves the containers on their old image
 
     def compose_services(self):
         result = super().compose_services()
@@ -166,10 +168,16 @@ class ImageDocker(FakeDocker):
 
     def pull(self, services, log, cancel=None):
         self.pulls.append(list(services))
+        if self.pull_code == 0 and self.pulled is not None:
+            self.local[self.image_services[services[0]]] = self.pulled
         return self.pull_code
 
     def up_no_deps(self, services, log, cancel=None):
         self.ups.append(list(services))
+        for s in services:  # compose recreates them on what the tag points at
+            new = self.local.get(self.image_services[s])
+            if new is not None and not self.stuck:
+                self.run_map[f"{s}_c"] = new
         return 0
 
 
@@ -488,3 +496,189 @@ def test_a_stalled_registry_answer_is_given_up_on_cancel():
     finally:
         srv.close()
     assert time.monotonic() - started < 3
+
+
+
+# -- review round 1 ----------------------------------------------------------------------
+
+def test_pull_forces_the_pull_policy(monkeypatch):
+    from pathlib import Path
+
+    from controllerd import dockerctl
+
+    seen = []
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    dockerctl.Docker(Path("/tmp")).pull(["db"], print)
+    assert seen[0][-5:] == ["pull", "--policy", "always", "--", "db"]
+
+
+def test_pull_refuses_pull_policy_never_and_reports_a_restart_that_kept_the_old_image(settings):
+    run = {"a_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"a": "mariadb:10.11"}, run)
+    original = docker.compose_services
+
+    def never():
+        cfg = original()
+        cfg["a"]["pull_policy"] = "never"
+        return cfg
+
+    docker.compose_services = never
+    ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
+    with pytest.raises(ActionError):
+        ops.pull_images("mariadb:10.11")
+    assert docker.pulls == []
+    docker.compose_services = original
+    docker.pulled = details("sha256:n", "mariadb", NEW)
+    docker.stuck = True
+    assert ops.pull_images("mariadb:10.11") is False
+
+
+def test_truncated_answer_is_a_registry_error_and_one_bad_image_spares_the_rest():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"10\r\nonly a few")  # then hang up mid-chunk
+            self.wfile.flush()
+            self.close_connection = True
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with pytest.raises(RegistryError):
+            _request(f"http://127.0.0.1:{server.server_port}/x")
+    finally:
+        server.shutdown()
+
+    run = {"a_c": details("sha256:a", "me/a", OLD), "b_c": details("sha256:b", "me/b", OLD)}
+    docker = ImageDocker({"a": "me/a:1", "b": "me/b:1"}, run)
+
+    class Odd(FakeRegistry):
+        def digest(self, ref):
+            if ref.familiar == "me/a":
+                raise ValueError("unexpected answer")
+            return super().digest(ref)
+
+    rows = {r["ref"]: r for r in images.check_images(docker, docker.compose_services(), registry=Odd({"me/b": OLD}),
+                                                     github=FakeGitHub())}
+    assert rows["me/a:1"]["state"] == images.ERROR and "unexpected answer" in rows["me/a:1"]["error"]
+    assert rows["me/b:1"]["state"] == images.OK
+
+
+def test_image_from_another_repository_is_an_update_not_local():
+    run = {"radarr_c": details("sha256:run", "linuxserver/radarr", OLD)}
+    docker = ImageDocker({"radarr": "lscr.io/linuxserver/radarr:latest"}, run)
+    reg = FakeRegistry({"lscr.io/linuxserver/radarr": NEW}, configs={NEW: {"created": "", "labels": {}}})
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=FakeGitHub())
+    assert row["state"] == images.UPDATE and row["stale_services"] == ["radarr"]
+    assert any("linuxserver/radarr" in n for n in row["notes"])
+
+
+def test_a_pull_that_lands_a_newer_digest_than_the_check_saw_shows_current(settings):
+    newest = "sha256:" + "c" * 64
+    docker, reg, gh = radarr_setup()
+    store = Store(settings.data_dir)
+    ops = Ops(settings, store, print, docker=docker)
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    store.save_snapshot({"repos": [], "skipped": [], "images": [row], "images_error": ""})
+    docker.pulled = details("sha256:newest", "linuxserver/radarr", newest, "7.0.4-ls331")
+    assert ops.pull_images("linuxserver/radarr") is True
+    calls = len(reg.calls), gh.calls
+    ops.refresh_images()
+    [after] = store.snapshot()["images"]
+    assert after["state"] == images.OK and after["remote"]["digest"] == newest
+    assert (len(reg.calls), gh.calls) == calls
+
+
+def test_offline_refresh_never_asks_github():
+    docker, reg, gh = radarr_setup()
+    docker.local = {"linuxserver/radarr": details("sha256:pulled", "linuxserver/radarr", NEW, "7.0.3-ls330", "2" * 40)}
+    [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    row["changelog"]["error"] = "GitHub: HTTP 502"
+    calls = gh.calls
+    [again] = images.check_images(docker, docker.compose_services(), previous=[row], remote=False, registry=reg, github=gh)
+    assert gh.calls == calls and again["state"] == images.RESTART
+
+
+def test_changelog_is_compiled_again_once_the_new_labels_can_be_read():
+    docker, reg, gh = radarr_setup()
+    good = reg.configs[NEW]
+
+    class Flaky(FakeRegistry):
+        def config(self, ref, digest, platform):
+            raise RegistryError("ghcr.io: HTTP 503 for manifests")
+
+    flaky = Flaky(reg.digests)
+    [first] = images.check_images(docker, docker.compose_services(), registry=flaky, github=gh)
+    assert first["changelog"]["to"] == ""
+    reg.configs[NEW] = good
+    [second] = images.check_images(docker, docker.compose_services(), previous=[first], registry=reg, github=gh)
+    assert second["changelog"]["to"] == "7.0.3-ls330"
+
+
+def test_interleaved_release_branches_pick_by_version():
+    releases = [rel("v3.1.0"), rel("v2.2.1"), rel("v3.0.0"), rel("v2.2.0")]
+    picked, how = images.pick_releases(releases, {"version": "2.2.0"}, {"version": "2.2.1"})
+    assert [r["tag_name"] for r in picked] == ["v2.2.1"] and how == "tags"
+
+
+def test_workers_share_one_releases_request_per_repo():
+    started = threading.Event()
+
+    class Slow(FakeGitHub):
+        def releases(self, repo):
+            self.calls += 1
+            started.set()
+            time.sleep(0.3)
+            return []
+
+    cache = images._GitHubCache(Slow())
+    workers = [threading.Thread(target=cache.releases, args=("o/r",)) for _ in range(4)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
+    assert cache.gh.calls == 1
+
+
+def test_a_trickling_server_is_cut_off_when_the_request_is_given_up():
+    import socket
+
+    from controllerd.procs import Cancelled, CancelToken
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    stop = threading.Event()
+
+    def trickle():
+        conn, _ = srv.accept()
+        conn.recv(4096)
+        conn.sendall(b"HTTP/1.1 200 OK\r\n")
+        while not stop.is_set():  # a header byte every half second, never finishing
+            try:
+                conn.sendall(b"X")
+            except OSError:
+                break
+            time.sleep(0.5)
+        conn.close()
+
+    threading.Thread(target=trickle, daemon=True).start()
+    cancel = CancelToken()
+    threading.Timer(1.0, cancel.cancel).start()
+    try:
+        with pytest.raises(Cancelled):
+            _request(f"http://127.0.0.1:{srv.getsockname()[1]}/v2/", "HEAD", cancel=cancel)
+        deadline = time.monotonic() + 3
+        while any(t.name == "registry-request" for t in threading.enumerate()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not any(t.name == "registry-request" for t in threading.enumerate())
+    finally:
+        stop.set()
+        srv.close()
