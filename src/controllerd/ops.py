@@ -237,6 +237,7 @@ class Ops:
             if expected and digest and digest != expected:
                 self.log(f"Note: {ref} moved on since the check; pulled {digest[:19]}..., "
                          "newer than the changelog shown")
+        before_ids = set(self._container_ids(names, active_before))
         # Every replica, also one in restart backoff: --scale is what stays.
         active = self.docker.active()
         scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
@@ -259,8 +260,17 @@ class Ops:
             if behind:
                 self.log(f"Still running an older image after the restart: {', '.join(behind)}")
                 return False
+        if pulled is not None and before_ids and not (set(self._container_ids(names, running)) - before_ids):
+            # up recreates only what changed: the pull got the image that
+            # already ran (say, after a failed check), so nothing restarted.
+            self.log(f"{ref}: the pull got the image that already runs; nothing to restart ({', '.join(names)})")
+            return True
         self.log(f"Pulled and restarted: {', '.join(names)}")
         return True
+
+    def _container_ids(self, names: List[str], running: dict) -> List[str]:
+        info = self.docker.container_info([c for n in names for c in running.get(n) or []])
+        return [i.get("id", "") for i in info.values() if i.get("id")]
 
     def _refuse_joined(self, ref: str, names: List[str], services: dict, running: dict) -> None:
         """Refuse when another running service shares the network, IPC/PID
@@ -268,15 +278,20 @@ class Ops:
         from . import images
 
         live = self.docker.container_info([c for cs in running.values() for c in cs])
-        targets = {c for n in names for c in running.get(n) or []}
+        # `docker compose run` containers: up leaves them alone, also those of
+        # the services it recreates, so they stay on what they joined.
+        replicas = self.docker.active()
+        oneoffs = {c for cs in running.values() for c in cs} - {c for cs in replicas.values() for c in cs}
+        targets = {c for n in names for c in replicas.get(n) or []}
         ids = [live[c].get("id", "") for c in targets if c in live]
         joined = images.joined_by(services, running, names, ids)
         # As the containers were created, too: a compose edit since doesn't
         # detach a running container from what it joined.
         joined += sorted({
-            s for s, cs in running.items() if s not in names and s not in joined
-            for c in cs for j in (live.get(c) or {}).get("joins") or []
-            if j in targets or any(i.startswith(j) for i in ids if i)
+            (f"{s} (a `docker compose run` container)" if c in oneoffs else s)
+            for s, cs in running.items() for c in cs
+            if (s not in names or c in oneoffs) and s not in joined
+            and any(j in targets or any(i.startswith(j) for i in ids if i) for j in (live.get(c) or {}).get("joins") or [])
         })
         if joined:
             raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
