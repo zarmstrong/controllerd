@@ -416,7 +416,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "images": len(image_rows),
             # Before the first image check (right after a deploy that added
             # it), the tab says "not checked yet" rather than 0.
-            "images_checked": bool(snap) and snap.get("images") is not None,
+            # A failed or disabled image check saves an error and no rows
+            # (or the last check's): that isn't "0 images" either.
+            "images_checked": bool(snap) and snap.get("images") is not None and bool(image_rows or not snap.get("images_error")),
+            "images_error": (snap or {}).get("images_error") or "",
             # Rows with something to act on, per tab (the badge on each tab).
             "source_todo": sum(1 for r in repos if r["state"] not in (engine.OK, engine.OFF_DEFAULT)),
             "images_todo": sum(1 for r in image_rows if r["state"] in (images.UPDATE, images.RESTART, images.ERROR)),

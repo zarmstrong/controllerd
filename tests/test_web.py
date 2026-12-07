@@ -1,3 +1,4 @@
+import html
 import re
 import time
 from pathlib import Path
@@ -227,3 +228,15 @@ def test_update_all_says_it_also_rebuilds_stale_services(client):
     page = client.get("/").text
     button = re.search(r'<button[^>]*data-endpoint="/api/update-all".*?</button>', page, re.S).group(0)
     assert "stale" in button and "restart" in button
+
+
+
+def test_a_failed_or_disabled_image_check_isnt_zero_images(client, settings):
+    # (review r2) engine.check_all saves an error and no rows when docker can't be read or checks are off.
+    login(client)
+    for error in ("images not checked: docker is down", "Registry images aren't checked (CONTROLLERD_CHECK_IMAGES=0)"):
+        Store(settings.data_dir).save_snapshot({"checked_at": int(time.time()), "repos": [], "skipped": [],
+                                                "images": [], "images_error": error})
+        tabs = client.get("/partials/tabs").text
+        assert "not checked" in tabs and "Images<span" not in tabs.replace("\n", "")
+        assert html.unescape(tabs).count(error) == 1  # the reason, on hover

@@ -5,6 +5,6 @@
   <button class="tab" role="tab" data-tab="source">{{ icon("code") }}<span>Built from source</span><span class="tab-count">{{ tabs.source }}</span>
     {% if tabs.source_todo %}<span class="tab-todo" title="{{ tabs.source_todo }} need action">{{ tabs.source_todo }} to do</span>{% endif %}</button>
   <button class="tab" role="tab" data-tab="image">{{ icon("box") }}<span>Images</span>
-    {%- if tabs.images_checked %}<span class="tab-count">{{ tabs.images }}</span>{% else %}<span class="tab-count" title="not checked yet">not checked</span>{% endif %}
+    {%- if tabs.images_checked %}<span class="tab-count">{{ tabs.images }}</span>{% else %}<span class="tab-count" title="{{ tabs.images_error or 'not checked yet' }}">not checked</span>{% endif %}
     {% if tabs.images_todo %}<span class="tab-todo" title="{{ tabs.images_todo }} need action">{{ tabs.images_todo }} to do</span>{% endif %}</button>
 </nav>
