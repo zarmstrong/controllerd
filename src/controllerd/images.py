@@ -194,6 +194,26 @@ def discover(docker: Docker, services: Dict[str, dict], running: Dict[str, List[
 _PRERELEASE = re.compile(r"[-.+]?(rc|beta|alpha|pre|preview|dev|snapshot|b|a)\d*\b", re.I)
 
 
+def _same_platform(a: dict, b: dict) -> bool:
+    """os/architecture, and the variant (arm v6/v7) when both say."""
+    if (a.get("os") or "linux", a.get("architecture") or "") != (b.get("os") or "linux", b.get("architecture") or ""):
+        return False
+    return not (a.get("variant") and b.get("variant")) or a.get("variant") == b.get("variant")
+
+
+def _platform_of(d: Optional[dict]) -> Dict[str, str]:
+    return {k: (d or {}).get(k, "") or "" for k in ("os", "architecture", "variant")}
+
+
+def _numeric(v: str) -> Tuple[int, ...]:
+    """The version number of a version or tag (17-alpine -> (17,)), or ()
+    for a pre-release (1.0.0-rc1) or no version at all."""
+    m = re.match(r"(\d+(?:\.\d+)*)(.*)$", v or "")
+    if not m or (m.group(2) and _PRERELEASE.match(m.group(2))):
+        return ()
+    return tuple(int(x) for x in m.group(1).split("."))
+
+
 def _norm(t: str) -> str:
     """A release tag or version label without a leading v (v1.2 -> 1.2)."""
     t = (t or "").strip()
@@ -264,6 +284,18 @@ def pick_releases(releases: List[dict], old: dict, new: dict) -> Tuple[List[dict
             return [], "same version"
         # A moving label (main, latest, beta) on two different builds: by date.
         i_new = i_old = None
+    o_num, n_num = _numeric(old_v), _numeric(new_v)
+    if i_new is None and i_old is None and o_num and n_num:
+        # Tags that abbreviate a version (`7` -> `8`, `17-alpine`): the
+        # releases above old's line, up to the end of new's line.
+        def full(r: dict) -> Tuple[int, ...]:
+            v = _norm(r.get("tag_name", ""))
+            return tuple(int(x) for x in v.split(".")) if re.fullmatch(r"\d+(?:\.\d+)*", v) else ()
+
+        picked = sorted((r for r in releases if full(r) and full(r)[:len(o_num)] > o_num and full(r)[:len(n_num)] <= n_num),
+                        key=full, reverse=True)
+        if picked:
+            return picked, "prefix"
     s_old, s_new = tag_shape(old_v), tag_shape(new_v)
     if i_new is not None and s_old and s_new and s_old[0] == s_new[0]:
         # Both are versions of one shape: the releases in that interval by
@@ -502,7 +534,7 @@ def check_images(
         labels and platform aren't known."""
         d = details.get(by_container.get(container, ""), {"id": by_container.get(container, "")})
         platform = (info.get(container) or {}).get("platform") or {}
-        if platform and d.get("architecture") and (platform.get("os"), platform.get("architecture")) != (d.get("os"), d.get("architecture")):
+        if platform and d.get("architecture") and not _same_platform(platform, d):
             d = dict(d, labels={}, created=None, os=platform.get("os", ""), architecture=platform.get("architecture", ""),
                      variant=platform.get("variant", ""), other_platform=True)
         return d
@@ -658,20 +690,25 @@ def check_images(
                 source = g["source"] or installed.get("source", "") or (f"https://github.com/{known}" if known else "")
             pulled = local_d is not None and remote_digest in _digests(local_d, p)
             row["state"] = RESTART if pulled else UPDATE
+            # The platform the changelog is for: the stale container's.
+            target = behind if behind is not None else first
+            want_platform = _platform_of(target)
             # The local tag's labels describe the daemon's default platform
             # (containerd store); for containers of another one, ask the
             # registry for theirs instead.
-            local_fits = pulled and not (first or {}).get("other_platform") and (
-                not (first or {}).get("architecture") or (local_d or {}).get("architecture") in ("", (first or {}).get("architecture")))
+            local_fits = pulled and not (target or {}).get("other_platform") and (
+                not want_platform["architecture"] or not (local_d or {}).get("architecture")
+                or _same_platform(want_platform, _platform_of(local_d)))
             # The new image's labels: from the local pull, else the registry
             # (once per digest; kept in the row and reused by later checks).
             kept = old.get("remote") or {}
             if local_fits:
                 new_meta.update({k: v for k, v in _meta(local_d).items() if k != "id"})
-            elif kept.get("digest") == remote_digest and "version" in kept:
-                new_meta = dict(kept)
+            elif kept.get("digest") == remote_digest and "version" in kept and kept.get("platform") == want_platform:
+                new_meta = dict(kept)  # read for this digest and platform before
             elif remote:
-                platform = {k: (first or {}).get(k, "") for k in ("os", "architecture", "variant")}
+                platform = want_platform
+                new_meta["platform"] = want_platform
                 try:
                     cfg = reg.config(p, remote_digest, platform)
                     labels = cfg.get("labels") or {}

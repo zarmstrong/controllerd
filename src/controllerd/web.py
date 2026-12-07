@@ -392,7 +392,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "attention": sum(1 for r in repos if r["state"] in (engine.DIVERGED, engine.ERROR) or (r["blockers"] and r["state"] != engine.OK))
             + sum(1 for r in image_rows if r["state"] == images.ERROR or (r.get("blockers") and r in image_updates)),
             "ok": sum(1 for r in repos if r["state"] in (engine.OK, engine.OFF_DEFAULT))
-            + sum(1 for r in image_rows if r["state"] in (images.OK, images.NEWER_TAG, images.LOCAL, images.NOT_PUBLIC)),
+            + sum(1 for r in image_rows if r["state"] in (images.OK, images.NEWER_TAG)),
+            # Not compared at all (local or private images): not "up to date".
+            "unchecked": sum(1 for r in image_rows if r["state"] in (images.LOCAL, images.NOT_PUBLIC)),
             "newer_tags": sum(1 for r in image_rows if r.get("newer_tags")),
         }
         tabs = {
