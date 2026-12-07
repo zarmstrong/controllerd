@@ -41,3 +41,6 @@ Tests must never run real `docker compose` commands or touch `/opt` checkouts.
 - The console's static assets are served under a strict CSP: no inline scripts
   or styles, and no third-party CDNs.
 - Commit titles follow Conventional Commits (`feat:`, `fix:`, `chore(deps):`).
+  release-please builds the version and CHANGELOG.md from them (README.md,
+  "Releases"), so don't edit `__version__`, `.release-please-manifest.json` or
+  `CHANGELOG.md` by hand.
