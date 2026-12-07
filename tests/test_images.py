@@ -2598,3 +2598,20 @@ def test_a_prerelease_variant_to_its_stable_variant_finds_the_plain_release():
     gh = FakeGitHub({"o/r": [rel("v1.0.0", body="final"), rel("v1.0.0-rc1", pre=True)]})
     cl = _cl(gh, "1.0.0-rc1-alpine", "1.0.0-alpine")
     assert [r["tag"] for r in cl["releases"]] == ["v1.0.0"] and cl["complete"]
+
+
+
+# -- tag-list review round 16 --------------------------------------------------------------
+
+def test_a_variant_image_tag_line_keeps_its_dot_zero_release():
+    gh = FakeGitHub({"o/r": [rel("v8.0.0", body="eight"), rel("v7.4.0")]},
+                    tags={"o/r": {"7": "a" * 40, "v7.4.0": "a" * 40, "8": "b" * 40, "v8.0.0": "b" * 40}})
+    cl = images.changelog(images._GitHubCache(gh), "https://github.com/o/r", {"version": "7-alpine", "image_tag": True},
+                          {"version": "8-alpine", "image_tag": True})
+    assert [r["tag"] for r in cl["releases"]] == ["v8.0.0"]
+
+
+def test_parallel_prerelease_channels_stay_apart():
+    tags = ["v1.0.0-dev1", "v1.0.0-dev2", "v1.0.0-dev3", "v1.0.0-nightly2", "v1.0.0-canary2"]
+    gh = FakeGitHub({"o/r": [rel(t, pre=True) for t in tags]})
+    assert [r["tag"] for r in _cl(gh, "1.0.0-dev1", "1.0.0-dev3")["releases"]] == ["v1.0.0-dev3", "v1.0.0-dev2"]

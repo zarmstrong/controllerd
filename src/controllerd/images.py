@@ -439,7 +439,7 @@ _PRE_RANK = {"dev": 0, "snapshot": 0, "nightly": 0, "canary": 0, "insiders": 0,
              "a": 1, "alpha": 1, "b": 2, "beta": 2, "pre": 3, "preview": 3, "rc": 4}
 
 
-def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str]]:
+def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str, str]]:
     """A version plus one pre-release marker, and any variant after it:
     1.0.0-rc2 -> ((1, 0, 0), (4, 2), ""), 1.0.0-beta1-alpine -> ((1, 0, 0),
     (2, 1), "-alpine"); ordered alpha < beta < rc (all before the release
@@ -452,7 +452,8 @@ def _prerelease_key(v: str) -> Optional[Tuple[Tuple[int, ...], tuple, str]]:
     # before words, fewer before more (rc < rc.1 < rc.2 < rc.2a, rc1 = rc.1).
     ids = ([m.group(3)] if m.group(3) else []) + [x for x in re.split(r"[-.]", m.group(4)) if x]
     key = tuple((0, int(x), "") if x.isdigit() else (1, 0, x.lower()) for x in ids)
-    return tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[m.group(2).lower()],) + key, m.group(5).lower()
+    marker = m.group(2).lower()
+    return tuple(int(x) for x in m.group(1).split(".")), (_PRE_RANK[marker],) + key, m.group(5).lower(), marker
 
 
 def taggable(old: dict, new: dict) -> bool:
@@ -505,7 +506,8 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     # An image tag (`8`) names its line: a git tag of that name is the line's
     # moving alias when longer versions are tagged under it, wherever it points.
-    lines = {_vnorm(d.get("version", "")) for d in (old, new) if d.get("image_tag")}
+    lines = {re.sub(r"^(\d+(?:\.\d+)*).*$", r"\1", _vnorm(d.get("version", "")))
+             for d in (old, new) if d.get("image_tag")}  # (8-alpine names the 8 line too)
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
@@ -604,7 +606,10 @@ def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple
         elif n_pk:
             pk = _prerelease_key(v)
             # Of the target's version and variant (1.0.0-beta2-alpine for 1.0.0-rc1-alpine).
+            # Builds of a parallel channel (dev, nightly, canary: one rank)
+            # only of the target's own channel.
             if pk and pk[0] == n_pk[0] and pk[2] == n_pk[2] and pk[1] <= n_pk[1] \
+                    and (pk[1][0] != 0 or pk[3] == n_pk[3]) \
                     and not (o_pk and pk[0] == o_pk[0] and pk[1] <= o_pk[1]):
                 found.append(((pk[0], 0, pk[1], ()), key))
     found.sort(key=lambda kv: kv[0], reverse=True)
