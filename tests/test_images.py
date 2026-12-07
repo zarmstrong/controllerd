@@ -239,6 +239,8 @@ class FakeGitHub:
         got = self.tag_lists.get(repo)
         if isinstance(got, Exception):
             raise got
+        if isinstance(got, dict):
+            return dict(got)  # with the commits they point to, as git lists them
         return list(got) if got is not None else [r["tag_name"] for r in self.rel.get(repo, [])]
 
     def release(self, repo, tag):
@@ -2109,15 +2111,17 @@ def test_the_tag_list_is_read_with_git_protocol_v2(local_http):
     from controllerd import registry
 
     oid = b"a" * 40
-    server, seen = _git_server(_pkts(oid + b" refs/tags/v1.0.0\n", oid + b" refs/tags/v1.1.0 peeled:" + oid + b"\n"))
+    commit = b"c" * 40
+    server, seen = _git_server(_pkts(oid + b" refs/tags/v1.0.0\n", oid + b" refs/tags/v1.1.0 peeled:" + commit + b"\n"))
     try:
         gh = GitHub()
         gh.GIT = f"http://127.0.0.1:{server.server_port}"
-        assert gh.tags("o/r") == ["v1.0.0", "v1.1.0"]
+        # (tag-list r12) Each tag with its commit: an annotated tag's peeled one.
+        assert gh.tags("o/r") == {"v1.0.0": "a" * 40, "v1.1.0": "c" * 40}
     finally:
         server.shutdown()
     assert seen["path"] == "/o/r.git/git-upload-pack" and seen["headers"]["Git-Protocol"] == "version=2"
-    assert registry._pkt_lines(seen["body"][seen["body"].index(b"0001") + 4:]) == ["ref-prefix refs/tags/"]
+    assert registry._pkt_lines(seen["body"][seen["body"].index(b"0001") + 4:]) == ["peel", "ref-prefix refs/tags/"]
     assert seen["body"].startswith(b"0014command=ls-refs\n")
 
 
@@ -2323,7 +2327,7 @@ def test_a_same_host_redirect_repeats_the_post(local_http):
     try:
         gh = GitHub()
         gh.GIT = f"http://127.0.0.1:{server.server_port}"
-        assert gh.tags("old/r") == ["v1.0.0"]
+        assert list(gh.tags("old/r")) == ["v1.0.0"]
     finally:
         server.shutdown()
     assert [p for p, _ in seen] == ["/old/r.git/git-upload-pack", "/new/r.git/git-upload-pack"]
@@ -2501,3 +2505,23 @@ def test_alphanumeric_prerelease_identifiers_are_found():
 def test_flagged_numbered_prereleases_keep_the_stable_versions_between():
     gh = FakeGitHub({"o/r": [rel("v3.0.0-1", pre=True), rel("v2.5.0"), rel("v2.0.0"), rel("v2.0.0-1", pre=True)]})
     assert [r["tag"] for r in _cl(gh, "2.0.0-1", "3.0.0-1")["releases"]] == ["v3.0.0-1", "v2.5.0", "v2.0.0"]
+
+
+
+# -- tag-list review round 12 --------------------------------------------------------------
+
+def test_a_short_tag_is_moving_only_when_it_shares_its_newest_versions_commit():
+    rels = [rel("v3"), rel("v2.1"), rel("v2", body="two"), rel("v1")]
+    releases_kept = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "b" * 40, "v2.1": "c" * 40, "v3": "d" * 40}})
+    # (v2.1 has another shape than the tagged endpoints: left out either way.)
+    assert [r["tag"] for r in _cl(releases_kept, "1", "3")["releases"]] == ["v3", "v2"]
+    moving = FakeGitHub({"o/r": rels}, tags={"o/r": {"v1": "a" * 40, "v2": "c" * 40, "v2.1": "c" * 40, "v3": "d" * 40}})
+    assert [r["tag"] for r in _cl(moving, "1", "3")["releases"]] == ["v3"]
+
+
+def test_a_spelling_with_notes_wins_over_an_empty_one():
+    # (1.1.0 sorts first: its empty release must not hide v1.1.0's notes)
+    gh = FakeGitHub({"o/r": [rel("v1.2.0"), rel("1.1.0", "2026-01-02T00:00:00Z", body=""),
+                             rel("v1.1.0", "2026-01-02T00:00:00Z", body="migration notes"), rel("v1.0.0")]})
+    cl = _cl(gh, "1.0.0", "1.2.0")
+    assert cl["releases"][1]["body"] == "migration notes"

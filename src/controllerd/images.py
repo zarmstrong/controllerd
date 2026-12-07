@@ -467,7 +467,7 @@ def _vnorm(t: str) -> str:
     return re.sub(r"\+[0-9A-Za-z.-]+$", "", _norm(t))
 
 
-def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], Optional[List[str]]]:
+def pick_tags(tags: "Dict[str, str] | List[str]", old: dict, new: dict) -> Tuple[List[List[str]], Optional[List[str]]]:
     """The repo's tags after old's version up to new's, newest version first
     (each as the tag names that normalize to it: v1.0 and 1.0), and new's
     own entry among them (None: it isn't tagged). The tag list is complete (git's own),
@@ -485,13 +485,25 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], O
     # (Never one the image's own labels name: `1 -> 2` with tags v1, v1.1, v2.)
     # The same for a moving minor tag (`7.4` for the newest 7.4.x): a version
     # of one or two numbers with longer versions under it.
+    # With the commits the tags point to (git's list), that's known: a moving
+    # tag points at the same commit as the newest version under it, a release
+    # `v2` at its own (v1, v2, v2.1, v3 are all releases).
+    oids = tags if isinstance(tags, dict) else None
     plain = {_norm(t) for t in tags if re.fullmatch(r"[vV]?\d+(?:\.\d+)*", t)}
     detailed = {".".join(p.split(".")[:k]) for p in plain for k in range(1, p.count(".") + 1)}
+    under: Dict[str, set] = {}
+    if oids is not None:
+        for t, oid in oids.items():
+            n = _norm(t)
+            if re.fullmatch(r"\d+(?:\.\d+)+", n):
+                for k in range(1, n.count(".") + 1):
+                    under.setdefault(".".join(n.split(".")[:k]), set()).add(oid)
     labelled = {_vnorm(d.get("version", "")) for d in (old, new) if not d.get("image_tag")}
     names: Dict[str, List[str]] = {}  # each version as written (build metadata too) -> its tags
     for t in sorted(tags):
         m = re.fullmatch(r"[vV]?(\d{1,3}(?:\.\d{1,3})?)", t)
-        if m and m.group(1) in detailed and m.group(1) not in labelled:
+        if m and m.group(1) not in labelled and (
+                oids[t] in under.get(m.group(1), ()) if oids is not None else m.group(1) in detailed):
             continue
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
@@ -687,8 +699,9 @@ class _GitHubCache:
             raise error  # a page that was needed couldn't be read
         return got, last
 
-    def tags(self, repo: str) -> List[str]:
-        """Every tag of repo (git's list, not the API: no rate limit)."""
+    def tags(self, repo: str) -> "Dict[str, str] | List[str]":
+        """Every tag of repo and its commit (git's list, not the API: no
+        rate limit)."""
         with self._guard:
             lock = self._locks.setdefault("tags:" + repo, threading.Lock())
         with lock:
@@ -700,7 +713,7 @@ class _GitHubCache:
         got = self._tags[repo]
         if isinstance(got, RegistryError):
             raise got
-        return list(got)  # type: ignore[call-overload]
+        return got  # type: ignore[return-value]
 
     def release(self, repo: str, tag: str) -> Optional[dict]:
         """The release of one tag (None: there is none)."""
@@ -724,7 +737,8 @@ class _GitHubCache:
 MAX_LOOKUPS = 20  # releases looked up by tag, per changelog
 
 
-def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: dict, out: dict) -> None:
+def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]", old: dict, new: dict,
+               out: dict) -> None:
     """Fills out's releases from the repo's full tag list: the versions in
     between are known exactly, and only their notes are looked up (the
     newest page of releases first, then one request per tag)."""
@@ -775,7 +789,9 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
             return bool(x) and (new_pre or not x.get("prerelease"))  # type: ignore[union-attr]
 
         found_rels = [by_tag[t] for t in names if by_tag.get(t)]
-        r = next((x for x in found_rels if usable(x)), found_rels[0] if found_rels else None)
+        # (and of those, one with notes: v1.1.0's can be empty, 1.1.0's not)
+        r = next((x for x in found_rels if usable(x) and (x.get("body") or "").strip()),
+                 next((x for x in found_rels if usable(x)), found_rels[0] if found_rels else None))
         looked = every
         if not usable(r) and not every:
             # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
@@ -920,7 +936,7 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
             )
         return out
     errors = []
-    listed: Optional[List[str]] = None
+    listed: "Dict[str, str] | List[str] | None" = None
     tags_failed = False
     if taggable(old, new):
         try:

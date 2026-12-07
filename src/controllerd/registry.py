@@ -504,12 +504,13 @@ class GitHub:
         data = self._json(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")
         return data if isinstance(data, dict) else None
 
-    def tags(self, repo: str) -> List[str]:
-        """Every tag of repo, from git itself (`git ls-remote --tags`): git's
-        protocol v2 ls-refs over HTTPS. Not the API, so no rate limit; public
-        repos only (a private one answers 401, like a missing one)."""
+    def tags(self, repo: str) -> Dict[str, str]:
+        """Every tag of repo and the commit it points to (annotated tags
+        peeled), from git itself (`git ls-remote --tags`): git's protocol v2
+        ls-refs over HTTPS. Not the API, so no rate limit; public repos only
+        (a private one answers 401, like a missing one)."""
         body = _pkt("command=ls-refs\n") + _pkt("agent=controllerd\n") + b"0001" \
-            + _pkt("ref-prefix refs/tags/\n") + b"0000"
+            + _pkt("peel\n") + _pkt("ref-prefix refs/tags/\n") + b"0000"
         resp = _request(f"{self.GIT}/{repo}.git/git-upload-pack", method="POST", cancel=self.cancel, body=body, headers={
             "Git-Protocol": "version=2",
             "Content-Type": "application/x-git-upload-pack-request",
@@ -521,13 +522,14 @@ class GitHub:
             raise NotPublic(f"GitHub: no tag list for {repo} (HTTP {resp.status})")
         if resp.status != 200:
             raise RegistryError(f"GitHub: no tag list for {repo} (HTTP {resp.status})")
-        tags = set()
+        tags: Dict[str, str] = {}
         for line in _pkt_lines(resp.body):
-            m = re.fullmatch(r"[0-9a-f]{40,64} refs/tags/(\S+)(?: .*)?", line)
+            m = re.fullmatch(r"([0-9a-f]{40,64}) refs/tags/(\S+)(?: (.*))?", line)
             if not m:
                 raise RegistryError("GitHub: unreadable tag list")
-            tags.add(m.group(1))
-        return sorted(tags)
+            peeled = re.search(r"(?:^| )peeled:([0-9a-f]{40,64})(?: |$)", m.group(3) or "")
+            tags[m.group(2)] = peeled.group(1) if peeled else m.group(1)
+        return dict(sorted(tags.items()))
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         q = urllib.parse.quote
