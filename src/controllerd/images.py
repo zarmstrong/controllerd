@@ -470,6 +470,8 @@ def pick_tags(tags: List[str], old: dict, new: dict) -> Tuple[List[List[str]], b
       takes 1.5.0 and 2.0.0's betas up to rc1."""
     names: Dict[str, List[str]] = {}
     for t in sorted(tags):
+        if re.fullmatch(r"[vV]?\d{1,3}", t):
+            continue  # a moving major tag (`7`, `v8`), not a version
         names.setdefault(_norm(t), []).append(t)
     old_v, new_v = _norm(old.get("version", "")), _norm(new.get("version", ""))
     if new_v not in names:
@@ -539,6 +541,7 @@ def _release(r: dict) -> dict:
         "published": parse_docker_time(r.get("published_at") or "") or None,
         "prerelease": bool(r.get("prerelease")),
         "tag_only": bool(r.get("tag_only")),  # a git tag without a GitHub release
+        "unresolved": bool(r.get("unresolved")),  # its release wasn't looked up
         "body": body[:MAX_BODY],
         "truncated": len(body) > MAX_BODY,
     }
@@ -577,6 +580,11 @@ class _GitHubCache:
         """The repo's releases, newest first (no drafts). Further pages are
         read (up to MAX_RELEASE_PAGES) until enough(releases) says the list
         goes back far enough: nightly builds can fill whole pages."""
+        return self.release_list(repo, enough)[0]
+
+    def release_list(self, repo: str, enough: Optional[Callable[[List[dict]], bool]] = None) -> Tuple[List[dict], bool]:
+        """releases(), and whether that list is every release: both taken
+        together (another worker can read further pages meanwhile)."""
         with self._guard:
             lock = self._locks.setdefault(repo, threading.Lock())
         with lock:
@@ -594,9 +602,10 @@ class _GitHubCache:
                 entry["pages"] += 1
                 entry["last"] = len(page) < RELEASES_PER_PAGE
                 entry["list"] = entry["list"] + [r for r in page if not r.get("draft")]
-        if entry["error"] is not None and (not entry["list"] or (enough is not None and not enough(entry["list"]))):
-            raise entry["error"]  # a page that was needed couldn't be read
-        return entry["list"]
+            got, last, error = entry["list"], entry["last"], entry["error"]
+        if error is not None and (not got or (enough is not None and not enough(got))):
+            raise error  # a page that was needed couldn't be read
+        return got, last
 
     def tags(self, repo: str) -> List[str]:
         """Every tag of repo (git's list, not the API: no rate limit)."""
@@ -616,9 +625,12 @@ class _GitHubCache:
     def release(self, repo: str, tag: str) -> Optional[dict]:
         """The release of one tag (None: there is none)."""
         key = (repo, tag)
-        if key not in self._by_tag:
-            self._by_tag[key] = self._call(self.gh.release, repo, tag)
-        return self._by_tag[key]
+        with self._guard:
+            lock = self._locks.setdefault(f"release:{repo}:{tag}", threading.Lock())
+        with lock:  # workers asking for the same tag wait for one request
+            if key not in self._by_tag:
+                self._by_tag[key] = self._call(self.gh.release, repo, tag)
+            return self._by_tag[key]
 
     def exhausted(self, repo: str) -> bool:
         """Whether every release of repo was read (the last page reached)."""
@@ -638,9 +650,9 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
     newest page of releases first, then one request per tag)."""
     picked, tagged = pick_tags(listed, old, new)
     new_pre = not _numeric(_norm(new.get("version", "")))
-    rels = gh.releases(repo)  # the newest page: most targets are on it
+    rels, every = gh.release_list(repo)  # the newest page: most targets are on it
+    # (every: that page is all there is, so a tag not on it has no release)
     by_tag: Dict[str, Optional[dict]] = {r.get("tag_name") or "": r for r in rels}
-    every = gh.exhausted(repo)  # that page is all there is: a tag not on it has no release
     shown: List[dict] = []
     unresolved = left = 0
     lookups = 0
@@ -648,40 +660,55 @@ def _from_tags(gh: _GitHubCache, repo: str, listed: List[str], old: dict, new: d
         if len(shown) >= MAX_RELEASES:
             left += 1
             continue
-        r = next((by_tag[t] for t in names if t in by_tag), None)
+        r = next((by_tag[t] for t in names if by_tag.get(t)), None)
+        looked = every
         if r is None and not every:
-            if lookups < MAX_LOOKUPS:
+            # Each spelling of the version (1.1.0 and v1.1.0 can both be tags).
+            looked = True
+            for t in names:
+                if t in by_tag:
+                    continue
+                if lookups >= MAX_LOOKUPS:
+                    looked = False
+                    break
                 lookups += 1
-                r = gh.release(repo, names[0])
-                by_tag[names[0]] = r
-            else:
-                unresolved += 1
+                by_tag[t] = gh.release(repo, t)
+                if by_tag[t]:
+                    r = by_tag[t]
+                    break
         # A stable image's changes are stable releases' (GitHub's flag
         # counts too), except the target itself: the image is that version.
         if r is not None and r.get("prerelease") and not new_pre and not (i == 0 and tagged):
             continue
-        shown.append(r or {"tag_name": names[0], "tag_only": True,
-                           "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[0], safe='')}"})
+        if r is None and not looked:
+            # Not asked (the lookup limit): no claim either way.
+            unresolved += 1
+            r = {"tag_name": names[-1], "unresolved": True,
+                 "html_url": f"https://github.com/{repo}/releases/tag/{urllib.parse.quote(names[-1], safe='')}"}
+        shown.append(r or {"tag_name": names[-1], "tag_only": True,
+                           "html_url": f"https://github.com/{repo}/tree/{urllib.parse.quote(names[-1], safe='')}"})
     out["releases"] = [_release(r) for r in shown]
     if left:
         out["notes"].append(f"{left} older version(s) not shown")
+    if unresolved:
+        out["notes"].append(f"Release notes of {unresolved} older version(s) weren't looked up (at most {MAX_LOOKUPS} per check)")
     if not picked:
         out["notes"].append(f"No tags of {repo} found between these versions")
     elif not tagged and _numeric(_norm(new.get("version", "")), pre=True) and not any(
             len(_numeric(_norm(t), pre=True)) > len(_numeric(_norm(new.get("version", "")), pre=True)) for t in picked[0]):
         # (An abbreviated version, `8-alpine`, is no tag of its own.)
         out["notes"].append(f"{new.get('version')} isn't tagged in {repo} (yet)")
-    # Complete once the new version's tag has its release with notes (a
-    # repo with no releases at all has only tags): notes often go up after
-    # the tag, so the target without them, or a recent release in between
-    # without them, is asked again later (an older one without notes keeps none).
-    recent = time.time() - NOTES_GRACE
-    no_releases = every and not rels
+    # Complete once the new version's tag has its release with notes: notes
+    # (and releases) often go up after the tag, so the target without them,
+    # or a version in between without them, is asked again later, until the
+    # target's release is NOTES_GRACE old (by then, what's missing stays so).
     target = shown[0] if tagged and shown else None
-    unnoted = [r for r in shown[1:] if not r.get("tag_only") and not (r.get("body") or "").strip()
-               and (_published_at(r) or 0) > recent]
-    out["complete"] = bool(target) and not unresolved and not unnoted and (
-        no_releases or (not target.get("tag_only") and bool((target.get("body") or "").strip())))
+    settled = bool(target) and (_published_at(target) or time.time()) < time.time() - NOTES_GRACE
+    recent = time.time() - NOTES_GRACE
+    pending = [r for r in shown[1:] if (r.get("tag_only") and not settled)
+               or (not r.get("tag_only") and not (r.get("body") or "").strip() and (_published_at(r) or 0) > recent)]
+    out["complete"] = bool(target) and not unresolved and not pending and not target.get("tag_only") \
+        and not target.get("unresolved") and bool((target.get("body") or "").strip())
 
 
 def _from_releases(gh: _GitHubCache, repo: str, old: dict, new: dict, out: dict) -> None:
@@ -756,10 +783,15 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     listed: Optional[List[str]] = None
+    tags_failed = False
     if taggable(old, new):
         try:
             listed = gh.tags(repo)
+        except NotPublic:
+            out["notes"].append(f"The tag list of {repo} isn't public; releases matched from GitHub's release list")
         except RegistryError:
+            # An outage: the fallback is compiled again later, never kept for good.
+            tags_failed = True
             out["notes"].append(f"The tag list of {repo} couldn't be read; releases matched from GitHub's release list")
     try:
         if listed is not None:
@@ -768,6 +800,8 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
             _from_releases(gh, repo, old, new, out)
     except RegistryError as exc:
         errors.append(str(exc))
+    if tags_failed:
+        out["complete"] = False
     a, b = old.get("revision", ""), new.get("revision", "")
     if _is_sha(a) and _is_sha(b) and a != b:
         try:

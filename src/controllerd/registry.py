@@ -515,6 +515,9 @@ class GitHub:
             "Content-Type": "application/x-git-upload-pack-request",
             "Accept": "application/x-git-upload-pack-result",
         })
+        if resp.status in (401, 403, 404):
+            # Private or missing: that stays so (not an outage to retry).
+            raise NotPublic(f"GitHub: no tag list for {repo} (HTTP {resp.status})")
         if resp.status != 200:
             raise RegistryError(f"GitHub: no tag list for {repo} (HTTP {resp.status})")
         tags = set()
