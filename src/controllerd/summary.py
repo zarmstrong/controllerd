@@ -31,7 +31,7 @@ from . import registry
 from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
-PROMPT_VERSION = "2"  # part of the cache key: a new prompt summarizes again
+PROMPT_VERSION = "3"  # part of the cache key: a new prompt summarizes again
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
@@ -61,8 +61,8 @@ SYSTEM = (
     "upgrade yet or report a serious regression.\n"
     "- hint: one line, at most 120 characters: whether it is safe to update and why.\n"
     "Each item is plain text under 120 characters. Don't invent changes the changelog doesn't mention.\n"
-    "When the changelog says release notes are missing, couldn't be read or weren't looked up, or that it "
-    'may be incomplete, say so in the hint and don\'t answer "yes": what is missing may hold a breaking change.'
+    "When the changelog says release notes are missing, cut short, couldn't be read or weren't looked up, "
+    'or that it may be incomplete, say so in the hint and don\'t answer "yes": what is missing may hold a breaking change.'
 )
 
 
@@ -137,13 +137,24 @@ def _changelog_text(cl: dict) -> str:
         body = (rel.get("body") or "").strip()
         if rel.get("unresolved"):
             body = "(release notes not looked up: unknown, not necessarily empty)"
+        elif rel.get("truncated"):
+            body += "\n(release notes cut short here; the rest wasn't read)"
         parts.append(f"## {title}\n{body or '(no release notes)'}")
     if cl.get("commits"):
         total = cl.get("total_commits") or len(cl["commits"])
         lines = [f"## Commits in the source ({total} total, newest first)"]
         lines += [f"- {c.get('subject', '')}" for c in cl["commits"] if c.get("subject")]
         parts.append("\n".join(lines))
-    return _clip("\n\n".join(parts), MAX_INPUT)
+    return _cut("\n\n".join(parts))
+
+
+def _cut(text: str) -> str:
+    """The input cut to MAX_INPUT, saying so (the model must not take the
+    end of what it got for the end of the changelog)."""
+    if len(text) <= MAX_INPUT:
+        return text
+    mark = "\n(changelog cut short here; the rest wasn't sent)"
+    return text[: MAX_INPUT - len(mark)] + mark
 
 
 def _incoming_text(row: dict) -> str:
@@ -154,7 +165,7 @@ def _incoming_text(row: dict) -> str:
              f"## New commits on {row.get('default_branch') or 'the default branch'} "
              f"({row.get('behind') or len(commits)} total, newest first)"]
     lines += [f"- {c.get('subject', '')}" for c in commits if c.get("subject")]
-    return _clip("\n".join(lines), MAX_INPUT)
+    return _cut("\n".join(lines))
 
 
 def source_text(settings: Settings, row: dict, which: str) -> str:
@@ -349,10 +360,11 @@ def _save(store, key: str, entry: dict) -> None:
 
 
 def summarize(settings: Settings, store, row: dict, which: str, text: str,
-              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE) -> dict:
+              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True) -> dict:
     """The summary of one row's changelog: the cached one, or a new one
     (which is then cached). A failure is cached too (so the console can say
-    so) and raised as SummaryError."""
+    so) and raised as SummaryError. retry_failed False (automatic runs):
+    a failure younger than RETRY_AFTER is raised again without asking."""
     key = cache_key(settings, text)
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):
@@ -368,9 +380,12 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
         raise busy from None
     with contextlib.ExitStack() as held:
         held.push(lock)
-        cached = _entries(store).get(key)
-        if cached and cached.get("summary"):
+        cached = _entries(store).get(key) or {}
+        if cached.get("summary"):
             return cached
+        if not retry_failed and _recent_failure(cached):
+            # Another run (or an image with the same changelog) just failed on it.
+            raise SummaryError(f"failed shortly before: {cached['error']}")
         left = give_up - time.monotonic()
         if left < 1:
             raise busy
@@ -383,6 +398,10 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
             raise
         _save(store, key, entry)
         return entry
+
+
+def _recent_failure(entry: dict, now: Optional[float] = None) -> bool:
+    return bool(entry.get("error")) and (now or time.time()) - (entry.get("at") or 0) < RETRY_AFTER
 
 
 def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Callable[[str], None],
@@ -408,7 +427,7 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         if not text:
             continue
         entry = cached.get(cache_key(settings, text)) or {}
-        if entry.get("summary") or (entry.get("error") and now - (entry.get("at") or 0) < RETRY_AFTER):
+        if entry.get("summary") or _recent_failure(entry, now):
             continue
         todo.append((row, which, text))
     if not todo:
@@ -426,7 +445,8 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         cancel.check()
         try:
             # The last request gets only what's left of the budget.
-            summarize(settings, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left))
+            summarize(settings, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
+                      retry_failed=False)
             made += 1
             log(f"AI summary of {row.get('name') or row['path']}: done")
         except Cancelled:
@@ -473,7 +493,8 @@ def lines(summary: dict) -> List[str]:
     """A summary as plain text lines (the CLI and Discord)."""
     out = [f"AI summary (safe to update: {summary.get('safe', 'caution')})"
            + (f": {summary['hint']}" if summary.get("hint") else "")]
-    out += [f"Notable: {s}" for s in summary.get("notable") or []]
+    # Warnings first: where room runs out (a Discord notice), notable changes go first.
     out += [f"Breaking: {s}" for s in summary.get("breaking") or []]
     out += [f"Security: {s}" for s in summary.get("security") or []]
+    out += [f"Notable: {s}" for s in summary.get("notable") or []]
     return out

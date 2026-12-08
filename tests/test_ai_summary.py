@@ -611,3 +611,43 @@ def test_r1_unread_release_notes_are_not_sent_as_empty(ai):
     assert "## v1.1.0\n(no release notes)" in text  # read, and really empty
     assert "weren't looked up" in text and "Error: github: HTTP 403" in text and "may be incomplete" in text
     assert "don't answer \"yes\"" in summary.SYSTEM
+
+
+# -- review round 2 ------------------------------------------------------------------------------------------
+def test_r2_cut_release_notes_say_so(ai):
+    cl = changelog(releases=[{"tag": "v1.1.0", "name": "v1.1.0", "body": "x" * 50, "truncated": True}])
+    assert "x" * 50 + "\n(release notes cut short here" in summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    long = changelog(releases=[{"tag": "v1.1.0", "name": "x", "body": "y" * 100000}])
+    text = summary.source_text(ai, image_row(changelog=long), summary.CHANGELOG)
+    assert len(text) <= summary.MAX_INPUT and text.endswith("(changelog cut short here; the rest wasn't sent)")
+
+
+def test_r2_a_long_notice_keeps_the_warnings(ai):
+    long = {"safe": "caution", "hint": "h" * 200, "notable": ["n" * 200] * 5, "breaking": ["b" * 200] * 5,
+            "security": ["s" * 200] * 5}
+    rows = [image_row()]
+    (text, covered), = notify.format_messages(rows, "https://c.example", {rows[0]["path"]: long})
+    assert len(text) <= notify.MAX_MESSAGE and covered == rows
+    assert text.count("Breaking: ") == 5 and text.count("Security: ") >= 1
+    assert "(the rest of the AI summary is in the console)" in text
+    assert not text.rstrip().endswith("...")  # whole bullets, not a row cut mid-text
+    # Short summaries are unchanged.
+    short = notify.format_message(rows, "", {rows[0]["path"]: ANSWER})
+    assert "the rest of the AI summary" not in short and "Notable: Faster replication" in short
+
+
+def test_r2_auto_does_not_resend_a_changelog_that_just_failed(ai, model):
+    """(r2) Two images with the same changelog: the first fails, the second
+    must not ask again within the cooldown."""
+    ai.ai_auto = True
+    model.status, model.reply = 429, {"error": {"message": "rate limited"}}
+    rows = [image_row(path="image:a", name="a"), image_row(path="image:b", name="b")]
+    logs = []
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), logs.append)
+    assert len(model.requests) == 1
+    assert any("failed shortly before" in line for line in logs)
+    # The console's button still retries at once.
+    row = rows[1]
+    with pytest.raises(summary.SummaryError):
+        summary.summarize(ai, Store(ai.data_dir), row, summary.CHANGELOG, summary.source_text(ai, row, summary.CHANGELOG))
+    assert len(model.requests) == 2

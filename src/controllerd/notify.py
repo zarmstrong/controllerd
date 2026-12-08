@@ -121,14 +121,23 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
         store.update("notified.json", {}, prune)
 
 
-def _line(repo: dict, ai: Optional[dict] = None) -> str:
+def _line(repo: dict, ai: Optional[dict] = None, room: int = 0) -> str:
     line = _state_line(repo)
     error = repo.get("error") or ""
     if error and error not in line:
         line += f" (check failed: {error})"
     if ai:
-        # The AI summary as sub-bullets under the row's own line.
-        line += "".join(f"\n  - {_plain(text)}" for text in summary.lines(ai))
+        # The AI summary as sub-bullets under the row's own line. With room
+        # short, whole bullets go from the end (notable changes come after
+        # the warnings), saying so, rather than the row being cut mid-text.
+        bullets = [f"\n  - {_plain(text)}" for text in summary.lines(ai)]
+        more = "\n  - (the rest of the AI summary is in the console)"
+        full = line + "".join(bullets)
+        if not room or len(full) <= room:
+            return full
+        while bullets and len(line) + sum(map(len, bullets)) + len(more) > room:
+            bullets.pop()
+        line += "".join(bullets) + more
     return line
 
 
@@ -187,7 +196,7 @@ def format_messages(items: List[dict], public_url: str, summaries: Optional[dict
             repos.clear()
 
     for repo in items:
-        line = _line(repo, (summaries or {}).get(repo["path"]))
+        line = _line(repo, (summaries or {}).get(repo["path"]), room)
         if len(line) > room:
             line = line[: room - 3] + "..."
         if size + len(line) + 1 > room:
