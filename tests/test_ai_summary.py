@@ -1029,3 +1029,26 @@ def test_s7_turned_off_during_the_first_message_the_rest_carry_none(ai, model):
     # The record says which rows' notices carried one: only the first message's.
     carried = sent[0].count("AI summary (safe to update")
     assert carried > 0 and len(summary.sent(store)) == carried
+
+
+def test_s8_turned_off_during_the_first_follow_up_the_rest_stay(ai, model):
+    """(settings r8) Several follow-up messages: automatic summaries turned off
+    while the first is sent; no more follow-ups."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": False, "ai_max_per_check": 50})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{i}", name=f"service-with-a-long-name-{i:02d}",
+                      changelog=changelog(to=f"1.{i}.0")) for i in range(1, 13)]
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=lambda u, t: None)  # bare
+    _save_file(ai, {"ai_auto": True, "ai_max_per_check": 50})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False, "ai_max_per_check": 50})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)

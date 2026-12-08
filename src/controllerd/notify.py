@@ -398,9 +398,15 @@ def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_pa
     if not late:
         return
     sent: List[dict] = []
-    for text, repos in format_messages(late, settings.public_url, {p: s for p, (_k, s) in ai.items()}, LATE_HEADER):
+    for i, (text, repos) in enumerate(format_messages(late, settings.public_url,
+                                                      {p: s for p, (_k, s) in ai.items()}, LATE_HEADER)):
         if cancel.cancelled:
             break
+        if i:
+            now = summary.current(settings)  # a save while the previous message was sent applies
+            if not (now.ai_auto and summary.enabled(now)):
+                log("AI summaries turned off meanwhile; the rest of the follow-ups aren't sent")
+                break
         try:
             _send(sender, settings.discord_webhook_url, text, cancel)
         except Exception as exc:  # noqa: BLE001 - tried again with the next check

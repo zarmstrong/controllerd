@@ -204,6 +204,7 @@ KEY_NOTES = {"set": "entered again", "env": "the .env one", "none": "none", "kee
 
 def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
     before = {name: getattr(settings, name) for name in EDITABLE}
+    saved_before = read_saved(settings.data_dir)
     key_before = _key_state(settings)
     # The file's lock (as Store.update takes it), but the old file isn't
     # parsed: an unreadable one is replaced, not an error (this page is how
@@ -218,7 +219,12 @@ def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
             data["key_for"] = key_for
         store.write(SETTINGS_FILE, data)
     settings.apply_saved()
-    changed = [LABELS[name] for name in EDITABLE if getattr(settings, name) != before[name]]
+    saved_after = read_saved(settings.data_dir)
+    # A value, or where it comes from: a field no longer saved here (now the
+    # .env one, even if it reads the same) is a change to report and log.
+    changed = [LABELS[name] for name in EDITABLE
+               if getattr(settings, name) != before[name]
+               or (name != "ai_api_key" and (name in saved_before) != (name in saved_after))]
     if LABELS["ai_api_key"] not in changed and _key_state(settings) != key_before:
         # The same key, from somewhere else or for another server (say
         # entered again for the server .env now names): nothing reads

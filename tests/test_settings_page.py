@@ -425,3 +425,18 @@ def test_r6_the_save_button_starts_enabled():
 
     js = (Path(web.__file__).parent / "static" / "settings.js").read_text()
     assert "saveButton.disabled = false;" in js.split('form.addEventListener("submit"')[0]
+
+
+# -- review round 8 ------------------------------------------------------------------------------------------
+def test_r8_dropping_an_override_equal_to_env_is_reported(client, ai_settings, capsys):
+    """(r8) Model saved as m2; .env then says m2 too (after a restart). "Use
+    .env value" changes nothing that reads differently, but the field now
+    follows .env: reported and logged."""
+    save(client, ai_model="m2")
+    ai_settings.env_values["ai_model"] = "m2"  # .env edited, console restarted
+    ai_settings.apply_saved()
+    capsys.readouterr()
+    r = save(client, ai_model="m2")
+    assert r.json()["changed"] == ["model"]
+    assert "settings changed by zach: model" in capsys.readouterr().err
+    assert "ai_model" not in saved_file(ai_settings)["values"]
