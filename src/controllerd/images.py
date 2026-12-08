@@ -7,7 +7,9 @@ it reads the new image's labels (version, source repo, revision) and compiles
 a changelog from GitHub: the releases between the installed and the new
 version, and the commits between the two source revisions. Version-pinned
 tags (`v2.197.0`, `17-alpine`) also get a list of newer tags of the same
-shape, with the release notes up to the newest one.
+shape, with the release notes up to the newest one. When the source repo
+keeps a changelog file (CHANGELOG.md) that lists both versions, its
+sections between them are the changelog instead of the release notes.
 
 Everything here is read-only; pulling and restarting is Ops.pull_images.
 Standard library only (the host CLI uses it).
@@ -26,7 +28,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from .dockerctl import Docker, parse_docker_time
 from .procs import Cancelled, CancelToken
 from .registry import (
-    GitHub, ImageRef, NotPublic, Registry, RegistryError, github_repo, newer_tags, parse_ref, tag_shape,
+    GitHub, ImageRef, NotPublic, Registry, RegistryError, TooLarge, github_repo, newer_tags, parse_ref, tag_shape,
 )
 
 UPDATE = "image-update"  # the tag points at a newer image than the one running
@@ -57,6 +59,7 @@ SOURCE_LABELS = ("org.opencontainers.image.source", "org.label-schema.vcs-url", 
 
 MAX_RELEASES = 12
 MAX_BODY = 6000  # characters of one release's notes
+MAX_SECTION = MAX_BODY * 3 // 2  # characters of a changelog file's section made plain text (then cut to MAX_BODY)
 
 # Where well-known images keep their releases when their labels don't say.
 # A service's `controllerd.source` label and the image's own source label win.
@@ -75,7 +78,9 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
-CHANGELOG_FORMAT = "tags1"  # part of the cache key: a new way of compiling recompiles every changelog once
+CHANGELOG_FORMAT = "file1"  # part of the cache key: a new way of compiling recompiles every changelog once
+# A source repo's own changelog, looked for in this order at the new version's tag.
+CHANGELOG_FILES = ("CHANGELOG.md", "CHANGELOG", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md")
 MAX_RELEASE_PAGES = 3
 NOTES_GRACE = 7 * 24 * 3600  # a release without notes this recent may get them still
 RELEASES_PER_PAGE = 100
@@ -671,12 +676,26 @@ def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[T
     return num + (0,) * (n - len(num)), end + (0,) * (n - len(end))
 
 
+def _drop_comments(text: str) -> str:
+    """text without its HTML comments (an unfinished one stays), in one
+    pass: a regex would scan to the end once per unfinished `<!--`."""
+    out, i = [], 0
+    while True:
+        j = text.find("<!--", i)
+        k = text.find("-->", j + 4) if j >= 0 else -1
+        if k < 0:
+            out.append(text[i:])
+            return "".join(out)
+        out.append(text[i:j])
+        i = k + 3
+
+
 def plain_notes(text: str) -> str:
     """Release notes (GitHub markdown) as readable plain text: the console
     and CLI show them as text, never as HTML. Drops emphasis markers and
     heading hashes, and writes links as `text (url)`."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = _drop_comments(text)
     text = re.sub(r"<br\s*/?>|</(?:summary|p|div|li|h[1-6])>", "\n", text, flags=re.I)
     text = re.sub(r"</?(?:details|summary|b|i|em|strong|p|div|span|sub|sup|kbd|code|h[1-6]|ul|ol|li)\b[^>]*>", "", text, flags=re.I)
     text = re.sub(r"!?\[([^\]\n]*)\]\((\S+?)\)", lambda m: m.group(1) if m.group(1) == m.group(2) or not m.group(1) else f"{m.group(1)} ({m.group(2)})", text)
@@ -705,6 +724,109 @@ def _is_sha(value: str) -> bool:
     return 7 <= len(value) <= 64 and all(c in "0123456789abcdef" for c in value.lower())
 
 
+# -- a source repo's changelog file ------------------------------------------------
+
+_HEADING = re.compile(r" {0,3}(#{1,6})(?:[ \t]+(.*))?$")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_LINK_DEF = re.compile(r" {0,3}\[[^\]]+\]:[ \t]*\S+.*")  # [1.2.0]: https://... (Keep a Changelog's footer)
+# A version heading's text: `[1.2.0] - 2026-01-01` (Keep a Changelog),
+# `[1.2.0](compare URL) (2026-01-01)` (release-please), `v1.2.0 (2026-01-01)`.
+_VERSION_TITLE = re.compile(
+    r"(\[)?[ \t]*(v?\d+(?:\.\d+)+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]+)?)[ \t]*(?(1)\])"
+    r"(?:\(https?://[^()\s]*\))?(?P<rest>(?:[ \t:(\u2013\u2014-].*)?)")
+_NOT_RELEASED = re.compile(r"\b(?:unreleased|not released|tba|tbd|upcoming)\b", re.I)
+_UNRELEASED_TITLE = re.compile(r"\[?[ \t]*(?:unreleased|not released|tba|tbd|upcoming)\b", re.I)  # `[Unreleased]`
+_DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_COMMENT_START = re.compile(r" {0,3}<!--")  # an HTML comment block: up to the line with -->, as markdown reads it
+
+
+def changelog_sections(text: str) -> List[dict]:
+    """The version sections of a changelog file (markdown), in the file's
+    order: {version, date, released, body}. A section runs from its version
+    heading to the next version heading, or to another heading above its
+    level (or at it, for the file's top version level: `## [Unreleased]`
+    ends a `## [1.2.0]` section, `### Bug Fixes` doesn't end release-please's
+    `### [1.2.1]` patch section; an `Unreleased` heading ends one at any
+    level). Headings in fenced code or HTML comment blocks don't count. A
+    version whose heading says it isn't out (`Unreleased`, `TBA`) has
+    released False. [] for a file without version headings (a stub)."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # (line, level, version match, a heading that ends any section: `### Unreleased`)
+    heads: List[Tuple[int, int, Optional[re.Match], bool]] = []
+    fenced = [False] * len(lines)  # in fenced code (the fence lines too)
+    fence = ""
+    comment = False  # in an HTML comment: commented-out headings don't count
+    for i, line in enumerate(lines):
+        if fence:
+            fenced[i] = True
+            f = _FENCE.match(line)
+            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+            continue
+        if comment:
+            comment = "-->" not in line
+            continue
+        c = _COMMENT_START.match(line)
+        if c:
+            comment = "-->" not in line[c.end():]
+            continue
+        f = _FENCE.match(line)
+        if f:
+            fenced[i] = True
+            fence = f.group(1)
+            continue
+        h = _HEADING.match(line) if len(line) <= 1000 else None  # (a heading that long is no version's)
+        if h:
+            level = len(h.group(1))
+            title = (h.group(2) or "").rstrip(" \t")
+            if title.endswith("#") and title.rstrip("#")[-1:] in ("", " ", "\t"):
+                title = title.rstrip("#").rstrip(" \t")  # an optional closing sequence (## 1.2.0 ##)
+            heads.append((i, level, _VERSION_TITLE.fullmatch(title) if level <= 4 else None,
+                          bool(_UNRELEASED_TITLE.match(title))))
+    levels = [level for _, level, v, _ in heads if v]
+    if not levels:
+        return []
+    base = min(levels)
+    out: List[dict] = []
+    for k, (i, level, v, _) in enumerate(heads):
+        if not v:
+            continue
+        end = len(lines)
+        for x in range(k + 1, len(heads)):  # (stops at the next version heading: linear overall)
+            j, lv, other, ends = heads[x]
+            if other or ends or lv < level or lv == level == base:
+                end = j
+                break
+        rest = v.group("rest")
+        date = _DATE.search(rest)
+        out.append({
+            "version": v.group(2),
+            "date": date.group(1) if date else "",
+            "released": not _NOT_RELEASED.search(rest),
+            "body": "\n".join(lines[x] for x in range(i + 1, end)
+                              if fenced[x] or not _LINK_DEF.fullmatch(lines[x])).strip(),
+        })
+    return out if any(s["released"] for s in out) else []
+
+
+def _order(v: str) -> Optional[tuple]:
+    """Where a version sorts: 1.0.0-rc1 < 1.0.0 < 1.0.1 (1.2 = 1.2.0). None
+    for one that doesn't compare (a variant: 1.0.0-alpine)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)*)(.*)", v)
+    if not m:
+        return None
+
+    def pad(n: Tuple[int, ...]) -> Tuple[int, ...]:
+        return n + (0,) * (8 - len(n))
+
+    if not m.group(2):
+        return pad(tuple(int(x) for x in m.group(1).split("."))), 1, ()
+    pk = _prerelease_key(v)
+    if pk and not pk[2]:
+        return pad(pk[0]), 0, pk[1]
+    return None
+
+
 class _GitHubCache:
     """One check's GitHub answers, shared by images from the same repo. Once
     the API's rate limit is hit, the rest of the check asks no more (each
@@ -715,6 +837,7 @@ class _GitHubCache:
         self._releases: Dict[str, dict] = {}  # repo -> {list, pages, last, error}
         self._tags: Dict[str, object] = {}  # repo -> tag names, or the RegistryError
         self._by_tag: Dict[Tuple[str, str], Optional[dict]] = {}
+        self._files: Dict[Tuple[str, str], object] = {}  # (repo, tag) -> changelog_file's answer, or the RegistryError
         self._limited: Optional[RegistryError] = None
         # Workers checking images of the same repo wait for one request.
         self._guard = threading.Lock()
@@ -792,11 +915,125 @@ class _GitHubCache:
         entry = self._releases.get(repo) or {}
         return bool(entry.get("last"))
 
+    def changelog_file(self, repo: str, tag: str) -> Optional[Tuple[str, List[dict]]]:
+        """The repo's changelog file at tag: (its name, changelog_sections),
+        the first of CHANGELOG_FILES with version headings (a stub without
+        any counts as absent, as does one too large to read), or None.
+        raw.githubusercontent.com, not the API: no rate limit. Raises
+        RegistryError when a file couldn't be read (an outage: no claim
+        either way)."""
+        key = (repo, tag)
+        with self._guard:
+            lock = self._locks.setdefault(f"file:{repo}:{tag}", threading.Lock())
+        with lock:  # images of one repo and version wait for one read
+            if key not in self._files:
+                try:
+                    self._files[key] = self._read_changelog_file(repo, tag)
+                except RegistryError as exc:
+                    self._files[key] = exc
+        got = self._files[key]
+        if isinstance(got, RegistryError):
+            raise got
+        return got  # type: ignore[return-value]
+
+    def _read_changelog_file(self, repo: str, tag: str) -> Optional[Tuple[str, List[dict]]]:
+        for name in CHANGELOG_FILES:
+            try:
+                text = self.gh.raw_file(repo, tag, name)
+            except TooLarge:
+                continue  # stays so: not an outage to retry
+            sections = changelog_sections(text) if text is not None else []
+            if sections:
+                return name, sections
+        return None
+
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         return self._call(self.gh.compare, repo, base, head)
 
 
 MAX_LOOKUPS = 20  # releases looked up by tag, per changelog
+
+
+def _from_file(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]", old: dict, new: dict,
+               out: dict) -> bool:
+    """Fills out's releases from the source repo's own changelog file at the
+    new version's tag, when that file lists both versions: its sections
+    between the two, in the file's order (newest first; an oldest-first
+    file is read backwards), leaving out versions outside the interval (a
+    maintenance release of an older line listed in between) and ones not
+    out yet. False, with out untouched, when there's no such file, it
+    doesn't list both versions, or the new version isn't tagged (the file
+    is read at its tag). Asks GitHub's API nothing. Raises RegistryError
+    when the file couldn't be read."""
+    o, n = _vnorm(_norm(old.get("version", ""))), _vnorm(_norm(new.get("version", "")))
+    if not o or not n or o == n:
+        return False
+    _, target_names = pick_tags(listed, old, new)
+    if not target_names:
+        return False
+    tag = target_names[0]  # (a spelling of the version itself; moving aliases come after)
+    found = gh.changelog_file(repo, tag)
+    if found is None:
+        return False
+    name, sections = found
+    t = _vnorm(_norm(tag))
+    want_old = [o]
+    if n != t and n.startswith(t) and o.endswith(n[len(t):]) and len(o) > len(n) - len(t):
+        # The image's variant, which the tags don't carry (0.52.0-alpine ->
+        # 0.53.0-alpine for v0.53.0): the installed version without it.
+        want_old.append(o[:len(o) - (len(n) - len(t))])
+    index: Dict[str, int] = {}
+    for i, s in enumerate(sections):
+        if s["released"]:
+            index.setdefault(_vnorm(_norm(s["version"])).lower(), i)
+    i_new = index.get(t.lower())
+    i_old = next((index[v.lower()] for v in want_old if v.lower() in index), None)
+    if i_new is None or i_old is None or i_new == i_old:
+        return False
+    span = sections[i_new:i_old] if i_new < i_old else sections[i_old + 1:i_new + 1][::-1]
+    lo, hi = _order(_vnorm(_norm(sections[i_old]["version"]))), _order(t)
+    if lo is None or hi is None or not lo < hi:
+        return False  # the interval can't be told (or the installed version is the newer)
+    picked: List[dict] = []
+    seen = set()
+    for s in span:
+        v = _vnorm(_norm(s["version"]))
+        k = _order(v)
+        if not s["released"] or v.lower() in seen:
+            continue
+        if k is None:
+            return False  # a version that doesn't compare (2.0.0-alpine, 1.0.0-next.1): in the interval or not
+        if not lo < k <= hi:
+            continue
+        seen.add(v.lower())
+        picked.append(s)
+    if not picked or _vnorm(_norm(picked[0]["version"])).lower() != t.lower():
+        return False  # the target's own section left out
+    url = f"https://github.com/{repo}/blob/{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(name)}"
+    shown = []
+    for s in picked[:MAX_RELEASES]:
+        # Only so much is shown: the notes are cut before they're made plain
+        # text (a whole file in one section can't stall the check).
+        body = s["body"]
+        cut = len(body) > MAX_SECTION
+        entry = _release({
+            "tag_name": s["version"],
+            "name": s["version"] + (f" ({s['date']})" if s["date"] else ""),
+            "html_url": url,
+            "published_at": f"{s['date']}T00:00:00Z" if s["date"] else "",
+            "body": body[:MAX_SECTION],
+            "prerelease": not _numeric(_vnorm(_norm(s["version"]))),
+        })
+        entry["truncated"] = entry["truncated"] or cut
+        shown.append(entry)
+    out["releases"] = shown
+    out["notes"].append(f"From {name} at {tag}")
+    if len(picked) > MAX_RELEASES:
+        out["notes"].append(f"{len(picked) - MAX_RELEASES} older version(s) not shown")
+    out["changelog_file"] = url
+    # The file at a tag doesn't change, and it has the target's section.
+    out["complete"] = True
+    return True
 
 
 def _from_tags(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]", old: dict, new: dict,
@@ -993,8 +1230,8 @@ def _from_releases(gh: _GitHubCache, repo: str, old: dict, new: dict, out: dict)
 
 def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
     """What changed from the installed image (old) to the new one: version,
-    GitHub releases in between and source commits. Never raises; a failure
-    lands in "error"."""
+    the source repo's changelog file sections or GitHub releases in between,
+    and source commits. Never raises; a failure lands in "error"."""
     repo = github_repo(source)
     out: dict = {
         "from": old.get("version", ""), "to": new.get("version", ""),
@@ -1025,7 +1262,7 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
         return out
     errors = []
     listed: "Dict[str, str] | List[str] | None" = None
-    tags_failed = False
+    tags_failed = file_failed = False
     if taggable(old, new):
         try:
             listed = gh.tags(repo)
@@ -1037,12 +1274,21 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
             out["notes"].append(f"The tag list of {repo} couldn't be read; releases matched from GitHub's release list")
     try:
         if listed is not None:
-            _from_tags(gh, repo, listed, old, new, out)
+            used = False
+            try:
+                used = _from_file(gh, repo, listed, old, new, out)
+            except RegistryError:
+                # An outage: the tag list's changelog meanwhile, compiled
+                # again later (the file may well list both versions).
+                file_failed = True
+                out["notes"].append(f"The changelog file of {repo} couldn't be read; releases matched from the tag list")
+            if not used:
+                _from_tags(gh, repo, listed, old, new, out)
         else:
             _from_releases(gh, repo, old, new, out)
     except RegistryError as exc:
         errors.append(str(exc))
-    if tags_failed:
+    if tags_failed or file_failed:
         out["complete"] = False
     a, b = old.get("revision", ""), new.get("revision", "")
     if _is_sha(a) and _is_sha(b) and a != b:

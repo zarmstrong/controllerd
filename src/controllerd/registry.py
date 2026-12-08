@@ -27,6 +27,7 @@ USER_AGENT = "controllerd (+https://github.com/zarmstrong/controllerd)"
 TIMEOUT = 15.0  # per socket operation
 DEADLINE = 30.0  # for one whole request, the body included
 MAX_BODY = 8 * 1024 * 1024
+MAX_FILE = 4 * 1024 * 1024  # a source repo's changelog file
 
 INDEX_TYPES = (
     "application/vnd.oci.image.index.v1+json",
@@ -46,6 +47,11 @@ class RegistryError(Exception):
 class NotPublic(RegistryError):
     """The registry doesn't serve this image to anonymous clients: not there
     (built or loaded locally), or private."""
+
+
+class TooLarge(RegistryError):
+    """The answer is longer than the request allows: it stays so, unlike an
+    outage."""
 
 
 @dataclass(frozen=True)
@@ -234,7 +240,7 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
                         break
                     size += len(chunk)
                     if size > max_body:
-                        raise RegistryError(f"{host}: answer too large")
+                        raise TooLarge(f"{host}: answer too large")
                     chunks.append(chunk)
                 expected = headers_out.get("content-length", "")
                 if expected.isdigit() and int(expected) != size:
@@ -472,6 +478,7 @@ def _pkt(text: str) -> bytes:
 class GitHub:
     API = "https://api.github.com"
     GIT = "https://github.com"
+    RAW = "https://raw.githubusercontent.com"
 
     def __init__(self, token: str = "", cancel: Optional[CancelToken] = None) -> None:
         self.token = token.strip()
@@ -530,6 +537,19 @@ class GitHub:
             peeled = re.search(r"(?:^| )peeled:([0-9a-f]{40,64})(?: |$)", m.group(3) or "")
             tags[m.group(2)] = peeled.group(1) if peeled else m.group(1)
         return dict(sorted(tags.items()))
+
+    def raw_file(self, repo: str, tag: str, path: str) -> Optional[str]:
+        """The text of a file of repo at tag, or None (no such file, or a
+        private repo). From raw.githubusercontent.com, not the API: no rate
+        limit, and no token sent. A file over MAX_FILE raises TooLarge."""
+        q = urllib.parse.quote
+        resp = _request(f"{self.RAW}/{q(repo, safe='/')}/refs/tags/{q(tag, safe='/')}/{q(path, safe='/')}",
+                        cancel=self.cancel, max_body=MAX_FILE)
+        if resp.status == 404:
+            return None
+        if resp.status != 200:
+            raise RegistryError(f"GitHub: HTTP {resp.status} reading {path}")
+        return resp.body.decode("utf-8", "replace")
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
         q = urllib.parse.quote

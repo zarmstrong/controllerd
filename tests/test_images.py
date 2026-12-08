@@ -226,11 +226,20 @@ UNREADABLE = "unreadable"  # FakeGitHub(tags=UNREADABLE): the release-list fallb
 
 
 class FakeGitHub:
-    def __init__(self, releases=None, compare=None, tags=None):
+    def __init__(self, releases=None, compare=None, tags=None, files=None):
         self.rel, self.cmp = releases or {}, compare
         self.tag_lists = tags or {}  # repo -> tag names (or an exception); default: the releases' tags
+        self.files = files or {}  # (repo, tag, path) -> text (or an exception); default: none (404)
         self.calls = 0
         self.tag_calls = 0
+        self.file_calls = []
+
+    def raw_file(self, repo, tag, path):
+        self.file_calls.append((repo, tag, path))
+        got = self.files.get((repo, tag, path))
+        if isinstance(got, Exception):
+            raise got
+        return got
 
     def tags(self, repo):
         self.tag_calls += 1
