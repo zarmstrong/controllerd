@@ -159,7 +159,9 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
             raise Invalid("The API key has spaces in it")
         wanted["ai_api_key"], store_key, key_for = key, True, ""
     elif action == "none":
-        wanted["ai_api_key"], store_key, key_for = "", bool(env.get("ai_api_key")), ""
+        # Saved as a choice even with no .env key now: a key added to .env
+        # later mustn't quietly take its place.
+        wanted["ai_api_key"], store_key, key_for = "", True, ""
     elif action == "keep" and "ai_api_key" in saved:
         wanted["ai_api_key"], store_key = saved["ai_api_key"], True
         key_for = saved_key_for

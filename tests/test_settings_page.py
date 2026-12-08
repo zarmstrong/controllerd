@@ -676,3 +676,24 @@ def test_r20_the_page_refuses_text_its_reader_would_call_broken(client, ai_setti
                     headers={"X-CSRF-Token": client.csrf, "Content-Type": "application/json"})
     assert r.status_code == 400 and "isn't valid text" in r.json()["error"]
     assert not (ai_settings.data_dir / SETTINGS_FILE).exists()
+
+
+# -- review round 21 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("meta", ['"updated_by": "\\ud800"', '"key_for": "\\ud800"', '"updated_by": 5',
+                                  '"key_for": ["x"]'])
+def test_r21_damaged_metadata_is_broken_and_the_page_still_renders(client, ai_settings, meta):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text('{"values": {}, %s}' % meta)
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN
+    assert client.get("/settings").status_code == 200
+
+
+def test_r21_no_key_is_kept_as_a_choice_without_an_env_key(client, ai_settings):
+    ai_settings.env_values["ai_api_key"] = ""  # no key in .env
+    ai_settings.apply_saved()
+    save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="set", ai_api_key="sk-local")
+    save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="none")
+    assert saved_file(ai_settings)["values"]["ai_api_key"] == ""
+    ai_settings.env_values["ai_api_key"] = "sk-added-to-env-later"  # .env edited, restart
+    ai_settings.apply_saved()
+    assert ai_settings.ai_api_key == ""

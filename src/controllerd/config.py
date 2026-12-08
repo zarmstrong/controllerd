@@ -85,6 +85,9 @@ def _saved_file(data_dir) -> tuple:
         return {}, True
     if not isinstance(data, dict) or not isinstance(data.get("values"), dict):
         return {}, True  # this always writes "values": anything else isn't its file
+    for meta in ("key_for", "updated_by"):  # shown on the page, compared with servers
+        if meta in data and not (isinstance(data[meta], str) and clean_text(data[meta])):
+            return {}, True
     values = data["values"]
     for name, value in values.items():
         kind = EDITABLE.get(name, (None, None))[1]
