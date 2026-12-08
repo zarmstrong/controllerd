@@ -389,30 +389,36 @@ def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_pa
     rows = [r for r in _rows(snapshot)
             if r["path"] not in pending_paths and _announced(r) and not r.get("error")
             and not (r.get("kind") == "image" and images_failed) and record.get(r["path"]) == _key(r)]
-    ai = _summaries(settings, store, rows, log)
     try:
         done = summary.sent(store)
     except Exception:  # noqa: BLE001 - treated as nothing sent yet
         done = {}
-    late = [r for r in rows if r["path"] in ai and done.get(r["path"]) != _sent_key(r, ai)]
-    if not late:
-        return
     sent: List[dict] = []
-    for i, (text, repos) in enumerate(format_messages(late, settings.public_url,
-                                                      {p: s for p, (_k, s) in ai.items()}, LATE_HEADER)):
-        if cancel.cancelled:
+    ai: dict = {}  # what the sent messages carried
+    remaining = rows
+    while remaining and not cancel.cancelled:
+        # Per message, the AI settings as saved now (a save while the last
+        # message was sent applies): which rows have a summary to follow,
+        # and which summary, are worked out again.
+        now = summary.current(settings) if sent else settings
+        if not (now.ai_auto and summary.enabled(now)):
+            log("AI summaries turned off meanwhile; the rest of the follow-ups aren't sent")
             break
-        if i:
-            now = summary.current(settings)  # a save while the previous message was sent applies
-            if not (now.ai_auto and summary.enabled(now)):
-                log("AI summaries turned off meanwhile; the rest of the follow-ups aren't sent")
-                break
+        batch_ai = _summaries(now, store, remaining, log)
+        late = [r for r in remaining if r["path"] in batch_ai and done.get(r["path"]) != _sent_key(r, batch_ai)]
+        if not late:
+            break
+        text, repos = format_messages(late, settings.public_url,
+                                      {p: s for p, (_k, s) in batch_ai.items()}, LATE_HEADER)[0]
         try:
             _send(sender, settings.discord_webhook_url, text, cancel)
         except Exception as exc:  # noqa: BLE001 - tried again with the next check
             log(f"Discord notification (AI summaries) failed: {exc}")
             break
         sent += repos
+        ai.update({r["path"]: batch_ai[r["path"]] for r in repos})
+        gone = {r["path"] for r in repos}
+        remaining = [r for r in late if r["path"] not in gone]
     if sent:
         log(f"Sent AI summaries of {len(sent)} update(s) announced earlier")
     _mark_sent(store, ai, sent, record, log)

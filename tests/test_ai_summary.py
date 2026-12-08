@@ -1052,3 +1052,27 @@ def test_s8_turned_off_during_the_first_follow_up_the_rest_stay(ai, model):
 
     notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
     assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)
+
+
+def test_s9_source_repos_turned_off_during_the_first_follow_up(ai, model):
+    """(settings r9) Follow-ups for source repos: source repos turned off while
+    the first message is sent; the rest carry no repo summaries."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    base = {"ai_auto": False, "ai_max_per_check": 50, "ai_summarize_repos": True}
+    _save_file(ai, base)
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [repo_row(path=f"/opt/repo-with-a-long-name-{i:02d}", name=f"repo-with-a-long-name-{i:02d}",
+                     incoming=[{"sha": f"{i:02d}" * 20, "subject": f"change {i}"}]) for i in range(1, 13)]
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=lambda u, t: None)  # bare
+    _save_file(ai, {**base, "ai_auto": True})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {**base, "ai_auto": True, "ai_summarize_repos": False})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)
