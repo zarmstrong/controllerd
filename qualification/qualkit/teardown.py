@@ -155,6 +155,12 @@ def verify_scope(ctx: Context) -> Tuple[bool, str]:
     left, missing = [], []
     for kind in KINDS:
         mine = owned(ctx, kind)
+        if kind == "image":
+            # Recorded (possibly unlabelled) images too: their removal errors
+            # are tolerated above (an image may go with its tag), so this is
+            # where one that is still there gets caught.
+            present = _ids(ctx, "image")
+            mine |= {i for i in ctx.images if i in present and i not in ctx.preexisting.get("image", set())}
         if mine:
             left.append(f"{len(mine)} {kind}(s)")
         if ctx.preexisting.get(kind):

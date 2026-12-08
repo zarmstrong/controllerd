@@ -152,7 +152,8 @@ class FakeDaemon:
                 return ok(rid + "\n")
             r = self.res[kind][rid]
             return ok(json.dumps([{"Id": rid, "Name": "/" + r["name"], "Config": {"Labels": r["labels"]},
-                                   "State": {"Running": True, "Status": "running"}}]))
+                                   "State": {"Running": not r.get("stopped"),
+                                             "Status": "exited" if r.get("stopped") else "running"}}]))
         if a[:1] == ["compose"] and "down" in a:
             if not self.compose_down_ok:
                 return fail("compose: something went wrong")
@@ -168,9 +169,11 @@ class FakeDaemon:
             return ok()
         if a[:1] == ["kill"]:
             for rid in [x for x in a[1:] if not x.startswith("-")]:
-                if self._find("container", rid) is None:
+                found = self._find("container", rid)
+                if found is None:
                     return fail(f"No such container: {rid}")
                 self.killed.append(rid)
+                self.res["container"][found]["stopped"] = True
             return ok()
         removers = {("rm",): "container", ("network", "rm"): "network", ("volume", "rm"): "volume", ("image", "rm"): "image"}
         for head, kind in removers.items():
@@ -974,6 +977,70 @@ def test_console_exec_timeout_kills_the_console(tmp_path):
     d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 0, "ok\n", ""))]
     assert scenarios.console_exec(ctx, "controllerd", "--version").ok
     assert d.killed == [], "a command that finishes never kills the console"
+
+
+def test_a_console_that_survives_the_kill_aborts_the_run(tmp_path, monkeypatch):
+    """Codex r5: if docker kill fails after a console command timed out, the
+    command may still run: the run stops (later scenarios skipped, verdict
+    fail, teardown still runs) instead of carrying on beside it."""
+    monkeypatch.setattr(scenarios, "KILL_WAIT", 0.0, raising=False)
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+
+    def hang(argv, _input):
+        raise errors.CommandTimeout("docker exec controllerd ... timed out after 5s")
+
+    d.handlers.append((lambda a: a[1:2] == ["exec"], hang))
+    d.handlers.append((lambda a: a[1:2] == ["kill"] and "controllerd" in a,
+                       lambda a, i: Result(a, 1, "", "Error response from daemon: cannot kill")))
+    ran = []
+
+    def stuck(c):
+        ran.append("stuck")
+        scenarios.console_exec(c, "controllerd", "update", "--no-prompt")
+
+    def after(c):
+        ran.append("after")
+        return "fine"
+
+    reg = local_registry(("stuck", stuck, ()), ("after", after, ()))
+    code, doc = execute(tmp_path, d, ctx, reg)
+    st = steps(doc)
+    assert ran == ["stuck"], "a scenario ran beside a command that could not be stopped"
+    assert st["stuck"]["status"] == FAIL and "could not be killed" in st["stuck"]["detail"]
+    assert st["after"]["status"] == SKIP
+    assert code == errors.EXIT_FAIL and doc["verdict"] == FAIL and doc["outcome"] == "aborted"
+    assert "teardown" in st
+
+
+def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):
+    """Codex r5: image removal errors are tolerated in the teardown, so the
+    scope check must notice a recorded (unlabelled) image that is still there."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.add("image", "sha256:recorded", {}, "")
+    ctx.images.append("sha256:recorded")
+    d.handlers.append((lambda a: a[1:3] == ["image", "rm"], lambda a, i: Result(a, 1, "", "image is in use")))
+    teardown.teardown(ctx)
+    ok, detail = teardown.verify_scope(ctx)
+    assert not ok and "image" in detail, detail
+
+
+def test_results_write_finishes_short_writes(tmp_path, monkeypatch):
+    """Codex r5: os.write may write only a prefix (disk full, quota); the
+    results file must still be complete JSON."""
+    from qualkit import results as qresults
+    real = os.write
+    monkeypatch.setattr(qresults.os, "write", lambda fd, data: real(fd, bytes(data[:7])))
+    res = Results.create(tmp_path / "r.json", Redactor())
+    try:
+        res.record("step", PASS, 1.0, "x" * 500)
+    finally:
+        res.close()
+    doc = json.loads((tmp_path / "r.json").read_text())
+    assert doc["steps"][0]["detail"] == "x" * 500
 
 
 def status_ctx(tmp_path, check_writes=None):

@@ -51,6 +51,11 @@ class Interrupted(BaseException):
         self.signum = signum
 
 
+class RunAborted(Exception):
+    """The run can't safely go on (e.g. a command it could not stop is still
+    running in the console): the rest is skipped and the teardown runs."""
+
+
 class CommandTimeout(Exception):
     """One command exceeded its own timeout (the run's deadline was still open)."""
 

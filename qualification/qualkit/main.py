@@ -23,6 +23,7 @@ from .errors import (
     DeadlineExceeded,
     Interrupted,
     Refusal,
+    RunAborted,
     ScenarioFailed,
     ScenarioSkipped,
 )
@@ -105,14 +106,15 @@ class Signals:
 
 
 def describe(exc: BaseException) -> str:
-    if isinstance(exc, (ScenarioFailed, ScenarioSkipped, DeadlineExceeded)):
+    if isinstance(exc, (ScenarioFailed, ScenarioSkipped, DeadlineExceeded, RunAborted)):
         return str(exc)
     return f"{type(exc).__name__}: {exc}"
 
 
 def run_scenarios(ctx: Context, results: Results, registry: List[Scenario], ready: bool) -> None:
-    """Each scenario in order; a failed requirement skips it. DeadlineExceeded
-    and Interrupted stop the run: the current one fails, the rest are skipped."""
+    """Each scenario in order; a failed requirement skips it. DeadlineExceeded,
+    Interrupted and RunAborted stop the run: the current one fails, the rest
+    are skipped."""
     for i, sc in enumerate(registry):
         blocked = [r for r in sc.requires if (results.get(r) or None) is None or results.get(r).status != PASS]
         if not ready:
@@ -130,7 +132,7 @@ def run_scenarios(ctx: Context, results: Results, registry: List[Scenario], read
             results.record(sc.name, PASS, time.monotonic() - t0, detail or "", sc.doc)
         except ScenarioSkipped as exc:
             results.record(sc.name, SKIP, time.monotonic() - t0, str(exc), sc.doc)
-        except (DeadlineExceeded, Interrupted) as exc:
+        except (DeadlineExceeded, Interrupted, RunAborted) as exc:
             what = "interrupted by a signal" if isinstance(exc, Interrupted) else describe(exc)
             results.record(sc.name, FAIL, time.monotonic() - t0, what, sc.doc)
             for rest in registry[i + 1:]:
@@ -176,6 +178,8 @@ def execute(
         outcome = "deadline"
     except Interrupted:
         outcome = "interrupted"
+    except RunAborted:
+        outcome = "aborted"  # exits EXIT_FAIL: the verdict is fail
     finally:
         if signals is not None:
             signals.disarm()

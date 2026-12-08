@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Tuple
 
 from . import rawhttp
 from .context import Context
-from .errors import CommandTimeout, ScenarioFailed
+from .errors import CommandTimeout, RunAborted, ScenarioFailed
 from .fixture import push_change
 from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL
 
@@ -112,11 +112,24 @@ def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = No
         raise
 
 
+KILL_WAIT = 10.0  # seconds for a killed console to show as stopped
+
+
 def kill_console(ctx: Context) -> None:
-    """SIGKILL this run's console container (and with it every exec'd command)."""
-    ctx.state["console_killed"] = True
-    # A failure is logged by the runner; the teardown kills it again first.
-    ctx.docker("kill", CONSOLE_CONTAINER, timeout=60)
+    """SIGKILL this run's console container (and with it every exec'd
+    command). If it is still running afterwards, the command may be too:
+    abort the run (the teardown kills it again first) rather than let the
+    next scenarios run beside it."""
+    res = ctx.docker("kill", CONSOLE_CONTAINER, timeout=60)
+    end = time.monotonic() + KILL_WAIT  # SIGKILL from docker kill marks it manually stopped: no restart
+    while True:
+        info = ctx.inspect(CONSOLE_CONTAINER)
+        if info is None or not (info.get("State") or {}).get("Running") or time.monotonic() >= end:
+            break
+        time.sleep(0.5)
+    if info is not None and (info.get("State") or {}).get("Running"):
+        raise RunAborted(f"a command in the console timed out and the console could not be killed "
+                         f"(docker kill exit {res.code}); not running further scenarios beside it")
 
 
 def package_digests(ctx: Context) -> Tuple[str, str]:

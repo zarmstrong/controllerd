@@ -74,7 +74,12 @@ class Results:
         data = self.render().encode()
         os.lseek(self.fd, 0, os.SEEK_SET)
         os.ftruncate(self.fd, 0)
-        os.write(self.fd, data)
+        view = memoryview(data)
+        while view:  # os.write may write only a prefix (disk full, quota): finish it or raise
+            n = os.write(self.fd, view)
+            if n <= 0:
+                raise OSError(f"writing {self.path} made no progress")
+            view = view[n:]
         os.fsync(self.fd)
 
     def close(self) -> None:
