@@ -3,11 +3,13 @@ report mode), the /healthz exemption, bounded request bodies, CSRF before
 bodies, login/logout hardening, safe external links and the login page text."""
 
 import asyncio
+import os
 import dataclasses
 import re
 import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.routing import APIRoute
@@ -882,6 +884,102 @@ def test_action_with_an_intact_session_still_starts(signed_in, counters, path, b
                                                 "images": [{"ref": "example/img:1", "path": "/srv/x"}]}
     status, _, _ = run(call(app, "POST", path, action_headers(cookie, token), Receive([body])))
     assert status == 202 and counters["jobs"] == 1
+
+
+@pytest.mark.parametrize("path, body", [("/api/check", None), ("/api/update-all", None),
+                                        ("/api/repo/build", b'{"repo": "/srv/x"}'),
+                                        ("/api/image/pull", b'{"ref": "example/img:1"}')])
+def test_jobs_are_recorded_for_the_signed_in_user(signed_in, monkeypatch, path, body):
+    """Codex r2: start() submitted its optional `user` argument, so check and
+    update-all (which pass none) recorded jobs by None."""
+    from controllerd.jobs import JobManager
+    users = []
+
+    class Started:
+        def to_dict(self):
+            return {"id": "recorded"}
+
+    def submit(self, kind, title, user, fn, repo=""):
+        users.append(user)
+        return Started()
+
+    monkeypatch.setattr(JobManager, "submit", submit)
+    app, cookie, token = signed_in
+    app.state.console.store.snapshot = lambda: {"repos": [{"path": "/srv/x", "name": "x", "default_branch": "main"}],
+                                                "images": [{"ref": "example/img:1", "path": "/srv/x"}]}
+    receive = Receive([body]) if body is not None else Receive()
+    status, _, _ = run(call(app, "POST", path, action_headers(cookie, token), receive))
+    assert status == 202 and users == ["zach"]
+
+
+def _accounted(lines):
+    """Events a report log's output accounts for: one per event line plus
+    the totals its summary lines report."""
+    total = 0
+    for line in lines:
+        if "would refuse " in line:
+            total += 1
+        elif " more would-refuse" in line:
+            total += int(line.split("report mode: ")[1].split(" ")[0])
+    return total
+
+
+def test_report_log_keeps_suppressed_totals_when_a_summary_does_not_fit(monkeypatch):
+    """Codex r2: a summary line that didn't fit the queue (the writer stuck)
+    was counted back as one event, losing the rest of its total."""
+    monkeypatch.setattr(boundary, "QUEUE_LINES", 3)
+    release = threading.Event()
+    written = []
+
+    def stuck(line):
+        release.wait(10)
+        written.append(line)
+
+    now = [1000.0]
+    log = ReportLog(write=stuck, clock=lambda: now[0], per_key=600, window=600, max_lines=2, max_keys=1000)
+    events = 0
+    for window in range(5):  # each window: 2 logged, the rest suppressed, then a rollover summary
+        for i in range(40):
+            log.event("host", f"w{window}-h{i}.example", "(x)")
+            events += 1
+        now[0] += 601
+    release.set()
+    assert log.drain(5)
+    log.flush()
+    assert _accounted(written) == events
+
+
+def test_report_log_does_not_keep_the_process_alive_on_a_stuck_stderr(tmp_path):
+    """Codex r2: the writer thread blocked in sys.stderr.write holds the
+    stream's buffer lock, and the interpreter's own flush of sys.stderr at
+    exit then waits forever. The process must exit although nobody ever reads
+    its stderr pipe."""
+    import subprocess
+    import sys as _sys
+    src = Path(boundary.__file__).resolve().parents[1]
+    script = tmp_path / "stuck_stderr.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(src)!r})\n"
+        "from controllerd import boundary\n"
+        "boundary.QUEUE_LINES = 10**5\n"  # queue them all, so the pipe really fills
+        "log = boundary.ReportLog(max_lines=10**6, max_keys=10**6)\n"
+        "for i in range(3000):\n"  # ~250 KB: far more than a pipe buffer
+        "    log.event('host', 'h%d.example' % i + 'x' * 40, '(not in CONTROLLERD_ALLOWED_HOSTS)')\n"
+        "log.flush()\n"
+        "print('exiting', flush=True)\n")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    proc = subprocess.Popen([_sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        # Never read stderr: the pipe fills and the writer thread blocks.
+        assert proc.wait(timeout=20) == 0, "the process did not exit with its stderr pipe full"
+        assert proc.stdout.read().strip() == b"exiting"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(5)
+        proc.stdout.close()
+        proc.stderr.close()
 
 
 def test_body_limits_are_the_documented_ones():

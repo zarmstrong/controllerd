@@ -16,6 +16,7 @@ sets a session cookie.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 import queue
 import threading
@@ -93,22 +94,21 @@ class ReportLog:
         self._queue: "queue.Queue[str]" = queue.Queue(maxsize=QUEUE_LINES)
         self._writer: Optional[threading.Thread] = None
 
-    def _roll(self, now: float, out: List[str]) -> None:
+    def _roll(self, now: float) -> None:
         if now - self._window_start < self.window:
             return
         if self._suppressed:
-            out.append(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) "
-                       f"not logged in the last {int(self.window // 60)} min")
-        self._window_start, self._lines, self._suppressed = now, 0, 0
+            self._queue_line(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) "
+                             f"not logged in the last {int(self.window // 60)} min", summary=self._suppressed)
+        self._window_start, self._lines = now, 0
         self._seen = {k: t for k, t in self._seen.items() if now - t < self.per_key}
 
     def event(self, kind: str, authority: str, message: str) -> None:
         """kind: "host" or "origin"; authority: what is logged (escaped here);
         message: the rest of the line (a fixed text)."""
         now = self._clock()
-        out: List[str] = []
         with self._lock:
-            self._roll(now, out)
+            self._roll(now)
             key = (kind, authority)
             last = self._seen.get(key)
             if last is not None and now - last < self.per_key:
@@ -120,33 +120,32 @@ class ReportLog:
             else:
                 self._seen[key] = now
                 self._lines += 1
-                out.append(f"controllerd: report mode: would refuse {kind} '{escape_for_log(authority)}' {message}")
-        self._emit(out)
+                self._queue_line(f"controllerd: report mode: would refuse {kind} '{escape_for_log(authority)}' {message}")
 
     def flush(self) -> None:
         """Report what is still suppressed (at shutdown)."""
-        out: List[str] = []
         with self._lock:
             if self._suppressed:
-                out.append(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) not logged")
-                self._suppressed = 0
-        self._emit(out)
+                self._queue_line(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) not logged",
+                                 summary=self._suppressed)
         self.drain()
 
-    def _emit(self, lines: List[str]) -> None:
-        """Queue the lines for the writer thread; never waits. A line that
-        doesn't fit (the writer is stuck) is counted as suppressed."""
-        if not lines:
+    def _queue_line(self, line: str, summary: int = 0) -> None:
+        """Hand a line to the writer thread; never waits. Called with the
+        lock held. `summary`: the suppressed events the line reports, taken
+        off the count only once the line is queued. A line that doesn't fit
+        (the writer is stuck) is counted as suppressed instead (a summary's
+        events simply stay counted), so later totals stay whole."""
+        if self._writer is None:
+            self._writer = threading.Thread(target=self._run, name="report-log", daemon=True)
+            self._writer.start()
+        try:
+            self._queue.put_nowait(line)
+        except queue.Full:
+            if not summary:
+                self._suppressed += 1
             return
-        with self._lock:
-            if self._writer is None:
-                self._writer = threading.Thread(target=self._run, name="report-log", daemon=True)
-                self._writer.start()
-            for line in lines:
-                try:
-                    self._queue.put_nowait(line)
-                except queue.Full:
-                    self._suppressed += 1
+        self._suppressed -= summary
 
     def _run(self) -> None:
         while True:
@@ -170,8 +169,19 @@ class ReportLog:
 
 
 def _stderr(line: str) -> None:
-    sys.stderr.write(line + "\n")  # one write: lines from threads don't interleave
-    sys.stderr.flush()
+    """Write straight to file descriptor 2 when there is one. A write through
+    sys.stderr that blocks on a full pipe holds the stream's buffer lock, and
+    the interpreter's own flush of sys.stderr at exit then waits for it
+    forever; os.write holds no Python lock, so the process still exits."""
+    data = (line + "\n").encode("utf-8", "backslashreplace")
+    try:
+        fd = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):  # no real stream (tests, embedded)
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+        return
+    while data:
+        data = data[os.write(fd, data):]
 
 
 class BodyRejected(Exception):

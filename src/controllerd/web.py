@@ -570,7 +570,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         if user is not None and current != user:
             raise HTTPException(status_code=401, detail="Sign in again")
         try:
-            job = console.jobs.submit(kind, title, user, fn, repo=repo)
+            job = console.jobs.submit(kind, title, current, fn, repo=repo)
         except Busy as exc:
             return JSONResponse({"error": f"Busy: {exc}"}, status_code=409)
         return JSONResponse({"job": job.to_dict()}, status_code=202)
