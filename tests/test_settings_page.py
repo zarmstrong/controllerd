@@ -487,3 +487,16 @@ def test_r12_no_key_saved_here_can_go_back_to_following_env(client, ai_settings)
     assert 'value="env"' in page and "no key there now" in page
     assert save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="env").status_code == 200
     assert "ai_api_key" not in saved_file(ai_settings)["values"]
+
+
+# -- review round 13 -----------------------------------------------------------------------------------------
+def test_r13_a_save_reloads_even_without_session_storage():
+    """(r13) sessionStorage can throw (off or full): a saved form still
+    reloads instead of showing the exception as a failed save."""
+    from pathlib import Path
+    from controllerd import web
+
+    js = (Path(web.__file__).parent / "static" / "settings.js").read_text()
+    ok = js[js.index("if (!res.ok)"):js.index("} catch (err) {")]
+    assert re.search(r"try \{\s*sessionStorage\.setItem", ok) and "location.reload();" in ok
+    assert ok.index("sessionStorage.setItem") < ok.index("} catch (_)") < ok.index("location.reload();")

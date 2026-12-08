@@ -80,9 +80,14 @@
       if (!res.ok) throw new Error(data.error || res.statusText);
       keyInput.value = "";
       const changed = data.changed || [];
-      sessionStorage.setItem(FLASH, changed.length ? "Saved: " + changed.join(", ") : "Nothing changed");
+      // Saved: the page reloads to show it, even if the message can't be
+      // kept for after the reload (storage off or full).
+      try {
+        sessionStorage.setItem(FLASH, changed.length ? "Saved: " + changed.join(", ") : "Nothing changed");
+      } catch (_) { /* the reloaded page shows the new settings anyway */ }
       button.disabled = false;
       location.reload();
+      return;
     } catch (err) {
       errorEl.textContent = err.message;
       errorEl.hidden = false;
@@ -90,9 +95,10 @@
     }
   });
 
-  const flash = sessionStorage.getItem(FLASH);
-  if (flash) {
-    sessionStorage.removeItem(FLASH);
-    toast(flash);
-  }
+  let flash = null;
+  try {
+    flash = sessionStorage.getItem(FLASH);
+    if (flash) sessionStorage.removeItem(FLASH);
+  } catch (_) { /* storage off: no message */ }
+  if (flash) toast(flash);
 })();
