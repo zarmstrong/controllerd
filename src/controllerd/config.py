@@ -216,7 +216,7 @@ def _env_json_list(name: str) -> Optional[List[str]]:
         return None
     try:
         value = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deeply for the decoder
         raise ConfigError(f"{name} is not valid JSON (expected an array of strings)") from None
     if not isinstance(value, list):
         raise ConfigError(f"{name} must be a JSON array of strings")

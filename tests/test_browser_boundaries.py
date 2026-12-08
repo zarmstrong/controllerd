@@ -584,6 +584,30 @@ def test_malformed_or_non_object_json_is_400(signed_in, body, problem, path, cou
     assert counters["jobs"] == 0
 
 
+@pytest.mark.parametrize("path", API_WITH_BODY)
+def test_deeply_nested_json_body_is_400(signed_in, path, counters, monkeypatch):
+    """Codex r6 (sibling of the settings case): where the decoder raises
+    RecursionError for deep nesting (Python 3.12's recursion limit), that was
+    a 500 instead of a 400. 3.14 decodes 16 KiB of nesting, so the decoder's
+    error is forced here; the real nesting is sent as well."""
+    app, cookie, token = signed_in
+    body = b"[" * 8000 + b"]" * 8000
+    status, _, _ = run(call(app, "POST", path, action_headers(cookie, token), Receive([body])))
+    assert status == 400
+
+    from controllerd import web
+
+    def too_deep(*a, **kw):
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    import types
+    # Only web's own reference: the session cookie is decoded with json too.
+    monkeypatch.setattr(web, "json", types.SimpleNamespace(loads=too_deep, dumps=web.json.dumps))
+    status, _, text = run(call(app, "POST", path, action_headers(cookie, token), Receive([b'{"x": 1}'])))
+    assert status == 400 and "Malformed JSON body" in text
+    assert counters["jobs"] == 0
+
+
 def test_slow_body_is_refused(signed_in, counters):
     app, cookie, token = signed_in
     app.state.body_gate.timeout = 0.2

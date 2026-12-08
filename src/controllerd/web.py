@@ -75,7 +75,7 @@ def parse_json_object(body: bytes) -> dict:
     """A JSON object body (already size-limited); HTTPException 400 otherwise."""
     try:
         value = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):  # RecursionError: nested too deeply
         raise HTTPException(status_code=400, detail="Malformed JSON body") from None
     if not isinstance(value, dict):
         raise HTTPException(status_code=400, detail="Expected a JSON object")

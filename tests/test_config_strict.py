@@ -2,6 +2,7 @@
 hosts/origins and their derivation, serve-only problems and the CLI's
 one-line configuration error."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -163,6 +164,26 @@ def test_authority_rejects_hosts_a_browser_reads_as_ipv4(raw):
                                        ("foo.123abc", "foo.123abc"), ("127.0.0.1", "127.0.0.1")])
 def test_authority_allows_numbers_except_in_the_last_label(raw, host):
     assert parse_authority(raw).host == host
+
+
+@pytest.mark.parametrize("name", ["CONTROLLERD_ALLOWED_HOSTS", "CONTROLLERD_ALLOWED_ORIGINS"])
+def test_deeply_nested_json_list_is_a_config_error(monkeypatch, name):
+    """Codex r6: the decoder's RecursionError escaped the ValueError handler
+    (exit 1 with a traceback)."""
+    message = config_error(monkeypatch, **{name: "[" * 100_000 + '"controllerd.example"' + "]" * 100_000})
+    assert name in message and "not valid JSON" in message
+
+
+def test_deeply_nested_json_list_cli_exits_2_with_one_line(tmp_path):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CONTROLLERD_")}
+    env_file = tmp_path / "deep.env"  # too long for an environment variable (128 KiB)
+    env_file.write_text("CONTROLLERD_ALLOWED_HOSTS=" + "[" * 100_000 + "]" * 100_000 + "\n")
+    env.update(PYTHONPATH=SRC, CONTROLLERD_ENV_FILE=str(env_file))
+    res = subprocess.run([sys.executable, "-m", "controllerd", "status"], env=env, capture_output=True, text=True,
+                         timeout=60)
+    assert res.returncode == 2
+    assert res.stderr.strip().splitlines() == ["controllerd: configuration error: CONTROLLERD_ALLOWED_HOSTS is not valid "
+                                               "JSON (expected an array of strings)"]
 
 
 def test_public_url_with_a_hex_ipv4_host_is_refused(monkeypatch):
