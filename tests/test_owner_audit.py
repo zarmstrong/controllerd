@@ -136,6 +136,16 @@ class Deployment:
     def report(self):
         return json.loads(self.out.read_text())
 
+    def blocked_report(self, res, out=None):
+        """A blocked audit's report: on stdout, --out never written."""
+        out = self.out if out is None else out
+        assert res.returncode == 2, res.stderr
+        assert not out.exists(), "a blocked audit wrote --out"
+        assert "was not written because the audit is blocked" in res.stderr, res.stderr
+        report = json.loads(res.stdout)
+        assert report["status"] == "blocked"
+        return report
+
     def lock_free(self) -> bool:
         with open(self.data / "run.lock") as fh:
             try:
@@ -297,8 +307,7 @@ def test_repo_with_executable_git_config_is_skipped(deploy, kind):
     assert res.returncode == 2, res.stderr
     assert "BLOCKED" in res.stderr
     assert deploy.state() == before
-    report = deploy.report()
-    assert report["status"] == "blocked"
+    report = deploy.blocked_report(res)
     for role in ("incumbent", "candidate"):
         assert str(co) in report["blocked"][role]
         assert str(co) not in report[role]["computed"]["repos"]
@@ -307,9 +316,10 @@ def test_repo_with_executable_git_config_is_skipped(deploy, kind):
 @pytest.mark.parametrize("mechanism", ["count", "parameters"])
 @pytest.mark.parametrize("key", ["filter.sentinel.clean", "core.fsmonitor", "core.hooksPath",
                                  "remote.origin.promisor"])
-def test_process_git_config_blocks_the_audit_up_front(deploy, key, mechanism):
-    """Finding 4: guarded keys in either process-config mechanism refuse the
-    whole audit before anything runs."""
+def test_process_git_config_refuses_the_audit_up_front(deploy, key, mechanism):
+    """Finding 4 (round 3: any inherited process config refuses, exit 3):
+    guarded keys in either mechanism refuse the whole audit before anything
+    runs, and the message names the variables, never their values."""
     co, sentinel = deploy.checkout, deploy.tmp / "SENTINEL"
     script = _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n" if "filter" in key else "exit 1\n")
     (co / ".gitattributes").write_text("* filter=sentinel\n")  # untracked, still read by git
@@ -322,8 +332,10 @@ def test_process_git_config_blocks_the_audit_up_front(deploy, key, mechanism):
         env = owner_env(GIT_CONFIG_PARAMETERS=f"'{key}'='{value}'")
     res = deploy.run(env=env)
     assert not sentinel.exists(), f"{key} program ran"
-    assert res.returncode == 2, res.stderr
-    assert "BLOCKED" in res.stderr and key.lower() in res.stderr.lower() and "process git config" in res.stderr
+    assert res.returncode == 3, res.stderr
+    assert "refused" in res.stderr and "process git config" in res.stderr
+    assert ("GIT_CONFIG_COUNT" if mechanism == "count" else "GIT_CONFIG_PARAMETERS") in res.stderr
+    assert key.lower() not in res.stderr.lower() and value not in res.stderr  # names only
     assert deploy.state() == before
     assert not deploy.out.exists()
     assert not deploy.log.exists()  # nothing ran: no revision, no docker
@@ -337,11 +349,7 @@ def test_unreadable_process_git_config_refuses(deploy):
 
 
 def test_redaction_and_diff_helpers():
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("owner_audit", AUDIT)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_audit()
     assert mod.redact_text("https://user:pw@github.com/x") == "https://<redacted>@github.com/x"
     assert mod.redact_text("https://discord.com/api/webhooks/123/abc") == "https://discord.com/api/webhooks/<redacted>"
     assert mod.redact_text("t=gho_abc github_pat_11_x ghp_y") == "t=<redacted-token> <redacted-token> <redacted-token>"
@@ -362,7 +370,7 @@ def load_audit():
 
     spec = importlib.util.spec_from_file_location("owner_audit", AUDIT)
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    _exec_without_bytecode(spec, mod)
     return mod
 
 
@@ -371,8 +379,19 @@ def load_child():
 
     spec = importlib.util.spec_from_file_location("owner_audit_child_t", TOOLS / "owner_audit_child.py")
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    _exec_without_bytecode(spec, mod)
     return mod
+
+
+def _exec_without_bytecode(spec, mod) -> None:
+    """Load a tool without a tools/__pycache__ in the checkout, and leave this
+    process's bytecode setting as it was (owner-audit.py sets it for its own)."""
+    saved = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = saved
 
 
 def _old(path: Path):
@@ -418,7 +437,7 @@ def _assert_blocked_without_sentinel(deploy, before, sentinel, path, env=None):
     assert not sentinel.exists(), "a submodule's filter ran"
     assert res.returncode == 2, res.stderr
     assert deploy.state() == before
-    report = deploy.report()
+    report = deploy.blocked_report(res)
     for role in ("incumbent", "candidate"):
         reason = report["blocked"][role][str(deploy.checkout)]
         assert str(path) in reason and "filter.sentinel" in reason
@@ -503,7 +522,7 @@ def test_partial_clone_blocks_without_fetching(deploy, detected_by):
     assert tree_state(pc / ".git" / "objects") == objects, "the audit fetched objects into the partial clone"
     assert res.returncode == 2, res.stderr
     assert deploy.state() == before
-    reason = deploy.report()["blocked"]["incumbent"][str(pc)]
+    reason = deploy.blocked_report(res)["blocked"]["incumbent"][str(pc)]
     assert ("promisor" in reason) if detected_by == "config" else ("partial clone" in reason), reason
 
 
@@ -548,6 +567,8 @@ def _git_get(env, key, cwd="/"):
 
 
 def test_child_env_replaces_inherited_process_config(monkeypatch, tmp_path):
+    """Inherited process config refuses up front (check_git_env); child_env
+    never passes it on either (defense in depth)."""
     mod = load_audit()
     monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'log.showsignature'='true'")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
@@ -559,26 +580,35 @@ def test_child_env_replaces_inherited_process_config(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_TRACE2_EVENT", str(tmp_path / "trace.json"))
     assert _git_get(dict(os.environ), "log.showSignature") == "true"  # what the parent inherits
     (tmp_path / "trace.json").unlink()  # (that git traced, with the inherited environment)
-    mod.check_process_config(dict(os.environ))  # not a guarded key: allowed (and neutralized)
+    with pytest.raises(mod.Refused, match="process git config") as exc:
+        mod.check_git_env(dict(os.environ))
+    for name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_KEY_7"):
+        assert name in str(exc.value)
+    assert "showsignature" not in str(exc.value).lower() and "stray.key" not in str(exc.value)  # names only
     env = mod.child_env({})
     assert "GIT_CONFIG_PARAMETERS" not in env and "GIT_CONFIG_KEY_7" not in env
     assert _git_get(env, "log.showSignature") == "false"
     assert _git_get(env, "user.name") == "Test"  # the global config's, not the inherited override
     assert _git_get(env, "gc.auto") == "0" and _git_get(env, "diff.autoRefreshIndex") == "false"
     assert env["GIT_TRACE2_EVENT"] == "0" and env["GIT_NO_LAZY_FETCH"] == "1"
-    # Our own process config passes both guards (the parent's and the child's).
-    assert dict(mod.inherited_process_config(env)) == {k.lower(): v for k, v in mod.CHILD_GIT_CONFIG}
-    mod.check_process_config(env)
-    res = subprocess.run(["git", "config", "--get-regexp", mod.GUARD_REGEXP], env=env, cwd="/", capture_output=True)
+    # Our own process config sets no guarded key (the child's guard reads it too).
+    listed = subprocess.run(["git", "config", "--list", "--show-scope"], env=env, cwd="/", capture_output=True,
+                            text=True).stdout.splitlines()
+    assert sorted(line.split("\t", 1)[1] for line in listed if line.startswith("command\t")) == \
+        sorted(f"{k.lower()}={v}" for k, v in mod.CHILD_GIT_CONFIG)
+    res = subprocess.run(["git", "config", "--get-regexp", load_child().GUARD_REGEXP], env=env, cwd="/",
+                         capture_output=True)
     assert res.returncode == 1 and not res.stdout
     assert not (tmp_path / "trace.json").exists()
 
 
-def test_inherited_harmless_process_config_is_neutralized(deploy):
+def test_inherited_harmless_process_config_refuses(deploy):
+    """Stripping it would audit with other config than the owner's git reads."""
     before = deploy.state()
     res = deploy.run(env=owner_env(GIT_CONFIG_PARAMETERS="'log.showsignature'='true'"))
-    assert res.returncode == 0, res.stderr
-    assert deploy.state() == before
+    assert res.returncode == 3 and "GIT_CONFIG_PARAMETERS" in res.stderr, res.stderr
+    assert "showsignature" not in res.stderr.lower()
+    assert deploy.state() == before and not deploy.out.exists() and not deploy.log.exists()
 
 
 # -- finding 5: a signal while a child starts ----------------------------------------------------
@@ -865,13 +895,17 @@ def test_guard_blocks_when_git_cannot_answer(deploy, monkeypatch, failing):
 
 def test_inherited_git_dir_does_not_bypass_the_submodule_guard(deploy):
     """GIT_DIR / GIT_WORK_TREE pointing at the parent would make the
-    grandchild's config check read the parent's config (and find nothing)."""
+    grandchild's config check read the parent's config (and find nothing).
+    Round 3: they refuse the audit up front; nothing runs."""
     sentinel = deploy.tmp / "SENTINEL"
     grand = _nested(deploy)
     _arm_filter(grand, _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n"))
     before = deploy.state()
     env = owner_env(GIT_DIR=str(deploy.checkout / ".git"), GIT_WORK_TREE=str(deploy.checkout))
-    _assert_blocked_without_sentinel(deploy, before, sentinel, grand, env=env)
+    res = deploy.run(env=env)
+    assert not sentinel.exists(), "a submodule's filter ran"
+    assert res.returncode == 3 and "GIT_DIR, GIT_WORK_TREE set" in res.stderr, res.stderr
+    assert deploy.state() == before and not deploy.out.exists() and not deploy.log.exists()
 
 
 def test_child_env_drops_every_inherited_git_variable(monkeypatch):
@@ -983,7 +1017,7 @@ def _arm_parent_filter(deploy, script: Path) -> None:
 
 
 @pytest.mark.parametrize("guarded", ["submodule", "parent"])
-def test_out_in_a_blocked_submodules_external_git_dir_is_refused(deploy, guarded):
+def test_out_in_a_blocked_submodules_external_git_dir_is_not_written(deploy, guarded):
     sentinel = deploy.tmp / "SENTINEL"
     sub, ext = _external_submodule(deploy)
     script = _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n")
@@ -995,8 +1029,7 @@ def test_out_in_a_blocked_submodules_external_git_dir_is_refused(deploy, guarded
     before, ext_before = deploy.state(), tree_state(ext)
     res = deploy.run("--out", str(out))
     assert not sentinel.exists()
-    assert res.returncode == 3 and "git directory" in res.stderr and str(ext) in res.stderr, res.stderr
-    assert not out.exists()
+    deploy.blocked_report(res, out)  # round 3: a blocked audit never writes --out
     assert tree_state(ext) == ext_before and deploy.state() == before
 
 
@@ -1009,7 +1042,7 @@ def test_out_in_an_absorbed_git_dir_of_a_blocked_submodule_is_refused(deploy):
     before = deploy.state()
     res = deploy.run("--out", str(absorbed / "report.json"))
     assert not sentinel.exists()
-    assert res.returncode == 3 and "git directory" in res.stderr, res.stderr
+    assert res.returncode == 3 and "git directory" in res.stderr, res.stderr  # (under the repo root: up front)
     assert not (absorbed / "report.json").exists() and deploy.state() == before
 
 
@@ -1086,3 +1119,306 @@ def test_env_file_values_reads_like_config():
     for key, value in parsed.items():
         assert (key, value) in pairs, (key, value)
     assert child_mod.env_file_values(str(path.parent / "missing.env")) == []
+
+
+# -- round 3, finding 1: no bytecode in the tool's checkout -------------------------------------
+
+def test_tool_writes_no_bytecode_into_its_checkout(tmp_path):
+    """A plain `python3 tools/owner-audit.py` (no -B, no PYTHONDONTWRITEBYTECODE)
+    must not create tools/__pycache__: it may run from an audited checkout."""
+    tools = tmp_path / "checkout" / "tools"
+    shutil.copytree(TOOLS, tools, ignore=shutil.ignore_patterns("__pycache__"))
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    assert "PYTHONDONTWRITEBYTECODE" not in env
+    for script, argv in (("owner-audit.py", ["--incumbent", str(tmp_path)]), ("capture-compose.py", ["--help"])):
+        res = subprocess.run([sys.executable, str(tools / script), *argv], env=env, capture_output=True,
+                             text=True, timeout=60, cwd=tmp_path)
+        assert res.returncode in (0, 3), res.stderr  # the imports ran either way
+    found = [str(p) for p in tools.rglob("*") if p.name == "__pycache__" or p.suffix == ".pyc"]
+    assert found == []
+
+
+# -- round 3, finding 2: a blocked audit never writes --out --------------------------------------
+
+def _external_submodule_without_gitmodules(deploy):
+    sub, ext = _external_submodule(deploy)
+    git(deploy.checkout, "rm", "-q", "--cached", ".gitmodules")
+    (deploy.checkout / ".gitmodules").unlink()
+    git(deploy.checkout, "commit", "-q", "-m", "drop .gitmodules (the gitlink stays)")
+    assert "160000" in git(deploy.checkout, "ls-files", "-s", "extsub")
+    # The filesystem walk alone can't find it: no .gitmodules, not under modules/.
+    assert os.path.realpath(ext) not in load_child().protected_git_dirs(str(deploy.checkout))
+    return sub, ext
+
+
+def test_blocked_parent_hiding_an_external_submodule_git_dir_never_writes_out(deploy):
+    sentinel = deploy.tmp / "SENTINEL"
+    sub, ext = _external_submodule_without_gitmodules(deploy)
+    _arm_parent_filter(deploy, _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n"))
+    out = ext / "report.json"
+    before, ext_before = deploy.state(), tree_state(ext)
+    res = deploy.run("--out", str(out))
+    assert not sentinel.exists()
+    report = deploy.blocked_report(res, out)
+    assert str(deploy.checkout) in report["blocked"]["incumbent"]
+    assert SECRET not in res.stdout + res.stderr  # stdout gets the same redacted report
+    assert tree_state(ext) == ext_before and deploy.state() == before
+
+
+def test_clean_parent_protects_a_gitlink_only_external_submodule_git_dir(deploy):
+    """Unblocked: the index's gitlinks find the submodule, and its .git file
+    names the external git dir, so --out there is refused."""
+    sub, ext = _external_submodule_without_gitmodules(deploy)
+    child_mod = load_child()
+    reasons, dirs = child_mod.check_repo(str(deploy.checkout))
+    assert reasons == [] and os.path.realpath(ext) in dirs
+    out = ext / "report.json"
+    before, ext_before = deploy.state(), tree_state(ext)
+    res = deploy.run("--out", str(out))
+    assert res.returncode == 3 and "git directory" in res.stderr and str(ext) in res.stderr, res.stderr
+    assert not out.exists() and tree_state(ext) == ext_before and deploy.state() == before
+
+
+# -- round 3, finding 3: escaped and multiline quoted settings -----------------------------------
+
+ENV_FILE_CASES = [
+    'A="plain-Tok3n-\\"q8Zx41LmNa"',  # an escaped double quote
+    "B='single-\\'quoted-value'",  # an escaped single quote
+    "export C=exported-value-3",
+    "D=unquoted-value-4 # a comment",
+    "E=#not-a-comment-5",
+    'F="double \\t tab \\n newline \\\\ backslash \\x other"',
+    'G="multi-line-start\nmiddle-line\nend-line" ignored after the quote',
+    "H='single multi\nline value'",
+    'I: "colon-separated-9" # comment',
+    "J=  spaced-value-10  ",
+    'K="unterminated-at-eof\nstill going',
+]
+
+
+def test_env_file_values_reads_like_config_table(tmp_path):
+    from controllerd import config
+
+    child_mod = load_child()
+    path = tmp_path / "table.env"
+    path.write_text("﻿# comment\n" + "\n".join(ENV_FILE_CASES) + "\n")
+    pairs = child_mod.env_file_values(str(path))
+    parsed = config._load_env_file(path)
+    assert set(parsed) == set("ABCDEFGHIJK")
+    for key, value in parsed.items():
+        assert (key, value) in pairs, (key, value, [p for p in pairs if p[0] == key])
+
+
+@pytest.mark.parametrize("written", [
+    'CONTROLLERD_CHECK_INTERVAL="plain-Tok3n-\\"q8Zx41LmNa"\n',  # the finding's example
+    'CONTROLLERD_CHECK_INTERVAL="plain-Tok3n-\nq8Zx41LmNa"\n',  # a quoted value spanning lines
+    "CONTROLLERD_CHECK_INTERVAL='plain-Tok3n-\\'q8Zx41LmNa'\n",
+    # Interpolated: only the revision's own loader knows the final value.
+    'BASE=interp-base\nCONTROLLERD_CHECK_INTERVAL="${BASE}-q8Zx41LmNa"\n',
+])
+def test_escaped_and_multiline_settings_are_redacted(deploy, written):
+    env_file = deploy.tmp / "ctl.env"
+    env_file.write_text(written)
+    before = deploy.state()
+    res = deploy.run(env=owner_env(CONTROLLERD_ENV_FILE=str(env_file)))
+    assert res.returncode == 4, res.stderr
+    assert "invalid literal for int()" in res.stderr and "<redacted:CONTROLLERD_CHECK_INTERVAL>" in res.stderr
+    # Neither the value as written nor decoded, nor any part of it after the quote/newline.
+    assert "q8Zx41LmNa" not in res.stdout + res.stderr
+    assert not deploy.out.exists() and deploy.state() == before
+
+
+def test_revision_loader_values_are_learned(tmp_path):
+    """The revision's own loader (interpolation included) adds its decoding;
+    a loader that fails or is missing adds nothing."""
+    from controllerd import config
+
+    child_mod = load_child()
+    path = tmp_path / "interp.env"
+    path.write_text("BASE=interp-base\nFULL=\"${BASE}-q8Zx41LmNa\"\n")
+    assert ("FULL", "interp-base-q8Zx41LmNa") in child_mod.revision_env_file_values(config, str(path))
+    assert ("FULL", "interp-base-q8Zx41LmNa") not in child_mod.env_file_values(str(path))
+
+    class Broken:
+        @staticmethod
+        def _load_env_file(path):
+            raise ValueError("boom")
+
+    assert child_mod.revision_env_file_values(Broken, str(path)) == []
+    assert child_mod.revision_env_file_values(object(), str(path)) == []
+
+
+# -- round 3, finding 4: inherited GIT_* variables: drop, pass or refuse ----------------------------
+
+GIT_VALUE_MARK = "inherited-VALUE-mark"
+
+
+@pytest.mark.parametrize("names", [
+    ("GIT_INDEX_FILE",), ("GIT_NO_REPLACE_OBJECTS",), ("GIT_REPLACE_REF_BASE",), ("GIT_DIR", "GIT_WORK_TREE"),
+    ("GIT_OBJECT_DIRECTORY",), ("GIT_ALTERNATE_OBJECT_DIRECTORIES",), ("GIT_COMMON_DIR",), ("GIT_NAMESPACE",),
+    ("GIT_CEILING_DIRECTORIES",), ("GIT_DISCOVERY_ACROSS_FILESYSTEM",), ("GIT_CONFIG_GLOBAL",),
+    ("GIT_CONFIG_SYSTEM",), ("GIT_CONFIG",), ("GIT_ATTR_SOURCE",), ("GIT_ATTR_NOSYSTEM",), ("GIT_GRAFT_FILE",),
+    ("GIT_SHALLOW_FILE",), ("GIT_EXEC_PATH",), ("GIT_TEMPLATE_DIR",), ("GIT_LITERAL_PATHSPECS",),
+    ("GIT_ICASE_PATHSPECS",), ("GIT_DEFAULT_HASH",), ("GIT_QUARANTINE_PATH",), ("GIT_EXTERNAL_DIFF",),
+    ("GIT_SOMETHING_NEW",), ("GIT_CONFIG_PARAMETERS",), ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"),
+    ("GIT_CONFIG_KEY_7",),
+])
+def test_inherited_git_variables_refuse_up_front(deploy, names):
+    before = deploy.state()
+    env = owner_env()
+    env.update({n: f"{GIT_VALUE_MARK}-{n}" for n in names})  # (after owner_env, which drops GIT_CONFIG_GLOBAL)
+    res = deploy.run(env=env)
+    assert res.returncode == 3 and "refused" in res.stderr, res.stderr
+    for name in names:
+        assert name in res.stderr
+    assert GIT_VALUE_MARK not in res.stderr  # names only, never values
+    assert deploy.state() == before and not deploy.out.exists()
+    assert not deploy.log.exists()  # nothing ran
+
+
+def test_index_file_and_replace_objects_would_change_the_status(deploy):
+    """Why GIT_INDEX_FILE / GIT_NO_REPLACE_OBJECTS refuse instead of being
+    dropped: each changes what git computes for the same checkout."""
+    co = deploy.checkout
+
+    def run_git(*args, **extra):
+        return subprocess.run(["git", "-C", str(co), *args], capture_output=True, text=True,
+                              env={**os.environ, **extra}).stdout.strip()
+
+    assert run_git("status", "--porcelain", "--untracked-files=no") == ""
+    assert run_git("status", "--porcelain", "--untracked-files=no", GIT_INDEX_FILE=str(deploy.tmp / "other.index"))
+    head = git(co, "rev-parse", "HEAD")
+    other = git(co, "commit-tree", "-m", "replacement", git(co, "rev-parse", "HEAD^{tree}"))
+    git(co, "replace", head, other)
+    assert run_git("log", "-1", "--format=%s") == "replacement"
+    assert run_git("log", "-1", "--format=%s", GIT_NO_REPLACE_OBJECTS="1") != "replacement"
+
+
+GIT_DROPPED_SAMPLE = {
+    "GIT_TRACE": "1", "GIT_TRACE2_EVENT": "/dev/null", "GIT_TERMINAL_PROMPT": "1", "GIT_EDITOR": "x",
+    "GIT_SEQUENCE_EDITOR": "x", "GIT_SSH": "x", "GIT_SSH_VARIANT": "ssh", "GIT_PROTOCOL_FROM_USER": "1",
+    "GIT_ALLOW_PROTOCOL": "file", "GIT_OPTIONAL_LOCKS": "1", "GIT_NO_LAZY_FETCH": "0", "GIT_PROGRESS_DELAY": "1",
+    "GIT_MERGE_VERBOSITY": "5", "GIT_HTTP_USER_AGENT": "x", "GIT_HTTP_LOW_SPEED_LIMIT": "1",
+    "GIT_CURL_VERBOSE": "1", "GIT_SSL_NO_VERIFY": "1", "GIT_SSL_CAINFO": "/nonexistent",
+}
+
+
+def test_dropped_git_variables_neither_refuse_nor_reach_the_children(deploy):
+    sentinel = deploy.tmp / "SENTINEL"
+    script = str(_sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "exit 1\n"))
+    seen = deploy.tmp / "child-git-env.json"
+    _hook_candidate(deploy, "\n".join([
+        "import json, os",
+        f"with open({str(seen)!r}, 'w') as fh:",
+        "    json.dump({k: v for k, v in os.environ.items() if k.startswith('GIT_')}, fh)",
+    ]))
+    env = owner_env(GIT_PAGER=script, GIT_ASKPASS=script, GIT_SSH_COMMAND=script, **GIT_DROPPED_SAMPLE)
+    mod = load_audit()
+    mod.check_git_env(env)  # no refusal
+    before = deploy.state()
+    res = deploy.run(env=env)
+    assert res.returncode == 0, res.stderr
+    assert not sentinel.exists() and deploy.state() == before
+    own = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_COUNT": str(len(mod.CHILD_GIT_CONFIG)), **{k: "0" for k in mod.GIT_TRACE_OFF}}
+    for n, (key, value) in enumerate(mod.CHILD_GIT_CONFIG):
+        own.update({f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value})
+    assert json.loads(seen.read_text()) == own
+
+
+# -- round 3, finding 5: --out I/O failures are sanitized refusals -----------------------------------
+
+def test_out_permission_failure_is_a_refusal(tmp_path, monkeypatch):
+    mod = load_audit()
+    mod.learn_owner_env({"CONTROLLERD_GITHUB_TOKEN": PLAIN_TOKEN})
+    out = mod.OutDir(str(tmp_path / f"report-{PLAIN_TOKEN}.json"))
+    real_open = os.open
+
+    def deny(path, flags, *a, dir_fd=None, **kw):
+        if dir_fd is not None:
+            raise PermissionError(13, "Permission denied", path)
+        return real_open(path, flags, *a, dir_fd=dir_fd, **kw)
+
+    monkeypatch.setattr(mod.os, "open", deny)
+    with pytest.raises(mod.Refused) as exc:
+        out.write("report")
+    out.close()
+    message = mod.redact_error(str(exc.value))
+    assert "EACCES" in message and "Permission denied" in message and "can't create it" in message
+    assert PLAIN_TOKEN not in message and "<redacted:CONTROLLERD_GITHUB_TOKEN>" in message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_out_write_failure_leaves_no_partial_report(tmp_path, monkeypatch):
+    mod = load_audit()
+    out = mod.OutDir(str(tmp_path / "report.json"))
+
+    def full(fd, *a, **kw):
+        os.close(fd)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(mod.os, "fdopen", full)
+    with pytest.raises(mod.Refused, match="can't write it: ENOSPC"):
+        out.write("report")
+    out.close()
+    assert list(tmp_path.iterdir()) == []
+
+
+def _assert_sanitized_refusal(res, out):
+    assert res.returncode == 3, res.stderr
+    assert "refused" in res.stderr and "EACCES" in res.stderr
+    assert "Traceback" not in res.stderr and PLAIN_TOKEN not in res.stdout + res.stderr
+    assert "<redacted:CONTROLLERD_GITHUB_TOKEN>" in res.stderr
+    assert not out.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes into a 0o500 directory")
+def test_out_in_an_unwritable_directory_refuses_without_traceback(deploy):
+    outdir = deploy.tmp / "readonly"
+    outdir.mkdir(mode=0o500)
+    out = outdir / f"report-{PLAIN_TOKEN}.json"
+    try:
+        res = deploy.run("--out", str(out), env=owner_env(CONTROLLERD_GITHUB_TOKEN=PLAIN_TOKEN))
+    finally:
+        outdir.chmod(0o700)
+    _assert_sanitized_refusal(res, out)
+
+
+def test_out_permission_failure_in_the_real_tool_refuses_without_traceback(deploy):
+    """The same end to end, as root too: the tool's own process (not the -I
+    children) gets EACCES creating the report, through a sitecustomize."""
+    site = deploy.tmp / "site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(
+        "import os\n_open = os.open\n"
+        "def _deny(path, flags, *a, dir_fd=None, **kw):\n"
+        "    if dir_fd is not None and flags & os.O_CREAT and str(path).startswith('report-'):\n"
+        "        raise PermissionError(13, 'Permission denied', path)\n"
+        "    return _open(path, flags, *a, dir_fd=dir_fd, **kw)\n"
+        "os.open = _deny\n")
+    out = deploy.tmp / f"report-{PLAIN_TOKEN}.json"
+    before = deploy.state()
+    res = deploy.run("--out", str(out), env=owner_env(CONTROLLERD_GITHUB_TOKEN=PLAIN_TOKEN, PYTHONPATH=str(site)))
+    _assert_sanitized_refusal(res, out)
+    assert deploy.state() == before
+
+
+def test_unexpected_errors_print_one_redacted_line(deploy, monkeypatch, capsys):
+    mod = load_audit()
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # (refused; $HOME/.gitconfig is the same file)
+    monkeypatch.setenv("CONTROLLERD_GITHUB_TOKEN", PLAIN_TOKEN)
+
+    def boom(*a, **kw):
+        raise KeyError(f"lost {PLAIN_TOKEN}")
+
+    monkeypatch.setattr(mod, "_audit", boom)
+    saved = {s: signal.getsignal(s) for s in mod.SIGNALS}
+    try:
+        code = mod.main(["--incumbent", str(deploy.inc), "--candidate", str(deploy.cand)])
+    finally:
+        for s, h in saved.items():
+            signal.signal(s, h)
+    err = capsys.readouterr().err
+    assert code == 4
+    assert err.startswith("owner-audit: failed: KeyError: ") and len(err.strip().splitlines()) == 1, err
+    assert PLAIN_TOKEN not in err and "<redacted:CONTROLLERD_GITHUB_TOKEN>" in err and "Traceback" not in err

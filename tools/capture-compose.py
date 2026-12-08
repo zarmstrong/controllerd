@@ -27,16 +27,19 @@ Usage: tools/capture-compose.py [--scenario NAME ...] [--dry-run]
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import re
-import shutil
-import subprocess
 import sys
-import tempfile
-from typing import Callable, Dict, List, Mapping, Optional, Tuple
+
+sys.dont_write_bytecode = True  # before any import: never a tools/__pycache__ in the checkout
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+from typing import Callable, Dict, List, Mapping, Optional, Tuple  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(REPO, "tests", "fixtures", "compose")

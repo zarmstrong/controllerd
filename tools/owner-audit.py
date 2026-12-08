@@ -28,19 +28,22 @@ Safety (stdlib only; see AGENTS.md, "Tests and real Docker"):
   process git config, CHILD_GIT_CONFIG: read-only git commands write no index,
   commit-graph or gc output, and run no gpg. It takes no lock of its own.
 - No inherited GIT_* variable reaches any git command (the children's, or
-  the version probe): repository location and discovery (GIT_DIR,
-  GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR,
-  GIT_CEILING_DIRECTORIES, ...) would make a submodule's guard read its
-  parent's config, and programs (GIT_SSH_COMMAND, GIT_EXTERNAL_DIFF,
-  GIT_PAGER, ...) could run. The only exception is GIT_CONFIG_NOSYSTEM,
-  passed through as is: it only removes the system config, for the guard and
-  the commands alike. GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM and GIT_CONFIG
-  substitute config files, so dropping them would audit with other config
-  than the owner's git and CLI read: if any is set, the audit is refused up
-  front (put that config in $HOME/.gitconfig or /etc/gitconfig instead).
-- Inherited process git config (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/
-  KEY_n/VALUE_n) is never passed on. If it sets a guarded key (see below), the
-  audit is BLOCKED up front: nothing runs.
+  the version probe) but GIT_CONFIG_NOSYSTEM, passed through as is (it only
+  removes the system config, for the guard and the commands alike). Inherited
+  ones are an allowlist (check_git_env): those that only steer tracing,
+  prompts, pagers, editors, ssh/http and other programs or the network
+  (GIT_DROPPED: GIT_TRACE*, GIT_PAGER, GIT_EDITOR, GIT_SSH_COMMAND,
+  GIT_HTTP_*, GIT_SSL_*, ...) are dropped silently; any other one refuses
+  the audit up front, naming it (never its value): repository location and
+  discovery (GIT_DIR, GIT_WORK_TREE, GIT_CEILING_DIRECTORIES, ...; passed on,
+  they'd also make a submodule's guard read its parent's config), what git
+  reads (GIT_INDEX_FILE, GIT_NO_REPLACE_OBJECTS, GIT_OBJECT_DIRECTORY,
+  GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG, GIT_ATTR_*, ...),
+  process git config (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/KEY_n/VALUE_n,
+  whatever keys it sets), pathspec modes, unknown ones: dropping them would
+  audit something else than the owner's git and the CLI compute, passing
+  them on could run programs or defeat the guard. Unset them (put config in
+  $HOME/.gitconfig or /etc/gitconfig instead).
 - Repos (and, recursively, their initialized submodules) with filter.*,
   core.fsmonitor or core.hooksPath set anywhere, or that are partial clones
   (promisor remotes or packs: reading would fetch), are skipped before any
@@ -57,31 +60,42 @@ Safety (stdlib only; see AGENTS.md, "Tests and real Docker"):
   symlink or rename later can't redirect it); what it really is
   (/proc/self/fd, so Linux only) is checked against all of those before and
   after the revisions run, and the report is created in it exclusively
-  (never overwriting or following an existing path).
+  (never overwriting or following an existing path). A blocked audit never
+  writes --out (a skipped repo's git directories may be incomplete): its
+  report goes to stdout, and stderr says so. Failures to open, check or write
+  --out are refusals; no error ever prints a raw traceback.
 
 Exit codes: 0 identical, 1 differences, 2 blocked (repos skipped by the git
-config guard, or guarded keys in inherited process git config), 3 refused
-(missing or busy run lock, bad arguments, --out exists or is in a protected
-place, unreadable process git config, GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/
-GIT_CONFIG set, a non-absolute resolved path), 4 a revision failed to compute
-(see stderr), 128+N cancelled by signal N.
+config guard; the report is on stdout, --out is not written), 3 refused
+(missing or busy run lock, bad arguments, --out exists, is in a protected
+place or can't be opened, checked or written, an inherited GIT_* variable
+other than the dropped ones and GIT_CONFIG_NOSYSTEM, including any process
+git config, a non-absolute resolved path), 4 a revision failed to compute
+(see stderr) or an unexpected error (one redacted line), 128+N cancelled by
+signal N.
 """
 
 from __future__ import annotations
 
-import argparse
-import json
-import os
-import re
-import signal
-import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+
+# Before any import: the tool may run from an audited checkout, which it must
+# not write to (no tools/__pycache__), whatever -B / PYTHONDONTWRITEBYTECODE say.
+sys.dont_write_bytecode = True
+
+import argparse  # noqa: E402
+import errno  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import re  # noqa: E402
+import signal  # noqa: E402
+import subprocess  # noqa: E402
+from typing import Any, Dict, List, Optional  # noqa: E402
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 
-from owner_audit_child import GUARD_REGEXP, protected_git_dirs, secret_values  # noqa: E402
+from owner_audit_child import protected_git_dirs, secret_values  # noqa: E402
 from runlock_ro import LockBusy, LockMissing, hold_run_lock  # noqa: E402
 
 CHILD = os.path.join(TOOLS, "owner_audit_child.py")
@@ -111,10 +125,6 @@ _TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)")
 
 
 class Refused(Exception):
-    pass
-
-
-class Blocked(Exception):
     pass
 
 
@@ -223,60 +233,53 @@ def diff(incumbent: Any, candidate: Any) -> Dict[str, Dict[str, Any]]:
 
 # -- git environment -------------------------------------------------------------------
 
+# Inherited GIT_* variables, by what the audit does with them (check_git_env):
+# dropped silently: they only steer tracing, prompts, pagers, editors, programs
+# and the network, none of which the audit uses (it sets its own values for
+# the ones it needs); they can't change what git computes from a repo.
+GIT_DROPPED = ("GIT_TERMINAL_PROMPT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS", "GIT_SSH",
+               "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_PROTOCOL_FROM_USER", "GIT_ALLOW_PROTOCOL",
+               "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_PROGRESS_DELAY", "GIT_MERGE_VERBOSITY",
+               "GIT_CURL_VERBOSE")
+GIT_DROPPED_PREFIXES = ("GIT_TRACE", "GIT_HTTP_", "GIT_SSL_")
+# Passed on as is: it only removes the system config, for the guard and the commands alike.
+GIT_PASSED = ("GIT_CONFIG_NOSYSTEM",)
+# Everything else refuses the audit: repository location and discovery,
+# object/ref/index/attribute/config sources, pathspec semantics and inherited
+# process config all change what git computes (dropping them would audit
+# something else than the owner's git and the CLI see), and unknown ones may too.
+
+
 def _process_config_var(name: str) -> bool:
     return name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or name.startswith(("GIT_CONFIG_KEY_",
                                                                                      "GIT_CONFIG_VALUE_"))
 
 
-def inherited_process_config(environ: Dict[str, str]) -> List[tuple]:
-    """(key, value) of the process git config in environ, as git parses it.
-    `git config --list` only reads configuration; it runs with nothing but
-    those variables (no system or global config, traces off)."""
-    passed = {k: v for k, v in environ.items() if _process_config_var(k)}
-    if not passed:
-        return []
-    env = {"PATH": environ.get("PATH", os.defpath), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, **{k: "0" for k in GIT_TRACE_OFF}, **passed}
-    try:
-        res = subprocess.run(["git", "config", "--list", "--show-scope", "-z"], env=env, cwd="/",
-                             capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Refused(f"couldn't read the inherited process git config: {exc}") from None
-    if res.returncode != 0:
-        raise Refused(f"couldn't read the inherited process git config: {res.stderr.strip()[-300:]}")
-    items = res.stdout.split("\0")
-    out = []
-    for scope, entry in zip(items[0::2], items[1::2]):
-        if scope == "command":
-            key, _, value = entry.partition("\n")
-            out.append((key, value))
-    return out
-
-
-def check_process_config(environ: Dict[str, str]) -> None:
-    guarded = [f"{k}={v}" for k, v in inherited_process_config(environ) if re.match(GUARD_REGEXP, k, re.I)]
-    if guarded:
-        raise Blocked("the inherited process git config (GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT) sets "
-                      + ", ".join(guarded) + "; run the audit without it")
-
-
-# Inherited GIT_* variables that substitute config files: refused, not dropped.
-GIT_CONFIG_FILE_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG")
-# The only inherited GIT_* variable passed on (it only removes config).
-GIT_PASSED = ("GIT_CONFIG_NOSYSTEM",)
+def _dropped(name: str) -> bool:
+    return name in GIT_DROPPED or name.startswith(GIT_DROPPED_PREFIXES)
 
 
 def check_git_env(environ: Dict[str, str]) -> None:
-    found = [k for k in GIT_CONFIG_FILE_VARS if k in environ]
-    if found:
-        raise Refused(", ".join(found) + " set: the audit's git commands drop every inherited GIT_* variable, so "
-                      "they would read other config than your git and the CLI do; unset it (put that config in "
-                      "$HOME/.gitconfig or the system config)")
+    """Refuse inherited GIT_* variables that change what git computes (names
+    only in the message, never values)."""
+    names = sorted(k for k in environ if k.startswith("GIT_") and k not in GIT_PASSED and not _dropped(k))
+    process = [k for k in names if _process_config_var(k)]
+    other = [k for k in names if not _process_config_var(k)]
+    problems = []
+    if process:
+        problems.append("inherited process git config (" + ", ".join(process) + ") is set: unset it (put that "
+                        "config in $HOME/.gitconfig or the system config)")
+    if other:
+        problems.append(", ".join(other) + " set: they change what git reads or computes, so the audit would "
+                        "differ from your git and the CLI; unset them")
+    if problems:
+        raise Refused("; ".join(problems))
 
 
 def child_env(overrides: Dict[str, str]) -> Dict[str, str]:
     """os.environ without any GIT_* variable (but GIT_CONFIG_NOSYSTEM), plus
-    overrides and the audit's own git settings."""
+    overrides and the audit's own git settings. (check_git_env has refused
+    every other inherited GIT_* variable that matters before this runs.)"""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_PASSED}
     env.update(overrides)
     env.update({k: "0" for k in GIT_TRACE_OFF})
@@ -407,26 +410,36 @@ class OutDir:
             raise Refused(f"--out {out}: not a file name")
         if not os.path.isdir("/proc/self/fd"):
             raise Refused("--out needs /proc/self/fd (Linux) to pin its directory; write to stdout instead")
+        self.fd = -1
         try:
             self.fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         except (FileNotFoundError, NotADirectoryError):
             raise Refused(f"--out {out}: its directory doesn't exist") from None
         except OSError as exc:
-            raise Refused(f"--out {out}: can't open its directory: {exc}") from None
+            raise self._refused("can't open its directory", exc) from None
         try:
             os.lstat(self.name, dir_fd=self.fd)
         except FileNotFoundError:
             return
         except OSError as exc:
             self.close()
-            raise Refused(f"--out {out}: {exc}") from None
+            raise self._refused("can't check it", exc) from None
         self.close()
         raise Refused(f"--out {out} already exists; it is never overwritten")
 
+    def _refused(self, what: str, exc: OSError) -> Refused:
+        """An I/O failure as a refusal: errno name and text only (str(exc)
+        repeats the path unredacted; main() redacts self.shown)."""
+        name = errno.errorcode.get(exc.errno, type(exc).__name__) if exc.errno else type(exc).__name__
+        return Refused(f"--out {self.shown}: {what}: {name} ({exc.strerror or 'error'})")
+
     def real(self) -> str:
         """Where the pinned directory is now; refused if it was removed."""
-        link = os.readlink(f"/proc/self/fd/{self.fd}")
-        fst = os.fstat(self.fd)
+        try:
+            link = os.readlink(f"/proc/self/fd/{self.fd}")
+            fst = os.fstat(self.fd)
+        except OSError as exc:
+            raise self._refused("can't read its pinned directory", exc) from None
         try:
             st = os.stat(link) if os.path.isabs(link) else None
         except OSError:
@@ -448,8 +461,17 @@ class OutDir:
             fd = os.open(self.name, self.FLAGS, 0o600, dir_fd=self.fd)
         except FileExistsError:
             raise Refused(f"--out {self.shown} already exists; it is never overwritten") from None
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        except OSError as exc:
+            raise self._refused("can't create it", exc) from None
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError as exc:
+            try:  # created exclusively above, so it is ours: no partial report stays
+                os.unlink(self.name, dir_fd=self.fd)
+            except OSError:
+                pass
+            raise self._refused("can't write it", exc) from None
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -487,7 +509,6 @@ def audit(args) -> int:
     learn_owner_env(dict(os.environ))
     incumbent, candidate = _tree(args.incumbent), _tree(args.candidate)
     check_git_env(dict(os.environ))
-    check_process_config(dict(os.environ))
     out = OutDir(args.out) if args.out else None
     try:
         return _audit(args, incumbent, candidate, out)
@@ -528,13 +549,15 @@ def _audit(args, incumbent: str, candidate: str, out: Optional[OutDir]) -> int:
     repos |= {p for r in results.values() for p in r.get("blocked", {})}
     git_dirs = {d for r in results.values() for ds in (r.pop("git_dirs", None) or {}).values() for d in ds}
     git_dirs |= {d for p in repos for d in git_dirs_of(p)}
-    if out:  # the pinned directory as it is now, against everything protected
+    blocked = {role: r.get("blocked", {}) for role, r in results.items()}
+    # A blocked repo's protection is incomplete (no git command ran there, so
+    # e.g. a submodule's external git dir may be unknown): never write --out then.
+    if out and not any(blocked.values()):  # the pinned directory as it is now, against everything protected
         out.check(protected, "the deployment, a source tree or its git directory")
         out.check(sorted(repos | git_dirs), "an audited repo or its git directory")
     for r in results.values():
         if isinstance(r.get("computed"), dict) and "compose_services" in r["computed"]:
             r["computed"]["compose_services"] = mask_sensitive(r["computed"]["compose_services"])
-    blocked = {role: r.get("blocked", {}) for role, r in results.items()}
     changes = diff(results["incumbent"].get("computed"), results["candidate"].get("computed"))
     if any(blocked.values()):
         code, status = EXIT_BLOCKED, "blocked"
@@ -554,12 +577,15 @@ def _audit(args, incumbent: str, candidate: str, out: Optional[OutDir]) -> int:
         "diff": changes,
     })
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
-    if out:
+    if out and code != EXIT_BLOCKED:
         out.write(text)
     else:
         sys.stdout.write(text)
     counts = ", ".join(f"{len(v)} {k}" for k, v in changes.items())
     print(f"owner-audit: {status} ({counts})", file=sys.stderr)
+    if out and code == EXIT_BLOCKED:
+        print(f"owner-audit: --out {redact_error(out.shown)} was not written because the audit is blocked "
+              "(its protected places are incomplete); the report is on stdout", file=sys.stderr)
     for role, items in blocked.items():
         for path, reason in items.items():
             print(f"owner-audit: BLOCKED ({role}): skipped {redact_text(path)}: {redact_text(reason)}",
@@ -587,9 +613,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Refused as exc:
         print(f"owner-audit: refused: {redact_error(str(exc))}", file=sys.stderr)
         return EXIT_REFUSED
-    except Blocked as exc:
-        print(f"owner-audit: BLOCKED: {redact_error(str(exc))}", file=sys.stderr)
-        return EXIT_BLOCKED
     except LockMissing as exc:
         print(f"owner-audit: refused: run lock missing: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -605,6 +628,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             stop_child(_current)
         print(f"owner-audit: cancelled by signal {exc.signum}; nothing was written", file=sys.stderr)
         return 128 + exc.signum
+    except Exception as exc:  # noqa: BLE001 - never a raw traceback (it can hold paths and values)
+        print(f"owner-audit: failed: {type(exc).__name__}: {redact_error(str(exc))}", file=sys.stderr)
+        return EXIT_FAILED
 
 
 if __name__ == "__main__":

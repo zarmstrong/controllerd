@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,9 @@ import pytest
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "capture-compose.py"
 spec = importlib.util.spec_from_file_location("capture_compose", TOOL)
 cc = importlib.util.module_from_spec(spec)
+_saved_bytecode_flag, sys.dont_write_bytecode = sys.dont_write_bytecode, True  # no tools/__pycache__
 spec.loader.exec_module(cc)
+sys.dont_write_bytecode = _saved_bytecode_flag  # (the tool sets it for its own process only)
 
 
 class FakeRunner:

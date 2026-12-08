@@ -26,7 +26,7 @@ state.json as plain JSON.
 Before any git command that could run a filter driver, fsmonitor or a hook in
 a repo, the repo must have none of filter.*, core.fsmonitor or core.hooksPath
 set in any scope (system, global, local, worktree, includes; the parent
-refuses process config that sets them), and must not be a partial clone
+refuses any inherited process config), and must not be a partial clone
 (remote.*.promisor=true, remote.*.partialclonefilter, extensions.partialClone,
 or a *.promisor pack): reading a missing object there would fetch it and
 write a pack. The same holds, recursively (up to MAX_DEPTH levels), for every
@@ -38,7 +38,8 @@ skipped and reported; the parent then marks the whole audit as blocked.
 If the audit fails, the traceback is printed with every secret value learned
 so far replaced: before anything is imported or resolved, every possible
 secret among the CONTROLLERD_* variables and the env file Settings would read
-(any key; see env_file_values), then controllerd's own settings and compose's
+(any key, as written and decoded both by env_file_values and by the
+revision's own loader; also as repr() shows each), then controllerd's own settings and compose's
 environment. The first group only redacts error output (it can hold
 non-secrets such as a service name); the report redacts the second.
 """
@@ -102,10 +103,14 @@ def learn_secrets(mapping) -> None:
 
 
 def learn_error_secrets(pairs) -> None:
-    """(name, value) pairs that may be secrets, for error output only."""
+    """(name, value) pairs that may be secrets, for error output only; each
+    also as repr() shows it (a traceback's "invalid literal ... 'x\\ny'")."""
     for name, value in pairs:
         for found in secret_values({name: value}).values():
             _error_secrets.setdefault(found, name)
+            shown = repr(found)[1:-1]
+            if shown != found:
+                _error_secrets.setdefault(shown, name)
 
 
 def redact_known(text: str) -> str:
@@ -139,29 +144,89 @@ def _read_small(path: str, limit: int = 1 << 20):
         os.close(fd)
 
 
+def _closing_quote(value: str, quote: str) -> int:
+    """Index of the unescaped quote closing value[0], or -1 (as config.py:
+    in "..." a backslash escapes anything, in '...' only a quote)."""
+    i = 1
+    while i < len(value):
+        if value[i] == "\\" and i + 1 < len(value) and (quote == '"' or value[i + 1] == "'"):
+            i += 2
+            continue
+        if value[i] == quote:
+            return i
+        i += 1
+    return -1
+
+
+_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "$": "$"}
+
+
+def _unquote(value: str, quote: str) -> str:
+    """The body of a quoted value, decoded as config.py decodes it (\\$ is a
+    literal $ here: there is no interpolation step); text after the closing
+    quote is ignored."""
+    end = _closing_quote(value, quote)
+    body = value[1:end] if end > 0 else value[1:]
+    if quote == "'":
+        return body.replace("\\'", "'")
+    out, i = [], 0
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            out.append(_ESCAPES.get(body[i + 1], body[i:i + 2]))
+            i += 2
+            continue
+        out.append(body[i])
+        i += 1
+    return "".join(out)
+
+
 def env_file_values(path: str) -> list:
     """(KEY, value) candidates of a compose-style .env file, read like
-    controllerd.config._load_env_file reads single-line values (a BOM,
-    comments, `export`, KEY=VALUE or KEY: VALUE, quotes, " #" comments), each
-    both as written and unquoted/uncommented; no interpolation."""
+    controllerd.config._load_env_file reads them (a BOM, comments, `export`,
+    KEY=VALUE or KEY: VALUE, quotes with backslash escapes, quoted values
+    spanning lines, " #" comments), each both as written and decoded; no
+    interpolation (the revision's own loader adds that: run())."""
     text = _read_small(path)
     out = []
-    for line in (text or "").removeprefix("﻿").splitlines():
-        line = line.strip()
+    lines = (text or "").removeprefix("﻿").splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         if not line or line.startswith("#"):
             continue
         m = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$", line)
         if not m:
             continue
         key, raw = m.group(1), m.group(2).strip()
-        forms = [raw]
-        if raw[:1] in ("'", '"'):
-            end = raw.find(raw[0], 1)
-            forms.append(raw[1:end] if end > 0 else raw[1:])
+        quote = raw[:1] if raw[:1] in ("'", '"') else ""
+        if quote:
+            while _closing_quote(raw, quote) < 0 and i < len(lines):
+                raw += "\n" + lines[i]
+                i += 1
+            forms = [raw, _unquote(raw, quote)]
         else:
-            forms.append(re.split(r"[ \t]#", raw, maxsplit=1)[0])
-        out.extend((key, f.strip()) for f in forms)
+            forms = [raw, re.split(r"[ \t]#", raw, maxsplit=1)[0].rstrip()]
+        out.extend((key, f) for f in forms)
+        out.extend((key, f.strip()) for f in forms if f.strip() != f)
     return out
+
+
+def revision_env_file_values(config, path: str) -> list:
+    """(KEY, value) of the env file as the audited revision's own loader
+    (config._load_env_file, if it has one) reads it, interpolation included;
+    [] if it has none or it fails (Settings.from_env() then fails the same
+    way, with the stdlib forms above already learned)."""
+    loader = getattr(config, "_load_env_file", None)
+    if not callable(loader):
+        return []
+    try:
+        from pathlib import Path
+
+        values = loader(Path(path))
+        return [(str(k), v) for k, v in dict(values).items() if isinstance(v, str)]
+    except Exception:  # noqa: BLE001 - its message is never shown
+        return []
 
 
 # -- git directories, from the filesystem only ---------------------------------------
@@ -428,9 +493,9 @@ def run(args) -> int:
     # Before anything can fail with a setting's value in its message: every
     # CONTROLLERD_* value and every value of the env file Settings.from_env()
     # reads (config.REPO_ROOT is <tree>, the parent of src).
+    env_path = os.environ.get("CONTROLLERD_ENV_FILE", os.path.join(os.path.dirname(src), ".env"))
     learn_error_secrets((k, v) for k, v in os.environ.items() if k.startswith("CONTROLLERD_"))
-    learn_error_secrets(env_file_values(os.environ.get("CONTROLLERD_ENV_FILE",
-                                                       os.path.join(os.path.dirname(src), ".env"))))
+    learn_error_secrets(env_file_values(env_path))
     sys.path.insert(0, src)
     import controllerd
 
@@ -441,6 +506,9 @@ def run(args) -> int:
     from controllerd.config import Settings
     from controllerd.dockerctl import Docker
 
+    # The values as this revision decodes them (escapes, interpolation), in
+    # case its parsing differs from env_file_values: before from_env() can fail.
+    learn_error_secrets(revision_env_file_values(config, env_path))
     _install_signals(procs)
     settings = Settings.from_env()
     learn_secrets({"CONTROLLERD_DISCORD_WEBHOOK_URL": settings.discord_webhook_url or "",
