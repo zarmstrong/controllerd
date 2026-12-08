@@ -1005,3 +1005,27 @@ def test_s6_turned_off_during_the_notice_no_late_summaries_follow(ai, model):
 
     notify.notify(ai, store, {**snap_of(d1, d2), "started_at": 2}, print, sender=sender)
     assert len(sent) == 1 and not sent[0].startswith(notify.LATE_HEADER)
+
+
+def test_s7_turned_off_during_the_first_message_the_rest_carry_none(ai, model):
+    """(settings r7) A notice in several messages: automatic summaries turned
+    off while the first is sent; the later messages carry no AI summary."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": True, "ai_max_per_check": 50})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{i}", name=f"service-with-a-long-name-{i:02d}",
+                      changelog=changelog(to=f"1.{i}.0")) for i in range(1, 13)]
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=sender)
+    assert len(sent) > 1 and "AI summary" in sent[0]
+    assert all("AI summary" not in t for t in sent[1:])
+    # The record says which rows' notices carried one: only the first message's.
+    carried = sent[0].count("AI summary (safe to update")
+    assert carried > 0 and len(summary.sent(store)) == carried

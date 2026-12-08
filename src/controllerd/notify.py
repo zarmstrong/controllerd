@@ -290,17 +290,26 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
             return 0
         sent: List[dict] = []
-        ai = _summaries(settings, store, items, log)
-        for text, repos in format_messages(items, settings.public_url, {p: s for p, (_k, s) in ai.items()}):
+        ai: dict = {}  # what the sent messages carried: path -> (cache key, summary)
+        remaining = list(items)
+        while remaining:
             if cancel.cancelled:
                 log("Cancelled: the remaining notices go out with the next check")
                 break
+            # Per message, the AI settings as saved now: a save while an
+            # earlier message was being sent applies to the next one.
+            batch_ai = _summaries(summary.current(settings), store, remaining, log)
+            text, repos = format_messages(remaining, settings.public_url,
+                                          {p: s for p, (_k, s) in batch_ai.items()})[0]
             try:
                 _send(sender, settings.discord_webhook_url, text, cancel)
             except Exception as exc:  # noqa: BLE001 - a failed notice must not fail the check
                 log(f"Discord notification failed: {exc}")
                 break
             sent += repos
+            ai.update({r["path"]: batch_ai[r["path"]] for r in repos if r["path"] in batch_ai})
+            done = {r["path"] for r in repos}
+            remaining = [r for r in remaining if r["path"] not in done]
         unsent = {r["path"] for r in items} - {r["path"] for r in sent}
         for path in unsent:
             # Not announced: keep the old record so the next check tries again.
