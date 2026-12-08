@@ -211,19 +211,43 @@ class Runner:
         return res
 
     def _stop(self, proc: subprocess.Popen) -> None:
-        for sig, wait in ((signal.SIGTERM, self.GRACE), (signal.SIGKILL, 5.0)):
-            if proc.poll() is not None:
-                break
-            try:
-                os.killpg(proc.pid, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                proc.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                continue
+        """Stop the command's whole process group: SIGTERM, then SIGKILL to
+        the group once the grace period ends, even if the group leader has
+        already exited. A descendant that ignores SIGTERM keeps the group
+        alive after its leader is gone, and must not go on changing fixture
+        resources while teardown runs."""
+        pgid = proc.pid  # start_new_session: the leader's pid is the group id
+        self._signal_group(pgid, signal.SIGTERM)
+        end = time.monotonic() + self.GRACE
+        try:
+            proc.wait(timeout=self.GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        while self._group_alive(pgid) and time.monotonic() < end:
+            time.sleep(0.1)
+        self._signal_group(pgid, signal.SIGKILL)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
         try:
             proc.communicate(timeout=1)
         except Exception:  # noqa: BLE001 - pipes of a killed group
             pass
 
+    @staticmethod
+    def _signal_group(pgid: int, sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+    @staticmethod
+    def _group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True

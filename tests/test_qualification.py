@@ -790,6 +790,76 @@ def test_runner_stops_a_command_at_the_deadline_and_its_own_timeout():
         r.run("echo shell string")
 
 
+def _gone_or_zombie(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except FileNotFoundError:
+        return True
+
+
+def test_runner_timeout_kills_descendants_that_ignore_sigterm(tmp_path):
+    """Codex r1: the group leader dies on SIGTERM, but a descendant that
+    ignores it must still be killed (SIGKILL to the group) before the
+    timeout is reported, or it keeps changing the fixture during teardown."""
+    pidfile = tmp_path / "child.pid"
+    child = ("import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)")
+    leader = ("import subprocess, sys, time; "
+              "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], "
+              "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(60)")
+    r = Runner(Deadline(120), Redactor(), dict(os.environ), log=lambda _l: None)
+    r.GRACE = 1.0
+    pid = None
+    try:
+        with pytest.raises(errors.CommandTimeout):
+            r.run([sys.executable, "-c", leader, child, str(pidfile)], timeout=2.0)
+        assert pidfile.exists(), "the descendant never started"
+        pid = int(pidfile.read_text())
+        end = time.monotonic() + 3
+        while not _gone_or_zombie(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        assert _gone_or_zombie(pid), "a descendant that ignores SIGTERM survived the timeout"
+    finally:
+        if pid is not None and not _gone_or_zombie(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def _bystander_ctx(infos):
+    class Ctx:
+        def service_container(self, svc):
+            return infos[svc]
+    return Ctx()
+
+
+def _container(cid, started="2026-01-01T00:00:01Z", status="exited", running=False, finished="2026-01-01T00:00:02Z"):
+    return {"Id": cid, "Config": {"Labels": {"com.docker.compose.project.config_files": "/opt/docker/tfd.yml"}},
+            "State": {"Status": status, "Running": running, "StartedAt": started, "FinishedAt": finished,
+                      "ExitCode": 0},
+            "RestartCount": 0}
+
+
+def test_check_bystanders_catches_a_started_or_restarted_container():
+    """Codex r1: an update that only starts the exited qjob (or restarts
+    qtfd) keeps the container ID and labels; the run state must give it away."""
+    infos = {"qjob": _container("j"), "qtfd": _container("t", status="running", running=True,
+                                                         finished="0001-01-01T00:00:00Z")}
+    ctx = _bystander_ctx(infos)
+    before = scenarios.bystanders(ctx)
+    scenarios.check_bystanders(ctx, before, "the update")  # unchanged: fine
+    infos["qjob"] = _container("j", started="2026-01-01T00:05:00Z", status="running", running=True)
+    with pytest.raises(errors.ScenarioFailed, match="qjob was started, restarted or stopped"):
+        scenarios.check_bystanders(ctx, before, "the update")
+    infos["qjob"] = _container("j", started="2026-01-01T00:05:00Z", finished="2026-01-01T00:05:01Z")
+    with pytest.raises(errors.ScenarioFailed, match="qjob was started"):
+        scenarios.check_bystanders(ctx, before, "the update")  # ran again and exited again
+    infos["qjob"] = _container("j")
+    infos["qtfd"] = _container("t", started="2026-01-01T00:09:00Z", status="running", running=True,
+                               finished="0001-01-01T00:00:00Z")
+    with pytest.raises(errors.ScenarioFailed, match="qtfd was started, restarted or stopped"):
+        scenarios.check_bystanders(ctx, before, "the update")
+
+
 def test_clean_env_passes_no_docker_compose_git_or_token_variables():
     env = clean_env({"PATH": "/bin", "DOCKER_HOST": "tcp://x", "COMPOSE_PROJECT_NAME": "zz", "GIT_DIR": "/x",
                      "GITHUB_TOKEN": "t", "ACTIONS_RUNTIME_TOKEN": "t", "https_proxy": "p", "CONTROLLERD_X": "1"})

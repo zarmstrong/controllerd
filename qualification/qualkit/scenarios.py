@@ -172,21 +172,33 @@ def secret_values(path: Path) -> List[str]:
     return [text.strip()]
 
 
-def bystanders(ctx: Context) -> Dict[str, Tuple[str, dict]]:
-    """Container ID and labels of the services an update must leave alone."""
+# The run state that moves when a container is started, restarted or stopped
+# without being recreated (same ID): an update must not do that either.
+RUN_STATE = ("Status", "Running", "StartedAt", "FinishedAt", "ExitCode")
+
+
+def bystanders(ctx: Context) -> Dict[str, Tuple[str, dict, dict]]:
+    """Container ID, labels and run state of the services an update must
+    leave alone."""
     out = {}
     for svc in ("qjob", "qtfd"):
         info = ctx.service_container(svc)
-        out[svc] = (info["Id"], (info.get("Config") or {}).get("Labels") or {})
+        state = info.get("State") or {}
+        run = {k: state.get(k) for k in RUN_STATE}
+        run["RestartCount"] = info.get("RestartCount")
+        out[svc] = (info["Id"], (info.get("Config") or {}).get("Labels") or {}, run)
     return out
 
 
-def check_bystanders(ctx: Context, before: Dict[str, Tuple[str, dict]], when: str) -> None:
+def check_bystanders(ctx: Context, before: Dict[str, Tuple[str, dict, dict]], when: str) -> None:
     after = bystanders(ctx)
-    for svc, (cid, labels) in before.items():
-        now_id, now_labels = after[svc]
+    for svc, (cid, labels, run) in before.items():
+        now_id, now_labels, now_run = after[svc]
         if now_id != cid:
             raise ScenarioFailed(f"{svc} was recreated by {when} (it must be left alone)")
+        if now_run != run:
+            changed = sorted(k for k in run if run.get(k) != now_run.get(k))
+            raise ScenarioFailed(f"{svc} was started, restarted or stopped by {when} ({', '.join(changed)} changed)")
         if now_labels != labels:
             changed = sorted(k for k in set(labels) | set(now_labels) if labels.get(k) != now_labels.get(k))
             raise ScenarioFailed(f"{svc}'s labels changed by {when}: {', '.join(changed)}")
