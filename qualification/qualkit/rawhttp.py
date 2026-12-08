@@ -136,7 +136,13 @@ def _dechunk(body: bytes) -> bytes:
         except ValueError:
             raise ValueError(f"bad chunk size {size_line[:20]!r}") from None
         if size == 0:
-            return b"".join(out)
+            # Optional trailers, then the blank line that ends the message.
+            while True:
+                line, sep, rest = rest.partition(b"\r\n")
+                if not sep:
+                    raise ValueError("incomplete chunked body: no final blank line")
+                if not line:
+                    return b"".join(out)
         if len(rest) < size + 2 or rest[size:size + 2] != b"\r\n":
             raise ValueError("incomplete chunked body: a chunk was cut short")
         out.append(rest[:size])

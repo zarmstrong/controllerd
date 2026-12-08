@@ -102,14 +102,20 @@ def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = No
     Killing the local `docker exec` client on a timeout leaves the command
     running inside the container (the daemon owns it), where it could go on
     building and holding the run lock while the next scenario or the
-    teardown runs. So a timeout kills the console container, which ends
-    every process in it; later scenarios then find it stopped and fail."""
+    teardown runs. So a timeout, or the client dying of a signal, kills the
+    console container, which ends every process in it; later scenarios then
+    find it stopped and fail."""
     try:
-        return ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
-                          timeout=timeout, input=input)
+        res = ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
+                         timeout=timeout, input=input)
     except CommandTimeout:
         kill_console(ctx)
         raise
+    if res.code < 0:
+        # The docker client itself died of a signal (the OOM killer, say):
+        # the command inside may still run, exactly as after a timeout.
+        kill_console(ctx)
+    return res
 
 
 KILL_WAIT = 10.0  # seconds for a killed console to show as stopped

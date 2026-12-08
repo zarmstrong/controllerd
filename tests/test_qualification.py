@@ -1477,6 +1477,44 @@ def test_results_write_finishes_short_writes(tmp_path, monkeypatch):
     assert doc["steps"][0]["detail"] == "x" * 500
 
 
+def test_console_exec_client_killed_by_a_signal_kills_the_console(tmp_path):
+    """Codex r17: the docker exec client killed (OOM killer) leaves the
+    command running inside the console, as a timeout does."""
+    d = FakeDaemon()
+    populate_run(d)
+    ctx = make_ctx(tmp_path, d)
+    d.handlers.append((lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, -9, "", "")))
+    res = scenarios.console_exec(ctx, "controllerd", "update", "--no-prompt")
+    assert res.code == -9
+    assert d.killed == ["controllerd"]
+    d.killed.clear()
+    d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 1, "", "update failed"))]
+    assert scenarios.console_exec(ctx, "controllerd", "update").code == 1
+    assert d.killed == [], "an ordinary failure (the command's own exit code) doesn't kill the console"
+
+
+def test_a_signal_during_the_startup_checks_stops_the_check_and_exits_4(tmp_path, monkeypatch, capsys):
+    """Codex r17: handlers are installed before the startup checks, so
+    SIGTERM there exits 4 with one line (the runner stops the check's command
+    group) instead of killing Python around it."""
+    monkeypatch.setattr(qmain.guard, "check_host", lambda *a, **k: None)
+
+    def sigterm_during_check(*_a, **_k):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(1)  # the handler raises here
+        raise AssertionError("SIGTERM was not handled")
+
+    monkeypatch.setattr(qmain.guard, "check_docker", sigterm_during_check)
+    saved = signal.getsignal(signal.SIGTERM)
+    try:
+        code = qmain.main(["--source", str(tmp_path), "--results", str(tmp_path / "r.json")])
+    finally:
+        assert signal.getsignal(signal.SIGTERM) == saved, "handlers were not restored"
+    assert code == errors.EXIT_INTERRUPTED
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "interrupted" in err[0], err
+
+
 def status_ctx(tmp_path, check_writes=None):
     d = FakeDaemon()
     ctx = make_ctx(tmp_path, d)
@@ -1896,6 +1934,9 @@ def test_registry_is_ordered_documented_and_validated():
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n",  # no last chunk
     b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nok",  # chunk cut short
     b"HTTP/1.0 200 OK\r\nContent-Length: x\r\n\r\nok",
+    # Codex r17: cut after the last chunk, or inside a trailer.
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: a\r\n",
 ])
 def test_raw_http_rejects_incomplete_framing(raw):
     """Codex r16: a response cut short (Content-Length or chunks) must not
@@ -1904,6 +1945,8 @@ def test_raw_http_rejects_incomplete_framing(raw):
         rawhttp.parse(raw)
     assert rawhttp.parse(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok").text == "ok"
     assert rawhttp.parse(b"HTTP/1.0 200 OK\r\n\r\nok").text == "ok"  # no length: read to close
+    assert rawhttp.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"2\r\nok\r\n0\r\nX-Trailer: a\r\n\r\n").text == "ok"
 
 
 def test_raw_http_timeout_bounds_the_whole_response():

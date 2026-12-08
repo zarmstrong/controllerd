@@ -333,18 +333,22 @@ def _main(argv: Optional[List[str]] = None) -> int:
     runner = Runner(deadline, redact, clean_env(env))
     layout = Layout()
     run_id = make_run_id(env)
-    try:
-        guard.check_host(env, disposable_vm=args.disposable_vm, euid=os.geteuid(), layout=layout)
-        guard.check_docker(runner, project_name(run_id))
-        source = Path(args.source).resolve()
-        sha = guard.check_source(runner, source)
-        results = Results.create(Path(args.results), redact)
-    except Refusal as refusal:
-        print(refusal.line(), file=sys.stderr, flush=True)
-        return refusal.code
+    # Handlers first: SIGTERM/SIGINT/the alarm during the startup checks
+    # raise Interrupted/DeadlineExceeded through the runner, which stops the
+    # check's command group, instead of killing Python around it.
     signals = Signals()
     signals.install(deadline.seconds)
+    results: Optional[Results] = None
     try:
+        try:
+            guard.check_host(env, disposable_vm=args.disposable_vm, euid=os.geteuid(), layout=layout)
+            guard.check_docker(runner, project_name(run_id))
+            source = Path(args.source).resolve()
+            sha = guard.check_source(runner, source)
+            results = Results.create(Path(args.results), redact)
+        except Refusal as refusal:
+            print(refusal.line(), file=sys.stderr, flush=True)
+            return refusal.code
         ctx = Context(layout=layout, runner=runner, redact=redact, deadline=deadline, source=source, sha=sha,
                       run_id=run_id, proxy_port=free_loopback_port())
         results.doc.update(
@@ -362,6 +366,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         return execute(ctx, results, REGISTRY, teardown_seconds=args.teardown_minutes * 60, signals=signals)
     finally:
         signals.restore()
-        results.close()
+        if results is not None:
+            results.close()
         STDERR_LOG.flush()  # bounded: lines a stalled reader can't take are dropped
         STDOUT_OUT.flush()
