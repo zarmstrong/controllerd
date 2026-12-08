@@ -112,7 +112,8 @@ def login_settings(data_dir: Path):
     root = data_dir.parent
     return Settings(compose_dir=root / "compose", data_dir=data_dir, self_service="controllerd", in_container=False,
                     public_url="https://controllerd.example", discord_webhook_url="", check_interval=0,
-                    fetch_timeout=30, cookie_secure=True, session_max_age=7 * 24 * 3600, repo_root=root / "opt")
+                    fetch_timeout=30, cookie_secure=True, session_max_age=7 * 24 * 3600, repo_root=root / "opt",
+                    allowed_hosts=["controllerd.example", "testserver"])  # TestClient's Host
 
 
 def users_and_session(out: Path, tmp: Path) -> None:

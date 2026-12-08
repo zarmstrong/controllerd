@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from .fsutil import read_text
+from .urlpolicy import Authority, Origin, parse_authority, parse_origin
 
 # src/controllerd/config.py -> the repository root
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -166,18 +168,114 @@ def _get(name: str, default: str = "") -> str:
     return value if value is not None else _FILE_ENV.get(name, default)
 
 
+class ConfigError(ValueError):
+    """A setting that can't be used. The message names the variable and the
+    problem, never the value (values can be secrets)."""
+
+
+_TRUE = {"1", "true", "yes", "on"}
+_FALSE = {"0", "false", "no", "off"}
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = _get(name, None)
     if raw is None or raw.strip() == "":
         return default
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
+    word = raw.strip().lower()
+    if word in _TRUE:
+        return True
+    if word in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be a boolean: 1, true, yes, on or 0, false, no, off")
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, low: int, high: int) -> int:
     raw = _get(name, None)
     if raw is None or raw.strip() == "":
         return default
-    return int(raw)
+    text = raw.strip()
+    if not re.fullmatch(r"[0-9]{1,12}", text) or not low <= int(text) <= high:
+        raise ConfigError(f"{name} must be a whole number from {low} to {high}")
+    return int(text)
+
+
+def _env_choice(name: str, default: str, choices: Tuple[str, ...]) -> str:
+    raw = _get(name, None)
+    if raw is None or raw.strip() == "":
+        return default
+    word = raw.strip().lower()
+    if word not in choices:
+        raise ConfigError(f"{name} must be one of: {', '.join(choices)}")
+    return word
+
+
+def _env_json_list(name: str) -> Optional[List[str]]:
+    """A JSON array of non-empty strings; None when unset or empty."""
+    raw = _get(name, None)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        raise ConfigError(f"{name} is not valid JSON (expected an array of strings)") from None
+    if not isinstance(value, list):
+        raise ConfigError(f"{name} must be a JSON array of strings")
+    for i, item in enumerate(value):
+        if not isinstance(item, str) or not item:
+            raise ConfigError(f"{name}[{i}] must be a non-empty string")
+    return value
+
+
+def parse_allowed_hosts(entries, name: str = "CONTROLLERD_ALLOWED_HOSTS") -> Tuple[Authority, ...]:
+    """Normalized host[:port] entries; ConfigError on a bad or duplicate one."""
+    out: List[Authority] = []
+    for i, entry in enumerate(entries):
+        if isinstance(entry, Authority):
+            auth = entry
+        else:
+            if not isinstance(entry, str) or not entry:
+                raise ConfigError(f"{name}[{i}] must be a non-empty string")
+            try:
+                auth = parse_authority(entry)
+            except ValueError as exc:
+                raise ConfigError(f"{name}[{i}] is not a host[:port]: {exc} (no scheme, path or wildcard)") from None
+        if auth in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(auth)
+    return tuple(out)
+
+
+def parse_allowed_origins(entries, name: str = "CONTROLLERD_ALLOWED_ORIGINS") -> Tuple[Origin, ...]:
+    """Normalized http(s) origins; ConfigError on a bad or duplicate one."""
+    out: List[Origin] = []
+    for i, entry in enumerate(entries):
+        if isinstance(entry, Origin):
+            origin = entry
+        else:
+            if not isinstance(entry, str) or not entry:
+                raise ConfigError(f"{name}[{i}] must be a non-empty string")
+            try:
+                origin = parse_origin(entry, trailing_slash=True)
+            except ValueError as exc:
+                raise ConfigError(f"{name}[{i}] is not an http(s)://host[:port] origin: {exc}") from None
+        if origin in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(origin)
+    return tuple(out)
+
+
+def parse_public_url(raw: str, name: str = "CONTROLLERD_PUBLIC_URL") -> str:
+    """'' or the normalized root URL, without a trailing slash."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(parse_origin(text, trailing_slash=True))
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an http(s)://host[:port] root URL with no path: {exc}") from None
+
+
+HOST_CHECK_MODES = ("enforce", "report")
 
 
 @dataclass
@@ -226,6 +324,76 @@ class Settings:
     ai_summarize_repos: bool = False
     # New summaries one check may ask for (the rest wait for the next check).
     ai_max_per_check: int = 10
+    # Host headers the console answers (host[:port] entries, normalized).
+    # None: derived from public_url; () (explicitly empty): serve refuses.
+    allowed_hosts: Optional[Tuple[Authority, ...]] = None
+    # Origins a browser may send state-changing requests from. None: the
+    # public_url's origin, or without one the request's own Host.
+    allowed_origins: Optional[Tuple[Origin, ...]] = None
+    # enforce: refuse unlisted Hosts/Origins; report: allow and log aliases.
+    host_check_mode: str = "enforce"
+
+    def __post_init__(self) -> None:
+        # Entries may be given as strings (tests, from_env): normalize them.
+        if self.allowed_hosts is not None:
+            self.allowed_hosts = parse_allowed_hosts(self.allowed_hosts)
+        if self.allowed_origins is not None:
+            self.allowed_origins = parse_allowed_origins(self.allowed_origins)
+        if self.host_check_mode not in HOST_CHECK_MODES:
+            raise ConfigError(f"CONTROLLERD_HOST_CHECK_MODE must be one of: {', '.join(HOST_CHECK_MODES)}")
+
+    # -- browser boundaries ------------------------------------------------------
+    def public_origin(self) -> Optional[Origin]:
+        """The origin of public_url (None when unset or not a root URL)."""
+        if not self.public_url:
+            return None
+        try:
+            return parse_origin(self.public_url, trailing_slash=True)
+        except ValueError:
+            return None
+
+    def hosts(self) -> Tuple[Authority, ...]:
+        """The Host headers the console answers in enforce mode."""
+        if self.allowed_hosts is not None:
+            return self.allowed_hosts
+        origin = self.public_origin()
+        return (origin.authority,) if origin else ()
+
+    def origins(self) -> Optional[Tuple[Origin, ...]]:
+        """The origins mutations may come from; None: the request's own
+        scheme and Host (the direct-origin rule, with no public URL)."""
+        if self.allowed_origins is not None:
+            return self.allowed_origins
+        origin = self.public_origin()
+        return (origin,) if origin else None
+
+    def _origin_problem(self) -> str:
+        origin = self.public_origin()
+        if origin and self.allowed_origins is not None and origin not in self.allowed_origins:
+            return ("CONTROLLERD_ALLOWED_ORIGINS must include the origin of CONTROLLERD_PUBLIC_URL "
+                    "(or leave it unset to use just that origin)")
+        return ""
+
+    def serve_problems(self) -> List[str]:
+        """Why `serve` must refuse these settings (empty: none). The CLI's
+        other commands don't need them."""
+        problems = []
+        if self.public_url and self.public_origin() is None:
+            problems.append("CONTROLLERD_PUBLIC_URL must be an http(s)://host[:port] root URL with no path")
+        if self.allowed_hosts == ():
+            problems.append("CONTROLLERD_ALLOWED_HOSTS is empty: the console would refuse every request")
+        elif not self.hosts():
+            problems.append("set CONTROLLERD_PUBLIC_URL or CONTROLLERD_ALLOWED_HOSTS: the console needs the "
+                            "host name(s) browsers use to reach it")
+        if self.allowed_origins == ():
+            problems.append("CONTROLLERD_ALLOWED_ORIGINS is empty: no browser could sign in")
+        if self._origin_problem():
+            problems.append(self._origin_problem())
+        origin = self.public_origin()
+        if origin and origin.scheme == "http" and self.cookie_secure:
+            problems.append("CONTROLLERD_PUBLIC_URL is plain http://, but the session cookie is Secure and browsers "
+                            "would not send it back (sign-in fails): set CONTROLLERD_COOKIE_SECURE=0 for plain HTTP")
+        return problems
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -233,18 +401,21 @@ class Settings:
         # `controllerd check --notify` works without exporting anything.
         global _FILE_ENV
         _FILE_ENV = _load_env_file(Path(os.environ.get("CONTROLLERD_ENV_FILE", str(REPO_ROOT / ".env"))))
-        return cls(
+        hosts = _env_json_list("CONTROLLERD_ALLOWED_HOSTS")
+        origins = _env_json_list("CONTROLLERD_ALLOWED_ORIGINS")
+        settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
             data_dir=Path(_get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
             self_service=_get("CONTROLLERD_SELF_SERVICE", "controllerd"),
             in_container=_env_bool("CONTROLLERD_IN_CONTAINER", False),
-            public_url=_get("CONTROLLERD_PUBLIC_URL", "").rstrip("/"),
+            public_url=parse_public_url(_get("CONTROLLERD_PUBLIC_URL", "")),
             discord_webhook_url=_get("CONTROLLERD_DISCORD_WEBHOOK_URL", "").strip(),
-            check_interval=_env_int("CONTROLLERD_CHECK_INTERVAL", 3600),
-            fetch_timeout=_env_int("CONTROLLERD_FETCH_TIMEOUT", 120),
+            check_interval=_env_int("CONTROLLERD_CHECK_INTERVAL", 3600, 0, 365 * 24 * 3600),
+            fetch_timeout=_env_int("CONTROLLERD_FETCH_TIMEOUT", 120, 1, 24 * 3600),
             cookie_secure=_env_bool("CONTROLLERD_COOKIE_SECURE", True),
-            session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600),
+            # At most 400 days, the longest cookie lifetime browsers keep.
+            session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600, 60, 400 * 24 * 3600),
             remote=_get("CONTROLLERD_REMOTE", "origin"),
             check_images=_env_bool("CONTROLLERD_CHECK_IMAGES", True),
             github_token=_get("CONTROLLERD_GITHUB_TOKEN", "").strip(),
@@ -254,5 +425,12 @@ class Settings:
             ai_model=_get("CONTROLLERD_AI_MODEL", "").strip(),
             ai_auto=_env_bool("CONTROLLERD_AI_AUTO_SUMMARIZE", False),
             ai_summarize_repos=_env_bool("CONTROLLERD_AI_SUMMARIZE_REPOS", False),
-            ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10),
+            ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10, 0, 1000),
+            allowed_hosts=parse_allowed_hosts(hosts) if hosts is not None else None,
+            allowed_origins=parse_allowed_origins(origins) if origins is not None else None,
+            host_check_mode=_env_choice("CONTROLLERD_HOST_CHECK_MODE", "enforce", HOST_CHECK_MODES),
         )
+        problem = settings._origin_problem()
+        if problem:
+            raise ConfigError(problem)
+        return settings

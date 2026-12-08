@@ -1,0 +1,337 @@
+"""The console's browser boundaries, as pure ASGI middleware (no buffering,
+receive passed through untouched except for the body limits):
+
+- Host: one well-formed Host header, listed in the allowed hosts (enforce
+  mode) or logged (report mode). Exactly `GET /healthz` is exempt.
+- Origin, on state-changing methods: a cross-site or opaque origin is
+  refused; an unlisted alias of the request's own host is logged in report
+  mode. A request without Origin goes on to the endpoint's CSRF check.
+- Request bodies of state-changing methods: at most BODY_LIMIT bytes, read
+  within BODY_TIMEOUT seconds, by at most BODY_READERS requests at once.
+
+Installed outside SessionMiddleware, so a refused request never decodes or
+sets a session cookie.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Tuple
+
+from starlette.datastructures import MutableHeaders
+from starlette.responses import PlainTextResponse
+
+from .config import Settings
+from .urlpolicy import DEFAULT_PORTS, Authority, Origin, escape_for_log, parse_origin, same_authority, split_header_authority
+
+BODY_LIMIT = 16 * 1024  # bytes
+BODY_TIMEOUT = 5.0  # seconds to receive a whole body, from the first read
+BODY_READERS = 8  # requests reading a body at once
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+CSP = (
+    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
+
+
+class SecurityHeaders:
+    """CSP and the other security headers on every response (refusals by
+    the boundary included), unless the response set its own."""
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        static = scope.get("path", "").startswith("/static/")
+
+        async def send_with_headers(message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Content-Security-Policy", CSP)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault("Referrer-Policy", "same-origin")
+                if not static:
+                    headers.setdefault("Cache-Control", "no-store")
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
+class ReportLog:
+    """Report-mode "would refuse" lines on stderr, bounded: one line per
+    (kind, authority) per `per_key` seconds, at most `max_keys` authorities
+    tracked and `max_lines` lines per `window`; the rest are counted and the
+    count is reported once the window has passed. Never logs paths,
+    queries, cookies or raw headers. Thread-safe; never raises."""
+
+    def __init__(self, write: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic,
+                 per_key: float = 600, window: float = 600, max_lines: int = 30, max_keys: int = 64) -> None:
+        self._write = write if write is not None else _stderr
+        self._clock = clock
+        self.per_key, self.window, self.max_lines, self.max_keys = per_key, window, max_lines, max_keys
+        self._lock = threading.Lock()
+        self._seen: Dict[Tuple[str, str], float] = {}
+        self._window_start = clock()
+        self._lines = 0
+        self._suppressed = 0
+
+    def _roll(self, now: float, out: List[str]) -> None:
+        if now - self._window_start < self.window:
+            return
+        if self._suppressed:
+            out.append(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) "
+                       f"not logged in the last {int(self.window // 60)} min")
+        self._window_start, self._lines, self._suppressed = now, 0, 0
+        self._seen = {k: t for k, t in self._seen.items() if now - t < self.per_key}
+
+    def event(self, kind: str, authority: str, message: str) -> None:
+        """kind: "host" or "origin"; authority: what is logged (escaped here);
+        message: the rest of the line (a fixed text)."""
+        now = self._clock()
+        out: List[str] = []
+        with self._lock:
+            self._roll(now, out)
+            key = (kind, authority)
+            last = self._seen.get(key)
+            if last is not None and now - last < self.per_key:
+                self._suppressed += 1
+            elif last is None and len(self._seen) >= self.max_keys:
+                self._suppressed += 1
+            elif self._lines >= self.max_lines:
+                self._suppressed += 1
+            else:
+                self._seen[key] = now
+                self._lines += 1
+                out.append(f"controllerd: report mode: would refuse {kind} '{escape_for_log(authority)}' {message}")
+        self._emit(out)
+
+    def flush(self) -> None:
+        """Report what is still suppressed (at shutdown)."""
+        out: List[str] = []
+        with self._lock:
+            if self._suppressed:
+                out.append(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) not logged")
+                self._suppressed = 0
+        self._emit(out)
+
+    def _emit(self, lines: List[str]) -> None:
+        for line in lines:
+            try:
+                self._write(line)
+            except Exception:  # noqa: BLE001 - logging never fails a request
+                pass
+
+
+def _stderr(line: str) -> None:
+    sys.stderr.write(line + "\n")  # one write: lines from threads don't interleave
+    sys.stderr.flush()
+
+
+class BodyRejected(Exception):
+    """A request body broke a limit; the boundary answers `status`."""
+
+    def __init__(self, status: int, text: str, headers: Optional[dict] = None) -> None:
+        super().__init__(text)
+        self.status, self.text, self.headers = status, text, headers or {}
+
+
+class BodyGate:
+    """The body limits, shared by all requests (tests may change them)."""
+
+    def __init__(self, limit: int = BODY_LIMIT, timeout: float = BODY_TIMEOUT, readers: int = BODY_READERS) -> None:
+        self.limit, self.timeout, self.readers = limit, timeout, readers
+        self._lock = threading.Lock()
+        self.active = 0
+
+    def acquire(self) -> bool:
+        with self._lock:
+            if self.active >= self.readers:
+                return False
+            self.active += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            self.active -= 1
+
+
+class _BodyReader:
+    """receive() for one state-changing request: counts the bytes actually
+    received, bounds the time to receive them and holds a reader slot
+    from the first read until the body is complete (or the request ends)."""
+
+    def __init__(self, gate: BodyGate, receive, declared: Optional[int]) -> None:
+        self.gate, self._receive, self.declared = gate, receive, declared
+        self.done = False
+        self.slot = False
+        self.received = 0
+        self.deadline: Optional[float] = None
+        self.rejection: Optional[BodyRejected] = None
+
+    def _reject(self, exc: BodyRejected):
+        self.rejection = exc
+        self.close()
+        raise exc
+
+    def close(self) -> None:
+        if self.slot:
+            self.slot = False
+            self.gate.release()
+
+    async def receive(self):
+        if self.done:
+            return await self._receive()  # after the body: waiting for a disconnect
+        if self.rejection is not None:
+            raise self.rejection
+        loop = asyncio.get_running_loop()
+        if self.deadline is None:
+            if not self.gate.acquire():
+                self._reject(BodyRejected(429, "Too many requests at once; try again", {"Retry-After": "5"}))
+            self.slot = True
+            self.deadline = loop.time() + self.gate.timeout
+        remaining = self.deadline - loop.time()
+        if remaining <= 0:
+            self._reject(BodyRejected(408, "Request body too slow"))
+        try:
+            message = await asyncio.wait_for(self._receive(), remaining)
+        except asyncio.TimeoutError:
+            self._reject(BodyRejected(408, "Request body too slow"))
+        if message["type"] == "http.request":
+            self.received += len(message.get("body", b""))
+            if self.received > self.gate.limit:
+                self._reject(BodyRejected(413, "Request body too large"))
+            if self.declared is not None and self.received > self.declared:
+                self._reject(BodyRejected(400, "Request body longer than its Content-Length"))
+            if not message.get("more_body", False):
+                self.done = True
+                self.close()
+        else:  # http.disconnect
+            self.done = True
+            self.close()
+        return message
+
+
+def _headers(scope, name: bytes) -> List[bytes]:
+    return [v for k, v in scope.get("headers") or () if k.lower() == name]
+
+
+async def _no_receive():
+    return {"type": "http.disconnect"}
+
+
+async def respond(scope, send, status: int, text: str, headers: Optional[dict] = None) -> None:
+    response = PlainTextResponse(text, status_code=status, headers=headers)
+    await response(scope, _no_receive, send)
+
+
+async def refuse(scope, send, status: int, text: str, headers: Optional[dict] = None) -> None:
+    # Connection: close: the request's body (if any) was not read.
+    await respond(scope, send, status, text, {"Connection": "close", **(headers or {})})
+
+
+class BrowserBoundary:
+    def __init__(self, app, settings: Settings, gate: BodyGate, report: ReportLog) -> None:
+        self.app = app
+        self.gate = gate
+        self.report = report
+        self.enforce = settings.host_check_mode == "enforce"
+        self.hosts = frozenset(settings.hosts())
+        origins = settings.origins()
+        self.origins = frozenset(origins) if origins is not None else None
+
+    def _origin_allowed(self, scope, origin: Origin, host: Authority) -> bool:
+        if self.origins is not None:
+            return origin in self.origins
+        # No public URL and no list: the request's own scheme (from the
+        # connection, never forwarded headers) and Host.
+        scheme = scope.get("scheme", "http")
+        scheme = scheme if scheme in DEFAULT_PORTS else "http"
+        return origin == Origin(scheme, host.host, host.port if host.port is not None else DEFAULT_PORTS[scheme])
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)  # lifespan
+            return
+        if scope["type"] == "websocket":
+            # The console has none; refuse before anything decodes a session.
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        method = scope.get("method", "GET")
+        if method == "GET" and scope.get("path") == "/healthz":
+            # Health checks send no (or any) Host: a constant answer that
+            # touches no session, store, Docker or lock.
+            await respond(scope, send, 200, "ok")
+            return
+
+        hosts = _headers(scope, b"host")
+        if len(hosts) != 1:
+            await refuse(scope, send, 400, "Missing or repeated Host header")
+            return
+        host, _why = split_header_authority(hosts[0])
+        if host is None:
+            await refuse(scope, send, 400, "Malformed Host header")
+            return
+        if host not in self.hosts:
+            if self.enforce:
+                await refuse(scope, send, 400, "Unknown host")
+                return
+            self.report.event("host", str(host), "(not in CONTROLLERD_ALLOWED_HOSTS)")
+
+        if method in SAFE_METHODS:
+            await self.app(scope, receive, send)
+            return
+
+        origins = _headers(scope, b"origin")
+        if len(origins) > 1:
+            await refuse(scope, send, 403, "Cross-origin request refused")
+            return
+        if origins:
+            try:
+                origin = parse_origin(origins[0].decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                origin = None  # null, malformed or not http(s)
+            if origin is None:
+                await refuse(scope, send, 403, "Cross-origin request refused")
+                return
+            if not self._origin_allowed(scope, origin, host):
+                if self.enforce or not same_authority(origin, host):
+                    await refuse(scope, send, 403, "Cross-origin request refused")
+                    return
+                self.report.event("origin", str(origin), "(same host, not in CONTROLLERD_ALLOWED_ORIGINS)")
+
+        lengths = _headers(scope, b"content-length")
+        if len(lengths) > 1 or (lengths and not (lengths[0].isdigit() and lengths[0].isascii())):
+            await refuse(scope, send, 400, "Bad Content-Length")
+            return
+        declared = int(lengths[0]) if lengths and len(lengths[0]) <= 15 else None
+        if lengths and (declared is None or declared > self.gate.limit):
+            await refuse(scope, send, 413, "Request body too large")
+            return
+
+        reader = _BodyReader(self.gate, receive, declared)
+        started = False
+
+        async def tracked_send(message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, reader.receive, tracked_send)
+        except Exception:
+            if reader.rejection is None or started:
+                raise
+        finally:
+            reader.close()
+        if reader.rejection is not None and not started:
+            exc = reader.rejection
+            await refuse(scope, send, exc.status, exc.text, exc.headers)

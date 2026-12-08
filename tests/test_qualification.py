@@ -2026,7 +2026,8 @@ def test_results_file_is_created_exclusively(tmp_path):
 
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
-    assert names == ["identity", "health", "bootstrap_login", "status", "update_service", "self_update_helper"]
+    assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "status", "update_service",
+                     "self_update_helper"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
     reg = []

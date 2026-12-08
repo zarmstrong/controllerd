@@ -11,7 +11,7 @@ import sys
 from typing import List, Optional
 
 from . import __version__, engine, images, procs, notify, summary
-from .config import Settings
+from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
 from .ops import ActionError, Ops
@@ -403,6 +403,9 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
 
     from .web import create_app
 
+    problems = settings.serve_problems()
+    if problems:
+        raise ConfigError("; ".join(problems))
     app = create_app(settings)
     app.state.console.install_shutdown_watcher()
     config = uvicorn.Config(
@@ -481,9 +484,19 @@ def _on_sigint(_signum, _frame) -> None:
     procs.deliver(KeyboardInterrupt())
 
 
+def _config_error(exc: ConfigError) -> int:
+    """One line, no traceback (the message never carries the value)."""
+    text = " ".join(str(exc).split())
+    print(f"controllerd: configuration error: {text}", file=sys.stderr, flush=True)
+    return 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ConfigError as exc:
+        return _config_error(exc)
     store = Store(settings.data_dir)
     if args.cmd != "serve":  # uvicorn installs its own handlers
         signal.signal(signal.SIGTERM, _on_sigterm)
@@ -491,6 +504,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         signal.signal(signal.SIGINT, _on_sigint)
     try:
         return args.fn(settings, store, args)
+    except ConfigError as exc:
+        return _config_error(exc)
     except Busy as exc:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75

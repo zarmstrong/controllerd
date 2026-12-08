@@ -281,6 +281,50 @@ allowed from the LAN/VPN ranges only. The container has no published port.
   posts to Discord only when a repo enters a new state (new commits, a new
   stale image, an error). It never builds anything by itself.
 
+### Browser boundaries
+
+Before a request reaches the session or any page, the console checks:
+
+- **Host.** Every request needs exactly one well-formed `Host` header (a
+  missing, repeated or malformed one gets `400` in both modes), and in
+  `enforce` mode it must be one of `CONTROLLERD_ALLOWED_HOSTS` (`400 Unknown
+  host` otherwise). An entry without a port matches only a `Host` without
+  one; an entry with a port matches only that port. Unset, the list is the
+  host of `CONTROLLERD_PUBLIC_URL` (with its port if the URL names a
+  non-default one). `serve` refuses to start with neither set.
+- **Origin** of state-changing requests (sign-in, sign-out and every action):
+  `Origin: null`, a repeated, malformed or non-http(s) `Origin`, or one for
+  another host gets `403` in both modes. In `enforce` mode it must also be
+  one of `CONTROLLERD_ALLOWED_ORIGINS` (unset: the origin of
+  `CONTROLLERD_PUBLIC_URL`; with neither, the connection's own scheme and the
+  request's `Host`, which never comes from forwarded headers: behind a TLS
+  proxy, set one of them). A request without `Origin` still needs its CSRF
+  token, as every action and sign-out does.
+- **`CONTROLLERD_HOST_CHECK_MODE=report`** lets an unlisted `Host`, and an
+  `Origin` naming the request's own host, through and logs each one to
+  stderr instead (`controllerd: report mode: would refuse host '...'`; only
+  the host name is logged, never paths, queries or cookies; at most one line
+  per name every 10 minutes and 30 lines per 10 minutes, the rest counted).
+  To roll out on an existing install: set `report`, use the console from
+  every name you reach it by, add the names the log reports to
+  `CONTROLLERD_ALLOWED_HOSTS` and `CONTROLLERD_ALLOWED_ORIGINS`, then switch
+  to `enforce` (the default).
+- **`GET /healthz`** is exempt: it answers `ok` whatever the `Host` (or
+  none, as HAProxy's HTTP/1.0 health check sends), without touching the
+  session, data files or Docker. `HEAD /healthz` and every other path are
+  checked.
+- **Request bodies** of state-changing requests: at most 16 KiB (`413`; a
+  larger `Content-Length` is refused before any of the body is read, a
+  repeated or non-numeric one gets `400`), received in full within 5
+  seconds (`408`), and at most 8 requests reading a body at once (`429`).
+  Actions check the session and CSRF token before reading the body, and
+  sign-in refuses a client that is already locked out before reading it.
+- **Links** built from data (release notes, commits, source repositories)
+  are only links when they are absolute `http(s)` URLs without credentials;
+  anything else is shown as plain text.
+- **Sign-out** needs the page's token: a wrong or missing one gets `403` and
+  the session stays signed in.
+
 ## Deploy
 
 ```bash
@@ -308,6 +352,26 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_AI_AUTO_SUMMARIZE` | `0` | summarize at every check and show the summaries in Discord notices |
 | `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit subjects to the model |
 | `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
+| `CONTROLLERD_ALLOWED_HOSTS` | the public URL's host | JSON array of `host[:port]` names the console answers, e.g. `'["controllerd.example", "controllerd.localhost:8080"]'` (single-quoted in `.env`): DNS names, IPv4 or `[IPv6]` literals, no scheme, path or wildcard; case and a trailing dot don't matter; `[]` refuses everything (`serve` won't start). See "Browser boundaries" |
+| `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
+| `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
+| `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
+| `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
+
+`CONTROLLERD_PUBLIC_URL` must be a root URL (`https://controllerd.example`,
+optionally with a port and a trailing `/`; no path, query or credentials).
+
+**Strict values (breaking change).** Every setting is checked when any
+command starts, and a bad one stops it with one line naming the setting
+(never its value) and exit code 2: `controllerd: configuration error: ...`.
+Booleans accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (any case;
+empty means the default). Before, anything else silently meant "off" (a
+typo in `CONTROLLERD_COOKIE_SECURE` dropped `Secure`); now it is an error.
+Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
+0-31536000, `CONTROLLERD_FETCH_TIMEOUT` 1-86400,
+`CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
+`CONTROLLERD_AI_MAX_PER_CHECK` 0-1000. The host and origin checks are only
+needed by `serve`: the CLI's other commands run without them.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the

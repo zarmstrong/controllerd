@@ -1,0 +1,780 @@
+"""Browser boundaries of the console: Host and Origin checks (enforce and
+report mode), the /healthz exemption, bounded request bodies, CSRF before
+bodies, login/logout hardening, safe external links and the login page text."""
+
+import asyncio
+import dataclasses
+import re
+import socket
+import threading
+import time
+
+import pytest
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+
+from controllerd import auth, boundary
+from controllerd.auth import Users
+from controllerd.boundary import ReportLog
+from controllerd.store import Store
+from controllerd.urlpolicy import commit_href, safe_href
+from controllerd.web import create_app
+
+PASSWORD = "a long enough password"
+PUBLIC = "controllerd.example"
+
+
+# -- helpers ---------------------------------------------------------------------------------------
+
+class Lines(list):
+    def __call__(self, line):
+        self.append(line)
+
+    @property
+    def events(self):
+        """Without the "N more not logged" totals (the app's shutdown adds one)."""
+        return [line for line in self if "would refuse " in line]
+
+
+def make_app(settings, **changes):
+    s = dataclasses.replace(settings, **changes)
+    Users(Store(s.data_dir)).set_password("zach", PASSWORD)
+    log = Lines()
+    app = create_app(s, start_scheduler=False, report_log=ReportLog(write=log))
+    app.state.log_lines = log
+    return app
+
+
+@pytest.fixture
+def counters(monkeypatch):
+    """Counts password hashes and job submissions (both must stay 0 in refused cases)."""
+    seen = {"hash": 0, "jobs": 0}
+    real_verify = auth.verify_password
+
+    def verify(*a, **kw):
+        seen["hash"] += 1
+        return real_verify(*a, **kw)
+
+    monkeypatch.setattr(auth, "verify_password", verify)
+    from controllerd.jobs import JobManager
+
+    class Started:
+        def to_dict(self):
+            return {"id": "counted"}
+
+    def submit(self, *a, **kw):
+        # Counted, never run: no job may start in a refused case.
+        seen["jobs"] += 1
+        return Started()
+
+    monkeypatch.setattr(JobManager, "submit", submit)
+    return seen
+
+
+def client_for(app, host=PUBLIC, scheme="https"):
+    return TestClient(app, base_url=f"{scheme}://{host}")
+
+
+def login_token(client):
+    return re.search(r'name="csrf" value="([^"]+)"', client.get("/login").text).group(1)
+
+
+def login(client, headers=None):
+    return client.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": login_token(client)},
+                       headers=headers or {}, follow_redirects=False)
+
+
+def page_token(client):
+    return re.search(r'name="csrf-token" content="([^"]+)"', client.get("/").text).group(1)
+
+
+class Receive:
+    """An ASGI receive that records whether (and how often) it was called."""
+
+    def __init__(self, chunks=(b"",), delay=0.0, gate=None):
+        self.chunks = list(chunks)
+        self.delay = delay
+        self.gate = gate  # an asyncio.Event to wait for before the first chunk
+        self.calls = 0
+
+    async def __call__(self):
+        self.calls += 1
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        if self.chunks:
+            chunk = self.chunks.pop(0)
+            return {"type": "http.request", "body": chunk, "more_body": bool(self.chunks)}
+        await asyncio.sleep(3600)  # after the body: wait for a disconnect
+
+
+def headers_of(*pairs):
+    return [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in pairs]
+
+
+async def call(app, method, path, headers, receive=None, scheme="https", client=("127.0.0.1", 50000)):
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method, "scheme": scheme,
+             "path": path, "raw_path": path.encode(), "query_string": b"", "root_path": "", "headers": headers,
+             "client": client, "server": ("127.0.0.1", 8080), "state": {}}
+    receive = receive or Receive()
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return start["status"], dict((k.decode(), v.decode()) for k, v in start["headers"]), body.decode()
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def session_cookie(client) -> str:
+    return client.cookies.get("controllerd_session")
+
+
+@pytest.fixture
+def enforce_app(settings):
+    return make_app(settings, allowed_hosts=None)  # derived from the public URL: controllerd.example
+
+
+@pytest.fixture
+def report_app(settings):
+    return make_app(settings, allowed_hosts=None, host_check_mode="report")
+
+
+@pytest.fixture
+def signed_in(enforce_app):
+    """(app, session cookie, action token) of a signed-in browser at the public host."""
+    with client_for(enforce_app) as c:
+        assert login(c).status_code == 303
+        token = page_token(c)
+        cookie = session_cookie(c)
+    return enforce_app, cookie, token
+
+
+# -- Host ------------------------------------------------------------------------------------------
+
+def test_enforce_refuses_unlisted_host(enforce_app):
+    with client_for(enforce_app, "elsewhere.example") as c:
+        r = c.get("/login")
+        assert r.status_code == 400 and r.text == "Unknown host"
+        assert "set-cookie" not in r.headers  # refused before the session middleware
+        assert r.headers["x-frame-options"] == "DENY" and "default-src 'self'" in r.headers["content-security-policy"]
+        for path in ("/static/app.css", "/favicon.ico", "/", "/partials/repos"):
+            assert c.get(path).status_code == 400, path
+        assert c.head("/healthz").status_code == 400  # only GET /healthz is exempt
+    with client_for(enforce_app) as c:
+        assert c.get("/login").status_code == 200
+    with client_for(enforce_app, "Controllerd.Example.") as c:  # case and the trailing dot normalize
+        assert c.get("/login").status_code == 200
+    with client_for(enforce_app) as c:  # an entry without a port matches only no port
+        assert c.get("/login", headers={"Host": f"{PUBLIC}:443"}).status_code == 400
+
+
+def test_host_entry_with_a_port_matches_only_that_port(settings):
+    app = make_app(settings, allowed_hosts=[f"{PUBLIC}:8443"], public_url="")
+    with client_for(app, f"{PUBLIC}:8443") as c:
+        assert c.get("/login").status_code == 200
+    for host in (PUBLIC, f"{PUBLIC}:8444"):
+        with client_for(app, host) as c:
+            assert c.get("/login").status_code == 400, host
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+@pytest.mark.parametrize("hosts, problem", [
+    ([], "Missing or repeated Host header"),
+    ([PUBLIC, PUBLIC], "Missing or repeated Host header"),
+    (["controllerd.example/x"], "Malformed Host header"),
+    (["user@controllerd.example"], "Malformed Host header"),
+    (["*.example"], "Malformed Host header"),
+    (["controllerd.example:0"], "Malformed Host header"),
+    (["bücher.example"], "Malformed Host header"),
+    ([""], "Malformed Host header"),
+])
+def test_missing_duplicate_malformed_host_refused_in_both_modes(settings, mode, hosts, problem):
+    app = make_app(settings, allowed_hosts=None, host_check_mode=mode)
+    headers = [(b"host", h.encode("utf-8")) for h in hosts]
+    status, hdrs, body = run(call(app, "GET", "/login", headers))
+    assert (status, body) == (400, problem)
+    assert "set-cookie" not in hdrs
+    assert app.state.log_lines == []
+
+
+def test_report_mode_allows_and_logs_unlisted_host(report_app):
+    with client_for(report_app, "Alias.Example") as c:
+        r = c.get("/login?next=/secret-path", headers={"Cookie": "other=cookie-value"})
+        assert r.status_code == 200
+        c.get("/login")
+    lines = report_app.state.log_lines.events
+    assert lines == ["controllerd: report mode: would refuse host 'alias.example' (not in CONTROLLERD_ALLOWED_HOSTS)"]
+    assert not any("secret-path" in line or "cookie-value" in line for line in lines)
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_healthz_is_exempt_with_any_or_no_host(settings, mode, counters):
+    app = make_app(settings, allowed_hosts=None, host_check_mode=mode)
+    for headers in ([], [(b"host", b"elsewhere.example")], [(b"host", b"a"), (b"host", b"b")], [(b"host", b"*bad*")]):
+        status, hdrs, body = run(call(app, "GET", "/healthz", headers, scheme="http"))
+        assert (status, body) == (200, "ok")
+        assert "set-cookie" not in hdrs and hdrs["cache-control"] == "no-store"
+    assert app.state.log_lines == []
+    # Not exempt: other methods on the path.
+    assert run(call(app, "HEAD", "/healthz", []))[0] == 400
+    assert run(call(app, "POST", "/healthz", []))[0] == 400
+
+
+def test_healthz_touches_no_session_store_or_lock(enforce_app, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("healthz touched the store")
+
+    for name in ("read", "snapshot", "run_lock", "session_secret"):
+        monkeypatch.setattr(Store, name, boom)
+    status, hdrs, body = run(call(enforce_app, "GET", "/healthz",
+                                  [(b"cookie", b"controllerd_session=garbage")], scheme="http"))
+    assert (status, body) == (200, "ok") and "set-cookie" not in hdrs
+
+
+# -- a real server ---------------------------------------------------------------------------------
+
+def _raw(port, data: bytes, timeout=10.0) -> bytes:
+    end = time.monotonic() + timeout
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.sendall(data)
+        chunks = []
+        while True:
+            sock.settimeout(max(0.01, end - time.monotonic()))
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@pytest.fixture
+def real_server(settings):
+    """uvicorn as cmd_serve configures it, on an ephemeral loopback port."""
+    import uvicorn
+
+    app = make_app(settings, allowed_hosts=None)
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, proxy_headers=False, access_log=False,
+                            log_level="warning", timeout_graceful_shutdown=5)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, name="test-uvicorn", daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 20
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline, "uvicorn did not start"
+            time.sleep(0.02)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        yield port
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+        assert not thread.is_alive(), "uvicorn did not shut down"
+    with pytest.raises(OSError):  # the listening socket is closed
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+
+def test_real_server_healthz_without_host_and_host_checks(real_server):
+    port = real_server
+    ok = _raw(port, b"GET /healthz HTTP/1.0\r\n\r\n")
+    assert ok.startswith(b"HTTP/1.1 200 ") and ok.endswith(b"\r\n\r\nok")
+    unlisted = _raw(port, b"GET /login HTTP/1.1\r\nHost: elsewhere.example\r\nConnection: close\r\n\r\n")
+    assert unlisted.startswith(b"HTTP/1.1 400 ") and unlisted.endswith(b"Unknown host")
+    twice = _raw(port, b"GET /login HTTP/1.1\r\nHost: controllerd.example\r\nHost: controllerd.example\r\n"
+                       b"Connection: close\r\n\r\n")
+    assert twice.startswith(b"HTTP/1.1 400 ")
+    no_host = _raw(port, b"GET /login HTTP/1.0\r\n\r\n")
+    assert no_host.startswith(b"HTTP/1.1 400 ") and no_host.endswith(b"Missing or repeated Host header")
+    listed = _raw(port, b"GET /login HTTP/1.1\r\nHost: controllerd.example\r\nConnection: close\r\n\r\n")
+    assert listed.startswith(b"HTTP/1.1 200 ")
+
+
+def test_real_server_refuses_a_declared_oversized_body_without_reading_it(real_server):
+    # 20000 bytes declared, none sent: an answer at all proves nothing waited for the body.
+    resp = _raw(real_server, b"POST /api/check HTTP/1.1\r\nHost: controllerd.example\r\nConnection: close\r\n"
+                             b"Content-Type: application/json\r\nContent-Length: 20000\r\n\r\n", timeout=5)
+    assert resp.startswith(b"HTTP/1.1 413 ")
+
+
+# -- Origin ----------------------------------------------------------------------------------------
+
+def test_alias_works_in_report_mode_and_is_logged(report_app, counters):
+    alias = {"Origin": "https://alias.example"}
+    with client_for(report_app, "alias.example") as c:
+        assert login(c, alias).status_code == 303
+        token = page_token(c)
+        r = c.post("/api/check", headers={**alias, "X-CSRF-Token": token})
+        assert r.status_code == 202
+    assert counters["jobs"] == 1
+    lines = report_app.state.log_lines.events
+    assert "controllerd: report mode: would refuse host 'alias.example' (not in CONTROLLERD_ALLOWED_HOSTS)" in lines
+    assert ("controllerd: report mode: would refuse origin 'https://alias.example' "
+            "(same host, not in CONTROLLERD_ALLOWED_ORIGINS)") in lines
+    assert len(lines) == 2  # once per authority, not per request
+
+
+def test_alias_fails_in_enforce_until_listed(settings, counters):
+    alias = {"Origin": "https://alias.example"}
+    app = make_app(settings, allowed_hosts=None)
+    with client_for(app, "alias.example") as c:
+        assert c.get("/login").status_code == 400
+    # Listed as a host but not as an origin: the form loads, the POST is refused.
+    app = make_app(settings, allowed_hosts=[PUBLIC, "alias.example"])
+    with client_for(app, "alias.example") as c:
+        assert login(c, alias).status_code == 403
+    assert counters["hash"] == 0
+    app = make_app(settings, allowed_hosts=[PUBLIC, "alias.example"],
+                   allowed_origins=[f"https://{PUBLIC}", "https://alias.example"])
+    with client_for(app, "alias.example") as c:
+        assert login(c, alias).status_code == 303
+        assert c.post("/api/check", headers={**alias, "X-CSRF-Token": page_token(c)}).status_code == 202
+    assert app.state.log_lines == []
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+@pytest.mark.parametrize("origin", [
+    "https://evil.example", "https://controllerd.example:8443", "http://controllerd.example:8443", "null",
+    "https://controllerd.example/", "ftp://controllerd.example", "file://", "https://user@controllerd.example",
+    "not an origin", "chrome-extension://abc",
+])
+def test_unrelated_opaque_or_malformed_origin_fails_in_both_modes(settings, mode, origin, counters):
+    app = make_app(settings, allowed_hosts=None, host_check_mode=mode)
+    with client_for(app) as c:
+        assert login(c).status_code == 303
+        token = page_token(c)
+        r = c.post("/api/check", headers={"Origin": origin, "X-CSRF-Token": token})
+        assert r.status_code == 403 and r.text == "Cross-origin request refused"
+        r = c.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": login_token(c)},
+                   headers={"Origin": origin})
+        assert r.status_code == 403
+    assert counters == {"hash": 1, "jobs": 0}  # only the first, same-origin login hashed
+
+
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_duplicate_origin_fails_in_both_modes(signed_in, settings, mode):
+    app, cookie, token = signed_in
+    if mode == "report":
+        app = make_app(settings, allowed_hosts=None, host_check_mode="report")
+    headers = headers_of(("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}"), ("X-CSRF-Token", token),
+                         ("Origin", f"https://{PUBLIC}"), ("Origin", f"https://{PUBLIC}"))
+    receive = Receive()
+    assert run(call(app, "POST", "/api/check", headers, receive))[0] == 403
+    assert receive.calls == 0
+
+
+def test_missing_origin_goes_to_the_csrf_check(signed_in, counters):
+    app, cookie, token = signed_in
+    base = [("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}")]
+    status, _, _ = run(call(app, "POST", "/api/check", headers_of(*base, ("X-CSRF-Token", token))))
+    assert status == 202 and counters["jobs"] == 1
+    status, _, body = run(call(app, "POST", "/api/check", headers_of(*base, ("X-CSRF-Token", token + "x"))))
+    assert status == 403 and "CSRF" in body and counters["jobs"] == 1
+
+
+def test_other_scheme_same_host_is_an_alias_in_report_mode_only(settings, counters):
+    for mode, expected in (("enforce", 403), ("report", 202)):
+        app = make_app(settings, allowed_hosts=None, host_check_mode=mode)
+        with client_for(app) as c:
+            assert login(c).status_code == 303
+            r = c.post("/api/check", headers={"Origin": f"http://{PUBLIC}", "X-CSRF-Token": page_token(c)})
+            assert r.status_code == expected, mode
+    assert app.state.log_lines.events == [
+        f"controllerd: report mode: would refuse origin 'http://{PUBLIC}' (same host, not in CONTROLLERD_ALLOWED_ORIGINS)"]
+
+
+def test_direct_origin_rule_without_a_public_url(settings, counters):
+    app = make_app(settings, public_url="", allowed_hosts=["controllerd.localhost:8080"])
+    with client_for(app, "controllerd.localhost:8080", scheme="http") as c:
+        assert login(c, {"Origin": "http://controllerd.localhost:8080"}).status_code == 303
+        token = page_token(c)
+        ok = c.post("/api/check", headers={"Origin": "http://controllerd.localhost:8080", "X-CSRF-Token": token})
+        assert ok.status_code == 202
+        # The scheme is the connection's, never a forwarded header's.
+        for origin, extra in (("https://controllerd.localhost:8080", {}),
+                              ("https://controllerd.localhost:8080", {"X-Forwarded-Proto": "https"}),
+                              ("http://controllerd.localhost", {})):
+            r = c.post("/api/check", headers={"Origin": origin, "X-CSRF-Token": token, **extra})
+            assert r.status_code == 403, origin
+
+
+def test_mutating_routes_are_post_only(enforce_app):
+    routes = {(tuple(sorted(r.methods)), r.path) for r in enforce_app.routes if isinstance(r, APIRoute)}
+    posts = {path for methods, path in routes if methods == ("POST",)}
+    gets = {path for methods, path in routes if methods == ("GET",)}
+    assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
+                     "/api/summarize", "/api/jobs/{job_id}/cancel"}
+    assert gets == {"/healthz", "/favicon.ico", "/login", "/", "/partials/{name}", "/api/jobs/{job_id}",
+                    "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
+    assert {path for methods, path in routes} == posts | gets  # no other methods anywhere
+
+
+# -- request bodies --------------------------------------------------------------------------------
+
+API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize"]
+ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel"]
+
+
+@pytest.mark.parametrize("path", ALL_API)
+def test_anonymous_or_bad_csrf_mutation_reads_no_body(signed_in, counters, path):
+    app, cookie, token = signed_in
+    body = b'{"repo": "/x", "ref": "x", "target": "x"}'
+    cases = [
+        ([("Host", PUBLIC)], 401),  # anonymous
+        ([("Host", PUBLIC), ("Cookie", "controllerd_session=forged")], 401),
+        ([("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}")], 403),  # no token
+        ([("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}"), ("X-CSRF-Token", token[:-1])], 403),
+        ([("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}"), ("X-CSRF-Token", "é" + token)], 403),
+    ]
+    for headers, expected in cases:
+        receive = Receive([body])
+        headers = headers_of(*headers, ("Content-Type", "application/json"), ("Content-Length", str(len(body))))
+        status, _, _ = run(call(app, "POST", path, headers, receive))
+        assert status == expected, headers
+        assert receive.calls == 0, f"{path} read the body of a refused request"
+    assert counters == {"hash": 0, "jobs": 0}
+    assert app.state.body_gate.active == 0
+
+
+def action_headers(cookie, token, *extra):
+    return headers_of(("Host", PUBLIC), ("Cookie", f"controllerd_session={cookie}"), ("X-CSRF-Token", token),
+                      ("Content-Type", "application/json"), *extra)
+
+
+@pytest.mark.parametrize("length", ["16385", "20000", "9" * 40])
+def test_oversized_content_length_is_413_unread(signed_in, length, counters):
+    app, cookie, token = signed_in
+    for path in ALL_API + ["/login", "/logout"]:
+        receive = Receive([b"x"])
+        status, hdrs, _ = run(call(app, "POST", path, action_headers(cookie, token, ("Content-Length", length)), receive))
+        assert status == 413 and receive.calls == 0 and hdrs["connection"] == "close", path
+    assert counters == {"hash": 0, "jobs": 0}
+
+
+@pytest.mark.parametrize("lengths", [["5", "5"], ["5", "6"], ["5x"], ["-1"], [" 5"], ["0x10"], [""], ["٣"]])
+def test_duplicate_or_malformed_content_length_is_400_unread(signed_in, lengths):
+    app, cookie, token = signed_in
+    receive = Receive([b"{}"])
+    extra = [("Content-Length", v) for v in lengths]
+    headers = [(k, v) for k, v in action_headers(cookie, token)] + [(b"content-length", v.encode("utf-8")) for _, v in extra]
+    status, _, body = run(call(app, "POST", "/api/repo/build", headers, receive))
+    assert (status, body) == (400, "Bad Content-Length") and receive.calls == 0
+
+
+def test_chunked_body_beyond_the_limit_is_413(signed_in, counters):
+    app, cookie, token = signed_in
+    receive = Receive([b"{" + b" " * 8000] + [b" " * 8000] * 3 + [b"}"])  # no Content-Length
+    status, _, body = run(call(app, "POST", "/api/repo/build", action_headers(cookie, token), receive))
+    assert (status, body) == (413, "Request body too large")
+    assert receive.calls == 3  # stopped once more than 16 KiB had arrived
+    assert counters["jobs"] == 0 and app.state.body_gate.active == 0
+
+
+def test_understated_content_length_is_refused(signed_in, counters):
+    app, cookie, token = signed_in
+    receive = Receive([b'{"repo": "/x"}', b" " * 10])
+    status, _, body = run(call(app, "POST", "/api/repo/build", action_headers(cookie, token, ("Content-Length", "14")),
+                               receive))
+    assert status == 400 and "Content-Length" in body
+    assert counters["jobs"] == 0 and app.state.body_gate.active == 0
+
+
+def test_a_body_at_the_limit_is_accepted(signed_in):
+    app, cookie, token = signed_in
+    body = b'{"repo": "/nope"}'
+    body = body[:-1] + b" " * (16384 - len(body)) + b"}"
+    receive = Receive([body[:9000], body[9000:]])
+    status, _, text = run(call(app, "POST", "/api/repo/build", action_headers(cookie, token), receive))
+    assert status == 404 and "Unknown repo" in text
+
+
+@pytest.mark.parametrize("body, problem", [(b"", "Malformed JSON body"), (b"{nope", "Malformed JSON body"),
+                                           (b"\xff\xfe", "Malformed JSON body"), (b"[1, 2]", "Expected a JSON object"),
+                                           (b'"repo"', "Expected a JSON object")])
+@pytest.mark.parametrize("path", API_WITH_BODY)
+def test_malformed_or_non_object_json_is_400(signed_in, body, problem, path, counters):
+    app, cookie, token = signed_in
+    status, _, text = run(call(app, "POST", path, action_headers(cookie, token), Receive([body])))
+    assert status == 400 and problem in text
+    assert counters["jobs"] == 0
+
+
+def test_slow_body_is_refused(signed_in, counters):
+    app, cookie, token = signed_in
+    app.state.body_gate.timeout = 0.2
+    receive = Receive([b'{"repo": ', b'"/x"}'], delay=0.15)  # 0.3 s in total
+    started = time.monotonic()
+    status, _, body = run(call(app, "POST", "/api/repo/build", action_headers(cookie, token), receive))
+    assert status == 408 and body == "Request body too slow"
+    assert time.monotonic() - started < 2
+    assert counters["jobs"] == 0 and app.state.body_gate.active == 0
+
+
+def test_ninth_concurrent_reader_gets_429_at_once(signed_in, counters):
+    app, cookie, token = signed_in
+    gate = app.state.body_gate
+
+    async def scenario():
+        release = asyncio.Event()
+        slow = [asyncio.create_task(call(app, "POST", "/api/repo/build", action_headers(cookie, token),
+                                         Receive([b'{"repo": "/nope"}'], gate=release))) for _ in range(8)]
+        while gate.active < 8:
+            await asyncio.sleep(0.01)
+        ninth_receive = Receive([b'{"repo": "/nope"}'])
+        started = time.monotonic()
+        ninth = await call(app, "POST", "/api/repo/build", action_headers(cookie, token), ninth_receive)
+        waited = time.monotonic() - started
+        release.set()
+        results = await asyncio.gather(*slow)
+        return ninth, waited, results
+
+    (status, hdrs, body), waited, results = run(scenario())
+    assert status == 429 and hdrs["retry-after"] == "5" and waited < 1
+    assert all(r[0] == 404 for r in results)  # unknown repo: read in full, nothing started
+    assert gate.active == 0 and counters["jobs"] == 0
+
+
+def test_slot_released_on_disconnect_and_cancellation(signed_in):
+    app, cookie, token = signed_in
+    gate = app.state.body_gate
+
+    async def disconnect():
+        return {"type": "http.disconnect"}
+
+    try:
+        run(call(app, "POST", "/api/repo/build", action_headers(cookie, token), disconnect))
+    except Exception:  # noqa: BLE001 - a client that went away; only the slot matters here
+        pass
+    assert gate.active == 0
+
+    async def cancelled():
+        never = asyncio.Event()
+        task = asyncio.create_task(call(app, "POST", "/api/repo/build", action_headers(cookie, token),
+                                        Receive([b"{}"], gate=never)))
+        while gate.active < 1:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run(cancelled())
+    assert gate.active == 0
+
+    class Boom(Exception):
+        pass
+
+    async def broken():
+        raise Boom()
+
+    with pytest.raises(Boom):
+        run(call(app, "POST", "/api/repo/build", action_headers(cookie, token), broken))
+    assert gate.active == 0
+
+
+# -- login and logout ------------------------------------------------------------------------------
+
+def test_blocked_ip_gets_429_without_reading_the_body(enforce_app, counters):
+    console = enforce_app.state.console
+    for _ in range(console.ip_limiter.limit):
+        console.ip_limiter.reserve("ip:127.0.0.1")
+    receive = Receive([b"username=zach&password=x&csrf=y"])
+    headers = headers_of(("Host", PUBLIC), ("Content-Type", "application/x-www-form-urlencoded"))
+    status, _, body = run(call(enforce_app, "POST", "/login", headers, receive))
+    assert status == 429 and "Too many attempts" in body
+    assert receive.calls == 0 and counters["hash"] == 0
+    assert len(console.user_limiter) == 0
+
+
+@pytest.mark.parametrize("ctype, body, status", [
+    ("application/x-www-form-urlencoded", b"username=zach&password", 400),  # a field without "="
+    ("application/x-www-form-urlencoded", b"username=%FF&password=x&csrf=y", 400),  # not UTF-8
+    ("application/x-www-form-urlencoded", b"username=\xc3\xa9&csrf=y", 400),  # raw non-ASCII
+    ("application/x-www-form-urlencoded", b"username=zach&username=root&password=x&csrf=y", 400),
+    ("application/x-www-form-urlencoded", b"&".join(b"f%d=1" % i for i in range(20)), 400),
+    ("multipart/form-data; boundary=x", b"--x\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nzach\r\n--x--", 415),
+    ("application/json", b'{"username": "zach"}', 415),
+    ("", b"username=zach", 415),
+])
+def test_malformed_login_form(enforce_app, counters, ctype, body, status):
+    headers = headers_of(("Host", PUBLIC), *([("Content-Type", ctype)] if ctype else []))
+    assert run(call(enforce_app, "POST", "/login", headers, Receive([body])))[0] == status
+    assert counters["hash"] == 0
+    assert len(enforce_app.state.console.ip_limiter) == 0
+
+
+def test_login_order_csrf_then_length_then_limiter_then_hash(enforce_app, counters):
+    console = enforce_app.state.console
+    with client_for(enforce_app) as c:
+        r = c.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": "forged"})
+        assert r.status_code == 400 and "session expired" in r.text
+        assert counters["hash"] == 0 and len(console.ip_limiter) == 0
+        r = c.post("/login", data={"username": "z" * 65, "password": PASSWORD, "csrf": login_token(c)})
+        assert r.status_code == 401 and len(console.user_limiter) == 0 and len(console.ip_limiter) == 1
+        assert login(c).status_code == 303
+
+
+def test_logout_requires_the_action_token(enforce_app):
+    with client_for(enforce_app) as c:
+        assert login(c).status_code == 303
+        token = page_token(c)
+        for data in ({}, {"csrf": ""}, {"csrf": "wrong"}, {"csrf": token + "x"}):
+            r = c.post("/logout", data=data, follow_redirects=False)
+            assert r.status_code == 403, data
+            assert c.get("/", follow_redirects=False).status_code == 200  # still signed in
+        r = c.post("/logout", content=f"csrf={token}".encode(), follow_redirects=False,
+                   headers={"Content-Type": "text/plain"})
+        assert r.status_code == 415 and c.get("/", follow_redirects=False).status_code == 200
+        r = c.post("/logout", data={"csrf": token}, follow_redirects=False)
+        assert r.status_code == 303 and r.headers["location"] == "/login"
+        assert c.get("/", follow_redirects=False).status_code == 303
+
+
+def test_login_token_is_not_an_action_token(enforce_app):
+    with client_for(enforce_app) as c:
+        login_csrf = login_token(c)
+        r = c.post("/logout", data={"csrf": login_csrf}, follow_redirects=False)
+        assert r.status_code == 403
+        assert c.post("/api/check", headers={"X-CSRF-Token": login_csrf}).status_code == 401
+
+
+# -- external links --------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/acme/widget", "http://example.com/x?y=1#z", "https://example.com:8443/a/b",
+    "HTTPS://Example.com/", "https://[2001:db8::1]/x",
+])
+def test_safe_href_accepts(url):
+    assert safe_href(url) == url
+
+
+@pytest.mark.parametrize("url", [
+    None, "", 5, "javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,<script>alert(1)</script>",
+    "vbscript:msgbox(1)", "/relative/path", "relative", "//evil.example/x", "https://user:pw@example.com/",
+    "https://user@example.com/", "https://example.com/a b", " https://example.com/", "https://example.com/\n",
+    "https://example.com/\x00", "https://example.com\\@evil.example/", "https:\\\\evil.example", "https:/evil.example",
+    "https://", "https:///x", "ftp://example.com/", "https://exa mple.com/", "https://*.example.com/",
+    "https://example.com/ ", "https://example.com/ x", "https://bücher.example/",
+])
+def test_safe_href_rejects(url):
+    assert safe_href(url) is None
+
+
+def test_commit_href():
+    sha = "a" * 40
+    assert commit_href("https://github.com/acme/widget", sha) == f"https://github.com/acme/widget/commit/{sha}"
+    assert commit_href("https://github.com/acme/widget/", sha) == f"https://github.com/acme/widget/commit/{sha}"
+    for base, s in (("javascript:alert(1)", sha), ("https://github.com/acme/widget", "../../x"),
+                    ("https://github.com/acme/widget", "A" * 40), ("https://github.com/acme/widget?x", sha),
+                    ("", sha), ("https://github.com/acme/widget", None)):
+        assert commit_href(base, s) is None
+
+
+def test_unsafe_links_render_inert(enforce_app):
+    from test_ai_summary import changelog, image_row, repo_row
+
+    bad = "javascript:alert(document.cookie)"
+    cl = changelog(compare_url="data:text/html,x", commits=[{"sha": "b" * 40, "subject": "s", "author": "a",
+                                                               "url": "//evil.example/c"}],
+                   releases=[{"tag": "v2", "name": "Two", "body": "", "url": "vbscript:x", "published": None,
+                              "prerelease": False, "truncated": False}])
+    snap = {"checked_at": int(time.time()), "skipped": [],
+            "repos": [repo_row(web_url=bad, incoming=[{"sha": "c" * 40, "subject": "feat: x", "author": "me", "time": 1}]),
+                      repo_row(name="good", path="/opt/good", web_url="https://github.com/acme/good",
+                               incoming=[{"sha": "d" * 40, "subject": "feat: y", "author": "me", "time": 1},
+                                         {"sha": "<script>", "subject": "feat: z", "author": "me", "time": 1}])],
+            "images": [image_row(web_url="https://user:pw@hub.example/x", source_url=bad, changelog=cl)]}
+    Store(enforce_app.state.console.settings.data_dir).save_snapshot(snap)
+    with client_for(enforce_app) as c:
+        assert login(c).status_code == 303
+        page = c.get("/").text
+    hrefs = re.findall(r'href="([^"]*)"', page)
+    for h in hrefs:
+        assert h.startswith(("/", "https://github.com/")), h
+    for needle in ("javascript:", "data:text", "vbscript:", "//evil.example", "user:pw@"):
+        assert needle not in " ".join(hrefs)
+    assert f'href="https://github.com/acme/good/commit/{"d" * 40}"' in page
+    assert "private-app" in page and "Two" in page  # shown, just not linked
+    assert "/commit/&lt;script&gt;" not in page and "/commit/<script>" not in page
+
+
+def test_app_js_sets_no_href_or_src_from_data():
+    from pathlib import Path
+
+    from controllerd import web
+
+    js = (Path(web.__file__).parent / "static" / "app.js").read_text()
+    assert not re.search(r"\.(href|src)\s*=(?!=)", js.replace("location.href = \"/login\"", ""))
+    assert "setAttribute(\"href\"" not in js and "setAttribute('href'" not in js
+    assert "setAttribute(\"src\"" not in js and "setAttribute('src'" not in js
+
+
+# -- login page text -------------------------------------------------------------------------------
+
+def test_login_page_is_generic(settings, tmp_path):
+    app = create_app(dataclasses.replace(settings, data_dir=tmp_path / "fresh"), start_scheduler=False)
+    with TestClient(app, base_url="http://testserver") as c:
+        page = c.get("/login").text
+    for owner in ("zachs_stack", "LAN only", "docker exec -it controllerd"):
+        assert owner not in page
+    assert "Pull and rebuild Docker Compose services" in page
+    assert "No users yet." in page and "controllerd set-password" in page
+    assert "docker compose exec &lt;service&gt; controllerd set-password" in page
+
+
+# -- report log bounds -----------------------------------------------------------------------------
+
+def test_report_log_bounds():
+    now = [1000.0]
+    lines = Lines()
+    log = ReportLog(write=lines, clock=lambda: now[0], per_key=600, window=600, max_lines=3, max_keys=4)
+    for _ in range(5):
+        log.event("host", "a.example", "(x)")
+    assert lines == ["controllerd: report mode: would refuse host 'a.example' (x)"]  # once per key
+    for name in ("b", "c", "d", "e"):
+        log.event("host", f"{name}.example", "(x)")
+    assert len(lines) == 3  # the global cap
+    log.event("host", "weird\x00\x1b[31m\\' " + "x" * 200, "(x)")
+    now[0] += 601
+    log.event("host", "f.example", "(x)")
+    assert lines[3] == "controllerd: report mode: 7 more would-refuse event(s) not logged in the last 10 min"
+    assert lines[4] == "controllerd: report mode: would refuse host 'f.example' (x)"
+    log.event("host", "weird\x00\x1b[31m\\' " + "x" * 200, "(x)")
+    escaped = "weird\\x00\\x1b[31m\\\\\\'\\u2028"  # control characters, a backslash, a quote, U+2028
+    assert lines[5] == f"controllerd: report mode: would refuse host '{escaped}{'x' * (80 - len(escaped))}...' (x)"
+    assert all(len(line) < 200 and line.isascii() and line.isprintable() for line in lines)
+    # A full table of tracked authorities counts new ones as suppressed.
+    for name in "ghijkl":
+        log.event("origin", name, "(x)")
+    log.flush()
+    assert lines[-1].endswith("not logged") and "would-refuse" in lines[-1]
+
+
+def test_report_log_never_raises():
+    def broken(line):
+        raise BrokenPipeError()
+
+    log = ReportLog(write=broken)
+    log.event("host", "a.example", "(x)")
+    log.flush()
+
+
+def test_report_log_is_thread_safe():
+    lines = Lines()
+    log = ReportLog(write=lines, max_lines=1000, max_keys=1000)
+    threads = [threading.Thread(target=lambda i=i: [log.event("host", f"h{i}-{j}", "(x)") for j in range(50)])
+               for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(lines) == 400 and len(set(lines)) == 400
+
+
+def test_body_limits_are_the_documented_ones():
+    assert (boundary.BODY_LIMIT, boundary.BODY_TIMEOUT, boundary.BODY_READERS) == (16384, 5.0, 8)
