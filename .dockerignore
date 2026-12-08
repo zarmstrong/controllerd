@@ -3,6 +3,7 @@
 data
 .env
 tests
+qualification
 **/__pycache__
 **/*.pyc
 .pytest_cache

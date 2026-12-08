@@ -1,0 +1,229 @@
+"""The one way the harness runs commands: argv lists (never a shell), a
+timeout bounded by the run's deadline, captured output, redacted logging."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
+from urllib.parse import quote, quote_plus
+
+from .errors import CommandTimeout, DeadlineExceeded
+
+REDACTED = "[redacted]"
+
+
+class Deadline:
+    """A monotonic deadline. budget() bounds a command's timeout by what is
+    left, and raises DeadlineExceeded once nothing is."""
+
+    def __init__(self, seconds: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self.seconds = float(seconds)
+        self._clock = clock
+        self._end = clock() + self.seconds
+
+    def remaining(self) -> float:
+        return self._end - self._clock()
+
+    def expired(self) -> bool:
+        return self.remaining() <= 0
+
+    def check(self, what: str = "") -> None:
+        if self.expired():
+            raise DeadlineExceeded(f"deadline of {int(self.seconds)}s exceeded" + (f" ({what})" if what else ""))
+
+    def budget(self, timeout: float, what: str = "") -> float:
+        self.check(what)
+        return max(0.1, min(float(timeout), self.remaining()))
+
+    def sleep(self, seconds: float) -> None:
+        """Sleep, but never past the deadline (and raise once it is reached)."""
+        self.check()
+        time.sleep(max(0.0, min(seconds, self.remaining())))
+        self.check()
+
+
+class Redactor:
+    """Replaces values the harness generated or read (passwords, cookies,
+    CSRF tokens, session.key, env values) with [redacted], plus patterns for
+    the session cookie, CSRF fields and password fields whatever their value."""
+
+    MIN_LEN = 6  # shorter values ("0", "UTC") would redact ordinary words
+
+    _PATTERNS = (
+        (re.compile(r"(controllerd_session=)[^;\s\"'&]+"), r"\1" + REDACTED),
+        (re.compile(r"""(name=["']csrf["']\s+value=["'])[^"']*"""), r"\1" + REDACTED),
+        (re.compile(r"(\bcsrf=)[^&\s\"']+"), r"\1" + REDACTED),
+        (re.compile(r"(\bx-csrf-token:\s*)\S+", re.IGNORECASE), r"\1" + REDACTED),
+        (re.compile(r"(\bpassword=)[^&\s\"']+", re.IGNORECASE), r"\1" + REDACTED),
+        (re.compile(r"(\bcookie:\s*)[^\r\n]+", re.IGNORECASE), r"\1" + REDACTED),
+        (re.compile(r"(\bset-cookie:\s*)[^\r\n]+", re.IGNORECASE), r"\1" + REDACTED),
+        (re.compile(r"scrypt\$[^\s\"',}]+"), "scrypt$" + REDACTED),
+    )
+
+    def __init__(self) -> None:
+        self._values: set = set()
+
+    def add(self, value: Optional[str]) -> None:
+        if not value:
+            return
+        value = str(value)
+        for v in {value, value.strip(), quote(value, safe=""), quote_plus(value)}:
+            if len(v) >= self.MIN_LEN:
+                self._values.add(v)
+                # As JSON would write it.
+                esc = v.replace("\\", "\\\\").replace('"', '\\"')
+                if esc != v:
+                    self._values.add(esc)
+
+    def add_all(self, values: Iterable[str]) -> None:
+        for v in values:
+            self.add(v)
+
+    def __contains__(self, value: str) -> bool:
+        return value in self._values
+
+    def __call__(self, text) -> str:
+        if text is None:
+            return ""
+        text = str(text)
+        for v in sorted(self._values, key=len, reverse=True):
+            if v in text:
+                text = text.replace(v, REDACTED)
+        for pattern, repl in self._PATTERNS:
+            text = pattern.sub(repl, text)
+        return text
+
+    def scrub(self, obj):
+        """A copy of a JSON-able structure with every string redacted (keys included)."""
+        if isinstance(obj, dict):
+            return {self(k): self.scrub(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [self.scrub(v) for v in obj]
+        if isinstance(obj, str):
+            return self(obj)
+        return obj
+
+    def leaks(self, text: str) -> List[str]:
+        """Which generated values (if any) still occur in text (for the final check)."""
+        return [v for v in self._values if v in text]
+
+
+@dataclass
+class Result:
+    argv: List[str]
+    code: int
+    out: str
+    err: str
+    seconds: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.code == 0
+
+    def tail(self, redact: Callable[[str], str], lines: int = 12) -> str:
+        text = (self.err.strip() or self.out.strip())
+        return redact("\n".join(text.splitlines()[-lines:]))
+
+
+def clean_env(base: Optional[Dict[str, str]] = None, home: str = "/root") -> Dict[str, str]:
+    """The environment for every command: an allowlist. No DOCKER_*,
+    COMPOSE_*, GIT_* (beyond the two set here), tokens or proxies reach
+    docker or git; git ignores system/global config."""
+    base = dict(os.environ if base is None else base)
+    env = {k: base[k] for k in ("PATH", "LANG", "LC_ALL", "TERM") if k in base}
+    env.setdefault("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env["HOME"] = home
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+class Runner:
+    """Runs argv lists with a timeout bounded by the deadline. Output is kept
+    as produced (callers parse it); everything logged or recorded goes
+    through the redactor. A command that outlives its timeout, or is
+    interrupted, is stopped with its whole process group."""
+
+    GRACE = 10.0
+
+    def __init__(
+        self,
+        deadline: Deadline,
+        redact: Redactor,
+        env: Optional[Dict[str, str]] = None,
+        log: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.deadline = deadline
+        self.redact = redact
+        self.env = clean_env() if env is None else env
+        self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+
+    def with_deadline(self, deadline: Deadline) -> "Runner":
+        return Runner(deadline, self.redact, self.env, self.log)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float = 120.0,
+        input: Optional[str] = None,
+        cwd: Optional[str] = None,
+        quiet: bool = False,
+        log_input: bool = False,
+    ) -> Result:
+        if isinstance(argv, (str, bytes)) or not all(isinstance(a, str) for a in argv):
+            raise TypeError("argv must be a list of strings (never a shell string)")
+        argv = list(argv)
+        budget = self.deadline.budget(timeout, argv[0] if argv else "")
+        if not quiet:
+            self.log("$ " + self.redact(shlex.join(argv)) + (f"  (in {cwd})" if cwd else ""))
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=self.env,
+            start_new_session=True,  # its own group: stopped as a whole
+        )
+        try:
+            out, err = proc.communicate(input=input.encode() if input is not None else None, timeout=budget)
+        except subprocess.TimeoutExpired:
+            self._stop(proc)
+            self.deadline.check(f"while running {argv[0]}")
+            raise CommandTimeout(f"{self.redact(shlex.join(argv[:4]))} ... timed out after {int(budget)}s") from None
+        except BaseException:
+            self._stop(proc)
+            raise
+        res = Result(argv, proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"),
+                     time.monotonic() - started)
+        if not res.ok and not quiet:
+            self.log(f"  exit {res.code}: {res.tail(self.redact, 6)}")
+        return res
+
+    def _stop(self, proc: subprocess.Popen) -> None:
+        for sig, wait in ((signal.SIGTERM, self.GRACE), (signal.SIGKILL, 5.0)):
+            if proc.poll() is not None:
+                break
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                proc.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                continue
+        try:
+            proc.communicate(timeout=1)
+        except Exception:  # noqa: BLE001 - pipes of a killed group
+            pass
+

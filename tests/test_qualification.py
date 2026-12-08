@@ -1,0 +1,1097 @@
+"""qualification/ (the disposable-Docker harness), tested with fakes only.
+
+No test here runs real Docker: the harness's commands go to FakeDaemon, an
+in-memory daemon that records every argv; the only subprocesses are git (on
+temporary repos) and python. The workflow is checked with a strict parser
+for the YAML subset it uses (no pyyaml in the dev requirements).
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+
+from conftest import commit, git
+
+REPO = Path(__file__).resolve().parents[1]
+QUAL = REPO / "qualification"
+WORKFLOW = REPO / ".github" / "workflows" / "qualification.yml"
+
+_saved = sys.dont_write_bytecode
+sys.dont_write_bytecode = True  # no qualification/__pycache__ in the checkout
+sys.path.insert(0, str(QUAL))
+try:
+    from qualkit import errors, fixture, guard, rawhttp, scenarios, teardown  # noqa: E402
+    from qualkit import main as qmain  # noqa: E402
+    from qualkit.context import Context  # noqa: E402
+    from qualkit.layout import (  # noqa: E402
+        PROJECT_LABEL, RUN_LABEL, Layout, make_run_id, placeholders, project_name,
+    )
+    from qualkit.results import FAIL, PASS, SKIP, Results  # noqa: E402
+    from qualkit.runner import REDACTED, Deadline, Redactor, Result, Runner, clean_env  # noqa: E402
+finally:
+    sys.dont_write_bytecode = _saved
+
+RUN_ID = "4242-1-abcdef"
+PROJECT = project_name(RUN_ID)
+
+
+# -- a fake daemon -----------------------------------------------------------------------------
+
+class FakeDaemon:
+    """Answers the docker argv the harness uses from in-memory resources and
+    records every call. Anything it doesn't know exits 97."""
+
+    KINDS = ("container", "network", "volume", "image")
+
+    def __init__(self):
+        self.res = {k: {} for k in self.KINDS}
+        self.calls = []
+        self.endpoint = "unix:///var/run/docker.sock"
+        self.up = True
+        self.compose_down_ok = True
+        self.deadline = None
+        self.redact = Redactor()
+        self.logged = []
+        self.handlers = []  # (predicate(argv), fn(argv, input) -> Result)
+
+    def log(self, line):
+        self.logged.append(line)
+
+    def add(self, kind, rid, labels=None, name=""):
+        self.res[kind][rid] = {"labels": dict(labels or {}), "name": name}
+        return rid
+
+    def ids(self, kind):
+        return set(self.res[kind])
+
+    def with_deadline(self, deadline):
+        self.deadline = deadline
+        return self
+
+    def run(self, argv, *, timeout=120.0, input=None, cwd=None, quiet=False, log_input=False):
+        if isinstance(argv, (str, bytes)):
+            raise TypeError("argv must be a list")
+        if self.deadline is not None:
+            self.deadline.budget(timeout)
+        argv = list(argv)
+        self.calls.append(argv)
+        for pred, fn in self.handlers:
+            if pred(argv):
+                return fn(argv, input)
+        return self.answer(argv)
+
+    @staticmethod
+    def _filters(args):
+        return [args[i + 1] for i, a in enumerate(args) if a == "--filter"]
+
+    def _match(self, kind, flts):
+        out = []
+        for rid, r in self.res[kind].items():
+            ok = True
+            for f in flts:
+                key, _, value = f.partition("=")
+                if key == "label":
+                    k, eq, v = value.partition("=")
+                    ok = ok and (k in r["labels"] and (not eq or r["labels"][k] == v))
+                elif key == "name":
+                    ok = ok and value in r["name"]
+                else:
+                    ok = False
+            if ok:
+                out.append(rid)
+        return out
+
+    def _find(self, kind, ref):
+        for rid, r in self.res[kind].items():
+            if ref in (rid, r["name"]):
+                return rid
+        return None
+
+    def answer(self, argv):
+        def ok(out=""):
+            return Result(argv, 0, out, "")
+
+        def fail(err, code=1):
+            return Result(argv, code, "", err)
+
+        if argv[:1] != ["docker"]:
+            return fail(f"FakeDaemon: not docker: {argv[:1]}", 97)
+        a = argv[1:]
+        if a[:2] == ["context", "inspect"]:
+            return ok(self.endpoint + "\n")
+        if not self.up:
+            return fail("Cannot connect to the Docker daemon")
+        if a[:1] == ["version"]:
+            return ok("27.0.0\n")
+        lists = {("ps",): "container", ("network", "ls"): "network", ("volume", "ls"): "volume", ("image", "ls"): "image"}
+        for head, kind in lists.items():
+            if tuple(a[: len(head)]) == head:
+                return ok("".join(i + "\n" for i in self._match(kind, self._filters(a))))
+        if a[:2] in (["container", "inspect"], ["image", "inspect"]):
+            kind = a[0]
+            rid = self._find(kind, a[-1])
+            if rid is None:
+                return fail(f"Error: No such {kind}: {a[-1]}")
+            if "--format" in a:
+                return ok(rid + "\n")
+            r = self.res[kind][rid]
+            return ok(json.dumps([{"Id": rid, "Name": "/" + r["name"], "Config": {"Labels": r["labels"]},
+                                   "State": {"Running": True, "Status": "running"}}]))
+        if a[:1] == ["compose"] and "down" in a:
+            if not self.compose_down_ok:
+                return fail("compose: something went wrong")
+            project = a[a.index("-p") + 1]
+            for kind in ("container", "network", "volume"):
+                for rid in self._match(kind, [f"label={PROJECT_LABEL}={project}"]):
+                    del self.res[kind][rid]
+            return ok()
+        removers = {("rm",): "container", ("network", "rm"): "network", ("volume", "rm"): "volume", ("image", "rm"): "image"}
+        for head, kind in removers.items():
+            if tuple(a[: len(head)]) == head:
+                for rid in [x for x in a[len(head):] if not x.startswith("-")]:
+                    if rid not in self.res[kind]:
+                        return fail(f"No such {kind}: {rid}")
+                    del self.res[kind][rid]
+                return ok()
+        return fail(f"FakeDaemon: unexpected {argv}", 97)
+
+
+def make_ctx(tmp_path, daemon, deadline=None, run_id=RUN_ID):
+    lay = Layout(opt=tmp_path / "opt", root_ssh=tmp_path / "root-ssh", work=tmp_path / "work")
+    d = deadline or Deadline(600)
+    daemon.deadline = d
+    return Context(layout=lay, runner=daemon, redact=daemon.redact, deadline=d, source=tmp_path / "src",
+                   sha="0" * 40, run_id=run_id, proxy_port=1)
+
+
+def populate_run(daemon):
+    """Resources as a run leaves them: compose-labelled, run-labelled, recorded."""
+    proj = {PROJECT_LABEL: PROJECT}
+    run = {RUN_LABEL: RUN_ID}
+    daemon.add("container", "c-console", proj, "controllerd")
+    daemon.add("container", "c-qapp", {**proj, **run}, f"{PROJECT}-qapp-1")
+    daemon.add("container", "c-orphan", run, "qual-orphan")  # run label only (compose down misses it)
+    daemon.add("container", "c-helper", {}, "controllerd-self-update-20260101-000000-abc123")
+    daemon.add("network", "n-default", proj, f"{PROJECT}_default")
+    daemon.add("network", "n-edge", {**proj, **run}, f"{PROJECT}_qedge")
+    daemon.add("volume", "v-run", run, "qual-vol")
+    daemon.add("image", "sha256:qapp", run, "")
+    daemon.add("image", "sha256:console", {}, "controllerd:local")
+
+
+def populate_unrelated(daemon):
+    """What a daemon may hold that is none of the run's business."""
+    daemon.add("container", "c-other", {}, "someone-else")
+    daemon.add("container", "c-otherproj", {PROJECT_LABEL: "another_stack"}, "another_stack-web-1")
+    daemon.add("network", "n-bridge", {}, "bridge")
+    daemon.add("network", "n-otherproj", {PROJECT_LABEL: "another_stack"}, "another_stack_default")
+    daemon.add("volume", "v-other", {}, "precious-data")
+    daemon.add("image", "sha256:base", {}, "python:3.12-slim")
+
+
+DESTRUCTIVE = (("rm",), ("network", "rm"), ("volume", "rm"), ("image", "rm"), ("compose",), ("system",),
+               ("container", "prune"), ("builder",), ("buildx",), ("kill",), ("stop",))
+
+
+def destructive_calls(daemon):
+    return [c for c in daemon.calls if any(tuple(c[1:1 + len(h)]) == h for h in DESTRUCTIVE)]
+
+
+# -- a strict parser for the workflow's YAML subset -----------------------------------------------
+
+class YamlSubset:
+    """Block mappings and sequences, plain/quoted scalars, flow sequences of
+    scalars, `|`/`>` block scalars, comments. Anything else (anchors,
+    aliases, tags, flow mappings, merge keys, documents) raises, so a policy
+    test can't be passed by YAML it doesn't understand."""
+
+    KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.\-/]*)\s*:(?:\s+(.*))?$")
+
+    def __init__(self, text):
+        if "\t" in text:
+            raise ValueError("tabs")
+        self.lines = text.splitlines()
+        self.i = 0
+
+    @classmethod
+    def load(cls, text):
+        p = cls(text)
+        first = p.peek()
+        doc = p.block(first[0]) if first else None
+        if p.peek() is not None:
+            raise ValueError(f"unparsed content at line {p.i + 1}")
+        return doc
+
+    @staticmethod
+    def strip_comment(s):
+        quote = None
+        for j, ch in enumerate(s):
+            if quote:
+                if ch == quote:
+                    quote = None
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "#" and (j == 0 or s[j - 1] in " \t"):
+                return s[:j].rstrip()
+        return s.rstrip()
+
+    def peek(self):
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            if raw.strip() and not raw.lstrip().startswith("#"):
+                if raw.strip() in ("---", "...") or raw.startswith("%"):
+                    raise ValueError("documents/directives are not supported")
+                return len(raw) - len(raw.lstrip(" ")), self.strip_comment(raw.strip())
+            self.i += 1
+        return None
+
+    def block(self, indent):
+        _, content = self.peek()
+        return self.seq(indent) if content == "-" or content.startswith("- ") else self.mapping(indent)
+
+    def mapping(self, indent):
+        out = {}
+        while True:
+            p = self.peek()
+            if p is None or p[0] < indent:
+                return out
+            if p[0] > indent:
+                raise ValueError(f"unexpected indent at line {self.i + 1}")
+            if p[1] == "-" or p[1].startswith("- "):
+                return out
+            m = self.KEY.match(p[1])
+            if not m:
+                raise ValueError(f"not a mapping entry at line {self.i + 1}: {p[1]!r}")
+            key = m.group(1)
+            if key == "<<" or key in out:
+                raise ValueError(f"merge key or duplicate {key!r}")
+            self.i += 1
+            out[key] = self.value(m.group(2) or "", indent, in_mapping=True)
+
+    def seq(self, indent):
+        out = []
+        while True:
+            p = self.peek()
+            if p is None or p[0] != indent or not (p[1] == "-" or p[1].startswith("- ")):
+                if p is not None and p[0] > indent:
+                    raise ValueError(f"unexpected indent at line {self.i + 1}")
+                return out
+            item = p[1][1:].strip()
+            if item and self.KEY.match(item) and not item[0] in "'\"":
+                self.lines[self.i] = " " * (indent + 2) + item  # "- key: v": a mapping at indent + 2
+                out.append(self.mapping(indent + 2))
+            else:
+                self.i += 1
+                out.append(self.value(item, indent, in_mapping=False))
+
+    def value(self, rest, indent, in_mapping):
+        if rest == "":
+            p = self.peek()
+            if p and (p[0] > indent or (in_mapping and p[0] == indent and (p[1] == "-" or p[1].startswith("- ")))):
+                return self.block(p[0])
+            return None
+        if rest in ("|", "|-", ">", ">-"):
+            return self.block_scalar(rest, indent)
+        return self.scalar(rest)
+
+    def block_scalar(self, style, indent):
+        body = []
+        while self.i < len(self.lines):
+            raw = self.lines[self.i]
+            if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= indent:
+                break
+            body.append(raw)
+            self.i += 1
+        nonblank = [b for b in body if b.strip()]
+        cut = min(len(b) - len(b.lstrip(" ")) for b in nonblank) if nonblank else 0
+        lines = [b[cut:] for b in body]
+        text = " ".join(x for x in lines if x.strip()) if style.startswith(">") else "\n".join(lines)
+        return text.rstrip("\n") if style.endswith("-") or style.startswith(">") else text + "\n"
+
+    def scalar(self, s):
+        if s[0] in "&*!{|>%@`":
+            raise ValueError(f"unsupported YAML construct: {s!r}")
+        if s[0] == "[":
+            if not s.endswith("]"):
+                raise ValueError("multi-line flow sequence")
+            inner = s[1:-1].strip()
+            return [self.scalar(x.strip()) for x in re.findall(r'"[^"]*"|\'[^\']*\'|[^,]+', inner)] if inner else []
+        if s[0] == '"':
+            if not s.endswith('"') or len(s) < 2:
+                raise ValueError("unterminated quote")
+            return s[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        if s[0] == "'":
+            if not s.endswith("'") or len(s) < 2:
+                raise ValueError("unterminated quote")
+            return s[1:-1].replace("''", "'")
+        return s
+
+
+def walk(node, key=None):
+    """(key, value) pairs of every mapping entry, recursively."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield k, v
+            yield from walk(v, k)
+    elif isinstance(node, list):
+        for v in node:
+            yield from walk(v, key)
+
+
+def test_yaml_subset_rejects_what_it_does_not_understand():
+    for bad in ("a: &x 1\nb: *x\n", "a: !!str x\n", "a: {b: 1}\n", "<<: x\n", "a: 1\na: 2\n", "---\na: 1\n"):
+        with pytest.raises(ValueError):
+            YamlSubset.load(bad)
+    doc = YamlSubset.load("on:\n  push:\n    paths:\n      - \"a/**\" # c\nx: [a, 'b c']\nr: >-\n  one\n  two\n")
+    assert doc == {"on": {"push": {"paths": ["a/**"]}}, "x": ["a", "b c"], "r": "one two"}
+
+
+# -- workflow policy ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def workflow():
+    text = WORKFLOW.read_text()
+    return text, YamlSubset.load(text)
+
+
+def test_workflow_triggers_are_dispatch_and_same_repo_pull_requests_only(workflow):
+    text, doc = workflow
+    assert "pull_request_target" not in text
+    assert set(doc["on"]) == {"workflow_dispatch", "pull_request"}
+    paths = doc["on"]["pull_request"]["paths"]
+    for p in ("src/**", "Dockerfile", "docker/**", "requirements*.txt", "pyproject.toml", "compose.yaml",
+              "build.sh", ".dockerignore", "qualification/**", ".github/workflows/qualification.yml"):
+        assert p in paths
+    assert set(doc["jobs"]) == {"qualify"}
+    job = doc["jobs"]["qualify"]
+    assert job["if"] == ("github.event_name == 'workflow_dispatch' || "
+                         "github.event.pull_request.head.repo.full_name == github.repository")
+
+
+def test_workflow_token_secrets_and_runner(workflow):
+    text, doc = workflow
+    assert doc["permissions"] == {"contents": "read"}
+    for name, job in doc["jobs"].items():
+        assert "permissions" not in job, f"job {name} widens permissions"
+        assert job["runs-on"] == "ubuntu-latest"
+        assert job["environment"] == "qualification"
+        assert 0 < int(job["timeout-minutes"]) <= 60
+    lowered = text.lower()
+    for forbidden in ("secrets.", "github.token", "github_token", "self-hosted", "id-token", "pull_request_target"):
+        assert forbidden not in lowered, forbidden
+    assert doc["concurrency"]["cancel-in-progress"] == "true"
+    assert "github.ref" in doc["concurrency"]["group"]
+
+
+def test_workflow_actions_are_pinned_to_full_shas(workflow):
+    text, doc = workflow
+    uses = [v for k, v in walk(doc) if k == "uses"]
+    # The parser saw every `uses:` line in the file.
+    assert len(uses) == len(re.findall(r"^\s*(?:-\s+)?uses\s*:", text, re.M)) >= 2
+    for u in uses:
+        assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}", u), u
+    assert re.search(r"uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1", text)
+    assert re.search(r"uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\.0\.2", text)
+
+
+def test_workflow_steps(workflow):
+    _, doc = workflow
+    steps = doc["jobs"]["qualify"]["steps"]
+    checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] == "false"
+    assert checkout["with"]["fetch-depth"] == "0"
+    run = next(s["run"] for s in steps if "run" in s)
+    assert run.startswith("sudo -E env CONTROLLERD_QUALIFICATION=disposable python3 qualification/qualify.py")
+    assert '--source "$GITHUB_WORKSPACE"' in run and '--results "$RUNNER_TEMP/qualification.json"' in run
+    upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert upload["if"] == "always()"
+    assert upload["with"]["path"].endswith("/qualification.json")
+
+
+# -- the guard ---------------------------------------------------------------------------------
+
+GOOD_ENV = {"CONTROLLERD_QUALIFICATION": "disposable", "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+
+
+def check_host(env=None, vm=False, euid=0, present=()):
+    present = {str(p) for p in present}
+    guard.check_host(GOOD_ENV if env is None else env, disposable_vm=vm, euid=euid, layout=Layout(),
+                     exists=lambda p: str(p) in present)
+
+
+def refused(fn, name):
+    with pytest.raises(errors.Refusal) as info:
+        fn()
+    assert info.value.name == name
+    assert info.value.code == errors.REFUSALS[name]
+    assert "\n" not in info.value.line() and info.value.line().startswith(f"qualify: refused [{name}]: ")
+    return info.value
+
+
+def test_guard_happy_path_needs_every_condition():
+    check_host()
+    check_host(env={**GOOD_ENV, "DOCKER_HOST": "unix:///var/run/docker.sock", "DOCKER_CONTEXT": "default"})
+    # An owner-made throwaway VM: the flag replaces the GitHub checks, not the opt-in.
+    check_host(env={"CONTROLLERD_QUALIFICATION": "disposable"}, vm=True)
+
+
+@pytest.mark.parametrize("env, vm, euid, present, name", [
+    ({}, False, 0, (), "not-disposable"),
+    ({**GOOD_ENV, "CONTROLLERD_QUALIFICATION": "true"}, False, 0, (), "not-disposable"),
+    ({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}, True, 0, (), "not-disposable"),
+    ({"CONTROLLERD_QUALIFICATION": "disposable"}, False, 0, (), "not-github-hosted"),
+    ({**GOOD_ENV, "RUNNER_ENVIRONMENT": "self-hosted"}, False, 0, (), "not-github-hosted"),
+    ({**GOOD_ENV, "GITHUB_ACTIONS": "false"}, False, 0, (), "not-github-hosted"),
+    (GOOD_ENV, False, 1001, (), "not-root"),
+    ({**GOOD_ENV, "DOCKER_HOST": "tcp://10.0.0.5:2376"}, False, 0, (), "remote-docker"),
+    ({**GOOD_ENV, "DOCKER_HOST": "ssh://owner@prod"}, False, 0, (), "remote-docker"),
+    ({**GOOD_ENV, "DOCKER_HOST": "unix:///home/x/docker.sock"}, False, 0, (), "remote-docker"),
+    ({**GOOD_ENV, "DOCKER_CONTEXT": "prod"}, False, 0, (), "remote-docker"),
+    (GOOD_ENV, False, 0, ("/opt/docker",), "owner-paths-exist"),
+    (GOOD_ENV, False, 0, ("/opt/controllerd",), "owner-paths-exist"),
+    (GOOD_ENV, False, 0, ("/opt/qual-remotes",), "owner-paths-exist"),
+])
+def test_guard_host_refusals(env, vm, euid, present, name):
+    refused(lambda: check_host(env=env, vm=vm, euid=euid, present=present), name)
+
+
+def test_guard_production_host_is_refused_by_its_first_check():
+    # The production host: no opt-in, not a runner, the owner's paths present.
+    refused(lambda: check_host(env={}, present=("/opt/docker", "/opt/controllerd")), "not-disposable")
+
+
+def test_refusal_codes_are_distinct():
+    codes = list(errors.REFUSALS.values())
+    assert len(set(codes)) == len(codes)
+    assert not set(codes) & {errors.EXIT_PASS, errors.EXIT_FAIL, errors.EXIT_USAGE, errors.EXIT_DEADLINE,
+                             errors.EXIT_INTERRUPTED}
+
+
+READ_ONLY = (("context", "inspect"), ("version",), ("ps",), ("network", "ls"), ("volume", "ls"), ("container", "inspect"))
+
+
+def test_guard_docker_happy_path_is_read_only():
+    d = FakeDaemon()
+    populate_unrelated(d)
+    guard.check_docker(d, PROJECT)
+    assert d.calls
+    for c in d.calls:
+        assert any(tuple(c[1:1 + len(h)]) == h for h in READ_ONLY), c
+
+
+@pytest.mark.parametrize("setup, name", [
+    (lambda d: setattr(d, "endpoint", "tcp://192.0.2.10:2376"), "remote-docker"),
+    (lambda d: setattr(d, "endpoint", "ssh://owner@prod"), "remote-docker"),
+    (lambda d: setattr(d, "up", False), "docker-unavailable"),
+    (lambda d: d.add("container", "x", {PROJECT_LABEL: PROJECT}, "x"), "existing-resources"),
+    (lambda d: d.add("network", "x", {PROJECT_LABEL: PROJECT}, "x"), "existing-resources"),
+    (lambda d: d.add("volume", "x", {PROJECT_LABEL: PROJECT}, "x"), "existing-resources"),
+    (lambda d: d.add("container", "x", {RUN_LABEL: "another-run"}, "x"), "existing-resources"),
+    (lambda d: d.add("volume", "x", {RUN_LABEL: "another-run"}, "x"), "existing-resources"),
+    (lambda d: d.add("container", "x", {}, "controllerd"), "existing-resources"),
+    (lambda d: d.add("container", "x", {}, "controllerd-self-update-1-2"), "existing-resources"),
+])
+def test_guard_docker_refusals(setup, name):
+    d = FakeDaemon()
+    populate_unrelated(d)
+    setup(d)
+    refused(lambda: guard.check_docker(d, PROJECT), name)
+    assert not destructive_calls(d)
+
+
+def test_main_refuses_before_anything_without_the_opt_in(tmp_path, capsys):
+    # conftest removed CONTROLLERD_* from the environment: the first check
+    # refuses, before any docker call (the conftest stub would fail the
+    # test) and before the results file is created.
+    out = tmp_path / "results.json"
+    code = qmain.main(["--source", str(tmp_path), "--results", str(out)])
+    assert code == errors.REFUSALS["not-disposable"]
+    assert not out.exists()
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and err[0].startswith("qualify: refused [not-disposable]: ")
+
+
+def _source_repo(path, files=("compose.yaml", "Dockerfile", "build.sh", "src/controllerd/__init__.py")):
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    for f in files:
+        commit(path, f, f"{f}\n")
+    return git(path, "rev-parse", "HEAD")
+
+
+def test_guard_source(tmp_path):
+    runner = Runner(Deadline(120), Redactor(), dict(os.environ), log=lambda _l: None)
+    sha = _source_repo(tmp_path / "src")
+    assert guard.check_source(runner, tmp_path / "src") == sha
+    refused(lambda: guard.check_source(runner, tmp_path / "missing"), "source")
+    (tmp_path / "plain").mkdir()
+    refused(lambda: guard.check_source(runner, tmp_path / "plain"), "source")
+    _source_repo(tmp_path / "partial", files=("compose.yaml",))
+    refused(lambda: guard.check_source(runner, tmp_path / "partial"), "source")
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{tmp_path / 'src'}", str(tmp_path / "shallow")],
+                   check=True, capture_output=True)
+    assert "shallow" in refused(lambda: guard.check_source(runner, tmp_path / "shallow"), "source").message
+
+
+# -- teardown scope ----------------------------------------------------------------------------
+
+def run_and_teardown(tmp_path, compose_down_ok=True):
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    populate_run(d)
+    populate_concurrent(d)
+    ctx.helpers.append("controllerd-self-update-20260101-000000-abc123")
+    ctx.images.append("sha256:console")
+    d.compose_down_ok = compose_down_ok
+    d.calls.clear()
+    problems = teardown.teardown(ctx)
+    return d, ctx, problems
+
+
+CONCURRENT = {"container": "c-meanwhile", "network": "n-meanwhile", "volume": "v-meanwhile", "image": "sha256:meanwhile"}
+
+
+def populate_concurrent(daemon):
+    """Created by someone else while the run was going: not in the pre-run
+    snapshot, but not the run's either (no label, not recorded)."""
+    daemon.concurrent_ids = set(CONCURRENT.values())
+    daemon.add("container", CONCURRENT["container"], {PROJECT_LABEL: "another_stack"}, "another_stack-job-1")
+    daemon.add("network", CONCURRENT["network"], {}, "started-meanwhile")
+    daemon.add("volume", CONCURRENT["volume"], {}, "started-meanwhile")
+    daemon.add("image", CONCURRENT["image"], {}, "pulled-meanwhile:latest")
+
+
+def assert_scoped(d, ctx):
+    run_ids = {"c-console", "c-qapp", "c-orphan", "c-helper", "n-default", "n-edge", "v-run", "sha256:qapp", "sha256:console"}
+    for c in d.calls:
+        assert not any("prune" in a for a in c), c
+        assert c[1:2] != ["system"], c
+    for c in destructive_calls(d):
+        if c[1] == "compose":
+            assert c[c.index("-p") + 1] == PROJECT and "down" in c, c
+            continue
+        targets = [a for a in c[2:] if not a.startswith("-") and a not in ("rm",)]
+        assert targets and set(targets) <= run_ids, c
+    for kind in FakeDaemon.KINDS:
+        assert ctx.preexisting[kind] <= d.ids(kind), f"a pre-existing {kind} was removed"
+        assert not (d.ids(kind) - ctx.preexisting[kind] - set(CONCURRENT.values())), f"{kind}s of the run are left"
+        if CONCURRENT[kind] in getattr(d, "concurrent_ids", set()):
+            assert CONCURRENT[kind] in d.ids(kind), f"a {kind} someone else made during the run was removed"
+
+
+def test_teardown_removes_only_the_runs_resources(tmp_path):
+    d, ctx, problems = run_and_teardown(tmp_path)
+    assert problems == []
+    assert_scoped(d, ctx)
+    down = [c for c in d.calls if c[1:2] == ["compose"]]
+    assert down and down[0][-5:] == ["down", "-v", "--remove-orphans", "--timeout", "20"]
+    assert d.calls[0] == down[0], "compose down comes first"
+    ok, detail = teardown.verify_scope(ctx)
+    assert ok, detail
+
+
+def test_teardown_still_cleans_by_label_when_compose_down_fails(tmp_path):
+    d, ctx, problems = run_and_teardown(tmp_path, compose_down_ok=False)
+    assert len(problems) == 1 and problems[0].startswith("compose down")
+    assert_scoped(d, ctx)
+    assert teardown.verify_scope(ctx)[0]
+
+
+def test_teardown_never_removes_a_preexisting_resource_even_with_the_label(tmp_path):
+    d = FakeDaemon()
+    d.add("container", "c-old", {RUN_LABEL: RUN_ID}, "old")  # somehow labelled before the run
+    d.add("volume", "v-old", {PROJECT_LABEL: PROJECT}, "old")
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.compose_down_ok = False  # (a real compose down would take the volume: see the scope check)
+    teardown.teardown(ctx)
+    assert "c-old" in d.ids("container") and "v-old" in d.ids("volume")
+
+
+def test_verify_scope_reports_leftovers_and_removed_preexisting(tmp_path):
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.add("network", "n-left", {RUN_LABEL: RUN_ID}, "left")
+    ok, detail = teardown.verify_scope(ctx)
+    assert not ok and "left behind" in detail
+    del d.res["network"]["n-left"]
+    del d.res["volume"]["v-other"]
+    ok, detail = teardown.verify_scope(ctx)
+    assert not ok and "pre-existing volume" in detail
+    d.add("volume", "v-other", {}, "precious-data")
+    ctx.helpers.append("controllerd-self-update-x")
+    d.add("container", "c-h", {}, "controllerd-self-update-x")
+    assert not teardown.verify_scope(ctx)[0]
+
+
+# -- execute(): teardown always runs ---------------------------------------------------------------
+
+def local_registry(*specs):
+    reg = []
+    for name, fn, requires in specs:
+        fn.__doc__ = fn.__doc__ or f"test scenario {name}"
+        scenarios.scenario(name, requires=requires, registry=reg)(fn)
+    return reg
+
+
+def execute(tmp_path, d, ctx, registry, **kw):
+    results = Results.create(tmp_path / "results.json", ctx.redact)
+
+    def setup(c):
+        populate_run(d)
+        populate_concurrent(d)
+        c.helpers.append("controllerd-self-update-20260101-000000-abc123")
+        c.images.append("sha256:console")
+        return "fake fixture"
+
+    kw.setdefault("setup", setup)
+    try:
+        code = qmain.execute(ctx, results, registry, **kw)
+    finally:
+        results.close()
+    return code, json.loads((tmp_path / "results.json").read_text())
+
+
+def steps(doc):
+    return {s["name"]: s for s in doc["steps"]}
+
+
+def test_execute_tears_down_after_a_scenario_raises(tmp_path, capsys):
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    ran = []
+
+    def boom(c):
+        ran.append("boom")
+        raise RuntimeError("scenario blew up")
+
+    def later(c):
+        ran.append("later")
+        return "fine"
+
+    def independent(c):
+        ran.append("independent")
+        return "fine"
+
+    reg = local_registry(("boom", boom, ()), ("later", later, ("boom",)), ("independent", independent, ()))
+    code, doc = execute(tmp_path, d, ctx, reg)
+    assert code == errors.EXIT_FAIL and doc["verdict"] == FAIL and doc["outcome"] == "completed"
+    st = steps(doc)
+    assert st["boom"]["status"] == FAIL and "scenario blew up" in st["boom"]["detail"]
+    assert st["later"]["status"] == SKIP and "requires boom fail" in st["later"]["detail"]
+    assert st["independent"]["status"] == PASS and ran == ["boom", "independent"]
+    assert st["teardown"]["status"] == PASS and st["teardown_scope"]["status"] == PASS
+    assert_scoped(d, ctx)
+    assert "verdict: fail" in capsys.readouterr().out
+
+
+def test_execute_tears_down_after_the_deadline(tmp_path):
+    clock = [0.0]
+    deadline = Deadline(100, clock=lambda: clock[0])
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d, deadline=deadline)
+
+    def slow(c):
+        clock[0] = 101.0  # the deadline passes while the scenario works
+        c.runner.run(["docker", "version", "--format", "x"])  # the runner refuses past it
+        return "unreachable"
+
+    def never(c):
+        raise AssertionError("must not run after the deadline")
+
+    reg = local_registry(("slow", slow, ()), ("never", never, ()))
+    code, doc = execute(tmp_path, d, ctx, reg)
+    assert code == errors.EXIT_DEADLINE and doc["outcome"] == "deadline" and doc["verdict"] == FAIL
+    st = steps(doc)
+    assert st["slow"]["status"] == FAIL and "deadline" in st["slow"]["detail"]
+    assert st["never"]["status"] == SKIP
+    # The teardown ran on its own budget although the run's deadline is spent.
+    assert st["teardown"]["status"] == PASS and st["teardown_scope"]["status"] == PASS
+    assert_scoped(d, ctx)
+
+
+def test_execute_tears_down_after_sigterm(tmp_path):
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    sig = qmain.Signals()
+
+    def killed(c):
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)  # the handler raises before this ends
+        return "unreachable"
+
+    reg = local_registry(("killed", killed, ()), ("after", lambda c: "x", ()))
+    sig.install(600)
+    try:
+        code, doc = execute(tmp_path, d, ctx, reg, signals=sig)
+    finally:
+        sig.restore()
+    assert code == errors.EXIT_INTERRUPTED and doc["outcome"] == "interrupted"
+    st = steps(doc)
+    assert st["killed"]["status"] == FAIL and st["after"]["status"] == SKIP
+    assert st["teardown"]["status"] == PASS
+    assert_scoped(d, ctx)
+
+
+def test_execute_tears_down_when_setup_fails(tmp_path):
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+
+    def bad_setup(c):
+        populate_run(d)  # got half-way
+        raise errors.ScenarioFailed("docker compose up failed")
+
+    reg = local_registry(("one", lambda c: "x", ()))
+    code, doc = execute(tmp_path, d, ctx, reg, setup=bad_setup)
+    assert code == errors.EXIT_FAIL
+    st = steps(doc)
+    assert st["fixture"]["status"] == FAIL and st["one"]["status"] == SKIP
+    assert st["teardown_scope"]["status"] == PASS
+    assert not d.ids("container") and not d.ids("network")
+
+
+def test_runner_stops_a_command_at_the_deadline_and_its_own_timeout():
+    sleeper = [sys.executable, "-c", "import time; time.sleep(30)"]
+    r = Runner(Deadline(1.0), Redactor(), dict(os.environ), log=lambda _l: None)
+    t0 = time.monotonic()
+    with pytest.raises(errors.DeadlineExceeded):
+        r.run(sleeper, timeout=60)
+    assert time.monotonic() - t0 < 15
+    r = Runner(Deadline(120), Redactor(), dict(os.environ), log=lambda _l: None)
+    with pytest.raises(errors.CommandTimeout):
+        r.run(sleeper, timeout=0.5)
+    with pytest.raises(TypeError):
+        r.run("echo shell string")
+
+
+def test_clean_env_passes_no_docker_compose_git_or_token_variables():
+    env = clean_env({"PATH": "/bin", "DOCKER_HOST": "tcp://x", "COMPOSE_PROJECT_NAME": "zz", "GIT_DIR": "/x",
+                     "GITHUB_TOKEN": "t", "ACTIONS_RUNTIME_TOKEN": "t", "https_proxy": "p", "CONTROLLERD_X": "1"})
+    assert env["PATH"] == "/bin" and env["HOME"] == "/root"
+    assert set(env) == {"PATH", "HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT"}
+
+
+# -- redaction ---------------------------------------------------------------------------------
+
+def test_results_never_contain_generated_values(tmp_path):
+    red = Redactor()
+    pw, cookie, csrf, key = (secrets.token_urlsafe(24), "eyJ1Ijoi" + secrets.token_urlsafe(30), secrets.token_urlsafe(24),
+                             secrets.token_urlsafe(48))
+    red.add_all([pw, cookie, csrf, key])
+    res = Results.create(tmp_path / "r.json", red)
+    res.doc["facts"] = {pw: {"nested": [f"x {cookie} y", {"k": f'"{csrf}"'}]}, "escaped": json.dumps(key),
+                        "header": "Cookie: controllerd_session=doc-only-unknown-value"}
+    res.record("s", FAIL, 1, f"password={pw}&csrf={csrf}\nSet-Cookie: controllerd_session={cookie}; path=/\n{key}")
+    res.record("t", PASS, 1, 'name="csrf" value="abc-unknown" Cookie: controllerd_session=other-unknown-value '
+                             "scrypt$32768$8$1$c2FsdA$ZGlnZXN0")
+    text = (tmp_path / "r.json").read_text()
+    summary = res.summary()
+    res.close()
+    for secret in (pw, cookie, csrf, key, "abc-unknown", "other-unknown-value", "ZGlnZXN0", "doc-only-unknown-value"):
+        assert secret not in text and secret not in summary, secret
+    assert REDACTED in text
+
+
+def test_runner_logs_are_redacted(tmp_path):
+    red = Redactor()
+    pw = secrets.token_urlsafe(24)
+    red.add(pw)
+    lines = []
+    r = Runner(Deadline(60), red, dict(os.environ), log=lines.append)
+    res = r.run([sys.executable, "-c", f"import sys; print('{pw}'); sys.exit('{pw} failed')", pw])
+    assert not res.ok
+    assert pw in res.out  # callers may parse raw output...
+    assert lines and all(pw not in line for line in lines)  # ...but nothing logged shows it
+    assert pw not in res.tail(red)
+
+
+class FakeConsole(http.server.ThreadingHTTPServer):
+    """The console's login flow behind the proxy, on loopback, echoing every
+    secret it sees into its pages."""
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), FakeConsoleHandler)
+        self.password = None
+        self.first = secrets.token_urlsafe(20)
+        self.csrf = secrets.token_urlsafe(24)
+        self.session = secrets.token_urlsafe(40)
+
+
+class FakeConsoleHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, status, body="", headers=()):
+        data = body.encode()
+        self.send_response(status)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _cookie(self):
+        m = re.search(r"controllerd_session=([^;\s]+)", self.headers.get("Cookie", ""))
+        return m.group(1) if m else ""
+
+    def do_GET(self):
+        s = self.server
+        if self.path == "/login":
+            self._send(200, f'<form><input type="hidden" name="csrf" value="{s.csrf}"></form>',
+                       [("Set-Cookie", f"controllerd_session={s.first}; path=/; httponly; samesite=strict")])
+        elif self.path == "/" and self._cookie() == s.session:
+            self._send(200, f"qualifier signed in; csrf {s.csrf}; cookie {s.session}; pw {s.password}")
+        else:
+            self._send(303, "", [("Location", "/login")])
+
+    def do_POST(self):
+        s = self.server
+        form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if (form.get("csrf") == [s.csrf] and form.get("password") == [s.password] and self._cookie() == s.first
+                and form.get("username") == ["qualifier"]):
+            self._send(303, "", [("Location", "/"), ("Set-Cookie", f"controllerd_session={s.session}; path=/")])
+        else:
+            self._send(401, "wrong")
+
+
+@pytest.fixture
+def fake_console():
+    srv = FakeConsole()
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+def login_ctx(tmp_path, fake_console, echo_failure=False):
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.proxy_port = fake_console.server_address[1]
+    data = ctx.layout.data
+    data.mkdir(parents=True, mode=0o700)
+    (data / "session.key").write_text(secrets.token_urlsafe(48) + "\n")
+    seen = {}
+
+    def set_password(argv, input):
+        lines = input.splitlines()
+        seen["password"] = lines[0]
+        if echo_failure:
+            return Result(argv, 2, f"echo: {lines[0]}", f"Not saved: {lines[0]} / {lines[1]} rejected")
+        fake_console.password = lines[0]
+        users = data / "users.json"
+        users.write_text(json.dumps({"users": {"qualifier": f"scrypt$32768$8$1${secrets.token_urlsafe(16)}$x"}}))
+        users.chmod(0o600)
+        return Result(argv, 0, f"Saved. Existing sessions for qualifier are signed out. ({lines[0]})", "")
+
+    d.handlers.append((lambda a: a[:3] == ["docker", "compose", "exec"] and "set-password" in a, set_password))
+    return d, ctx, seen
+
+
+def test_bootstrap_login_secrets_never_reach_the_results(tmp_path, fake_console):
+    d, ctx, seen = login_ctx(tmp_path, fake_console)
+    detail = scenarios.bootstrap_login(ctx)
+    pw = seen["password"]
+    assert fake_console.password == pw and ctx.state["session_cookie"] == fake_console.session
+    exec_call = next(c for c in d.calls if "set-password" in c)
+    assert exec_call[:7] == ["docker", "compose", "exec", "-T", "controllerd", "controllerd", "set-password"]
+    assert pw not in " ".join(exec_call)  # on stdin, never in argv
+    # A later scenario dumping everything it saw still writes no secret.
+    page = scenarios.proxy_get(ctx, "/", fake_console.session).text
+    res = Results.create(tmp_path / "r.json", ctx.redact)
+    res.record("bootstrap_login", PASS, 1, detail)
+    res.record("dump", FAIL, 1, page + (ctx.layout.data / "users.json").read_text()
+               + (ctx.layout.data / "session.key").read_text())
+    res.doc["state"] = {k: str(v) for k, v in ctx.state.items()}
+    text = (tmp_path / "r.json").read_text()
+    summary = res.summary()
+    res.close()
+    key = (ctx.layout.data / "session.key").read_text().strip()
+    users_hash = json.loads((ctx.layout.data / "users.json").read_text())["users"]["qualifier"]
+    for secret in (pw, fake_console.first, fake_console.csrf, fake_console.session, key, users_hash):
+        assert secret not in text and secret not in summary
+        assert all(secret not in line for line in d.logged)
+
+
+def test_a_failing_command_that_echoes_the_password_is_redacted(tmp_path, fake_console):
+    d, ctx, seen = login_ctx(tmp_path, fake_console, echo_failure=True)
+    reg = [s for s in scenarios.REGISTRY if s.name == "bootstrap_login"]
+    reg = [scenarios.Scenario(s.name, s.fn, (), s.doc) for s in reg]
+    results = Results.create(tmp_path / "r.json", ctx.redact)
+    qmain.run_scenarios(ctx, results, reg, ready=True)
+    text = (tmp_path / "r.json").read_text()
+    summary = results.summary()
+    results.close()
+    step = steps(json.loads(text))["bootstrap_login"]
+    assert step["status"] == FAIL and "set-password failed" in step["detail"] and REDACTED in step["detail"]
+    assert seen["password"] not in text and seen["password"] not in summary
+
+
+# -- fixture -----------------------------------------------------------------------------------
+
+FORBIDDEN = ("xenolax", "revolution", "zachs_stack", "/root/.ssh/id_", "discord.com/api/webhooks")
+
+
+@pytest.fixture(scope="module")
+def rendered():
+    return fixture.render_all(RUN_ID, 41234)
+
+
+def test_fixture_renders_with_the_run_id(rendered):
+    assert set(rendered) >= {"docker/docker-compose.yml", "docker/tfd.yml", "docker/env", "controllerd/env",
+                             "qapp/Dockerfile", "qproxy/Dockerfile", "qproxy/haproxy.cfg"}
+    for name, text in rendered.items():
+        assert "@@" not in text, name
+    top = YamlSubset.load(rendered["docker/docker-compose.yml"])
+    assert top["name"] == PROJECT
+    labels = [v for k, v in walk(top) if k == RUN_LABEL] + [v for k, v in walk(YamlSubset.load(rendered["docker/tfd.yml"]))
+                                                            if k == RUN_LABEL]
+    assert labels and set(labels) == {RUN_ID}
+    assert top["services"]["qproxy"]["ports"] == ["127.0.0.1:41234:8081"]
+    other = fixture.render_all("9-9-000000", 40000)
+    assert other["docker/docker-compose.yml"] != rendered["docker/docker-compose.yml"]
+    with pytest.raises(ValueError):
+        fixture.render_text("x @@NOPE@@", placeholders(RUN_ID, 1))
+
+
+def test_fixture_has_no_owner_private_values(rendered):
+    raw = {p.relative_to(fixture.FIXTURE_ROOT).as_posix(): p.read_text()
+           for p in fixture.FIXTURE_ROOT.rglob("*") if p.is_file()}
+    for name, text in [*rendered.items(), *raw.items()]:
+        for bad in FORBIDDEN:
+            assert bad not in text.lower(), f"{name} contains {bad}"
+    hosts = re.findall(r"https?://([A-Za-z0-9.-]+)", "\n".join(rendered.values()))
+    assert hosts and all(h.endswith(".invalid") for h in hosts), hosts
+    env = dict(line.split("=", 1) for line in rendered["controllerd/env"].splitlines() if "=" in line and not line.startswith("#"))
+    assert env["CONTROLLERD_DISCORD_WEBHOOK_URL"] == "" and env["CONTROLLERD_GITHUB_TOKEN"] == ""
+    assert env["CONTROLLERD_CHECK_INTERVAL"] == "0"
+
+
+def test_fixture_stack_shape(rendered):
+    top = YamlSubset.load(rendered["docker/docker-compose.yml"])
+    tfd = YamlSubset.load(rendered["docker/tfd.yml"])
+    assert top["include"] == ["/opt/controllerd/compose.yaml", "/opt/docker/tfd.yml"]
+    # The console comes only from the revision's compose.yaml: no definition,
+    # override or override file of it in the fixture.
+    assert set(top["services"]) == {"qproxy", "qapp", "qjob"} and set(tfd["services"]) == {"qtfd"}
+    assert not any("override" in name for name in rendered)
+    assert "controllerd:" not in rendered["docker/docker-compose.yml"].split("services:", 1)[1]
+    dests = {dest(Layout()) for _, dest, _ in fixture.FILES}
+    assert Layout().console / "compose.yaml" not in dests
+    assert {p for p in dests if Layout().console in p.parents} == {Layout().console / ".env"}
+    proxy = top["services"]["qproxy"]
+    assert proxy["build"]["context"] == "/opt/qproxy" and top["services"]["qapp"]["build"]["context"] == "/opt/qapp"
+    assert proxy["networks"] == ["default", "qedge", "qbackend", "qmedia"]
+    assert "ipv4_address" not in "\n".join(rendered.values()) and "ipam" not in rendered["docker/docker-compose.yml"]
+    assert top["services"]["qjob"]["restart"] == "no" and "build" not in top["services"]["qjob"]
+    assert "build" not in tfd["services"]["qtfd"]
+    cfg = rendered["qproxy/haproxy.cfg"]
+    assert "http-request set-header X-Real-IP %[src]" in cfg and "CF-Connecting-IP" in cfg
+    assert re.search(r"^\s*option httpchk GET /healthz\s*$", cfg, re.M)  # HAProxy's default: HTTP/1.0, no Host
+    assert "resolvers docker" in cfg and "server controllerd controllerd:8080" in cfg
+    assert {k: v for k, v in placeholders(RUN_ID, 1).items()}["@@PROJECT@@"] == PROJECT
+
+
+def test_console_compose_matches_what_the_harness_assumes():
+    """The harness brings the console up from the revision's compose.yaml as
+    is; these are the parts of it the scenarios rely on."""
+    console = YamlSubset.load((REPO / "compose.yaml").read_text())["services"]["controllerd"]
+    assert console["container_name"] == "controllerd" and console["image"] == "controllerd:local"
+    assert console["build"]["context"] == "."
+    assert console["volumes"] == ["/var/run/docker.sock:/var/run/docker.sock", "/opt:/opt", "/root/.ssh:/root/.ssh:ro"]
+    assert "ports" not in console
+    assert (REPO / "build.sh").read_text().strip().endswith("cd /opt/docker\ndocker compose up -d --build controllerd")
+
+
+def test_fixture_files_are_created_exclusively_with_their_mode(tmp_path):
+    target = tmp_path / "x.env"
+    fixture._write(target, "A=1\n", 0o600)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        fixture._write(target, "B=2\n", 0o600)
+
+
+def test_run_ids_are_unique_and_valid():
+    env = {"GITHUB_RUN_ID": "123456", "GITHUB_RUN_ATTEMPT": "2"}
+    a, b = make_run_id(env), make_run_id(env)
+    assert a != b and a.startswith("123456-2-")
+    assert make_run_id({"GITHUB_RUN_ID": "../x", "GITHUB_RUN_ATTEMPT": "1"}).startswith("local-")
+    assert re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project_name(a))
+
+
+# -- results file ------------------------------------------------------------------------------
+
+def test_results_file_is_created_exclusively(tmp_path):
+    path = tmp_path / "results.json"
+    path.write_text("previous run\n")
+    refused(lambda: Results.create(path, Redactor()), "results-path")
+    assert path.read_text() == "previous run\n"
+    link = tmp_path / "link.json"
+    link.symlink_to(tmp_path / "elsewhere.json")
+    refused(lambda: Results.create(link, Redactor()), "results-path")
+    assert not (tmp_path / "elsewhere.json").exists()
+    refused(lambda: Results.create(tmp_path / "missing-dir" / "r.json", Redactor()), "results-path")
+    fresh = Results.create(tmp_path / "fresh.json", Redactor())
+    fresh.doc["note"] = "x" * 500
+    fresh.write()
+    fresh.doc["note"] = "short"
+    fresh.write()  # rewritten in place, no stale tail
+    fresh.close()
+    assert json.loads((tmp_path / "fresh.json").read_text())["note"] == "short"
+    assert stat.S_IMODE((tmp_path / "fresh.json").stat().st_mode) & 0o022 == 0
+
+
+# -- scenario registry and the raw HTTP client ---------------------------------------------------
+
+def test_registry_is_ordered_documented_and_validated():
+    names = [s.name for s in scenarios.REGISTRY]
+    assert names == ["identity", "health", "bootstrap_login", "status", "update_service", "self_update_helper"]
+    for i, s in enumerate(scenarios.REGISTRY):
+        assert s.doc and set(s.requires) <= set(names[:i])
+    reg = []
+
+    def a(c):
+        """Proves a."""
+
+    def undocumented(c):
+        return ""
+
+    scenarios.scenario("a", registry=reg)(a)
+    with pytest.raises(ValueError):
+        scenarios.scenario("a", registry=reg)(a)
+    with pytest.raises(ValueError):
+        scenarios.scenario("b", requires=("later",), registry=reg)(a)
+    with pytest.raises(ValueError):
+        scenarios.scenario("c", registry=reg)(undocumented)
+
+
+def test_raw_http_requests_and_responses():
+    no_host = rawhttp.build("GET", "/healthz", version="HTTP/1.0")
+    assert no_host == b"GET /healthz HTTP/1.0\r\n\r\n"
+    with pytest.raises(ValueError):
+        rawhttp.build("GET", "/", version="HTTP/1.1")
+    r = rawhttp.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nSet-Cookie: a=1; path=/\r\n"
+                      b"Set-Cookie: controllerd_session=v.x; httponly\r\n\r\n2\r\nok\r\n0\r\n\r\n")
+    assert r.status == 200 and r.text == "ok" and r.cookie("controllerd_session") == "v.x"
+    assert rawhttp.parse(b"HTTP/1.0 303 See Other\r\nContent-Length: 2\r\nLocation: /\r\n\r\nokEXTRA").text == "ok"

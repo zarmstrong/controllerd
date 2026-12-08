@@ -1,0 +1,193 @@
+# Disposable-Docker qualification (`qualification/`)
+
+`qualify.py` runs a controllerd revision against **real Docker** on a
+**fresh, disposable VM**: it builds a synthetic copy of the owner's stack at
+the owner's paths, deploys the revision the way the owner does, exercises
+it, tears down only what it created, and writes a redacted results file.
+pytest can't prove these things: its Docker is fake (AGENTS.md, "Tests and
+real Docker"). This is the pre-merge gate for changes that touch the image,
+the stack or the self-update path (issue #12, stage 1a; later stages add
+scenarios).
+
+## Why it never runs on the production host
+
+It creates `/opt/docker`, `/opt/controllerd`, `/opt/qapp`, `/opt/qproxy`,
+`/opt/qual-remotes` and `/root/.ssh`, builds images, starts a container named
+`controllerd` and drives the daemon as root. On the production host that
+would collide with the live stack. So before it changes anything it
+**refuses** (one line, its own exit code, nothing touched) unless all of
+these hold:
+
+| Check | Refusal | Exit |
+|---|---|---|
+| `CONTROLLERD_QUALIFICATION=disposable` in the environment | `not-disposable` | 10 |
+| `GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`, or `--disposable-vm` | `not-github-hosted` | 11 |
+| running as root | `not-root` | 12 |
+| `DOCKER_HOST`/`DOCKER_CONTEXT` unset or the local socket/default context, and the current context's endpoint is `unix:///var/run/docker.sock` (or `/run/docker.sock`) | `remote-docker` | 13 |
+| none of `/opt/docker`, `/opt/controllerd`, `/opt/qapp`, `/opt/qproxy`, `/opt/qual-remotes`, `/srv/qual-work` exists | `owner-paths-exist` | 14 |
+| the local daemon answers (read-only queries) | `docker-unavailable` | 15 |
+| no container/network/volume with the fixture's project label or any `controllerd.qualification.run` label, no container named `controllerd` or `controllerd-self-update-*` | `existing-resources` | 16 |
+| `--results` doesn't exist and can be created exclusively | `results-path` | 17 |
+| `--source` is a complete (non-shallow) git checkout with `compose.yaml`, `Dockerfile`, `build.sh` | `source` | 18 |
+
+The first check needs no Docker at all, and the production host fails it
+(and the owner-paths check) before anything else. Other exits: 0 pass, 1 a
+step failed, 2 usage, 3 the global deadline fired, 4 a signal arrived (the
+teardown runs in every case after the guard).
+
+`--disposable-vm` is for an owner-made throwaway VM (no production mounts,
+credentials, network or checkouts; AGENTS.md); it replaces only the GitHub
+checks, never the opt-in variable.
+
+## How to run it
+
+On GitHub (the normal way), `.github/workflows/qualification.yml`:
+
+- automatically on pull requests **from branches of this repository** that
+  touch `src/**`, `Dockerfile`, `docker/**`, `requirements*.txt`,
+  `pyproject.toml`, `compose.yaml`, `build.sh`, `.dockerignore`,
+  `qualification/**` or the workflow itself;
+- by hand: `gh workflow run qualification.yml --ref <branch>`.
+
+Fork pull requests never run it (the job's `if:` requires the PR's head
+repository to be this one, and the workflow never uses the privileged
+`pull_request_target` trigger). The job has a read-only token
+(`contents: read`), uses no secrets, pins its actions to full commit SHAs and
+runs on a fresh `ubuntu-latest` VM, which GitHub discards afterwards.
+
+**Environment.** The job runs in the `qualification` environment, which has
+a deployment-branch policy only (`main`, `autopilot/*`): the repository's
+plan has no required reviewers for private repositories. If the plan allows
+it, add a required reviewer to that environment so every run needs an
+approval. A pull request from a branch the policy doesn't allow is rejected
+by the environment; run it by hand from an allowed branch, or widen the
+policy.
+
+On an owner-made throwaway VM (never the production host):
+
+```bash
+sudo env CONTROLLERD_QUALIFICATION=disposable python3 qualification/qualify.py \
+    --disposable-vm --source "$PWD" --results /tmp/qualification.json
+python3 qualification/qualify.py --list-scenarios   # what it would run (no checks, no changes)
+```
+
+Flags: `--deadline-minutes` (default 40: setup and scenarios), and
+`--teardown-minutes` (default 6: the teardown's own budget, so it still runs
+after the deadline). Every command has its own timeout too.
+
+## What it builds (the synthetic owner fixture)
+
+Templates in `fixtures/owner/` (synthetic values, `.invalid` names, nothing
+of the owner's), rendered with the run id:
+
+- `/opt/docker/docker-compose.yml`: project `qual-<run id>`, short-path
+  `include:` of `/opt/controllerd/compose.yaml` and `/opt/docker/tfd.yml`,
+  plus `/opt/docker/.env`;
+- `/opt/controllerd`: a git checkout of the revision (its origin is a bare
+  repo under `/opt/qual-remotes`, so pushing to it simulates upstream
+  commits), `data/` empty, root, 0700, and `.env` with synthetic values
+  (scheduled checks and registry lookups off); the console is the
+  revision's own `compose.yaml`, **unmodified**, brought up by running
+  `/opt/controllerd/build.sh`; `/root/.ssh` exists, empty, 0700;
+- `qproxy`: HAProxy built from the git checkout `/opt/qproxy`, on the default
+  network plus three more, dynamic IP, forwarding to `controllerd:8080`
+  (resolved through Docker's DNS), replacing `X-Real-IP` with the peer
+  (or `CF-Connecting-IP`), health-checking `/healthz` with HAProxy's default
+  HTTP/1.0 request without a Host header; published on a free loopback port;
+- `qapp`: a tiny Python HTTP app built from the git checkout `/opt/qapp`;
+- `qjob`: top-level, image-only, runs and exits 0 (`restart: "no"`);
+- `qtfd`: defined in `tfd.yml` and started directly
+  (`docker compose -f /opt/docker/tfd.yml -p <project> up -d`), so its labels
+  name `tfd.yml` (mixed labels, like the owner's `tfd_mongo`).
+
+Everything the harness creates carries the label
+`controllerd.qualification.run=<run id>` or the fixture's project label.
+Base images are public pulls (`python:3.12-slim`, `busybox:1.37`,
+`haproxy:3.0-alpine`, `docker:29-cli`).
+
+## Scenarios
+
+Run in order; one whose requirement didn't pass is skipped with the reason.
+`python3 qualification/qualify.py --list-scenarios` prints the full
+docstrings.
+
+1. `identity`: the console runs `controllerd:local`, built from the revision
+   (installed package byte-identical to `src/controllerd`, compose.yaml
+   unmodified, `controllerd --version`); records image ID and versions.
+2. `health`: `/healthz` 200 `ok` directly and through the proxy, including
+   a raw HTTP/1.0 request with no Host header.
+3. `bootstrap_login`: `set-password` via `docker compose exec` (stdin), then
+   login through the proxy (form, CSRF, cookie) and an authenticated page.
+4. `status`: `status --json` and `check` inside the console list `qapp`,
+   `qproxy`, `controllerd`, up to date, no errors.
+5. `update_service`: a commit pushed to qapp's origin, `controllerd update
+   --no-prompt`: fast-forward, qapp recreated on a new image, state.json
+   record, and the exited and tfd.yml services (IDs, labels), the proxy and
+   the console untouched.
+6. `self_update_helper`: a README-only commit to the console's origin,
+   `controllerd update --no-prompt`: the detached `controllerd-self-update-*`
+   helper rebuilds the console; it comes back healthy on a new image from
+   that commit; users.json, session.key (bytes, modes), the run.lock inode and
+   the earlier session survive. `data/` is archived first (the rollback
+   archive, kept on the VM).
+7. `teardown_scope` (always, last): after the teardown nothing with the run's
+   labels (or a helper) remains and every resource that predates the run
+   still exists.
+
+**Teardown** (after everything, also after a failure, the deadline or
+SIGTERM/SIGINT/SIGHUP): `docker compose -p <project> down -v
+--remove-orphans`, then removal of only the containers, networks, volumes
+and images carrying the project or run label, the helpers and the images
+the run recorded, never anything from the pre-run snapshot. No prune of any
+kind. (When GitHub cancels a job it kills the step within seconds, so the
+teardown may not finish; the VM is discarded anyway.)
+
+## Reading the results
+
+The workflow uploads `qualification-<run id>-<attempt>` with
+`qualification.json`:
+
+- `verdict` (`pass` only if every step passed), `outcome`
+  (`completed`/`deadline`/`interrupted`), `exit_code`;
+- `revision.sha`, `run_id`, `project`;
+- `host`: Docker engine/CLI, compose, buildx, git, python, kernel, OS;
+  `image_versions`: the same inside the console image, and `controllerd
+  --version`;
+- `images`: the console's and qapp's image IDs before and after updates;
+  `rollback`: the archive of `data/` before the self-update;
+- `steps`: `fixture`, each scenario, `teardown`, `teardown_scope`, with
+  `status`, `seconds`, a short `detail` and the scenario's `doc`.
+
+Redaction: every string is redacted as it is recorded and the whole
+document again before it is written: the password, cookies, CSRF tokens,
+session.key, users.json hashes and the rendered `.env` values never appear.
+The job log shows the same steps (commands are logged redacted). The file
+is created exclusively and rewritten after every step, so a cancelled run
+still leaves what it got to.
+
+## Adding a scenario (later stages)
+
+In `qualkit/scenarios.py`:
+
+```python
+@scenario("my_invariant", requires=("status",))
+def my_invariant(ctx: Context) -> str:
+    """What this proves, in a sentence or three (shown in the results)."""
+    res = ctx.must(console_exec(ctx, "controllerd", "status", "--json"), "status")
+    if "something" not in res.out:
+        raise ScenarioFailed("short, redacted-safe reason")
+    return "short detail for the results"
+```
+
+- Registration order is run order; `requires` may only name scenarios
+  registered earlier.
+- Use `ctx.docker` / `ctx.compose` / `ctx.git` / `ctx.runner.run` (argv
+  lists, timeouts, redacted logging), `retry()` for bounded waits, and
+  `ctx.redact.add(value)` for any secret you generate or read.
+- Anything new it creates must carry the run label, the fixture project, or
+  be recorded in `ctx.helpers` / `ctx.images`, so the teardown removes it.
+- Fixture changes go in `fixtures/owner/` (synthetic values only;
+  `tests/test_qualification.py` scans for owner values).
+- Add a fake-backed test in `tests/test_qualification.py` for any new guard,
+  teardown or redaction logic. The scenario itself is only proven by the
+  workflow run.

@@ -26,6 +26,10 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   (`tests/compat/`: golden compatibility tests; `tests/bare/`: stdlib-only CLI tests)
 - `tools/`: owner tools, stdlib only: `capture-compose.py` (regenerates the
   compose replays) and `owner-audit.py` (read-only comparison of two revisions)
+- `qualification/`: the disposable-Docker qualification harness (`qualify.py`,
+  stdlib only, `qualkit/`, synthetic owner fixture in `fixtures/owner/`), run
+  by `.github/workflows/qualification.yml` on a fresh GitHub-hosted runner;
+  see `qualification/README.md`
 
 ## Checks
 
@@ -60,9 +64,14 @@ is marked `allow_docker_stub`), and no connections beyond loopback and
 sockets under the pytest temp root. Use `FakeDocker`, a fake `_compose`, the
 compose replays (`tests/fixtures/compose/`) or `tests/fakes/fake_docker.py`.
 
+Real Docker is only ever used by `tools/capture-compose.py`,
+`tools/owner-audit.py` (both below) and `qualification/` (the disposable-VM
+qualification, `qualification/README.md`). Scenarios that need a real
+daemon belong there, never in pytest.
+
 Exceptions outside pytest only:
 
-> tools/capture-compose.py runs `config --format json` / `config --environment` on sanitized fixtures, with an invalid DOCKER_HOST and no socket, credentials or production inputs. tools/owner-audit.py is owner-invoked and may read production, under the run lock (read-only adapter) and its execution guard: it skips repos, and recursively their initialized submodules (index gitlinks and .gitmodules), with filter.*, core.fsmonitor or core.hooksPath set or that are partial clones (promisor remotes or packs), and skipped repos block the audit (exit 2; a blocked audit never writes `--out`, its report goes to stdout). Inherited GIT_* variables never reach git (GIT_CONFIG_NOSYSTEM excepted): those that only steer tracing, prompts, pagers, editors, ssh/http or the network are dropped; any other one (repository location, index, replace refs, config files, any process git config, unknown ones...) refuses the audit up front (exit 3). Git tracing is off and lazy fetches are disabled (GIT_NO_LAZY_FETCH). Optional locks alone cannot prevent writes; eligible repos see no persistent writes or mutations, and the tool writes no bytecode into its checkout. Its report redacts compose's environment values and controllerd's secrets, and `--out` is created exclusively, never inside the deployment, the source trees, the audited repos or their git directories (exit 3 otherwise, as are failures to write it; errors never print raw tracebacks). Any other real Compose use needs a separate, fresh, disposable VM/runner/daemon with no production mounts, credentials, network or owner checkouts (public pulls/builds allowed).
+> tools/capture-compose.py runs `config --format json` / `config --environment` on sanitized fixtures, with an invalid DOCKER_HOST and no socket, credentials or production inputs. tools/owner-audit.py is owner-invoked and may read production, under the run lock (read-only adapter) and its execution guard: it skips repos, and recursively their initialized submodules (index gitlinks and .gitmodules), with filter.*, core.fsmonitor or core.hooksPath set or that are partial clones (promisor remotes or packs), and skipped repos block the audit (exit 2; a blocked audit never writes `--out`, its report goes to stdout). Inherited GIT_* variables never reach git (GIT_CONFIG_NOSYSTEM excepted): those that only steer tracing, prompts, pagers, editors, ssh/http or the network are dropped; any other one (repository location, index, replace refs, config files, any process git config, unknown ones...) refuses the audit up front (exit 3). Git tracing is off and lazy fetches are disabled (GIT_NO_LAZY_FETCH). Optional locks alone cannot prevent writes; eligible repos see no persistent writes or mutations, and the tool writes no bytecode into its checkout. Its report redacts compose's environment values and controllerd's secrets, and `--out` is created exclusively, never inside the deployment, the source trees, the audited repos or their git directories (exit 3 otherwise, as are failures to write it; errors never print raw tracebacks). qualification/qualify.py builds its synthetic owner stack with real Docker and refuses unless `CONTROLLERD_QUALIFICATION=disposable` on a GitHub-hosted runner or an explicit throwaway VM (`--disposable-vm`). Any other real Compose use needs a separate, fresh, disposable VM/runner/daemon with no production mounts, credentials, network or owner checkouts (public pulls/builds allowed).
 
 ## Rules
 

@@ -1,0 +1,64 @@
+# Synthetic stand-in for the owner's top-level /opt/docker/docker-compose.yml
+# (qualification run @@RUN_ID@@). Rendered by qualification/qualkit/fixture.py;
+# synthetic values only, reserved names (.invalid), nothing from the owner.
+#
+# Shape it reproduces:
+# - a unique project name (never the owner's);
+# - short-path includes of the console's own compose.yaml (the revision's
+#   file, unmodified) and of tfd.yml, whose service is started directly
+#   from that file so its labels name tfd.yml (mixed labels);
+# - a source-built proxy on the default network plus three more (four),
+#   with a dynamic IP, in front of controllerd:8080;
+# - a source-built app, and an image-only service that ran and exited.
+name: @@PROJECT@@
+
+include:
+  - /opt/controllerd/compose.yaml
+  - /opt/docker/tfd.yml
+
+services:
+  qproxy:
+    build:
+      context: /opt/qproxy
+      labels:
+        controllerd.qualification.run: "@@RUN_ID@@"
+    restart: unless-stopped
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
+    ports:
+      - "127.0.0.1:@@PROXY_PORT@@:8081"
+    networks:
+      - default
+      - qedge
+      - qbackend
+      - qmedia
+
+  qapp:
+    build:
+      context: /opt/qapp
+      labels:
+        controllerd.qualification.run: "@@RUN_ID@@"
+    restart: unless-stopped
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
+    networks:
+      - default
+      - qbackend
+
+  qjob:
+    image: busybox:1.37
+    command: ["sh", "-c", "echo qualification one-shot job done"]
+    restart: "no"
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
+
+networks:
+  qedge:
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
+  qbackend:
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
+  qmedia:
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"

@@ -1,0 +1,499 @@
+"""Named scenarios, run in registration order against the fixture.
+
+Adding one (later stages do): write a function taking the Context and
+returning a short detail string, give it a docstring saying what it proves,
+and decorate it with @scenario("name", requires=(...)). Raise ScenarioFailed
+for a broken expectation. `requires` names scenarios registered earlier;
+if one of them didn't pass, this one is skipped with the reason. The
+teardown and its scope check (`teardown_scope`) always run last, outside
+the registry. See qualification/README.md.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import tarfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, List, Tuple
+
+from . import rawhttp
+from .context import Context
+from .errors import ScenarioFailed
+from .fixture import push_change
+from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL
+
+USERNAME = "qualifier"
+HOST_HEADER = "controllerd.qualification.invalid"
+COOKIE = "controllerd_session"
+# Seconds: the console's self-update (helper waits for the lock, builds,
+# recreates the console, which then has to turn healthy).
+SELF_UPDATE_WAIT = 1200
+
+
+@dataclass(frozen=True)
+class Scenario:
+    name: str
+    fn: Callable[[Context], str]
+    requires: Tuple[str, ...]
+    doc: str
+
+
+REGISTRY: List[Scenario] = []
+
+
+def scenario(name: str, requires: Tuple[str, ...] = (), registry: List[Scenario] = REGISTRY):
+    """Register fn as a scenario. requires: names registered before it."""
+
+    def deco(fn: Callable[[Context], str]):
+        known = {s.name for s in registry}
+        if name in known:
+            raise ValueError(f"scenario {name!r} is registered twice")
+        missing = [r for r in requires if r not in known]
+        if missing:
+            raise ValueError(f"scenario {name!r} requires unknown or later scenarios: {missing}")
+        doc = inspect.getdoc(fn) or ""
+        if not doc:
+            raise ValueError(f"scenario {name!r} needs a docstring saying what it proves")
+        registry.append(Scenario(name, fn, tuple(requires), doc))
+        return fn
+
+    return deco
+
+
+# -- helpers ------------------------------------------------------------------
+
+# sha256 over a package tree (relative names and bytes, no bytecode). Run on
+# the host over the checkout's src/controllerd and in the console over the
+# installed package, so both sides use the same code.
+DIGEST_PY = r"""
+import hashlib, os, sys
+if len(sys.argv) > 1:
+    root = sys.argv[1]
+else:
+    import controllerd
+    root = os.path.dirname(controllerd.__file__)
+h = hashlib.sha256()
+for d, dirs, files in os.walk(root):
+    dirs[:] = sorted(x for x in dirs if x != "__pycache__")
+    for f in sorted(files):
+        if f.endswith(".pyc"):
+            continue
+        p = os.path.join(d, f)
+        h.update(os.path.relpath(p, root).encode() + b"\0")
+        with open(p, "rb") as fh:
+            h.update(fh.read())
+        h.update(b"\0")
+print(h.hexdigest())
+"""
+
+
+def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = None):
+    """A command inside the console, as the README runs it (docker exec controllerd ...)."""
+    return ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
+                      timeout=timeout, input=input)
+
+
+def package_digests(ctx: Context) -> Tuple[str, str]:
+    """(checkout's src/controllerd, installed package in the running console)."""
+    host = ctx.must(ctx.runner.run([sys.executable, "-I", "-c", DIGEST_PY, str(ctx.layout.console / "src" / "controllerd")],
+                                   timeout=60, quiet=True), "digest of the checkout").out.strip()
+    inside = ctx.must(console_exec(ctx, "python", "-I", "-c", DIGEST_PY, timeout=60), "digest in the console").out.strip()
+    return host, inside
+
+
+def retry(fn: Callable[[], str], seconds: float, ctx: Context, every: float = 2.0) -> str:
+    """fn() until it stops raising ScenarioFailed/OSError/ValueError, for at most seconds."""
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return fn()
+        except (ScenarioFailed, OSError, ValueError) as exc:
+            if time.monotonic() >= end:
+                raise ScenarioFailed(f"{exc} (still after {int(seconds)}s)") from None
+        ctx.deadline.sleep(every)
+
+
+def http(host: str, port: int, raw: bytes) -> rawhttp.Response:
+    return rawhttp.send(host, port, raw, timeout=15)
+
+
+def expect_health(host: str, port: int, where: str) -> str:
+    """/healthz with HTTP/1.1 (Host given) and a raw HTTP/1.0 request with no Host header."""
+    no_host = rawhttp.build("GET", "/healthz", version="HTTP/1.0")
+    if b"\r\nhost:" in no_host.lower():
+        raise ScenarioFailed("the HTTP/1.0 probe would carry a Host header")
+    for kind, raw in (("HTTP/1.1", rawhttp.build("GET", "/healthz", host=HOST_HEADER)), ("HTTP/1.0 without Host", no_host)):
+        resp = http(host, port, raw)
+        if resp.status != 200 or resp.text.strip() != "ok":
+            raise ScenarioFailed(f"{where} /healthz ({kind}): {resp.status} {resp.text.strip()[:60]!r}")
+    return f"{where} ok"
+
+
+def proxy_get(ctx: Context, path: str, cookie: str = "") -> rawhttp.Response:
+    headers = [("Cookie", f"{COOKIE}={cookie}")] if cookie else []
+    return http("127.0.0.1", ctx.proxy_port, rawhttp.build("GET", path, host=HOST_HEADER, headers=headers))
+
+
+def read_state(ctx: Context) -> dict:
+    path = ctx.layout.data / "state.json"
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ScenarioFailed(f"cannot read data/state.json: {exc}") from None
+
+
+def file_state(path: Path) -> Tuple[str, int, int]:
+    """(sha256 of the bytes, permission bits, owner): compared, never recorded."""
+    st = os.stat(path)
+    return hashlib.sha256(path.read_bytes()).hexdigest(), stat.S_IMODE(st.st_mode), st.st_uid
+
+
+def secret_values(path: Path) -> List[str]:
+    """What a data file holds that must never reach the results."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return []
+    if path.suffix == ".json":
+        try:
+            users = json.loads(text).get("users", {})
+            return [str(v) for v in users.values()] + [text.strip()]
+        except (ValueError, AttributeError):
+            return [text.strip()]
+    return [text.strip()]
+
+
+def bystanders(ctx: Context) -> Dict[str, Tuple[str, dict]]:
+    """Container ID and labels of the services an update must leave alone."""
+    out = {}
+    for svc in ("qjob", "qtfd"):
+        info = ctx.service_container(svc)
+        out[svc] = (info["Id"], (info.get("Config") or {}).get("Labels") or {})
+    return out
+
+
+def check_bystanders(ctx: Context, before: Dict[str, Tuple[str, dict]], when: str) -> None:
+    after = bystanders(ctx)
+    for svc, (cid, labels) in before.items():
+        now_id, now_labels = after[svc]
+        if now_id != cid:
+            raise ScenarioFailed(f"{svc} was recreated by {when} (it must be left alone)")
+        if now_labels != labels:
+            changed = sorted(k for k in set(labels) | set(now_labels) if labels.get(k) != now_labels.get(k))
+            raise ScenarioFailed(f"{svc}'s labels changed by {when}: {', '.join(changed)}")
+    files = after["qtfd"][1].get("com.docker.compose.project.config_files", "")
+    if not files.endswith("tfd.yml"):
+        raise ScenarioFailed(f"qtfd's config_files label no longer names tfd.yml ({files})")
+
+
+# -- baseline scenarios (stage 1a: they pin today's behaviour) -----------------
+
+@scenario("identity")
+def identity(ctx: Context) -> str:
+    """The console container runs the image built from the revision under test:
+    `controllerd` runs `controllerd:local` (same image ID), belongs to the
+    fixture project, /opt/controllerd is at the revision with its compose.yaml
+    unmodified, the installed package's files are byte-identical to the
+    revision's src/controllerd, and `controllerd --version` matches its
+    __version__. Records the image ID and the tool versions inside the image."""
+    info = ctx.inspect(CONSOLE_CONTAINER)
+    if not info or not (info.get("State") or {}).get("Running"):
+        raise ScenarioFailed("the controllerd container is not running")
+    image_id = info.get("Image", "")
+    tagged = ctx.inspect(CONSOLE_IMAGE, "image") or {}
+    if tagged.get("Id") != image_id:
+        raise ScenarioFailed(f"controllerd runs {image_id[:19]}, but {CONSOLE_IMAGE} is {str(tagged.get('Id'))[:19]}")
+    labels = (info.get("Config") or {}).get("Labels") or {}
+    if labels.get(PROJECT_LABEL) != ctx.project or labels.get("com.docker.compose.service") != "controllerd":
+        raise ScenarioFailed("the controllerd container is not the fixture project's controllerd service")
+    head = ctx.head(ctx.layout.console)
+    if head != ctx.sha:
+        raise ScenarioFailed(f"/opt/controllerd is at {head[:12]}, not the revision {ctx.sha[:12]}")
+    original = ctx.must(ctx.git("-C", str(ctx.source), "show", f"{ctx.sha}:compose.yaml"), "git show compose.yaml").out
+    if (ctx.layout.console / "compose.yaml").read_text() != original:
+        raise ScenarioFailed("/opt/controllerd/compose.yaml differs from the revision's")
+    host, inside = package_digests(ctx)
+    if not host or host != inside:
+        raise ScenarioFailed("the installed controllerd package differs from the revision's src/controllerd")
+    init = ctx.must(ctx.git("-C", str(ctx.source), "show", f"{ctx.sha}:src/controllerd/__init__.py"), "git show __init__.py").out
+    m = re.search(r'__version__\s*=\s*"([^"]+)"', init)
+    version = ctx.must(console_exec(ctx, "controllerd", "--version", timeout=60), "controllerd --version").out.strip()
+    if not m or version != f"controllerd {m.group(1)}":
+        raise ScenarioFailed(f"controllerd --version says {version!r}, the revision has {m.group(1) if m else '?'}")
+
+    def inside_version(*argv: str) -> str:
+        res = console_exec(ctx, *argv, timeout=60)
+        return (res.out.strip() or res.err.strip()).splitlines()[0] if res.ok and (res.out or res.err).strip() else "unknown"
+
+    ctx.facts["image_versions"] = {
+        "controllerd": version,
+        "git": inside_version("git", "--version"),
+        "python": inside_version("python", "--version"),
+        "docker_cli": inside_version("docker", "version", "--format", "{{.Client.Version}}"),
+        "compose": inside_version("docker", "compose", "version", "--short"),
+        "buildx": inside_version("docker", "buildx", "version"),
+    }
+    ctx.state.update(console_id=info["Id"], console_image=image_id)
+    ctx.facts.setdefault("images", {})["console_initial"] = image_id
+    ctx.note_image(image_id)
+    return f"{CONSOLE_IMAGE} {image_id[:19]} built from {ctx.sha[:12]}; {version}; package files match the revision"
+
+
+@scenario("health")
+def health(ctx: Context) -> str:
+    """GET /healthz answers 200 "ok" directly from the console (its address on
+    the project network, no published port) and through the source-built
+    proxy, each with an HTTP/1.1 request and with a raw HTTP/1.0 request that
+    has no Host header at all (the owner's HAProxy health check sends exactly
+    that)."""
+    info = ctx.inspect(CONSOLE_CONTAINER) or {}
+    ip = ctx.container_ip(info, ctx.default_network())
+    direct = expect_health(ip, 8080, "console")
+    # The proxy marks the backend up after its own checks pass.
+    proxied = retry(lambda: expect_health("127.0.0.1", ctx.proxy_port, "proxy"), 60, ctx)
+    return f"{direct}; {proxied} (HTTP/1.1 and HTTP/1.0 without Host)"
+
+
+@scenario("bootstrap_login", requires=("health",))
+def bootstrap_login(ctx: Context) -> str:
+    """`controllerd set-password` through `docker compose exec` (the password
+    fed on stdin twice, as getpass reads it without a terminal) creates the
+    first user (users.json, mode 0600); then a browser-style login through
+    the proxy: fetch the form and its CSRF token, POST it with the session
+    cookie, follow the new cookie to an authenticated dashboard. The
+    password is random and never printed."""
+    password = secrets.token_urlsafe(24)
+    ctx.redact.add(password)
+    res = ctx.compose("exec", "-T", "controllerd", "controllerd", "set-password", "--username", USERNAME,
+                      input=f"{password}\n{password}\n", timeout=120)
+    ctx.must(res, "controllerd set-password")
+    if "Saved." not in res.out:
+        raise ScenarioFailed("set-password did not report the user as saved")
+    users = ctx.layout.data / "users.json"
+    key = ctx.layout.data / "session.key"
+    for path in (users, key):
+        if not path.exists():
+            raise ScenarioFailed(f"data/{path.name} does not exist")
+        ctx.redact.add_all(secret_values(path))
+    if stat.S_IMODE(users.stat().st_mode) != 0o600:
+        raise ScenarioFailed(f"users.json has mode {oct(stat.S_IMODE(users.stat().st_mode))}, not 0600")
+
+    form = proxy_get(ctx, "/login")
+    first = form.cookie(COOKIE) or ""
+    m = re.search(r'name="csrf" value="([^"]+)"', form.text)
+    if form.status != 200 or not first or not m:
+        raise ScenarioFailed(f"GET /login through the proxy: {form.status}, cookie {'set' if first else 'missing'}, "
+                             f"csrf {'found' if m else 'missing'}")
+    ctx.redact.add_all([first, m.group(1)])
+    body = rawhttp.form({"username": USERNAME, "password": password, "csrf": m.group(1)})
+    post = http("127.0.0.1", ctx.proxy_port, rawhttp.build(
+        "POST", "/login", host=HOST_HEADER, body=body,
+        headers=[("Cookie", f"{COOKIE}={first}"), ("Content-Type", "application/x-www-form-urlencoded")],
+    ))
+    session = post.cookie(COOKIE) or ""
+    ctx.redact.add(session)
+    if post.status != 303 or post.header("location") != "/" or not session:
+        raise ScenarioFailed(f"POST /login through the proxy: {post.status} to {post.header('location')!r}, "
+                             f"cookie {'set' if session else 'missing'}")
+    page = proxy_get(ctx, "/", session)
+    if page.status != 200 or USERNAME not in page.text:
+        raise ScenarioFailed(f"the dashboard with the session cookie: {page.status} (expected 200 for {USERNAME})")
+    ctx.state["session_cookie"] = session
+    return f"user {USERNAME} created via compose exec; signed in through the proxy; dashboard 200"
+
+
+@scenario("status")
+def status(ctx: Context) -> str:
+    """`controllerd status --json` and `controllerd check` inside the console
+    find the three source-built fixture repos (qapp, qproxy, controllerd),
+    each up to date with no error or blocker, and skip nothing; check saves
+    the snapshot the console shows."""
+    res = ctx.must(console_exec(ctx, "controllerd", "status", "--json", "--wait-lock", "120", timeout=600),
+                   "controllerd status --json")
+    try:
+        snap = json.loads(res.out)
+    except ValueError:
+        raise ScenarioFailed("controllerd status --json printed no JSON") from None
+    repos = {r.get("name"): r for r in snap.get("repos", [])}
+    expected = ("controllerd", "qapp", "qproxy")
+    missing = [n for n in expected if n not in repos]
+    if missing:
+        raise ScenarioFailed(f"status does not list {', '.join(missing)} (found {', '.join(sorted(map(str, repos)))})")
+    bad = [f"{n}: {repos[n].get('state')} {repos[n].get('error') or ''} {'; '.join(repos[n].get('blockers') or [])}".strip()
+           for n in expected
+           if repos[n].get("state") != "ok" or repos[n].get("error") or repos[n].get("blockers")]
+    if bad:
+        raise ScenarioFailed("not up to date after setup: " + " | ".join(bad))
+    if snap.get("skipped"):
+        raise ScenarioFailed("status skipped services: " + ", ".join(s.get("service", "?") for s in snap["skipped"]))
+    ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600), "controllerd check")
+    try:
+        saved = json.loads((ctx.layout.data / "snapshot.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise ScenarioFailed(f"check saved no readable snapshot.json: {exc}") from None
+    if sorted(r.get("name") for r in saved.get("repos", [])) != sorted(repos):
+        raise ScenarioFailed("snapshot.json lists other repos than status")
+    return "status and check list controllerd, qapp, qproxy: up to date, no errors, nothing skipped"
+
+
+@scenario("update_service", requires=("status",))
+def update_service(ctx: Context) -> str:
+    """A commit pushed to qapp's origin is deployed by `controllerd update
+    --no-prompt` inside the console: the checkout fast-forwards to it, qapp is
+    rebuilt and recreated on a new image that serves the new code, its build
+    record in state.json names the commit and image, and nothing else is
+    recreated: not the console or the proxy, and neither the exited service
+    nor the tfd.yml service, whose container IDs and (mixed) labels stay as
+    they were."""
+    qapp = ctx.service_container("qapp")
+    proxy_id = ctx.service_container("qproxy")["Id"]
+    console_id = (ctx.inspect(CONSOLE_CONTAINER) or {}).get("Id")
+    before = bystanders(ctx)
+    ctx.note_image(qapp.get("Image", ""))
+    new = push_change(ctx, "qapp", "VERSION", "2\n", "qapp: version 2")
+    ctx.must(console_exec(ctx, "controllerd", "update", "--no-prompt", "--wait-lock", "120", timeout=1200),
+             "controllerd update --no-prompt")
+    head = ctx.head(ctx.layout.repo("qapp"))
+    if head != new:
+        raise ScenarioFailed(f"/opt/qapp is at {head[:12]}, not the pushed {new[:12]} (no fast-forward)")
+    after = ctx.service_container("qapp")
+    if after["Id"] == qapp["Id"]:
+        raise ScenarioFailed("qapp was not recreated")
+    if after.get("Image") == qapp.get("Image"):
+        raise ScenarioFailed("qapp runs the same image as before the update")
+    ctx.note_image(after.get("Image", ""))
+    ctx.facts.setdefault("images", {}).update(qapp_before=qapp.get("Image"), qapp_after=after.get("Image"))
+    rec = (read_state(ctx).get("built") or {}).get("qapp") or {}
+    if rec.get("sha") != new or rec.get("image") != after.get("Image") or rec.get("repo") != str(ctx.layout.repo("qapp")):
+        raise ScenarioFailed(f"state.json's qapp record is not the new build (sha {str(rec.get('sha'))[:12]})")
+    ip = ctx.container_ip(after, ctx.default_network())
+    served = retry(lambda: _expect_qapp(ip, "2"), 30, ctx)
+    check_bystanders(ctx, before, "the update")
+    if ctx.service_container("qproxy")["Id"] != proxy_id:
+        raise ScenarioFailed("the proxy was recreated by qapp's update")
+    if (ctx.inspect(CONSOLE_CONTAINER) or {}).get("Id") != console_id:
+        raise ScenarioFailed("the console was recreated by qapp's update")
+    return f"qapp fast-forwarded to {new[:12]}, rebuilt and recreated ({served}); qjob, qtfd, qproxy, console untouched"
+
+
+def _expect_qapp(ip: str, version: str) -> str:
+    resp = http(ip, 8000, rawhttp.build("GET", "/", host="qapp"))
+    if resp.status != 200 or resp.text.strip() != f"qapp {version}":
+        raise ScenarioFailed(f"qapp answers {resp.status} {resp.text.strip()[:40]!r}")
+    return f"serves qapp {version}"
+
+
+@scenario("self_update_helper", requires=("identity", "bootstrap_login", "status"))
+def self_update_helper(ctx: Context) -> str:
+    """A commit to the console's own origin (README.md only, inside the build
+    context) deployed by `controllerd update --no-prompt` inside the console:
+    it hands the rebuild to a detached `docker run` helper
+    (controllerd-self-update-*), which waits for the run lock, rebuilds and
+    recreates the console. The console comes back healthy on a new image
+    built from that commit (its README and package match the checkout), with
+    users.json and session.key byte-identical with the same modes, the same
+    run.lock inode, the session cookie from bootstrap_login still accepted
+    through the proxy (which re-resolves the console's new address), its
+    build record naming the commit, and the bystander services untouched. A
+    tar of data/ from before the update is kept as the rollback archive."""
+    data = ctx.layout.data
+    kept = {name: file_state(data / name) for name in ("users.json", "session.key")}
+    lock = data / "run.lock"
+    if not lock.exists():
+        raise ScenarioFailed("data/run.lock does not exist before the self-update")
+    lock_inode = lock.stat().st_ino
+    old = ctx.inspect(CONSOLE_CONTAINER) or {}
+    old_id, old_image = old.get("Id", ""), old.get("Image", "")
+    before = bystanders(ctx)
+
+    archive = ctx.layout.work / "rollback" / "data-before-self-update.tar"
+    archive.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh, tarfile.open(fileobj=fh, mode="w") as tar:
+        tar.add(str(data), arcname="data")
+    ctx.facts["rollback"] = {"archive": str(archive), "bytes": archive.stat().st_size,
+                             "console_image": old_image, "revision": ctx.sha}
+
+    marker = f"<!-- controllerd qualification {ctx.run_id}: self-update probe -->"
+    new = push_change(ctx, "controllerd", "README.md", f"\n{marker}\n", "docs: qualification self-update probe", append=True)
+    res = ctx.must(console_exec(ctx, "controllerd", "update", "--no-prompt", "--wait-lock", "120", timeout=900),
+                   "controllerd update --no-prompt (console)")
+    names = set(re.findall(r"--name (" + re.escape(HELPER_PREFIX) + r"[0-9A-Za-z-]+)", res.out))
+    listed = ctx.docker("ps", "-a", "--filter", f"name={HELPER_PREFIX}", "--format", "{{.Names}}", quiet=True)
+    names |= {n for n in listed.out.split() if n.startswith(HELPER_PREFIX)}
+    ctx.helpers.extend(sorted(n for n in names if n not in ctx.helpers))
+    if not names:
+        raise ScenarioFailed("the update did not launch a self-update helper")
+
+    def done() -> str:
+        if any(ctx.inspect(n) for n in ctx.helpers):
+            raise ScenarioFailed("the helper is still running")
+        info = ctx.inspect(CONSOLE_CONTAINER) or {}
+        if info.get("Id") == old_id or info.get("Image") == old_image:
+            raise ScenarioFailed("the console was not recreated on a new image")
+        st = info.get("State") or {}
+        if not st.get("Running") or (st.get("Health") or {}).get("Status") != "healthy":
+            raise ScenarioFailed(f"the new console is {st.get('Status')}/{(st.get('Health') or {}).get('Status')}")
+        return info.get("Image", "")
+
+    try:
+        new_image = retry(done, SELF_UPDATE_WAIT, ctx, every=5)
+    except ScenarioFailed as exc:
+        raise ScenarioFailed(f"{exc}; helper log: {_helper_log_tail(ctx)}") from None
+    ctx.note_image(new_image)
+    ctx.facts.setdefault("images", {}).update(console_before_self_update=old_image, console_after_self_update=new_image)
+    log = _helper_log_tail(ctx, lines=200)
+    if "Built and restarted: controllerd" not in log:
+        raise ScenarioFailed(f"the helper's log does not report the rebuild: {_helper_log_tail(ctx)}")
+    if ctx.head(ctx.layout.console) != new:
+        raise ScenarioFailed("/opt/controllerd is not at the pushed commit")
+    if (ctx.inspect(CONSOLE_IMAGE, "image") or {}).get("Id") != new_image:
+        raise ScenarioFailed(f"{CONSOLE_IMAGE} is not the image the console now runs")
+    readme = console_exec(ctx, "python", "-I", "-c", "print(open('/app/README.md').read())", timeout=60)
+    if marker not in readme.out:
+        raise ScenarioFailed("the new image's README.md is not the pushed commit's")
+    host, inside = package_digests(ctx)
+    if host != inside:
+        raise ScenarioFailed("the new console's package differs from the checkout's src/controllerd")
+    rec = (read_state(ctx).get("built") or {}).get("controllerd") or {}
+    if rec.get("sha") != new or rec.get("image") != new_image:
+        raise ScenarioFailed(f"state.json's controllerd record is not the new build (sha {str(rec.get('sha'))[:12]})")
+    for name, was in kept.items():
+        if file_state(data / name) != was:
+            raise ScenarioFailed(f"data/{name} changed across the self-update (bytes, mode or owner)")
+    if lock.stat().st_ino != lock_inode:
+        raise ScenarioFailed("data/run.lock was replaced (another inode): a lock holder would not exclude the new one")
+    page = retry(lambda: _expect_dashboard(ctx), 60, ctx)
+    ip = ctx.container_ip(ctx.inspect(CONSOLE_CONTAINER) or {}, ctx.default_network())
+    expect_health(ip, 8080, "console")
+    retry(lambda: expect_health("127.0.0.1", ctx.proxy_port, "proxy"), 60, ctx)
+    check_bystanders(ctx, before, "the self-update")
+    return (f"helper {', '.join(sorted(names))} rebuilt the console at {new[:12]}: image {old_image[:19]} -> "
+            f"{new_image[:19]}, healthy; data files, modes and run.lock inode unchanged; {page}")
+
+
+def _expect_dashboard(ctx: Context) -> str:
+    page = proxy_get(ctx, "/", str(ctx.state.get("session_cookie") or ""))
+    if page.status != 200 or USERNAME not in page.text:
+        raise ScenarioFailed(f"the session cookie from before the update gets {page.status}, not the dashboard")
+    return "the earlier session is still signed in"
+
+
+def _helper_log_tail(ctx: Context, lines: int = 8) -> str:
+    logs = sorted((ctx.layout.data / "logs").glob("self-update-*.log"))
+    if not logs:
+        return "(no self-update log)"
+    try:
+        text = logs[-1].read_text(errors="replace")
+    except OSError as exc:
+        return f"(unreadable: {exc})"
+    return ctx.redact(" | ".join(text.strip().splitlines()[-lines:]))

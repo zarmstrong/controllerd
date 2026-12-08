@@ -1,0 +1,8 @@
+# Rendered to /opt/controllerd/.env (mode 0600). Synthetic values only: no
+# webhook, no token. Checks and image lookups are off so the console never
+# holds the run lock or reaches a registry on its own during the scenarios.
+CONTROLLERD_DISCORD_WEBHOOK_URL=
+CONTROLLERD_CHECK_INTERVAL=0
+CONTROLLERD_PUBLIC_URL=https://controllerd.qualification.invalid
+CONTROLLERD_CHECK_IMAGES=0
+CONTROLLERD_GITHUB_TOKEN=

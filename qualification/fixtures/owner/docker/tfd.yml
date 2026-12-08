@@ -1,0 +1,14 @@
+# Synthetic stand-in for a compose file the owner's top-level file includes
+# AND that is started directly:
+#   docker compose -f /opt/docker/tfd.yml -p @@PROJECT@@ up -d
+# so the container's com.docker.compose.project.config_files label names
+# this file, not docker-compose.yml (mixed labels). controllerd must never
+# recreate it just to normalise those labels. Image-only.
+services:
+  qtfd:
+    image: busybox:1.37
+    command: ["sleep", "86400"]
+    init: true
+    restart: unless-stopped
+    labels:
+      controllerd.qualification.run: "@@RUN_ID@@"
