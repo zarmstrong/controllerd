@@ -26,9 +26,7 @@ from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, read_saved_fi
 from .config import clean_text
 from .config import endpoint as config_endpoint
 
-MAX_PER_CHECK = 1000
-MAX_TEXT = 500  # characters of a model name or base URL
-MAX_KEY = 4096
+from .config import MAX_KEY, MAX_PER_CHECK, MAX_TEXT  # noqa: E402 - shared with the file's reader
 
 LABELS = {
     "ai_provider": "provider",

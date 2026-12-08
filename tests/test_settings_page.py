@@ -716,3 +716,15 @@ def test_r22_a_dangling_link_is_broken_not_missing(ai_settings, tmp_path):
     (ai_settings.data_dir / SETTINGS_FILE).symlink_to(tmp_path / "gone.json")
     ai_settings.apply_saved()
     assert summary.problem(ai_settings) == config.BROKEN
+
+
+# -- review round 23 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("text", ["[" * 10000 + "]" * 10000, '{"values": {}, "pad": "%s"}' % ("x" * 70000),
+                                  '{"values": {"ai_max_per_check": -1}}', '{"values": {"ai_max_per_check": 5000}}',
+                                  '{"values": {"ai_provider": "gemini"}}', '{"values": {"ai_model": "%s"}}' % ("m" * 600)])
+def test_r23_values_the_page_never_writes_are_broken(client, ai_settings, text):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(text)
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN
+    assert client.get("/settings").status_code == 200
+    assert save(client).status_code == 200 and not summary.problem(ai_settings)

@@ -85,9 +85,11 @@ def _saved_file(data_dir) -> tuple:
         return {}, True  # a link to a file that's gone: there, but not readable
     except (OSError, UnicodeDecodeError, ValueError):
         return {}, True  # there, but not readable as this writes it
+    if len(text) > MAX_FILE:
+        return {}, True  # far more than the page writes
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nesting no save writes
         return {}, True
     if not isinstance(data, dict) or not isinstance(data.get("values"), dict):
         return {}, True  # this always writes "values": anything else isn't its file
@@ -104,7 +106,28 @@ def _saved_file(data_dir) -> tuple:
             return {}, True
         if kind is str and not clean_text(value):
             return {}, True  # nothing the page saves (a lone surrogate, a control character)
+        if not _in_range(name, value):
+            return {}, True  # a value the page refuses: not its doing
     return data, False
+
+
+# What the Settings page accepts (and so what its file may hold).
+MAX_FILE = 64 * 1024
+MAX_PER_CHECK = 1000
+MAX_TEXT = 500  # a model name or base URL
+MAX_KEY = 4096
+
+
+def _in_range(name: str, value) -> bool:
+    if name == "ai_provider":
+        return value in PROVIDERS
+    if name == "ai_max_per_check":
+        return 0 <= value <= MAX_PER_CHECK
+    if name == "ai_api_key":
+        return len(value) <= MAX_KEY
+    if isinstance(value, str):
+        return len(value) <= MAX_TEXT
+    return True
 
 
 def clean_text(value: str) -> bool:
