@@ -538,3 +538,26 @@ def test_r14_a_save_isnt_reported_as_failed_when_the_log_cant_be_written(client,
     monkeypatch.setattr(sys, "stderr", Closed())
     r = save(client, ai_model="gpt-5-mini")
     assert r.status_code == 200 and ai_settings.ai_model == "gpt-5-mini"
+
+
+# -- review round 15 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("text", ["{}", '{"version": 1}', '{"values": null}'])
+def test_r15_a_file_without_values_is_broken_not_empty(ai_settings, text):
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(text)
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) and not summary.enabled(ai_settings)
+
+
+def test_r15_the_page_shows_a_file_broken_since_start(client, ai_settings):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text("not json")  # after the console started
+    page = client.get("/settings").text
+    assert "Paused: data/settings.json can&#39;t be read" in page
+
+
+def test_r15_the_page_explains_a_broken_file_when_env_configures_nothing(client, ai_settings):
+    ai_settings.env_values.update(ai_model="", ai_api_key="")  # all set on the page, none in .env
+    (ai_settings.data_dir / SETTINGS_FILE).write_text("not json")
+    ai_settings.apply_saved()
+    page = client.get("/settings").text
+    assert "Paused: data/settings.json can&#39;t be read" in page and "Off: set a model" not in page

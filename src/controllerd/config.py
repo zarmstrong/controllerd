@@ -82,9 +82,9 @@ def _saved_file(data_dir) -> tuple:
         data = json.loads(text)
     except ValueError:
         return {}, True
-    if not isinstance(data, dict) or not isinstance(data.get("values", {}), dict):
-        return {}, True
-    values = data.get("values", {})
+    if not isinstance(data, dict) or not isinstance(data.get("values"), dict):
+        return {}, True  # this always writes "values": anything else isn't its file
+    values = data["values"]
     for name, value in values.items():
         kind = EDITABLE.get(name, (None, None))[1]
         if kind is not None and type(value) is not kind:  # noqa: E721 - bool isn't an int here

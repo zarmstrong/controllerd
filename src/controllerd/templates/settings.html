@@ -25,8 +25,8 @@
       <div>
         <h2><span class="h-icon">{{ icon("notes") }}</span>AI summaries of changelogs</h2>
         <p class="muted settings-status" id="ai-status">
-          {%- if not s.on %}Off: set a model, plus an API key (or a base URL for a local server that needs none).
-          {%- elif s.problem %}Not working: {{ s.problem }}
+          {%- if s.problem %}Paused: {{ s.problem }}
+          {%- elif not s.on %}Off: set a model, plus an API key (or a base URL for a local server that needs none).
           {%- else %}On: {{ s.model }} at {{ s.endpoint }}.{% endif -%}
         </p>
       </div>

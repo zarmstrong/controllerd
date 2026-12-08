@@ -50,7 +50,10 @@ def endpoint(settings: Settings) -> str:
 
 
 def view(settings: Settings, store) -> dict:
-    """What the page shows. Never the API key itself."""
+    """What the page shows. Never the API key itself. Read from the file
+    now (what checks and the CLI see), not the console's settings as last
+    applied: a file broken since is shown as such."""
+    settings = summary.current(settings)
     saved = read_saved(settings.data_dir)
     env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
     meta = read_saved_file(settings.data_dir)  # tolerant: a broken file mustn't break the page that repairs it
@@ -69,7 +72,9 @@ def view(settings: Settings, store) -> dict:
         "providers": list(summary.PROVIDERS),
         "provider_urls": summary.PROVIDERS,
         "on": summary.configured(settings),
-        "problem": summary.problem(settings) if summary.configured(settings) else "",
+        # A broken file is shown even when .env alone configures nothing (the
+        # page's own settings are what's lost).
+        "problem": summary.problem(settings) if summary.configured(settings) else settings.ai_settings_problem,
         "endpoint": endpoint(settings),
         "model": settings.ai_model,
         "updated_by": str(meta.get("updated_by") or "")[:64],
