@@ -843,7 +843,10 @@ def test_report_log_never_raises():
     log.flush()
 
 
-def test_report_log_is_thread_safe():
+def test_report_log_is_thread_safe(monkeypatch):
+    # Room for every line: with the default queue a descheduled writer would
+    # (correctly) count some as suppressed (Codex r4).
+    monkeypatch.setattr(boundary, "QUEUE_LINES", 10_000)
     lines = Lines()
     log = lines.report = ReportLog(write=lines, max_lines=1000, max_keys=1000)
     threads = [threading.Thread(target=lambda i=i: [log.event("host", f"h{i}-{j}", "(x)") for j in range(50)])

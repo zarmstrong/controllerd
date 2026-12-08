@@ -69,8 +69,13 @@ def _host(text: str) -> str:
     labels = name.split(".")
     if not all(_LABEL.fullmatch(label) for label in labels):
         raise ValueError("not a host name (letters, digits, hyphens and dots only)")
-    if all(label.isdigit() for label in labels):
-        # Numeric: only a canonical dotted IPv4 address (no 1.2.3, no 010.0.0.1).
+    last = labels[-1]
+    if last.isdigit() or re.fullmatch(r"0x[0-9a-f]*", last):
+        # A browser (WHATWG URL) reads any host whose last label is a
+        # number (decimal, or 0x hex) as an IPv4 address and rewrites it
+        # (0x7f000001, 127.1 and 0177.0.0.1 all become 127.0.0.1; foo.123
+        # is invalid), so the Host it sends would never match the spelling
+        # configured. Only a canonical dotted IPv4 address is accepted.
         try:
             return str(ipaddress.IPv4Address(name))
         except ValueError:

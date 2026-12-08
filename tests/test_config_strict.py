@@ -149,6 +149,27 @@ def test_authority_rejects(raw):
         parse_authority(raw)
 
 
+@pytest.mark.parametrize("raw", ["0x7f000001", "0X7F000001", "0x7f.0.0.1", "127.1", "0177.0.0.1", "foo.123",
+                                 "a.0x1f", "controllerd.0x", "foo.123.", "0x7f000001:8080"])
+def test_authority_rejects_hosts_a_browser_reads_as_ipv4(raw):
+    """Codex r4: a browser (WHATWG URL) reads a host whose last label is a
+    number as IPv4 and rewrites it (0x7f000001 -> 127.0.0.1), so the Host
+    it sends never matches the configured spelling."""
+    with pytest.raises(ValueError):
+        parse_authority(raw)
+
+
+@pytest.mark.parametrize("raw, host", [("0x7f.example", "0x7f.example"), ("123.example", "123.example"),
+                                       ("foo.123abc", "foo.123abc"), ("127.0.0.1", "127.0.0.1")])
+def test_authority_allows_numbers_except_in_the_last_label(raw, host):
+    assert parse_authority(raw).host == host
+
+
+def test_public_url_with_a_hex_ipv4_host_is_refused(monkeypatch):
+    message = config_error(monkeypatch, CONTROLLERD_PUBLIC_URL="http://0x7f000001:8080", CONTROLLERD_COOKIE_SECURE="0")
+    assert "CONTROLLERD_PUBLIC_URL" in message and "0x7f" not in message
+
+
 @pytest.mark.parametrize("raw, origin", [
     ("https://controllerd.example", Origin("https", "controllerd.example", 443)),
     ("HTTPS://Controllerd.Example", Origin("https", "controllerd.example", 443)),
