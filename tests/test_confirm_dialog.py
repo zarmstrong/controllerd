@@ -51,7 +51,9 @@ const yes = button("confirm-yes"), no = button("confirm-no");
 no.dataset.default = "Cancel";
 const dlg = {open: false, returnValue: "", shown: 0,
   showModal() { this.open = true; this.shown++; },
-  close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = v; if (this.onclose) this.onclose(); }};
+  // Like the real one: open clears at once, the close event runs as a later task.
+  close(v) { if (!this.open) return; this.open = false; if (v !== undefined) this.returnValue = v;
+    setTimeout(() => { if (this.onclose) this.onclose(); }, 0); }};
 const byId = {"confirm-dialog": dlg, "confirm-yes": yes, "confirm-no": no,
   "confirm-title": {textContent: ""}, "confirm-message": {textContent: ""}};
 const els = {};
@@ -132,6 +134,18 @@ def test_an_action_runs_only_after_its_dialog_is_confirmed(tmp_path):
 
 
 @pytest.mark.skipif(NODE is None, reason="node not installed")
+def test_a_click_before_the_close_event_doesnt_take_over_the_dialog(tmp_path):
+    out = run(tmp_path, """
+      click({target: btn}); await tick();
+      yes.onclick();                                    // confirmed: the close event is still queued
+      cancel.listener();                                // a click lands before it runs
+      await tick(); await tick();
+      out.state = {shown: dlg.shown, open: dlg.open, posts: out.posts.slice()};
+    """)
+    assert out["state"] == {"shown": 1, "open": False, "posts": ["/api/update-all"]}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not installed")
 def test_cancelling_a_job_asks_in_the_dialog_and_defaults_to_keep_running(tmp_path):
     out = run(tmp_path, """
       cancel.listener(); await tick();
@@ -144,9 +158,9 @@ def test_cancelling_a_job_asks_in_the_dialog_and_defaults_to_keep_running(tmp_pa
       out.cancelled = out.posts.slice();
       out.posts = [];
       cancel.listener(); await tick();
-      cancel.hidden = true;                             // the job ended while the dialog was up
+      cancel.hidden = true;                             // the live log dropped while the dialog was up
       yes.onclick(); await tick();
-      out.ended = out.posts.slice();
+      out.streamLost = out.posts.slice();               // the job may well still run: ask the server
       click({target: btn}); await tick();               // the next dialog is a normal one again
       out.next = {no: no.kids[1].textContent, yesClass: yes.className};
       no.onclick();
@@ -155,6 +169,6 @@ def test_cancelling_a_job_asks_in_the_dialog_and_defaults_to_keep_running(tmp_pa
                             "yesClass": "btn btn-danger", "focused": "confirm-no"}
     assert out["kept"] == []
     assert out["cancelled"] == ["/api/jobs/j1/cancel"]
-    assert out["ended"] == []
+    assert out["streamLost"] == ["/api/jobs/j1/cancel"]
     assert out["next"] == {"no": "Cancel", "yesClass": "btn btn-primary"}
     assert out["nativeConfirms"] == 0

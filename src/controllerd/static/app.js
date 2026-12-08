@@ -45,10 +45,16 @@
   // button silently does nothing. Resolves true only for the confirm button;
   // Escape, the backdrop and the dismiss button all resolve false.
   //   opts: {title, message, yes: {label, icon, danger}, no}
+  let asking = false;  // from showModal() until the dialog's close event has run
+
   function ask(opts) {
     const dlg = document.getElementById("confirm-dialog");
     if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(window.confirm(opts.message));
-    if (dlg.open) return Promise.resolve(false);
+    // close() clears dlg.open at once but fires its close event later: a click
+    // in between must not take over the dialog (and its handlers) from the
+    // question still being answered.
+    if (asking || dlg.open) return Promise.resolve(false);
+    asking = true;
     const yes = document.getElementById("confirm-yes");
     const no = document.getElementById("confirm-no");
     const label = (text) => { const s = document.createElement("span"); s.textContent = text; return s; };
@@ -69,6 +75,7 @@
       dlg.onpointerdown = (ev) => { downOnBackdrop = ev.target === dlg; };
       dlg.onclick = (ev) => { if (ev.target === dlg && downOnBackdrop) dlg.close("no"); };
       dlg.onclose = () => {
+        asking = false;
         yes.onclick = no.onclick = dlg.onpointerdown = dlg.onclick = dlg.onclose = null;
         resolve(dlg.returnValue === "yes");
       };
@@ -366,8 +373,9 @@
       yes: { label: "Cancel job", icon: cancelBtn.querySelector("svg"), danger: true },
       no: "Keep running",
     });
-    // The job may have finished, or another one been opened, while the dialog was up.
-    if (!ok || shownJob !== job || cancelBtn.hidden) return;
+    // Cancel the job the question was about. If it finished meanwhile the
+    // server says so ("not running"); the page's view of it may be stale.
+    if (!ok) return;
     try { await post("/api/jobs/" + encodeURIComponent(job) + "/cancel"); }
     catch (err) { toast(err.message, true); }
   });
