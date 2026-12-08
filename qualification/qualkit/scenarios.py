@@ -461,6 +461,7 @@ def update_service(ctx: Context) -> str:
     (mixed) labels stay as they were."""
     qapp = ctx.service_container("qapp")
     before = bystanders(ctx, console=True)
+    ctx.note_image((ctx.inspect(CONSOLE_CONTAINER) or {}).get("Image", ""))
     ctx.note_image(qapp.get("Image", ""))
     new = push_change(ctx, "qapp", "VERSION", "2\n", "qapp: version 2")
     ctx.must(console_exec(ctx, "controllerd", "update", "--no-prompt", "--wait-lock", "120", timeout=1200),
@@ -515,6 +516,7 @@ def self_update_helper(ctx: Context) -> str:
     lock_inode = lock.stat().st_ino
     old = ctx.inspect(CONSOLE_CONTAINER) or {}
     old_id, old_image = old.get("Id", ""), old.get("Image", "")
+    ctx.note_image(old_image)  # superseded below: the teardown removes it too
     old_ip = ctx.container_ip(old, ctx.default_network())
     watched = self_update_bystanders(ctx)
     before = bystanders(ctx, watched)

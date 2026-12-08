@@ -49,6 +49,13 @@ RUN_ID = "4242-1-abcdef"
 PROJECT = project_name(RUN_ID)
 
 
+@pytest.fixture(autouse=True)
+def _no_teardown_settle(monkeypatch):
+    """The real teardown waits SETTLE_SECONDS for requests Docker accepted
+    before their client was killed; the fake daemon has none."""
+    monkeypatch.setattr(teardown, "SETTLE_SECONDS", 0, raising=False)
+
+
 # -- a fake daemon -----------------------------------------------------------------------------
 
 class FakeDaemon:
@@ -1168,6 +1175,7 @@ def test_an_image_the_helper_tags_during_teardown_is_removed_or_caught(tmp_path)
     ctx = make_ctx(tmp_path, d)
     ctx.preexisting = teardown.snapshot(ctx)
     d.add("image", "sha256:a", {}, "controllerd:local")
+    ctx.note_image("sha256:a")  # as the fixture records it after build.sh (Codex r11)
     d.add("container", "c-helper", {}, "controllerd-self-update-20260101-000000-abc123")
 
     def helper_finishes_then_dies(argv, _input):
@@ -1178,11 +1186,44 @@ def test_an_image_the_helper_tags_during_teardown_is_removed_or_caught(tmp_path)
     d.handlers.append((lambda a: a[1:2] == ["kill"], helper_finishes_then_dies))
     teardown.teardown(ctx)
     assert "sha256:b" not in d.ids("image"), "the image the helper tagged was left behind"
+    assert "sha256:a" not in d.ids("image"), "the superseded console image was left behind"
     assert teardown.verify_scope(ctx)[0]
     # Tagged after the teardown looked (it can't be removed): the scope check says so.
     d.add("image", "sha256:c", {}, "controllerd:local")
     ok, detail = teardown.verify_scope(ctx)
     assert not ok and "image" in detail, detail
+
+
+def test_teardown_sweeps_again_for_resources_created_after_the_kills(tmp_path):
+    """Codex r11: a container the daemon was still creating when its client
+    was killed can appear after the first sweep; the teardown looks again."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    populate_run(d)
+    late = []
+
+    def lands_after_compose_down(argv, _input):
+        res = d.answer(argv)
+        if not late:
+            late.append(True)
+            d.add("container", "c-late", {PROJECT_LABEL: PROJECT}, f"{PROJECT}-qapp-2")
+        return res
+
+    d.handlers.append((lambda a: a[1:2] == ["compose"] and "down" in a, lands_after_compose_down))
+    assert teardown.teardown(ctx) == []
+    assert "c-late" not in d.ids("container"), "a container created during the teardown was left behind"
+    assert teardown.verify_scope(ctx)[0]
+
+
+def test_every_console_image_the_run_sees_is_recorded(tmp_path):
+    """Codex r11: a console image superseded by a later rebuild must still be
+    recorded, so the teardown removes it."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    d.add("image", "sha256:first", {}, "controllerd:local")
+    fixture.note_console_image(ctx)
+    assert "sha256:first" in ctx.images
 
 
 def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):

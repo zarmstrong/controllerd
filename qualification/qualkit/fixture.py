@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Tuple
 
 from .context import Context
 from .errors import ScenarioFailed
-from .layout import CONSOLE_CONTAINER, Layout, placeholders
+from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, Layout, placeholders
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "owner"
 _PLACEHOLDER = re.compile(r"@@[A-Z_]+@@")
@@ -134,9 +134,20 @@ def setup(ctx: Context) -> str:
     ), "docker compose -f tfd.yml up")
     ctx.must(ctx.runner.run(["bash", str(lay.console / "build.sh")], timeout=1500, cwd=str(lay.console)),
              "/opt/controllerd/build.sh")
+    note_console_image(ctx)
     wait_healthy(ctx, timeout=300)
     wait_exited(ctx, "qjob", timeout=120)
     return f"project {ctx.project}: console, qproxy, qapp, qjob (exited), qtfd (started from tfd.yml)"
+
+
+def note_console_image(ctx: Context) -> None:
+    """Record the image now tagged controllerd:local (built without a run
+    label) for the teardown: every console image the run sees is recorded,
+    so one superseded later (by an update or the self-update) is still
+    removed and checked."""
+    info = ctx.inspect(CONSOLE_IMAGE, "image") or {}
+    if info.get("Id"):
+        ctx.note_image(info["Id"])
 
 
 def wait_healthy(ctx: Context, timeout: float, not_id: str = "") -> dict:

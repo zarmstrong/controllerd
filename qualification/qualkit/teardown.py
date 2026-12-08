@@ -17,6 +17,7 @@ hold resources this run knows nothing about."""
 from __future__ import annotations
 
 import os
+import time
 from typing import Dict, List, Set, Tuple
 
 from .context import Context
@@ -25,6 +26,7 @@ from .layout import CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
 
 KINDS = ("container", "network", "volume", "image")
 CONSOLE_SERVICE = "controllerd"  # its compose service name in compose.yaml
+SETTLE_SECONDS = 5.0  # for requests the daemon accepted before their client was killed
 RUN_TAGS = (CONSOLE_IMAGE,)  # controllerd:local, built by build.sh and the self-update helper
 
 
@@ -162,18 +164,33 @@ def teardown(ctx: Context) -> List[str]:
         for image_id in fixed_tag_ids(ctx):
             ctx.note_image(image_id)
 
+    def removals():
+        step("fixed tags", fixed_tags)
+        # Containers before compose down, with their anonymous volumes (rm -v
+        # never takes a named one). compose down then runs WITHOUT -v: it would
+        # remove every named volume the project declares, including one that
+        # existed before the run and that compose merely reused by name; named
+        # volumes go through the scoped, snapshot-aware removal below instead.
+        step("containers", remove("container", ["docker", "rm", "-f", "-v"]))
+        step("compose down", compose_down)
+        step("networks", remove("network", ["docker", "network", "rm"]))
+        step("volumes", remove("volume", ["docker", "volume", "rm", "-f"]))
+        step("images", remove("image", ["docker", "image", "rm", "-f"]))
+
     step("console", kill_console)
-    step("fixed tags", fixed_tags)
-    # Containers before compose down, with their anonymous volumes (rm -v
-    # never takes a named one). compose down then runs WITHOUT -v: it would
-    # remove every named volume the project declares, including one that
-    # existed before the run and that compose merely reused by name; named
-    # volumes go through the scoped, snapshot-aware removal below instead.
-    step("containers", remove("container", ["docker", "rm", "-f", "-v"]))
-    step("compose down", compose_down)
-    step("networks", remove("network", ["docker", "network", "rm"]))
-    step("volumes", remove("volume", ["docker", "volume", "rm", "-f"]))
-    step("images", remove("image", ["docker", "image", "rm", "-f"]))
+    removals()
+    # Killing a client doesn't cancel a request the daemon already accepted
+    # (a container still being created when compose or the helper died): let
+    # such requests land, then sweep again if anything of the run appeared.
+    if SETTLE_SECONDS:
+        time.sleep(SETTLE_SECONDS)
+    try:
+        late = any(owned(ctx, kind) for kind in KINDS) or bool(fixed_tag_ids(ctx))
+    except (CommandTimeout, DeadlineExceeded, RuntimeError, OSError) as exc:
+        problems.append(f"re-checking after the settle: {ctx.redact(str(exc))}")
+        late = False
+    if late:
+        removals()
     return problems
 
 
