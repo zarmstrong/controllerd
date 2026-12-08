@@ -1142,6 +1142,49 @@ def test_teardown_removes_the_console_image_nobody_recorded(tmp_path):
     assert "sha256:old" in d3.ids("image")
 
 
+def test_a_failed_snapshot_removes_nothing(tmp_path):
+    """Codex r8: without the pre-run snapshot nothing tells an older
+    controllerd:local from the run's; the run stopped before creating
+    anything, so the teardown removes nothing."""
+    d = FakeDaemon()
+    populate_unrelated(d)
+    d.add("image", "sha256:old", {}, "controllerd:local")
+
+    def broken_snapshot(c):
+        raise RuntimeError("listing images failed: daemon hiccup")
+
+    ctx = make_ctx(tmp_path, d)
+    code, doc = execute(tmp_path, d, ctx, local_registry(("fine", lambda c: "ok", ())), snapshot=broken_snapshot)
+    assert "sha256:old" in d.ids("image"), "a pre-existing image was removed"
+    assert destructive_calls(d) == []
+    assert code == errors.EXIT_FAIL and steps(doc)["teardown_scope"]["status"] == FAIL
+
+
+def test_an_image_the_helper_tags_during_teardown_is_removed_or_caught(tmp_path):
+    """Codex r8: a running self-update helper may tag a new controllerd:local
+    before it is killed; the teardown looks for the tag after the kills, and
+    the scope check looks again."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.add("image", "sha256:a", {}, "controllerd:local")
+    d.add("container", "c-helper", {}, "controllerd-self-update-20260101-000000-abc123")
+
+    def helper_finishes_then_dies(argv, _input):
+        d.res["image"]["sha256:a"]["name"] = ""  # the tag moves to the new build
+        d.add("image", "sha256:b", {}, "controllerd:local")
+        return d.answer(argv)
+
+    d.handlers.append((lambda a: a[1:2] == ["kill"], helper_finishes_then_dies))
+    teardown.teardown(ctx)
+    assert "sha256:b" not in d.ids("image"), "the image the helper tagged was left behind"
+    assert teardown.verify_scope(ctx)[0]
+    # Tagged after the teardown looked (it can't be removed): the scope check says so.
+    d.add("image", "sha256:c", {}, "controllerd:local")
+    ok, detail = teardown.verify_scope(ctx)
+    assert not ok and "image" in detail, detail
+
+
 def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):
     """Codex r5: image removal errors are tolerated in the teardown, so the
     scope check must notice a recorded (unlabelled) image that is still there."""

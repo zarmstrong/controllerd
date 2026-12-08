@@ -178,12 +178,19 @@ def execute(
         ctx.runner = ctx.runner.with_deadline(budget)
         ctx.runner.log("== teardown")
         t0 = time.monotonic()
-        try:
-            problems = remove(ctx)
-        except Exception as exc:  # noqa: BLE001 - recorded; the scope check still runs
-            problems = [describe(exc)]
-        results.record("teardown", FAIL if problems else PASS, time.monotonic() - t0,
-                       "; ".join(problems) or "fixture project and labelled resources removed", TEARDOWN_DOC)
+        if not have_snapshot:
+            # The snapshot is taken before setup: without it nothing was
+            # created, and nothing could tell the run's resources from older
+            # ones (an existing controllerd:local), so nothing is removed.
+            results.record("teardown", PASS, 0.0, "nothing to remove: the run stopped before the pre-run "
+                           "snapshot, so before creating anything", TEARDOWN_DOC)
+        else:
+            try:
+                problems = remove(ctx)
+            except Exception as exc:  # noqa: BLE001 - recorded; the scope check still runs
+                problems = [describe(exc)]
+            results.record("teardown", FAIL if problems else PASS, time.monotonic() - t0,
+                           "; ".join(problems) or "fixture project and labelled resources removed", TEARDOWN_DOC)
         t0 = time.monotonic()
         if have_snapshot:
             try:

@@ -85,6 +85,17 @@ def helper_ids(ctx: Context) -> Set[str]:
     return found
 
 
+def fixed_tag_ids(ctx: Context) -> Set[str]:
+    """IDs of the run's fixed tags (controllerd:local) when the run made them."""
+    found = set()
+    for tag in RUN_TAGS:
+        res = ctx.runner.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", tag], timeout=60, quiet=True)
+        image_id = res.out.strip() if res.ok else ""
+        if image_id and image_id not in ctx.preexisting.get("image", set()):
+            found.add(image_id)
+    return found
+
+
 def teardown(ctx: Context) -> List[str]:
     """Remove this run's resources. Every step runs even if one before it
     failed. Returns the problems met (empty = clean)."""
@@ -141,15 +152,12 @@ def teardown(ctx: Context) -> List[str]:
         # compose.yaml is used unmodified): recorded here, so they are removed
         # and checked even when the run failed before a scenario recorded
         # them (console never healthy, a self-update that failed half-way).
-        for tag in RUN_TAGS:
-            res = ctx.runner.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", tag],
-                                 timeout=60, quiet=True)
-            image_id = res.out.strip() if res.ok else ""
-            if image_id and image_id not in ctx.preexisting.get("image", set()) and image_id not in ctx.images:
-                ctx.images.append(image_id)
+        # After the kills: a helper can't tag another one meanwhile.
+        for image_id in fixed_tag_ids(ctx):
+            ctx.note_image(image_id)
 
-    step("fixed tags", fixed_tags)
     step("console", kill_console)
+    step("fixed tags", fixed_tags)
     # Containers before compose down, with their anonymous volumes (rm -v
     # never takes a named one). compose down then runs WITHOUT -v: it would
     # remove every named volume the project declares, including one that
@@ -176,6 +184,7 @@ def verify_scope(ctx: Context) -> Tuple[bool, str]:
             # where one that is still there gets caught.
             present = _ids(ctx, "image")
             mine |= {i for i in ctx.images if i in present and i not in ctx.preexisting.get("image", set())}
+            mine |= fixed_tag_ids(ctx)  # one tagged after the teardown looked
         if mine:
             left.append(f"{len(mine)} {kind}(s)")
         if ctx.preexisting.get(kind):
