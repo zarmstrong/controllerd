@@ -1,0 +1,171 @@
+{
+  "captured": "captured with docker Docker version 29.10.0, build fdd4b8e, compose 5.8.0",
+  "compose_version": "5.8.0",
+  "docker_version": "Docker version 29.10.0, build fdd4b8e",
+  "placeholder_root": "/fixture/root",
+  "placeholder_tmp": "/fixture/tmp",
+  "scenarios": {
+    "base": {
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--format",
+            "json"
+          ],
+          "stdout": "config.json"
+        },
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--environment"
+          ],
+          "stdout": "environment.txt"
+        }
+      ],
+      "compose_disable_env_file": false,
+      "cwd": "base/project",
+      "env_set": {},
+      "files": {
+        ".env": "3e5c1638c3431dfd6c431be3e928f97f0bf8cb1907fb2f4a15f2673ccd88b446",
+        "app/Dockerfile": "bb57c7da220a8753d7bdabac0d3afdb6efa742e4c736c5bc93ab40dfd5e23b9b",
+        "docker-compose.yml": "56213c3383f578d40c2bb58f0d54923758a90d7b5faf2fff81466d350857b811",
+        "parts/extra.yml": "02a540a74ec1a5e5e6577f0c1c5594c6809c85ccfda232913cc81c7bad82e8b8"
+      },
+      "outputs": {
+        "config.json": "0ef3da66118f6bec371dbaa60299fe8c8a8f2a52c25ee54611d66b4b1901ba98",
+        "environment.txt": "2ddffe52500207dd070e85a07f06836bb7b809f11c6e84be29e4cc15fe125094"
+      }
+    },
+    "dotenv-changed": {
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--format",
+            "json"
+          ],
+          "stdout": "config.json"
+        },
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--environment"
+          ],
+          "stdout": "environment.txt"
+        }
+      ],
+      "compose_disable_env_file": false,
+      "cwd": "dotenv-changed/project",
+      "env_set": {},
+      "files": {
+        ".env": "1ea97e4b5a306c077fca3c224b9c45f2a3f07a39f6cb48859c6f91e94d61dda1",
+        "app/Dockerfile": "bb57c7da220a8753d7bdabac0d3afdb6efa742e4c736c5bc93ab40dfd5e23b9b",
+        "docker-compose.yml": "56213c3383f578d40c2bb58f0d54923758a90d7b5faf2fff81466d350857b811",
+        "parts/extra.yml": "02a540a74ec1a5e5e6577f0c1c5594c6809c85ccfda232913cc81c7bad82e8b8"
+      },
+      "outputs": {
+        "config.json": "3ce9a9654856bbeccc4e00b7045cb15d4fb1101174cdea6384ca1cfd0f92f1b7",
+        "environment.txt": "c9dd92c40ae523fbbe0586890a7893e395feeacc48e9648f8e7404cb38303710"
+      }
+    },
+    "dotenv-disabled": {
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--format",
+            "json"
+          ],
+          "stdout": "config.json"
+        },
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--environment"
+          ],
+          "stdout": "environment.txt"
+        }
+      ],
+      "compose_disable_env_file": true,
+      "cwd": "dotenv-disabled/project",
+      "env_set": {
+        "COMPOSE_DISABLE_ENV_FILE": "1"
+      },
+      "files": {
+        ".env": "3e5c1638c3431dfd6c431be3e928f97f0bf8cb1907fb2f4a15f2673ccd88b446",
+        "app/Dockerfile": "bb57c7da220a8753d7bdabac0d3afdb6efa742e4c736c5bc93ab40dfd5e23b9b",
+        "docker-compose.yml": "56213c3383f578d40c2bb58f0d54923758a90d7b5faf2fff81466d350857b811",
+        "parts/extra.yml": "02a540a74ec1a5e5e6577f0c1c5594c6809c85ccfda232913cc81c7bad82e8b8"
+      },
+      "outputs": {
+        "config.json": "648c781d3b0ff18efd4ff3d04ecdf29c5988a20048ddc0aa4266796864424b78",
+        "environment.txt": "0591986541f41328dbb011943312d6e2d1958226aa4c9970845ccb23764b3333"
+      }
+    },
+    "include-changed": {
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--format",
+            "json"
+          ],
+          "stdout": "config.json"
+        },
+        {
+          "argv": [
+            "docker",
+            "compose",
+            "--profile",
+            "*",
+            "config",
+            "--environment"
+          ],
+          "stdout": "environment.txt"
+        }
+      ],
+      "compose_disable_env_file": false,
+      "cwd": "include-changed/project",
+      "env_set": {},
+      "files": {
+        ".env": "3e5c1638c3431dfd6c431be3e928f97f0bf8cb1907fb2f4a15f2673ccd88b446",
+        "app/Dockerfile": "bb57c7da220a8753d7bdabac0d3afdb6efa742e4c736c5bc93ab40dfd5e23b9b",
+        "docker-compose.yml": "56213c3383f578d40c2bb58f0d54923758a90d7b5faf2fff81466d350857b811",
+        "parts/extra.yml": "a0c64ac635ad501422f07c7b82b27d21033f9c618a0e422210de6b1b59c94ddf"
+      },
+      "outputs": {
+        "config.json": "28a15ad066fb948265b6d2336bfba6787dd95e37f0d1daef0e27310a1189a292",
+        "environment.txt": "a900f84e55524f2ae9fd7f6c24fd287042de32149b7b6bc8ac6f4d03eded3684"
+      }
+    }
+  }
+}

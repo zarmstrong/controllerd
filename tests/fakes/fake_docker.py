@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""A fake `docker` executable for subprocess tests (stdlib only).
+
+Installed on PATH as `docker` by a wrapper script (see install()). It never
+talks to a daemon: it replays canned answers from FAKE_DOCKER_DIR and appends
+every call to FAKE_DOCKER_LOG (one JSON line: argv and cwd).
+
+Read-only commands it answers:
+  docker --version | docker version ...      a fixed fake version
+  docker compose [--profile *] version        a fixed fake version
+  docker compose [--profile *] config --format json   <dir>/config.json
+  docker compose [--profile *] config --environment   <dir>/environment.txt
+  docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
+  docker inspect [--type container] [--] NAME...      matching items of <dir>/inspect.json
+  docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
+  docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
+
+Changing commands (compose up/build/pull, run, rm) are answered (exit 0,
+logged) only with FAKE_DOCKER_MUTATIONS=1. Anything else exits 97.
+
+FAKE_DOCKER_SLEEP="<word>:<seconds>" sleeps before answering a call whose
+argv contains <word> (for cancellation tests); FAKE_DOCKER_PIDS, if set, is
+a file the fake appends its pid to.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+REFUSED = 97
+VERSION = "0.0.0-fake"
+
+
+def _dir() -> str:
+    d = os.environ.get("FAKE_DOCKER_DIR", "")
+    if not d:
+        sys.stderr.write("fake docker: FAKE_DOCKER_DIR is not set\n")
+        sys.exit(REFUSED)
+    return d
+
+
+def _read(name: str, default: str = "") -> str:
+    path = os.path.join(_dir(), name)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return default
+
+
+def _refuse(argv) -> int:
+    sys.stderr.write("fake docker refuses: docker " + " ".join(argv) + "\n")
+    return REFUSED
+
+
+def _strip_profiles(args):
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == "--profile" and i + 1 < len(args):
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _select(items, names, key):
+    wanted = [n for n in names if n != "--"]
+    return [it for it in items if key(it) in wanted]
+
+
+def _compose(args, argv) -> int:
+    args = _strip_profiles(args)
+    if not args:
+        return _refuse(argv)
+    sub, rest = args[0], args[1:]
+    if sub == "version":
+        print(VERSION if "--short" in rest else f"Docker Compose version v{VERSION}")
+        return 0
+    if sub == "config" and rest == ["--format", "json"]:
+        sys.stdout.write(_read("config.json", "{}"))
+        return 0
+    if sub == "config" and rest == ["--environment"]:
+        sys.stdout.write(_read("environment.txt"))
+        return 0
+    if sub == "ps" and rest in (["--format", "json"], ["--all", "--format", "json"]):
+        sys.stdout.write(_read("ps.json", "[]"))
+        return 0
+    if sub in ("up", "build", "pull") and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":
+        print(f"fake docker compose {sub}: {' '.join(rest)}")
+        return int(os.environ.get("FAKE_DOCKER_BUILD_CODE", "0")) if sub in ("up", "build") else 0
+    return _refuse(argv)
+
+
+def _inspect(args) -> int:
+    items = json.loads(_read("inspect.json", "[]"))
+    fmt = None
+    names = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--format", "-f") and i + 1 < len(args):
+            fmt = args[i + 1]
+            i += 2
+            continue
+        if a == "--type" and i + 1 < len(args):
+            i += 2
+            continue
+        if a != "--":
+            names.append(a)
+        i += 1
+    found = _select(items, names, lambda it: str(it.get("Name", "")).lstrip("/"))
+    if fmt is not None:
+        if not found:
+            sys.stderr.write("Error: No such object\n")
+            return 1
+        if fmt == "{{.Image}}":
+            print(found[0].get("Image", ""))
+        elif fmt == "{{.State.Status}}":
+            print((found[0].get("State") or {}).get("Status", ""))
+        else:
+            return _refuse(["inspect", "--format", fmt])
+        return 0
+    print(json.dumps(found))
+    if len(found) < len(names):
+        sys.stderr.write("Error: No such object\n")
+        return 1
+    return 0
+
+
+def _image_inspect(args) -> int:
+    items = json.loads(_read("images.json", "[]"))
+    names = [a for a in args if a != "--"]
+    found = [it for it in items if it.get("Id", "") in names or set(it.get("RepoTags") or []) & set(names)]
+    print(json.dumps(found))
+    if len(found) < len(names):
+        sys.stderr.write("Error: No such image\n")
+        return 1
+    return 0
+
+
+def main(argv) -> int:
+    log = os.environ.get("FAKE_DOCKER_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"argv": argv, "cwd": os.getcwd()}) + "\n")
+    pids = os.environ.get("FAKE_DOCKER_PIDS")
+    if pids:
+        with open(pids, "a", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+    word, _, secs = os.environ.get("FAKE_DOCKER_SLEEP", "").partition(":")
+    if word and word in argv:
+        time.sleep(float(secs or 60))
+    if argv in (["--version"], ["-v"]):
+        print(f"Docker version {VERSION}, build fake")
+        return 0
+    if argv[:1] == ["compose"]:
+        return _compose(argv[1:], argv)
+    if argv[:1] == ["inspect"]:
+        return _inspect(argv[1:])
+    if argv[:2] == ["image", "inspect"]:
+        return _image_inspect(argv[2:])
+    if argv[:1] in (["run"], ["rm"]) and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":
+        print(f"fake docker {argv[0]}")
+        return 0
+    return _refuse(argv)
+
+
+def install(bin_dir: str, python: str = sys.executable) -> str:
+    """Write an executable `docker` wrapper into bin_dir that runs this fake
+    with `python`. Returns the wrapper's path."""
+    os.makedirs(bin_dir, exist_ok=True)
+    path = os.path.join(bin_dir, "docker")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(f'#!/bin/sh\nexec "{python}" -I "{os.path.abspath(__file__)}" "$@"\n')
+    os.chmod(path, 0o755)
+    return path
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

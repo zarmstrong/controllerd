@@ -1,4 +1,6 @@
+import ipaddress
 import os
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -7,9 +9,109 @@ import pytest
 
 from controllerd.config import Settings
 
+# Hermetic tests (AGENTS.md, "Tests and real Docker"): every test runs with a
+# sanitized environment, a `docker` on PATH that refuses and reports any call,
+# no connections beyond loopback and sockets under the pytest temp root, and
+# settings that can only resolve to temporary directories.
+
+# Exit code of the docker guard stub (the same code the fake docker uses to refuse).
+DOCKER_STUB_EXIT = 97
+_SANITIZED_PREFIXES = ("CONTROLLERD_", "COMPOSE_", "DOCKER_", "GIT_")
+_SANITIZED_NAMES = {"SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                    # git reads its global attributes file from here (Git.normalizes)
+                    "XDG_CONFIG_HOME"}
+_PROXY_NAMES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+
+def sanitize_env(monkeypatch) -> None:
+    """Remove every variable that could point a test at production, Docker,
+    credentials or a proxy (the fixture then sets the safe ones)."""
+    for name in list(os.environ):
+        if name.startswith(_SANITIZED_PREFIXES) or name in _SANITIZED_NAMES or name.lower() in _PROXY_NAMES:
+            monkeypatch.delenv(name, raising=False)
+
+
+def write_docker_stub(bin_dir: Path, log: Path) -> Path:
+    """An executable `docker` that logs its argv and refuses (exit 97)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "docker"
+    stub.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$*\" >> '{log}'\n"
+        "echo \"controllerd tests: real docker is not allowed (docker $*)\" >&2\n"
+        f"exit {DOCKER_STUB_EXIT}\n"
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def _loopback(host) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    host = str(host).split("%", 1)[0]
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False  # a name to resolve: anything but localhost may leave the host
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def connect_allowed(family, address, tmp_root: str) -> bool:
+    """Loopback (127.0.0.0/8, ::1) or a unix socket under the pytest temp root."""
+    if family == getattr(socket, "AF_UNIX", None):
+        path = os.fsdecode(address) if isinstance(address, (str, bytes)) else ""
+        if not path or path.startswith("\0"):
+            return False  # abstract namespace: not a path under the temp root
+        real = os.path.realpath(path)
+        return real == tmp_root or real.startswith(tmp_root.rstrip("/") + "/")
+    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
+        return _loopback(address[0])
+    return False
+
+
+def install_network_guard(monkeypatch, tmp_root: str) -> None:
+    real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
+
+    def check(sock, address):
+        if not connect_allowed(sock.family, address, tmp_root):
+            raise AssertionError(f"test tried to connect to {address!r} (family {sock.family!r})")
+
+    def connect(self, address):
+        check(self, address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        check(self, address)
+        return real_connect_ex(self, address)
+
+    real_create_connection = socket.create_connection
+    real_getaddrinfo = socket.getaddrinfo
+
+    def create_connection(address, *a, **kw):
+        # Checked before name resolution, which would already leave the host.
+        if not _loopback(address[0]):
+            raise AssertionError(f"test tried to connect to {address!r}")
+        return real_create_connection(address, *a, **kw)
+
+    def getaddrinfo(host, *a, **kw):
+        if host is not None and not _loopback(host):
+            raise AssertionError(f"test tried to resolve {host!r}")
+        return real_getaddrinfo(host, *a, **kw)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+
 
 @pytest.fixture(autouse=True)
-def git_env(tmp_path_factory, monkeypatch):
+def git_env(tmp_path_factory, monkeypatch, request):
+    sanitize_env(monkeypatch)
     home = tmp_path_factory.mktemp("home")
     cfg = home / ".gitconfig"
     cfg.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
@@ -18,6 +120,23 @@ def git_env(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     # Never the real .env: it holds the live Discord webhook.
     monkeypatch.setenv("CONTROLLERD_ENV_FILE", str(home / "no.env"))
+    # Never /opt or the repo's data/: Settings.from_env() resolves only temp dirs.
+    env_root = home / "controllerd"
+    (env_root / "opt").mkdir(parents=True)
+    monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(env_root / "data"))
+    monkeypatch.setenv("CONTROLLERD_COMPOSE_DIR", str(env_root / "compose"))
+    monkeypatch.setenv("CONTROLLERD_REPO_ROOT", str(env_root / "opt"))
+    # Never a Docker daemon or its credentials.
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/controllerd-tests.sock")
+    (home / "docker-config").mkdir()
+    monkeypatch.setenv("DOCKER_CONFIG", str(home / "docker-config"))
+    # Never the real docker CLI: a stub that refuses and reports any call.
+    stub_log = home / "docker-stub.log"
+    write_docker_stub(home / "bin", stub_log)
+    monkeypatch.setenv("PATH", f"{home / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}")
+    # Never an outside network connection (loopback and temp sockets only).
+    tmp_root = os.path.realpath(str(tmp_path_factory.getbasetemp()))
+    install_network_guard(monkeypatch, tmp_root)
     # Never a real registry or GitHub: tests use fakes (test_images.py).
     import controllerd.registry
 
@@ -25,6 +144,19 @@ def git_env(tmp_path_factory, monkeypatch):
         raise AssertionError(f"test tried to reach {url}")
 
     monkeypatch.setattr(controllerd.registry, "_request", no_network)
+    # Production-path guard: what the CLI would resolve is temporary.
+    resolved = Settings.from_env()
+    for name in ("data_dir", "compose_dir", "repo_root"):
+        value = os.path.realpath(str(getattr(resolved, name)))
+        assert value.startswith(tmp_root + "/"), f"Settings.from_env().{name} resolves outside the test temp root: {value}"
+    yield
+    if stub_log.exists() and request.node.get_closest_marker("allow_docker_stub") is None:
+        calls = stub_log.read_text().strip()
+        pytest.fail(
+            "the test ran the real `docker` CLI (caught by the conftest stub; use FakeDocker, a fake "
+            f"`_compose`, or tests/fakes/fake_docker.py):\n{calls}",
+            pytrace=False,
+        )
 
 
 def git(path, *args):

@@ -22,3 +22,23 @@ jobs:
         run: |
           python -m venv /tmp/bare
           PYTHONPATH=src /tmp/bare/bin/python -m controllerd --help
+
+  # The CLI (everything but `serve`) on interpreters with no third-party
+  # packages, as on the host: stdlib unittest only (tests/bare).
+  bare:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Bare suite (a venv with no packages)
+        run: |
+          python -m venv /tmp/bare
+          PYTHONPATH=src /tmp/bare/bin/python -m unittest discover -s tests/bare -t .
+      - name: CLI runs on a bare python3 (no third-party packages)
+        run: PYTHONPATH=src /tmp/bare/bin/python -m controllerd --help

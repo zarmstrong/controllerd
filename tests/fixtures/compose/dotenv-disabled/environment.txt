@@ -1,0 +1,10 @@
+COMPOSE_DISABLE_ENV_FILE=1
+COMPOSE_PROJECT_NAME=cdtest
+DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=docker
+DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_4d6b5256f41b943e85e63142db222c1e
+DOCKER_CONFIG=/fixture/tmp/docker-config
+DOCKER_HOST=unix:///nonexistent/capture.sock
+HOME=/fixture/tmp/home
+LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PWD=/fixture/root

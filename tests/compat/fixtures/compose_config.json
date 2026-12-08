@@ -1,0 +1,73 @@
+{
+  "name": "stack",
+  "secrets": {
+    "envsecret": {
+      "environment": "API_KEY"
+    },
+    "filesecret": {
+      "file": "/fixture/stack/secret.txt"
+    }
+  },
+  "services": {
+    "app": {
+      "build": {
+        "additional_contexts": {
+          "assets": "/fixture/stack/assets",
+          "base": "service:base",
+          "remote": "https://example.com/r.git"
+        },
+        "args": {
+          "FLAVOR": null,
+          "MODE": "x"
+        },
+        "context": "/fixture/stack/app",
+        "dockerfile": "Dockerfile",
+        "secrets": [
+          {
+            "source": "filesecret"
+          },
+          {
+            "source": "envsecret"
+          }
+        ],
+        "target": "prod"
+      },
+      "depends_on": {
+        "db": {
+          "condition": "service_started"
+        }
+      },
+      "labels": [
+        "a=b",
+        "controllerd.source=https://github.com/example/app"
+      ]
+    },
+    "base": {
+      "build": {
+        "context": "/fixture/stack/base",
+        "dockerfile_inline": "FROM scratch\n"
+      },
+      "platform": "linux/arm64"
+    },
+    "db": {
+      "image": "postgres:16",
+      "network_mode": "service:app",
+      "pull_policy": "always",
+      "volumes_from": [
+        "base",
+        "container:other:ro"
+      ]
+    },
+    "dollar": {
+      "image": "registry.example.com/x:$$1"
+    },
+    "plain": {
+      "build": "/fixture/stack/plain"
+    },
+    "remote": {
+      "build": {
+        "context": "https://github.com/example/remote.git"
+      }
+    }
+  }
+}

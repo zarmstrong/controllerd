@@ -1,0 +1,8 @@
+name: cdtest
+include:
+  - parts/extra.yml
+services:
+  app:
+    build:
+      context: ./app
+      args: [FLAVOR]

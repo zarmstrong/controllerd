@@ -1,0 +1,44 @@
+{
+  "built": {
+    "app": {
+      "assumed": false,
+      "at": 1790000000,
+      "config": "0123456789abcdef",
+      "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "modes": "ffffffffffffffffffffffffffffffff",
+      "repo": "/fixture/opt/stack",
+      "sha": "1111111111111111111111111111111111111111",
+      "tree": ""
+    },
+    "side": {
+      "assumed": false,
+      "at": 1790000000,
+      "config": "",
+      "image": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "modes": "",
+      "repo": "/fixture/opt/side",
+      "sha": "1111111111111111111111111111111111111111",
+      "tree": "changed-during-build"
+    },
+    "web": {
+      "assumed": true,
+      "at": 1790000000,
+      "config": "fedcba9876543210",
+      "image": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "modes": "00000000000000000000000000000000",
+      "repo": "/fixture/opt/stack",
+      "sha": "1111111111111111111111111111111111111111",
+      "tree": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "worker": {
+      "assumed": false,
+      "at": 1790000000,
+      "config": "",
+      "image": "",
+      "modes": "",
+      "repo": "/fixture/opt/stack",
+      "sha": "1111111111111111111111111111111111111111",
+      "tree": "build-incomplete"
+    }
+  }
+}

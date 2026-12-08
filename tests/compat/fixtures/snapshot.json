@@ -1,0 +1,110 @@
+{
+  "checked_at": 1790000000,
+  "fetched": false,
+  "images": [
+    {
+      "blockers": [],
+      "changelog": null,
+      "error": "never checked against the registry; run a check",
+      "installed": {
+        "created": 4070908800.0,
+        "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "id": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "revision": "",
+        "source": "",
+        "version": "16.4"
+      },
+      "kind": "image",
+      "label": "Error",
+      "local_id": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "name": "postgres:16",
+      "newer_count": 0,
+      "newer_tags": [],
+      "notes": [],
+      "path": "image:postgres:16",
+      "pinned": false,
+      "ref": "postgres:16",
+      "remote": null,
+      "remote_checked_at": 1790000000,
+      "repository": "postgres",
+      "services": [
+        "db"
+      ],
+      "source_url": "",
+      "stale_services": [],
+      "state": "error",
+      "tag": "16",
+      "tag_changelog": null,
+      "web_url": "https://hub.docker.com/_/postgres"
+    }
+  ],
+  "images_error": "",
+  "repos": [
+    {
+      "ahead": 0,
+      "auto": true,
+      "behind": 1,
+      "blockers": [],
+      "branch": "main",
+      "default_branch": "main",
+      "default_elsewhere": null,
+      "error": "",
+      "head": "9a0122a5175e05000ecabd39f424837dff0e9283",
+      "head_subject": "init",
+      "incoming": [
+        {
+          "author": "Fixture",
+          "sha": "8e1cc79202bf60a3e035af78c426705cb563a928",
+          "subject": "Upstream change",
+          "time": 1767323045
+        }
+      ],
+      "label": "Update available",
+      "name": "/fixture/opt/stack",
+      "notes": [],
+      "on_default": true,
+      "path": "/fixture/opt/stack",
+      "remote_default": null,
+      "remote_head": "8e1cc79202bf60a3e035af78c426705cb563a928",
+      "services": [
+        "app",
+        "web"
+      ],
+      "stale_services": [],
+      "state": "update",
+      "tracked_changes": 0,
+      "untracked": 0,
+      "web_url": ""
+    },
+    {
+      "ahead": 0,
+      "auto": false,
+      "behind": 0,
+      "blockers": [],
+      "branch": "feature",
+      "default_branch": "main",
+      "default_elsewhere": null,
+      "error": "",
+      "head": "9a0122a5175e05000ecabd39f424837dff0e9283",
+      "head_subject": "init",
+      "incoming": [],
+      "label": "Not on main",
+      "name": "/fixture/opt/side",
+      "notes": [],
+      "on_default": false,
+      "path": "/fixture/opt/side",
+      "remote_default": null,
+      "remote_head": "9a0122a5175e05000ecabd39f424837dff0e9283",
+      "services": [
+        "side"
+      ],
+      "stale_services": [],
+      "state": "off-default",
+      "tracked_changes": 0,
+      "untracked": 0,
+      "web_url": ""
+    }
+  ],
+  "skipped": [],
+  "started_at": 1790000000.0
+}

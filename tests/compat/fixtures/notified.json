@@ -1,0 +1,6 @@
+{
+  "/fixture/opt/stack": "update:8e1cc79202bf60a3e035af78c426705cb563a928",
+  "__snapshot_started_at__": 1790000000.0,
+  "image:postgres:16": "error",
+  "image:postgres:16#error": "1"
+}

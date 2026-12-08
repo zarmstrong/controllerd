@@ -1,0 +1,10 @@
+COMPOSE_PROJECT_NAME=cdtest
+DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=docker
+DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_147d15356d5ad676d40869eb5445efe9
+DOCKER_CONFIG=/fixture/tmp/docker-config
+DOCKER_HOST=unix:///nonexistent/capture.sock
+FLAVOR=from-dotenv
+HOME=/fixture/tmp/home
+LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PWD=/fixture/root
