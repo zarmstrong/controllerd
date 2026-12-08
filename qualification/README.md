@@ -78,8 +78,14 @@ python3 qualification/qualify.py --list-scenarios   # what it would run (no chec
 ```
 
 Flags: `--deadline-minutes` (default 40: setup and scenarios), and
-`--teardown-minutes` (default 6: the teardown's own budget, so it still runs
-after the deadline). Every command has its own timeout too.
+`--teardown-minutes` (default 6: the teardown's own budget for its Docker
+commands, so it still runs after the deadline). Every command has its own
+timeout too. Writing the results file is plain local file I/O that no budget
+or signal can interrupt (a blocked `fsync` can't be cut short), so keep
+`--results` on local disk, as the workflow does (`$RUNNER_TEMP`); on a
+stalled network filesystem the run can hang there. Log lines, the summary
+and the one-line startup messages never block on a stalled reader: they go
+out from a background writer and are dropped if nobody reads them.
 
 ## What it builds (the synthetic owner fixture)
 

@@ -303,19 +303,26 @@ def host_versions(runner) -> dict:
     }
 
 
+def _say(line: str) -> None:
+    """One line on stderr through the background writer (never blocks on a
+    stalled reader), then a bounded wait for it to go out."""
+    STDERR_LOG(line)
+    STDERR_LOG.flush()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """One line on stderr for anything unexpected, never a traceback (the
     teardown has run by then: execute() does it in a finally)."""
     try:
         return _main(argv)
     except Interrupted as exc:  # before the fixture started: nothing to tear down
-        print(f"qualify: interrupted ({exc}) before the fixture was set up", file=sys.stderr, flush=True)
+        _say(f"qualify: interrupted ({exc}) before the fixture was set up")
         return EXIT_INTERRUPTED
     except DeadlineExceeded as exc:  # in the guard's or the version queries: nothing to tear down
-        print(f"qualify: {exc} before the fixture was set up", file=sys.stderr, flush=True)
+        _say(f"qualify: {exc} before the fixture was set up")
         return EXIT_DEADLINE
     except Exception as exc:  # noqa: BLE001
-        print(f"qualify: internal error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        _say(f"qualify: internal error: {type(exc).__name__}: {exc}")
         return EXIT_FAIL
 
 
@@ -347,7 +354,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
             sha = guard.check_source(runner, source)
             results = Results.create(Path(args.results), redact)
         except Refusal as refusal:
-            print(refusal.line(), file=sys.stderr, flush=True)
+            _say(refusal.line())
             return refusal.code
         ctx = Context(layout=layout, runner=runner, redact=redact, deadline=deadline, source=source, sha=sha,
                       run_id=run_id, proxy_port=free_loopback_port())

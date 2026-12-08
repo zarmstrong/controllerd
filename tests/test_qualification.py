@@ -52,11 +52,19 @@ PROJECT = project_name(RUN_ID)
 class _PrintOut:
     """The summary to sys.stdout (capsys) instead of the raw fd 1 writer."""
 
+    stream = "stdout"
+
     def __call__(self, line):
-        print(line)
+        print(line, file=getattr(sys, self.stream))
 
     def flush(self, timeout=0):
         pass
+
+
+class _PrintErr(_PrintOut):
+    """main()'s one-line messages to sys.stderr (capsys) instead of fd 2."""
+
+    stream = "stderr"
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +73,7 @@ def _no_teardown_settle(monkeypatch):
     before their client was killed; the fake daemon has none."""
     monkeypatch.setattr(teardown, "SETTLE_SECONDS", 0, raising=False)
     monkeypatch.setattr(qmain, "STDOUT_OUT", _PrintOut(), raising=False)
+    monkeypatch.setattr(qmain, "STDERR_LOG", _PrintErr(), raising=False)
 
 
 # -- a fake daemon -----------------------------------------------------------------------------
@@ -1424,6 +1433,54 @@ def test_a_stalled_stdout_never_blocks_the_summary(tmp_path, monkeypatch):
     t.start()
     try:
         assert done.wait(10), "the summary blocked the run on a stalled stdout"
+    finally:
+        release.set()
+
+
+def test_readme_states_that_results_io_is_not_bounded():
+    """Codex r19: the teardown budget bounds Docker commands, not a blocked
+    fsync of the results file; the README must not claim more."""
+    text = (Path(QUALIFICATION_DIR) / "README.md").read_text()
+    assert "budget for its Docker" in text and "keep\n`--results` on local disk" in text
+
+
+def test_startup_messages_never_block_on_a_stalled_stderr(tmp_path, monkeypatch):
+    """Codex r19: a refusal (or the interrupted/deadline line) printed with a
+    blocking print hung on a stalled stderr; it goes through the writer."""
+    from qualkit import runner as qrunner
+    release = threading.Event()
+
+    class Stalled:
+        def write(self, _s):
+            release.wait(30)
+
+        def flush(self):
+            pass
+
+    def stalled_write(_fd, _data):
+        release.wait(30)
+        return 0
+
+    writer = getattr(qrunner, "_BackgroundWriter", None)
+    if writer is not None:
+        monkeypatch.setattr(qmain, "STDERR_LOG", writer(2, maxsize=4, write=stalled_write), raising=False)
+    monkeypatch.setattr(sys, "stderr", Stalled())
+    done = threading.Event()
+    got = []
+
+    def go():
+        got.append(qmain.main(["--source", str(tmp_path), "--results", str(tmp_path / "r.json")]))
+        done.set()
+
+    t = threading.Thread(target=go, daemon=True)
+    # main() installs signal handlers: only allowed on the main thread, so
+    # run the refusal path (it refuses before any docker call) with handlers stubbed.
+    monkeypatch.setattr(qmain.Signals, "install", lambda self, s: None)
+    monkeypatch.setattr(qmain.Signals, "restore", lambda self: None)
+    t.start()
+    try:
+        assert done.wait(15), "a startup message blocked on a stalled stderr"
+        assert got == [errors.REFUSALS["not-disposable"]]
     finally:
         release.set()
 
