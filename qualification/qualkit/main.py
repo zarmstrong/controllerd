@@ -203,6 +203,11 @@ def execute(
         if signals is not None and signals.received is not None and outcome == "completed":
             outcome = "interrupted"
         verdict = PASS if outcome == "completed" and all(s.status == PASS for s in results.steps) else FAIL
+        if results.write_error:
+            # An earlier write failed: what the file held meanwhile was not
+            # the run's full record, so the run can't pass.
+            verdict = FAIL
+            results.doc["results_write_error"] = results.write_error
         code = {"deadline": EXIT_DEADLINE, "interrupted": EXIT_INTERRUPTED}.get(
             outcome, EXIT_PASS if verdict == PASS else EXIT_FAIL)
         results.doc.update(
@@ -210,11 +215,16 @@ def execute(
             images=ctx.facts.get("images", {}), image_versions=ctx.facts.get("image_versions", {}),
             rollback=ctx.facts.get("rollback", {}),
         )
+        written_before = results.write_error
+        results.write_error = ""
         results.write()
         if results.write_error:
-            # The file keeps the last document that was written in full.
+            # The final write failed: the file keeps the last document written
+            # in full (without this verdict); the exit code says fail.
             code = EXIT_FAIL if code == EXIT_PASS else code
+            results.doc.update(verdict=FAIL, exit_code=code)  # for the summary below
             ctx.runner.log(f"qualify: could not write the results file: {results.write_error}")
+        results.write_error = results.write_error or written_before
         try:
             print(results.summary(), flush=True)
         except (OSError, ValueError):

@@ -90,7 +90,13 @@ def fixed_tag_ids(ctx: Context) -> Set[str]:
     found = set()
     for tag in RUN_TAGS:
         res = ctx.runner.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", tag], timeout=60, quiet=True)
-        image_id = res.out.strip() if res.ok else ""
+        if not res.ok:
+            if "no such image" in (res.err + res.out).lower():
+                continue
+            # Not "absent": unknown. The teardown reports it as a problem and
+            # the scope check fails, instead of passing over an image.
+            raise RuntimeError(f"cannot inspect {tag}: {res.tail(ctx.redact, 1)}")
+        image_id = res.out.strip()
         if image_id and image_id not in ctx.preexisting.get("image", set()):
             found.add(image_id)
     return found

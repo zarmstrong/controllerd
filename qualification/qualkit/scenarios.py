@@ -138,10 +138,14 @@ def kill_console(ctx: Context) -> None:
 
 
 def _console_running(ctx: Context):
+    return container_running(ctx, CONSOLE_CONTAINER)
+
+
+def container_running(ctx: Context, name: str):
     """True/False from a successful inspect (False also when it no longer
     exists); None when Docker can't tell (inspect failed or timed out)."""
     try:
-        res = ctx.docker("container", "inspect", "--", CONSOLE_CONTAINER, timeout=30, quiet=True)
+        res = ctx.docker("container", "inspect", "--", name, timeout=30, quiet=True)
     except CommandTimeout:
         return None
     if not res.ok:
@@ -535,8 +539,12 @@ def self_update_helper(ctx: Context) -> str:
         raise ScenarioFailed("the update did not launch a self-update helper")
 
     def done() -> str:
-        if any(ctx.inspect(n) for n in ctx.helpers):
-            raise ScenarioFailed("the helper is still running")
+        for n in ctx.helpers:
+            running = container_running(ctx, n)
+            if running is None:  # an inspect error is not "gone"
+                raise ScenarioFailed(f"cannot tell whether {n} has finished")
+            if running:
+                raise ScenarioFailed("the helper is still running")
         info = ctx.inspect(CONSOLE_CONTAINER) or {}
         if info.get("Id") == old_id or info.get("Image") == old_image:
             raise ScenarioFailed("the console was not recreated on a new image")

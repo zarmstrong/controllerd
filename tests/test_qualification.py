@@ -1238,6 +1238,62 @@ def test_a_failed_results_write_keeps_the_previous_document(tmp_path, monkeypatc
     assert sorted(p.name for p in tmp_path.iterdir()) == ["r.json"], "a temporary file was left behind"
 
 
+def test_an_earlier_failed_results_write_fails_the_verdict(tmp_path, monkeypatch, capsys):
+    """Codex r10: a write that failed mid-run and later ones that recovered
+    must not end in a document that says pass while the run exits 1."""
+    from qualkit import results as qresults
+    real = os.replace
+    calls = []
+
+    def replace_fails_once(src, dst):
+        calls.append(1)
+        if len(calls) == 2:
+            raise OSError(28, "No space left on device")
+        return real(src, dst)
+
+    monkeypatch.setattr(qresults.os, "replace", replace_fails_once)
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    code, doc = execute(tmp_path, d, ctx, local_registry(("fine", lambda c: "ok", ())))
+    assert code == errors.EXIT_FAIL
+    assert doc["verdict"] == FAIL and doc["exit_code"] == errors.EXIT_FAIL
+    assert "No space left" in doc["results_write_error"]
+    assert "verdict: fail" in capsys.readouterr().out
+
+
+def test_container_running_tells_an_inspect_error_from_gone(tmp_path):
+    """Codex r10: an inspect error is "unknown", never "the helper is gone"."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    d.handlers.append((lambda a: a[1:3] == ["container", "inspect"] and a[-1] == "h-err",
+                       lambda a, i: Result(a, 1, "", "Cannot connect to the Docker daemon")))
+    d.handlers.append((lambda a: a[1:3] == ["container", "inspect"] and a[-1] == "h-gone",
+                       lambda a, i: Result(a, 1, "", "Error response from daemon: No such container: h-gone")))
+    d.add("container", "h-up", {}, "h-up")
+    assert scenarios.container_running(ctx, "h-err") is None
+    assert scenarios.container_running(ctx, "h-gone") is False
+    assert scenarios.container_running(ctx, "h-up") is True
+
+
+def test_an_inspect_error_on_the_console_tag_is_not_absence(tmp_path):
+    """Codex r10: if controllerd:local can't be inspected, the teardown and
+    the scope check must say so rather than pass over a possible leftover."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.add("image", "sha256:built", {}, "controllerd:local")
+    d.handlers.append((lambda a: a[1:3] == ["image", "inspect"],
+                       lambda a, i: Result(a, 1, "", "Cannot connect to the Docker daemon")))
+    problems = teardown.teardown(ctx)
+    assert any("controllerd:local" in p for p in problems), problems
+    try:
+        ok, _detail = teardown.verify_scope(ctx)
+    except RuntimeError:
+        ok = False  # execute() turns this into a failed scope check
+    assert not ok
+
+
 def test_results_write_finishes_short_writes(tmp_path, monkeypatch):
     """Codex r5: os.write may write only a prefix (disk full, quota); the
     results file must still be complete JSON."""
