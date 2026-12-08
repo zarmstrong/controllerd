@@ -1199,6 +1199,45 @@ def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_pat
     assert not ok and "image" in detail, detail
 
 
+def test_a_broken_log_never_stops_a_command_or_the_teardown():
+    """Codex r9: stderr closed (output piped through head) made logging raise
+    BrokenPipeError before the teardown's commands."""
+    def broken(_line):
+        raise BrokenPipeError(32, "Broken pipe")
+
+    r = Runner(Deadline(60), Redactor(), dict(os.environ), log=broken)
+    r.log("== teardown")  # must not raise
+    res = r.run([sys.executable, "-c", "import sys; sys.exit(3)"], timeout=30)  # logs the argv and the failure
+    assert res.code == 3
+    assert r.with_deadline(Deadline(5)).run([sys.executable, "-c", "pass"], timeout=30).ok
+
+
+def test_a_failed_results_write_keeps_the_previous_document(tmp_path, monkeypatch):
+    """Codex r9: a write that fails part-way (disk full) must leave the last
+    complete document, not truncated JSON, and must not stop the run."""
+    from qualkit import results as qresults
+    res = Results.create(tmp_path / "r.json", Redactor())
+    try:
+        res.record("first", PASS, 1.0, "kept")
+        real = os.write
+        calls = []
+
+        def prefix_then_enospc(fd, data):
+            calls.append(1)
+            if len(calls) == 1:
+                return real(fd, bytes(data[:10]))
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(qresults.os, "write", prefix_then_enospc)
+        res.record("second", PASS, 1.0, "lost")  # must not raise
+        assert "No space left" in res.write_error
+    finally:
+        res.close()
+    doc = json.loads((tmp_path / "r.json").read_text())
+    assert [s["name"] for s in doc["steps"]] == ["first"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["r.json"], "a temporary file was left behind"
+
+
 def test_results_write_finishes_short_writes(tmp_path, monkeypatch):
     """Codex r5: os.write may write only a prefix (disk full, quota); the
     results file must still be complete JSON."""

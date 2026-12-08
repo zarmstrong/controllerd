@@ -49,6 +49,22 @@ def shielded():
             raise exc
 
 
+def _never_raises(log: Callable[[str], None]) -> Callable[[str], None]:
+    """Logging must never stop the run or its teardown (stderr closed, a
+    broken pipe when the output is piped through head, ...)."""
+    if getattr(log, "_never_raises", False):
+        return log
+
+    def safe(line: str) -> None:
+        try:
+            log(line)
+        except (OSError, ValueError):
+            pass
+
+    safe._never_raises = True  # type: ignore[attr-defined]
+    return safe
+
+
 class Deadline:
     """A monotonic deadline. budget() bounds a command's timeout by what is
     left, and raises DeadlineExceeded once nothing is."""
@@ -194,7 +210,7 @@ class Runner:
         self.deadline = deadline
         self.redact = redact
         self.env = clean_env() if env is None else env
-        self.log = log or (lambda line: print(line, file=sys.stderr, flush=True))
+        self.log = _never_raises(log or (lambda line: print(line, file=sys.stderr, flush=True)))
 
     def with_deadline(self, deadline: Deadline) -> "Runner":
         return Runner(deadline, self.redact, self.env, self.log)

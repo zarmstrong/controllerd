@@ -211,7 +211,14 @@ def execute(
             rollback=ctx.facts.get("rollback", {}),
         )
         results.write()
-        print(results.summary(), flush=True)
+        if results.write_error:
+            # The file keeps the last document that was written in full.
+            code = EXIT_FAIL if code == EXIT_PASS else code
+            ctx.runner.log(f"qualify: could not write the results file: {results.write_error}")
+        try:
+            print(results.summary(), flush=True)
+        except (OSError, ValueError):
+            pass
         finished = True
         return code
 
