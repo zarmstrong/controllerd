@@ -168,9 +168,34 @@ h2 { font-size: 14px; }
   border-bottom: 1px solid var(--border);
 }
 .brand-name { font-weight: 700; font-size: 16px; letter-spacing: -.01em; }
-.topbar-right { display: flex; align-items: center; gap: 12px; }
+.version-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border: 1px solid var(--border-2); border-radius: 999px;
+  background: var(--panel-2); color: var(--muted);
+  font: 600 12px/1.2 var(--mono); text-decoration: none; white-space: nowrap;
+}
+.version-chip .icon { width: 12px; height: 12px; }
+.version-chip:hover, .version-chip:focus-visible { color: var(--text); border-color: var(--accent); }
+.login-foot a { color: inherit; }
+.login-foot a:hover, .login-foot a:focus-visible { color: var(--text); }
+.topbar { gap: 16px; }
+/* The brand and Sign out keep their size; a long user name is what gives way
+   (cut short with an ellipsis, full name on hover) when the bar runs out of
+   room, so nothing overlaps the version chip. */
+.topbar .brand, .topbar-right form { flex: none; }
+.topbar-right { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .topbar-right form { margin: 0; }
-.whoami { color: var(--muted); font-size: 13px; }
+.whoami { color: var(--muted); font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 700px) {
+  .topbar { padding: 12px 14px; gap: 10px; }
+  .topbar .brand { gap: 8px; }
+  .topbar-right { gap: 8px; }
+}
+/* Phones: the signed-in name gives way so the version and Sign out fit. */
+@media (max-width: 440px) { .whoami { display: none; } }
+/* Narrowest phones (320px): the logo stands in for the name, or the version
+   chip runs under Sign out. */
+@media (max-width: 380px) { .topbar .brand-name { display: none; } }
 
 .layout {
   display: grid;

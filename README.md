@@ -271,10 +271,15 @@ touch `/opt` checkouts or the running stack.
 `main`, built from the Conventional Commit titles merged since the last
 release: `feat:` raises the minor version, `fix:` the patch version (while the
 version is below 1.0.0, a breaking change raises the minor version too).
-Merging that PR bumps `__version__` in `src/controllerd/__init__.py` (shown in
-the console), updates `CHANGELOG.md`, tags `vX.Y.Z` and creates a GitHub
+Merging that PR bumps `__version__` in `src/controllerd/__init__.py`, updates `CHANGELOG.md`, tags `vX.Y.Z` and creates a GitHub
 release. A release publishes nothing; the live instance picks it up on the
 next pull and `./build.sh`.
+
+The console shows the version it runs next to its name in the top bar (and on
+the sign-in page), linked to that version's GitHub release;
+`controllerd --version` prints it too. It's the version of the image that is
+running, so after a pull it changes only once `./build.sh` has rebuilt the
+console. Commits merged since the last release report the previous version.
 
 Don't edit `__version__`, `.release-please-manifest.json` or `CHANGELOG.md` by
 hand. The workflow needs a `RELEASE_PLEASE_TOKEN` secret (a fine-grained PAT
