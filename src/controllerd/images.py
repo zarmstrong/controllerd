@@ -59,6 +59,7 @@ SOURCE_LABELS = ("org.opencontainers.image.source", "org.label-schema.vcs-url", 
 
 MAX_RELEASES = 12
 MAX_BODY = 6000  # characters of one release's notes
+MAX_SECTION = MAX_BODY * 3 // 2  # characters of a changelog file's section made plain text (then cut to MAX_BODY)
 
 # Where well-known images keep their releases when their labels don't say.
 # A service's `controllerd.source` label and the image's own source label win.
@@ -675,12 +676,26 @@ def _against(num: Tuple[int, ...], end: Tuple[int, ...], exact: bool) -> Tuple[T
     return num + (0,) * (n - len(num)), end + (0,) * (n - len(end))
 
 
+def _drop_comments(text: str) -> str:
+    """text without its HTML comments (an unfinished one stays), in one
+    pass: a regex would scan to the end once per unfinished `<!--`."""
+    out, i = [], 0
+    while True:
+        j = text.find("<!--", i)
+        k = text.find("-->", j + 4) if j >= 0 else -1
+        if k < 0:
+            out.append(text[i:])
+            return "".join(out)
+        out.append(text[i:j])
+        i = k + 3
+
+
 def plain_notes(text: str) -> str:
     """Release notes (GitHub markdown) as readable plain text: the console
     and CLI show them as text, never as HTML. Drops emphasis markers and
     heading hashes, and writes links as `text (url)`."""
     text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    text = _drop_comments(text)
     text = re.sub(r"<br\s*/?>|</(?:summary|p|div|li|h[1-6])>", "\n", text, flags=re.I)
     text = re.sub(r"</?(?:details|summary|b|i|em|strong|p|div|span|sub|sup|kbd|code|h[1-6]|ul|ol|li)\b[^>]*>", "", text, flags=re.I)
     text = re.sub(r"!?\[([^\]\n]*)\]\((\S+?)\)", lambda m: m.group(1) if m.group(1) == m.group(2) or not m.group(1) else f"{m.group(1)} ({m.group(2)})", text)
@@ -734,10 +749,12 @@ def changelog_sections(text: str) -> List[dict]:
     released False. [] for a file without version headings (a stub)."""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     heads: List[Tuple[int, int, Optional[re.Match]]] = []  # (line, level, version match)
+    fenced = [False] * len(lines)  # in fenced code (the fence lines too)
     fence = ""
     for i, line in enumerate(lines):
         f = _FENCE.match(line)
         if f:
+            fenced[i] = True
             mark = f.group(1)
             if not fence:
                 fence = mark
@@ -745,6 +762,7 @@ def changelog_sections(text: str) -> List[dict]:
                 fence = ""
             continue
         if fence:
+            fenced[i] = True
             continue
         h = _HEADING.match(line) if len(line) <= 1000 else None  # (a heading that long is no version's)
         if h:
@@ -772,7 +790,8 @@ def changelog_sections(text: str) -> List[dict]:
             "version": v.group(2),
             "date": date.group(1) if date else "",
             "released": not _NOT_RELEASED.search(rest),
-            "body": "\n".join(x for x in lines[i + 1:end] if not _LINK_DEF.fullmatch(x)).strip(),
+            "body": "\n".join(lines[x] for x in range(i + 1, end)
+                              if fenced[x] or not _LINK_DEF.fullmatch(lines[x])).strip(),
         })
     return out if any(s["released"] for s in out) else []
 
@@ -960,27 +979,41 @@ def _from_file(gh: _GitHubCache, repo: str, listed: "Dict[str, str] | List[str]"
         return False
     span = sections[i_new:i_old] if i_new < i_old else sections[i_old + 1:i_new + 1][::-1]
     lo, hi = _order(_vnorm(_norm(sections[i_old]["version"]))), _order(t)
+    if lo is None or hi is None or not lo < hi:
+        return False  # the interval can't be told (or the installed version is the newer)
     picked: List[dict] = []
     seen = set()
     for s in span:
         v = _vnorm(_norm(s["version"]))
         k = _order(v)
-        if not s["released"] or v.lower() in seen or (k is not None and lo is not None and hi is not None
-                                                       and not lo < k <= hi):
+        if not s["released"] or v.lower() in seen:
+            continue
+        if k is None:
+            return False  # a version that doesn't compare (2.0.0-alpine, 1.0.0-next.1): in the interval or not
+        if not lo < k <= hi:
             continue
         seen.add(v.lower())
         picked.append(s)
     if not picked or _vnorm(_norm(picked[0]["version"])).lower() != t.lower():
-        return False  # the target's own section left out (the installed version is the newer)
+        return False  # the target's own section left out
     url = f"https://github.com/{repo}/blob/{urllib.parse.quote(tag, safe='')}/{urllib.parse.quote(name)}"
-    out["releases"] = [_release({
-        "tag_name": s["version"],
-        "name": s["version"] + (f" ({s['date']})" if s["date"] else ""),
-        "html_url": url,
-        "published_at": f"{s['date']}T00:00:00Z" if s["date"] else "",
-        "body": s["body"],
-        "prerelease": not _numeric(_vnorm(_norm(s["version"]))),
-    }) for s in picked[:MAX_RELEASES]]
+    shown = []
+    for s in picked[:MAX_RELEASES]:
+        # Only so much is shown: the notes are cut before they're made plain
+        # text (a whole file in one section can't stall the check).
+        body = s["body"]
+        cut = len(body) > MAX_SECTION
+        entry = _release({
+            "tag_name": s["version"],
+            "name": s["version"] + (f" ({s['date']})" if s["date"] else ""),
+            "html_url": url,
+            "published_at": f"{s['date']}T00:00:00Z" if s["date"] else "",
+            "body": body[:MAX_SECTION],
+            "prerelease": not _numeric(_vnorm(_norm(s["version"]))),
+        })
+        entry["truncated"] = entry["truncated"] or cut
+        shown.append(entry)
+    out["releases"] = shown
     out["notes"].append(f"From {name} at {tag}")
     if len(picked) > MAX_RELEASES:
         out["notes"].append(f"{len(picked) - MAX_RELEASES} older version(s) not shown")

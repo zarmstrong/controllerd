@@ -235,6 +235,53 @@ def test_one_read_per_repo_and_tag_in_a_check():
     assert gh.file_calls == [("o/r", "v1.3.0", "CHANGELOG.md")]
 
 
+# -- round 1 of the review -------------------------------------------------------
+
+def test_huge_hostile_sections_are_cut_before_they_are_made_plain_text():
+    hostile = "<!--" * 200000 + "\n" + "[a](" * 100000 + "\n" + "**a " * 100000
+    text = "".join(f"## [1.{i}.0] - 2026-01-01\n{hostile}\n" for i in range(3, -1, -1))
+    gh = gh_with({("o/r", "v1.3.0", "CHANGELOG.md"): text})
+    start = time.monotonic()
+    cl = compile_(gh, "1.0.0", "1.3.0")
+    assert time.monotonic() - start < 5
+    assert [r["tag"] for r in cl["releases"]] == ["1.3.0", "1.2.0", "1.1.0"]
+    assert all(r["truncated"] and len(r["body"]) <= images.MAX_BODY for r in cl["releases"])
+
+
+def test_unfinished_comments_are_dropped_in_linear_time():
+    assert images.plain_notes("a<!-- x -->b<!-- y") == "ab<!-- y"
+    assert images.plain_notes("<!---->c") == "c"
+    start = time.monotonic()
+    images.plain_notes("<!--" * 500000)
+    assert time.monotonic() - start < 2
+
+
+@pytest.mark.parametrize("between", ["## 9.0.0-alpine\n- other image\n", "## 1.2.0-next.1\n- next channel\n"])
+def test_versions_that_do_not_compare_fall_back_to_the_tag_list(between):
+    text = f"## 1.3.0\n- three\n\n{between}\n## 1.2.0\n- two\n"
+    gh = gh_with({("o/r", "v1.3.0", "CHANGELOG.md"): text})
+    cl = compile_(gh, "1.2.0", "1.3.0")
+    assert [r["tag"] for r in cl["releases"]] == ["v1.3.0"]  # GitHub's release: the interval isn't known
+    assert not any(n.startswith("From ") for n in cl["notes"])
+
+
+def test_endpoints_that_do_not_compare_fall_back_to_the_tag_list():
+    text = "## 2.0.0-alpine\n- two\n\n## 9.0.0-alpine\n- nine\n\n## 1.0.0-alpine\n- one\n"
+    tags = ["1.0.0-alpine", "2.0.0-alpine", "9.0.0-alpine"]
+    gh = gh_with({("o/r", "2.0.0-alpine", "CHANGELOG.md"): text}, tags=tags)
+    cl = compile_(gh, "1.0.0-alpine", "2.0.0-alpine")
+    assert "9.0.0-alpine" not in [r["tag"] for r in cl["releases"]]
+    assert not any(n.startswith("From ") for n in cl["notes"])
+
+
+def test_reference_like_lines_in_fenced_code_are_kept():
+    text = ('## [1.1.0] - 2026-01-02\n```css\n[type]:not([type="checkbox"]) { color: red; }\n```\n\n'
+            "## [1.0.0] - 2026-01-01\n- one\n\n[1.1.0]: https://github.com/o/r/compare/v1.0.0...v1.1.0\n")
+    secs = images.changelog_sections(text)
+    assert '[type]:not([type="checkbox"]) { color: red; }' in secs[0]["body"]
+    assert "compare/" not in secs[1]["body"]
+
+
 # -- checks and the cache --------------------------------------------------------
 
 def setup_check(files):
