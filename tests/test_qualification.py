@@ -1247,6 +1247,54 @@ def test_every_console_image_the_run_sees_is_recorded(tmp_path):
     assert "sha256:first" in ctx.images
 
 
+def _shared_tag_daemon(tags):
+    """controllerd:local added by the run to an image that predates it
+    (a cached build reusing its ID); `tags` are the image's tags."""
+    d = FakeDaemon()
+    d.add("image", "sha256:shared", {}, "other:tag")
+    state = {"tagged": False, "untagged": []}
+
+    def inspect(argv, _input):
+        if not state["tagged"]:
+            return Result(argv, 1, "", "Error: No such image: controllerd:local")
+        if "--format" in argv:
+            return Result(argv, 0, "sha256:shared\n", "")
+        return Result(argv, 0, json.dumps([{"Id": "sha256:shared", "RepoTags": tags}]), "")
+
+    def untag(argv, _input):
+        state["untagged"].append(argv)
+        state["tagged"] = False
+        return Result(argv, 0, "Untagged: controllerd:local\n", "")
+
+    d.handlers.append((lambda a: a[1:3] == ["image", "inspect"] and a[-1] == "controllerd:local", inspect))
+    d.handlers.append((lambda a: a[1:3] == ["image", "rm"] and a[-1] == "controllerd:local", untag))
+    return d, state
+
+
+def test_teardown_drops_the_console_tag_from_a_reused_preexisting_image(tmp_path):
+    """Codex r18: a cached build can give controllerd:local the ID of an
+    image that predates the run; the image stays, the tag must go (the guard
+    proved it absent before the run), and the scope check must look at it."""
+    d, state = _shared_tag_daemon(["other:tag", "controllerd:local"])
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    state["tagged"] = True  # the run's build
+    assert teardown.teardown(ctx) == []
+    assert state["untagged"] and all("-f" not in c for c in state["untagged"]), "only the tag, never forced"
+    assert "sha256:shared" in d.ids("image")
+    assert teardown.verify_scope(ctx)[0]
+    # The image has no other tag: left in place, and reported.
+    d2, state2 = _shared_tag_daemon(["controllerd:local"])
+    ctx2 = make_ctx(tmp_path / "2", d2)
+    ctx2.preexisting = teardown.snapshot(ctx2)
+    state2["tagged"] = True
+    problems = teardown.teardown(ctx2)
+    assert any("predates the run" in p for p in problems), problems
+    assert "sha256:shared" in d2.ids("image") and not state2["untagged"]
+    ok, detail = teardown.verify_scope(ctx2)
+    assert not ok and "controllerd:local" in detail, detail
+
+
 def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):
     """Codex r5: image removal errors are tolerated in the teardown, so the
     scope check must notice a recorded (unlabelled) image that is still there."""
@@ -1486,6 +1534,11 @@ def test_console_exec_client_killed_by_a_signal_kills_the_console(tmp_path):
     d.handlers.append((lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, -9, "", "")))
     res = scenarios.console_exec(ctx, "controllerd", "update", "--no-prompt")
     assert res.code == -9
+    assert d.killed == ["controllerd"]
+    d.killed.clear()
+    # Codex r18: the command inside killed by a signal (docker exec passes 137 on).
+    d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 137, "", ""))]
+    assert scenarios.console_exec(ctx, "controllerd", "update").code == 137
     assert d.killed == ["controllerd"]
     d.killed.clear()
     d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 1, "", "update failed"))]

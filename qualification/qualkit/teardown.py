@@ -170,6 +170,23 @@ def teardown(ctx: Context) -> List[str]:
         for image_id in fixed_tag_ids(ctx):
             ctx.note_image(image_id)
 
+    def untag_fixed():
+        # The guard refused a host where these tags existed, so after the run
+        # none may remain. One can still point at a pre-existing image (a
+        # cached build reusing its ID), which the removals above keep: drop
+        # just the tag when the image has others, else report it.
+        for tag in RUN_TAGS:
+            info = ctx.inspect(tag, "image")
+            if not info:
+                continue
+            if len(info.get("RepoTags") or []) > 1:
+                res = ctx.runner.run(["docker", "image", "rm", "--no-prune", tag], timeout=60)
+                if not res.ok:
+                    problems.append(f"untagging {tag}: exit {res.code}: {res.tail(ctx.redact, 1)}")
+            else:
+                problems.append(f"{tag} still names {str(info.get('Id'))[:19]}, an image that predates the run "
+                                "(left in place)")
+
     def removals():
         step("fixed tags", fixed_tags)
         # Containers before compose down, with their anonymous volumes (rm -v
@@ -184,6 +201,7 @@ def teardown(ctx: Context) -> List[str]:
         # --no-prune: an untagged parent (a legacy-builder chain) that
         # predates the run must never go with a run image.
         step("images", remove("image", ["docker", "image", "rm", "-f", "--no-prune"]))
+        step("fixed tags left", untag_fixed)
 
     step("console", kill_console)
     removals()
@@ -216,6 +234,9 @@ def verify_scope(ctx: Context) -> Tuple[bool, str]:
             present = _ids(ctx, "image")
             mine |= {i for i in ctx.images if i in present and i not in ctx.preexisting.get("image", set())}
             mine |= fixed_tag_ids(ctx)  # one tagged after the teardown looked
+            for tag in RUN_TAGS:  # absent before the run (guard), so it must be gone now
+                if ctx.inspect(tag, "image"):
+                    left.append(f"the tag {tag}")
         if mine:
             left.append(f"{len(mine)} {kind}(s)")
         if ctx.preexisting.get(kind):

@@ -111,9 +111,11 @@ def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = No
     except CommandTimeout:
         kill_console(ctx)
         raise
-    if res.code < 0:
-        # The docker client itself died of a signal (the OOM killer, say):
-        # the command inside may still run, exactly as after a timeout.
+    if res.code < 0 or res.code > 128:
+        # Killed by a signal: the docker client itself (negative: the OOM
+        # killer, say) or the command inside (128+n, which docker exec passes
+        # on). Either way something may still run in the console (the command,
+        # or a git/compose child it left behind), exactly as after a timeout.
         kill_console(ctx)
     return res
 
