@@ -2102,6 +2102,54 @@ def test_raw_http_timeout_bounds_the_whole_response():
         srv.close()
 
 
+def test_raw_http_send_head_returns_while_the_peer_keeps_the_connection_open():
+    """The proxy relays the console's early 413 for a declared-but-unsent
+    body, then keeps the client side open waiting for that body: reading to
+    EOF timed out (qualification run 48130472970). send_head returns at the
+    end of the head; the time bound still holds for a peer that never ends it."""
+    import socket as _socket
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def hold(conn, head):
+        with conn:
+            conn.recv(1024)
+            conn.sendall(head)
+            stop.wait(5)  # stays open, like the proxy
+
+    def serve():
+        for head in (b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 22\r\nConnection: close\r\n\r\nRequest body too large",
+                     b"HTTP/1.1 413 Content Too Large\r\n"):  # the second never ends its head
+            conn, _ = srv.accept()
+            threading.Thread(target=hold, args=(conn, head), daemon=True).start()
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    raw = b"POST /api/check HTTP/1.1\r\nHost: x.invalid\r\nContent-Length: 20000\r\n\r\n"
+    try:
+        t0 = time.monotonic()
+        resp = rawhttp.send_head("127.0.0.1", port, raw, timeout=3.0)
+        assert resp.status == 413 and time.monotonic() - t0 < 1.5
+        t0 = time.monotonic()
+        with pytest.raises((_socket.timeout, TimeoutError, OSError)):
+            rawhttp.send_head("127.0.0.1", port, raw, timeout=1.0)
+        assert time.monotonic() - t0 < 3
+    finally:
+        stop.set()
+        t.join(5)
+        srv.close()
+
+
+def test_browser_boundaries_reads_only_the_head_of_the_declared_body_probe():
+    src = (REPO / "qualification" / "qualkit" / "scenarios.py").read_text()
+    body = src[src.index("def browser_boundaries"):]
+    body = body[:body.index("\n@scenario") if "\n@scenario" in body else len(body)]
+    assert "rawhttp.send_head(" in body and '_declared_only("/api/check", 20000' in body
+
+
 def test_teardown_never_prunes_image_parents(tmp_path):
     """Codex r15: `docker image rm` without --no-prune also deletes untagged
     parents, which may predate the run."""

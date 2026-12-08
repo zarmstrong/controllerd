@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import queue
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
@@ -65,12 +66,16 @@ class SecurityHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
+QUEUE_LINES = 256  # report-mode lines waiting on a slow stderr; more are counted, not queued
+
+
 class ReportLog:
     """Report-mode "would refuse" lines on stderr, bounded: one line per
     (kind, authority) per `per_key` seconds, at most `max_keys` authorities
     tracked and `max_lines` lines per `window`; the rest are counted and the
     count is reported once the window has passed. Never logs paths,
-    queries, cookies or raw headers. Thread-safe; never raises."""
+    queries, cookies or raw headers. Thread-safe; never raises; never
+    blocks the caller on the write (a writer thread does it)."""
 
     def __init__(self, write: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic,
                  per_key: float = 600, window: float = 600, max_lines: int = 30, max_keys: int = 64) -> None:
@@ -82,6 +87,11 @@ class ReportLog:
         self._window_start = clock()
         self._lines = 0
         self._suppressed = 0
+        # Lines go to a writer thread through a bounded queue: a stalled
+        # stderr (a full pipe, a stuck logging driver) must never block the
+        # event loop, and so every request and /healthz, behind it.
+        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=QUEUE_LINES)
+        self._writer: Optional[threading.Thread] = None
 
     def _roll(self, now: float, out: List[str]) -> None:
         if now - self._window_start < self.window:
@@ -121,13 +131,42 @@ class ReportLog:
                 out.append(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) not logged")
                 self._suppressed = 0
         self._emit(out)
+        self.drain()
 
     def _emit(self, lines: List[str]) -> None:
-        for line in lines:
+        """Queue the lines for the writer thread; never waits. A line that
+        doesn't fit (the writer is stuck) is counted as suppressed."""
+        if not lines:
+            return
+        with self._lock:
+            if self._writer is None:
+                self._writer = threading.Thread(target=self._run, name="report-log", daemon=True)
+                self._writer.start()
+            for line in lines:
+                try:
+                    self._queue.put_nowait(line)
+                except queue.Full:
+                    self._suppressed += 1
+
+    def _run(self) -> None:
+        while True:
+            line = self._queue.get()
             try:
                 self._write(line)
-            except Exception:  # noqa: BLE001 - logging never fails a request
+            except Exception:  # noqa: BLE001 - logging never fails anything
                 pass
+            finally:
+                self._queue.task_done()
+
+    def drain(self, timeout: float = 2.0) -> bool:
+        """Wait up to `timeout` seconds for the queued lines to be written
+        (at exit, in tests). False if the writer is still stuck."""
+        end = time.monotonic() + timeout
+        while self._queue.unfinished_tasks:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
 
 
 def _stderr(line: str) -> None:

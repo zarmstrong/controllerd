@@ -365,7 +365,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
-        report.flush()
+        # Off the event loop: the flush waits (bounded) for a slow stderr.
+        await asyncio.to_thread(report.flush)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console
@@ -562,9 +563,12 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     # -- API ---------------------------------------------------------------------
     def start(request: Request, kind: str, title: str, fn, repo: str = "", user: Optional[str] = None):
-        if user is None:
-            user = require_user(request)
-            require_csrf(request)
+        # Checked again here even when the caller checked before reading a
+        # body: a password change while the body arrived revokes the session.
+        current = require_user(request)
+        require_csrf(request)
+        if user is not None and current != user:
+            raise HTTPException(status_code=401, detail="Sign in again")
         try:
             job = console.jobs.submit(kind, title, user, fn, repo=repo)
         except Busy as exc:

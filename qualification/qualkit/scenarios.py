@@ -452,7 +452,9 @@ def browser_boundaries(ctx: Context) -> str:
             raise ScenarioFailed(f"POST /api/check with {what}: {resp.status}, expected 403")
 
     try:
-        big = http("127.0.0.1", port, _declared_only("/api/check", 20000, action))
+        # Only the head: the proxy keeps the client side open waiting for the
+        # declared body after relaying the answer, so EOF never comes.
+        big = rawhttp.send_head("127.0.0.1", port, _declared_only("/api/check", 20000, action), timeout=15)
     except OSError as exc:  # e.g. a timeout: the console waited for the body
         raise ScenarioFailed(f"POST /api/check declaring 20000 bytes got no answer ({type(exc).__name__})") from None
     if big.status != 413:

@@ -27,8 +27,30 @@ PUBLIC = "controllerd.example"
 # -- helpers ---------------------------------------------------------------------------------------
 
 class Lines(list):
+    """The lines a ReportLog wrote. Its writer thread writes them, so every
+    read first waits for the queued lines (`report` is the ReportLog)."""
+
+    report = None
+
     def __call__(self, line):
         self.append(line)
+
+    def _drained(self):
+        if self.report is not None:
+            assert self.report.drain(5), "the report log's writer is stuck"
+        return self
+
+    def __eq__(self, other):
+        return list.__eq__(self._drained(), other)
+
+    def __len__(self):
+        return list.__len__(self._drained())
+
+    def __getitem__(self, i):
+        return list.__getitem__(self._drained(), i)
+
+    def __iter__(self):
+        return list.__iter__(self._drained())
 
     @property
     def events(self):
@@ -40,7 +62,8 @@ def make_app(settings, **changes):
     s = dataclasses.replace(settings, **changes)
     Users(Store(s.data_dir)).set_password("zach", PASSWORD)
     log = Lines()
-    app = create_app(s, start_scheduler=False, report_log=ReportLog(write=log))
+    log.report = ReportLog(write=log)
+    app = create_app(s, start_scheduler=False, report_log=log.report)
     app.state.log_lines = log
     return app
 
@@ -732,7 +755,7 @@ def test_login_page_is_generic(settings, tmp_path):
 def test_report_log_bounds():
     now = [1000.0]
     lines = Lines()
-    log = ReportLog(write=lines, clock=lambda: now[0], per_key=600, window=600, max_lines=3, max_keys=4)
+    log = lines.report = ReportLog(write=lines, clock=lambda: now[0], per_key=600, window=600, max_lines=3, max_keys=4)
     for _ in range(5):
         log.event("host", "a.example", "(x)")
     assert lines == ["controllerd: report mode: would refuse host 'a.example' (x)"]  # once per key
@@ -766,7 +789,7 @@ def test_report_log_never_raises():
 
 def test_report_log_is_thread_safe():
     lines = Lines()
-    log = ReportLog(write=lines, max_lines=1000, max_keys=1000)
+    log = lines.report = ReportLog(write=lines, max_lines=1000, max_keys=1000)
     threads = [threading.Thread(target=lambda i=i: [log.event("host", f"h{i}-{j}", "(x)") for j in range(50)])
                for i in range(8)]
     for t in threads:
@@ -774,6 +797,91 @@ def test_report_log_is_thread_safe():
     for t in threads:
         t.join()
     assert len(lines) == 400 and len(set(lines)) == 400
+
+
+def test_report_log_never_blocks_the_caller_on_a_stuck_write():
+    """Codex r1: a stalled stderr (full pipe, stuck logging driver) blocked
+    the event loop, so one unlisted Host froze every request. Lines now go
+    through a bounded queue to a writer thread; overflow is counted."""
+    release = threading.Event()
+    written = []
+
+    def stuck(line):
+        release.wait(10)
+        written.append(line)
+
+    log = ReportLog(write=stuck, max_lines=10_000, max_keys=10_000)
+    t0 = time.monotonic()
+    for i in range(boundary.QUEUE_LINES + 50):
+        log.event("host", f"h{i}.example", "(x)")
+    assert time.monotonic() - t0 < 2.0, "event() waited for the stuck write"
+    assert not log.drain(0.2)  # still stuck
+    release.set()
+    assert log.drain(5)
+    log.flush()
+    # One line was taken by the writer before the queue filled; the overflow
+    # is reported as a total instead of being queued.
+    assert len(written) <= boundary.QUEUE_LINES + 2
+    assert written[-1].endswith("not logged") and " more would-refuse" in written[-1]
+    total = int(written[-1].split("report mode: ")[1].split(" ")[0])
+    assert total + sum("would refuse host" in w for w in written) == boundary.QUEUE_LINES + 50
+
+
+def test_report_mode_request_does_not_wait_for_a_stuck_stderr(settings):
+    """The same through the app: a report-mode request completes while the
+    write of its log line is stuck."""
+    release = threading.Event()
+
+    def stuck(line):
+        release.wait(10)
+
+    s = dataclasses.replace(settings, allowed_hosts=None, host_check_mode="report")
+    Users(Store(s.data_dir)).set_password("zach", PASSWORD)
+    report = ReportLog(write=stuck)
+    app = create_app(s, start_scheduler=False, report_log=report)
+    try:
+        t0 = time.monotonic()
+        for name in ("one.example", "two.example", "three.example"):
+            status, _, _ = run(call(app, "GET", "/login", headers_of(("Host", name))))
+            assert status == 200
+        assert time.monotonic() - t0 < 3.0
+    finally:
+        release.set()
+        assert report.drain(5)
+
+
+@pytest.mark.parametrize("path, body", [("/api/repo/build", b'{"repo": "/srv/x"}'),
+                                        ("/api/image/pull", b'{"ref": "example/img:1"}')])
+def test_password_change_while_the_body_arrives_revokes_the_action(signed_in, settings, counters, path, body):
+    """Codex r1: sign-in was checked before the body was read and not again,
+    so a session revoked (password changed) while its body arrived still
+    started the job. start() now re-checks the session after the body."""
+    app, cookie, token = signed_in
+    console = app.state.console
+    console.store.snapshot = lambda: {"repos": [{"path": "/srv/x", "name": "x", "default_branch": "main"}],
+                                      "images": [{"ref": "example/img:1", "path": "/srv/x"}]}
+
+    class Revoking(Receive):
+        async def __call__(self):
+            if self.calls == 0:
+                Users(Store(settings.data_dir)).set_password("zach", "another long enough password")
+            return await super().__call__()
+
+    receive = Revoking([body])
+    status, _, text = run(call(app, "POST", path, action_headers(cookie, token), receive))
+    assert receive.calls >= 1
+    assert status == 401 and "Sign in again" in text
+    assert counters["jobs"] == 0
+
+
+@pytest.mark.parametrize("path, body", [("/api/repo/build", b'{"repo": "/srv/x"}'),
+                                        ("/api/image/pull", b'{"ref": "example/img:1"}')])
+def test_action_with_an_intact_session_still_starts(signed_in, counters, path, body):
+    app, cookie, token = signed_in
+    app.state.console.store.snapshot = lambda: {"repos": [{"path": "/srv/x", "name": "x", "default_branch": "main"}],
+                                                "images": [{"ref": "example/img:1", "path": "/srv/x"}]}
+    status, _, _ = run(call(app, "POST", path, action_headers(cookie, token), Receive([body])))
+    assert status == 202 and counters["jobs"] == 1
 
 
 def test_body_limits_are_the_documented_ones():
