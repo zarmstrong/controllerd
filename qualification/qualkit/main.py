@@ -31,9 +31,10 @@ from .results import FAIL, PASS, SKIP, Results, now
 from .runner import Deadline, Redactor, Runner, clean_env, defer
 from .scenarios import REGISTRY, Scenario
 
-TEARDOWN_DOC = ("Runs last, always (after failures, the deadline or a signal): compose down -v "
-                "--remove-orphans for the fixture project, then removal of only the containers, networks, "
-                "volumes and images labelled with the project or run id and the helpers/images the run recorded.")
+TEARDOWN_DOC = ("Runs last, always (after failures, the deadline or a signal): kills the console and "
+                "running helpers, removes the run's containers, runs compose down --remove-orphans (no -v) "
+                "for the fixture project, then removes only the networks, volumes and images labelled with "
+                "the project or run id and the images the run recorded; never anything from before the run.")
 SCOPE_DOC = ("After the teardown, no container, network, volume or image with the run's project or run "
              "label (nor a recorded helper) remains, and every resource that existed before the run still does.")
 
@@ -258,6 +259,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Interrupted as exc:  # before the fixture started: nothing to tear down
         print(f"qualify: interrupted ({exc}) before the fixture was set up", file=sys.stderr, flush=True)
         return EXIT_INTERRUPTED
+    except DeadlineExceeded as exc:  # in the guard's or the version queries: nothing to tear down
+        print(f"qualify: {exc} before the fixture was set up", file=sys.stderr, flush=True)
+        return EXIT_DEADLINE
     except Exception as exc:  # noqa: BLE001
         print(f"qualify: internal error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return EXIT_FAIL

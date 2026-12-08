@@ -1,11 +1,17 @@
-"""Scoped teardown. Removes only what this run made: it first kills the
-run's console and any running self-update helper (so nothing exec'd in them
-keeps changing the stack), then the fixture project
-(`docker compose down -v --remove-orphans`), then containers, networks,
-volumes and images carrying the project or run label, the console's
-self-update helpers (recorded, or by name and new since the run started)
-and the images it recorded, never anything that existed before the run. There is no prune of any kind here, and there must never be: the
-daemon may hold resources this run knows nothing about."""
+"""Scoped teardown. Removes only what this run made, never anything that
+existed before the run, in this order:
+
+1. kill the run's console and any running self-update helper, so nothing
+   exec'd in them keeps changing the stack;
+2. remove the run's containers (project or run label, and the helpers) with
+   their anonymous volumes (`rm -v` never takes a named one);
+3. `docker compose down --remove-orphans` for the fixture project, without
+   -v: that would also take a pre-existing named volume compose reused;
+4. remove the networks, volumes and images carrying the project or run
+   label, and the images the run recorded.
+
+There is no prune of any kind here, and there must never be: the daemon may
+hold resources this run knows nothing about."""
 
 from __future__ import annotations
 
@@ -93,7 +99,7 @@ def teardown(ctx: Context) -> List[str]:
         # the includes), else from / by project name alone (labels).
         cwd = str(ctx.layout.compose_dir) if os.path.isfile(ctx.layout.compose_dir / "docker-compose.yml") else "/"
         res = ctx.runner.run(
-            ["docker", "compose", "-p", ctx.project, "down", "-v", "--remove-orphans", "--timeout", "20"],
+            ["docker", "compose", "-p", ctx.project, "down", "--remove-orphans", "--timeout", "20"],
             timeout=240, cwd=cwd,
         )
         if not res.ok:
@@ -129,8 +135,13 @@ def teardown(ctx: Context) -> List[str]:
                 problems.append(f"killing the console: exit {res.code}: {res.tail(ctx.redact, 2)}")
 
     step("console", kill_console)
-    step("compose down", compose_down)
+    # Containers before compose down, with their anonymous volumes (rm -v
+    # never takes a named one). compose down then runs WITHOUT -v: it would
+    # remove every named volume the project declares, including one that
+    # existed before the run and that compose merely reused by name; named
+    # volumes go through the scoped, snapshot-aware removal below instead.
     step("containers", remove("container", ["docker", "rm", "-f", "-v"]))
+    step("compose down", compose_down)
     step("networks", remove("network", ["docker", "network", "rm"]))
     step("volumes", remove("volume", ["docker", "volume", "rm", "-f"]))
     step("images", remove("image", ["docker", "image", "rm", "-f"]))

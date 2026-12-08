@@ -68,6 +68,7 @@ class FakeDaemon:
         self.logged = []
         self.handlers = []  # (predicate(argv), fn(argv, input) -> Result)
         self.killed = []
+        self.declared_volumes = []  # named volumes the fixture project declares
 
     def log(self, line):
         self.logged.append(line)
@@ -156,9 +157,14 @@ class FakeDaemon:
             if not self.compose_down_ok:
                 return fail("compose: something went wrong")
             project = a[a.index("-p") + 1]
-            for kind in ("container", "network", "volume"):
+            for kind in ("container", "network") + (("volume",) if "-v" in a else ()):
                 for rid in self._match(kind, [f"label={PROJECT_LABEL}={project}"]):
                     del self.res[kind][rid]
+            if "-v" in a:  # like compose: every named volume the project declares, labelled or merely reused
+                for name in self.declared_volumes:
+                    rid = self._find("volume", name)
+                    if rid is not None:
+                        del self.res["volume"][rid]
             return ok()
         if a[:1] == ["kill"]:
             for rid in [x for x in a[1:] if not x.startswith("-")]:
@@ -612,16 +618,21 @@ def test_teardown_removes_only_the_runs_resources(tmp_path):
     assert problems == []
     assert_scoped(d, ctx)
     down = [c for c in d.calls if c[1:2] == ["compose"]]
-    assert down and down[0][-5:] == ["down", "-v", "--remove-orphans", "--timeout", "20"]
+    # Codex r4: no -v (it would delete a pre-existing named volume compose reused).
+    assert down and down[0][-4:] == ["down", "--remove-orphans", "--timeout", "20"] and "-v" not in down[0]
     # Codex r2: the console and running self-update helpers are killed first
-    # (commands exec'd into them die with them), then compose down; nothing
-    # else is removed before compose down.
+    # (commands exec'd into them die with them). Codex r4: then the run's
+    # containers go (rm -f -v: their anonymous volumes), then compose down;
+    # no network, volume or image is removed before compose down.
     kills = [i for i, c in enumerate(d.calls) if c[1:2] == ["kill"]]
     first_down = d.calls.index(down[0])
-    assert kills and max(kills) < first_down, "the console is killed before compose down"
+    rms = [i for i, c in enumerate(d.calls) if c[1:2] == ["rm"]]
+    assert kills and rms and max(kills) < min(rms) < first_down, "kill, then rm -v, then compose down"
+    assert all(d.calls[i][:4] == ["docker", "rm", "-f", "-v"] for i in rms)
     assert sorted(d.killed) == ["c-console", "c-helper"]
     destructive = destructive_calls(d)
-    assert all(c[1:2] == ["kill"] for c in d.calls[:first_down] if c in destructive), "only kills precede compose down"
+    assert all(c[1:2] in (["kill"], ["rm"]) for c in d.calls[:first_down] if c in destructive), \
+        "only kills and container removals precede compose down"
     ok, detail = teardown.verify_scope(ctx)
     assert ok, detail
 
@@ -639,9 +650,41 @@ def test_teardown_never_removes_a_preexisting_resource_even_with_the_label(tmp_p
     d.add("volume", "v-old", {PROJECT_LABEL: PROJECT}, "old")
     ctx = make_ctx(tmp_path, d)
     ctx.preexisting = teardown.snapshot(ctx)
-    d.compose_down_ok = False  # (a real compose down would take the volume: see the scope check)
+    d.compose_down_ok = False
     teardown.teardown(ctx)
     assert "c-old" in d.ids("container") and "v-old" in d.ids("volume")
+
+
+def test_teardown_keeps_a_preexisting_named_volume_compose_reused(tmp_path):
+    """Codex r4: compose reuses an existing volume whose name the project
+    declares, and `compose down -v` would delete it; the teardown must not."""
+    d = FakeDaemon()
+    d.add("volume", "v-precious", {}, "precious-data")  # existed before the run, no labels
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    populate_run(d)
+    d.declared_volumes = ["precious-data", "qual-vol"]
+    problems = teardown.teardown(ctx)
+    assert problems == []
+    assert "v-precious" in d.ids("volume"), "a pre-existing volume was deleted"
+    assert "v-run" not in d.ids("volume"), "the run's own volume is still removed"
+    assert teardown.verify_scope(ctx)[0]
+
+
+def test_main_reports_a_deadline_during_the_startup_checks(tmp_path, monkeypatch, capsys):
+    """Codex r4: the deadline firing in the guard's docker queries (before
+    execute()) exits with the deadline code, not as an internal error."""
+    monkeypatch.setattr(qmain.guard, "check_host", lambda *a, **k: None)
+
+    def slow(*_a, **_k):
+        raise errors.DeadlineExceeded("deadline of 60s exceeded (docker)")
+
+    monkeypatch.setattr(qmain.guard, "check_docker", slow)
+    out = tmp_path / "results.json"
+    code = qmain.main(["--source", str(tmp_path), "--results", str(out)])
+    assert code == errors.EXIT_DEADLINE
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "deadline" in err[0] and "internal error" not in err[0], err
 
 
 def test_verify_scope_reports_leftovers_and_removed_preexisting(tmp_path):

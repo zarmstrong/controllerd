@@ -141,10 +141,13 @@ docstrings.
    still exists.
 
 **Teardown** (after everything, also after a failure, the deadline or
-SIGTERM/SIGINT/SIGHUP): `docker compose -p <project> down -v
---remove-orphans`, then removal of only the containers, networks, volumes
-and images carrying the project or run label, the helpers and the images
-the run recorded, never anything from the pre-run snapshot. No prune of any
+SIGTERM/SIGINT/SIGHUP): it kills the console and any running self-update
+helper (commands exec'd in them die too), removes the run's containers with
+their anonymous volumes, runs `docker compose -p <project> down
+--remove-orphans` (no `-v`, which would also delete a pre-existing named
+volume that compose reused by name), then removes only the networks,
+volumes and images carrying the project or run label and the images the
+run recorded, never anything from the pre-run snapshot. No prune of any
 kind. (When GitHub cancels a job it kills the step within seconds, so the
 teardown may not finish; the VM is discarded anyway.)
 
