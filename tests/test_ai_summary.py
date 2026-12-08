@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from controllerd import cli, engine, images, notify, registry, summary
+from controllerd import cli, config, engine, images, notify, registry, summary
 from controllerd.config import Settings
 from controllerd.procs import Cancelled, CancelToken
 from controllerd.store import Store
@@ -913,4 +913,39 @@ def test_s2_automatic_summaries_turned_off_mid_run_stop_it(ai, model, monkeypatc
 
     monkeypatch.setattr(summary, "ask_model", ask)
     summary.auto_summarize(ai, store, snap_of(*rows), print)
+    assert len(asked) == 1
+
+
+def _save_file(settings, values):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / config.SETTINGS_FILE).write_text(json.dumps({"values": values}))
+
+
+def test_s3_a_cli_run_sees_the_consoles_save(ai, model):
+    """(settings r3) Another process (the console) turns source repos off while
+    this one (a host CLI check) has the text ready: nothing is sent."""
+    _save_file(ai, {"ai_summarize_repos": True})
+    ai.apply_saved()
+    row = repo_row(incoming=[{"sha": "c" * 40, "subject": "private subject"}])
+    text = summary.source_text(ai, row, summary.INCOMING)
+    assert text
+    _save_file(ai, {})  # the console's save, in its own process
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai, Store(ai.data_dir), row, summary.INCOMING, text)
+    assert model.requests == []
+
+
+def test_s3_a_lowered_limit_stops_a_running_automatic_check(ai, model, monkeypatch):
+    ai.ai_auto = True
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("abc", 1)]
+    real = summary.ask_model
+    asked = []
+
+    def ask(settings, text, **kw):
+        asked.append(text)
+        _save_file(ai, {"ai_max_per_check": 1})  # saved during the first request
+        return real(settings, text, **kw)
+
+    monkeypatch.setattr(summary, "ask_model", ask)
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
     assert len(asked) == 1

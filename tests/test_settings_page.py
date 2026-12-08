@@ -385,3 +385,13 @@ def test_r2_the_key_and_its_server_come_from_one_read(ai_settings, monkeypatch):
     monkeypatch.setattr(config, "_saved_file", lambda _d: next(docs))
     ai_settings.apply_saved()
     assert ai_settings.ai_api_key == "key-A" and "entered for https://a.example" in summary.problem(ai_settings)
+
+
+# -- review round 3 ------------------------------------------------------------------------------------------
+def test_r3_the_same_key_entered_again_is_reported_and_logged(client, ai_settings, capsys):
+    """(r3) Entering the key again changes no value, but it can allow requests
+    (the key is now bound to this server): the save says so and is logged."""
+    r = save(client, ai_api_key_action="set", ai_api_key=KEY)
+    assert r.json()["changed"] == ["API key (entered again)"]
+    err = capsys.readouterr().err
+    assert "settings changed by zach: API key (entered again)" in err and KEY not in err

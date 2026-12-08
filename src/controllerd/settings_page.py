@@ -209,4 +209,9 @@ def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
 
     store.update(SETTINGS_FILE, {}, fn)
     settings.apply_saved()
-    return [LABELS[name] for name in EDITABLE if getattr(settings, name) != before[name]]
+    changed = [LABELS[name] for name in EDITABLE if getattr(settings, name) != before[name]]
+    if isinstance(form, dict) and form.get("ai_api_key_action") == "set" and LABELS["ai_api_key"] not in changed:
+        # The same key entered again (say for the server .env now names):
+        # nothing reads differently, but requests may now be allowed.
+        changed.append(LABELS["ai_api_key"] + " (entered again)")
+    return changed

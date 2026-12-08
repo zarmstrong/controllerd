@@ -409,12 +409,21 @@ def _save(store, key: str, entry: dict) -> None:
     store.update(FILE, {}, fn)
 
 
+def current(live: Settings) -> Settings:
+    """A copy of the settings as they are now: the Settings page's file read
+    again, so a save in the console reaches a CLI run already under way
+    (and the other way round). live itself isn't changed."""
+    settings = copy.copy(live)
+    settings.apply_saved()
+    return settings
+
+
 def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str], auto: bool) -> Settings:
     """A copy of the live settings, if they still allow sending text for
     this row (to the same model and server, when key is given); else
     SummaryError. The Settings page may have changed them since the text
     was compiled (source repos turned off, summaries off, another model)."""
-    settings = copy.copy(live)
+    settings = current(live)
     if not configured(settings) or problem(settings) or (auto and not settings.ai_auto):
         raise SummaryError((problem(settings) if configured(settings) else "") or "AI summaries are off")
     if source_text(settings, row, which) != text or (key is not None and cache_key(settings, text) != key):
@@ -487,7 +496,7 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     Cancelled): a failure leaves the raw notes. Returns how many new
     summaries were made."""
     live = settings
-    settings = copy.copy(live)  # for planning the run; each request checks the live ones again
+    settings = current(live)  # for planning the run; each request checks the settings again
     if not settings.ai_auto or not configured(settings):
         return 0
     if problem(settings):
@@ -519,7 +528,10 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         log(f"AI summaries: {len(todo)} wanted, {limit} per check; the rest follow with the next checks")
     made = 0
     started = time.monotonic()
-    for row, which, text, _entry in todo[:limit]:
+    for tried, (row, which, text, _entry) in enumerate(todo[:limit]):
+        if tried >= current(live).ai_max_per_check:
+            log("AI summaries: the per-check limit was lowered meanwhile; the rest follow with the next checks")
+            break
         left = AUTO_BUDGET - (time.monotonic() - started)
         if left < MIN_REQUEST:
             log("AI summaries: out of time for this check; the rest follow with the next one")
@@ -535,7 +547,8 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
             raise
         except SummaryError as exc:
             log(f"AI summary of {row.get('name') or row['path']} failed: {exc}")
-            if not live.ai_auto or not enabled(live):
+            now_settings = current(live)
+            if not now_settings.ai_auto or not enabled(now_settings):
                 log("AI summaries: turned off meanwhile; stopping")
                 break
         except Exception as exc:  # noqa: BLE001 - a summary must never fail the check
