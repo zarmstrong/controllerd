@@ -455,3 +455,21 @@ def test_r10_a_malformed_url_never_lands_in_a_message(ai_settings, url):
     assert ai_settings.ai_key_problem and "SECRET" not in ai_settings.ai_key_problem
     assert "private" not in ai_settings.ai_key_problem and "invalid URL" in ai_settings.ai_key_problem
     assert config.endpoint("openai", url) != config.endpoint("openai", url + "x")
+
+
+# -- review round 11 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("url", ["https://gateway.example/v1?token=abc", "https://gateway.example/v1#x",
+                                 "https://gateway.example/v1?"])
+def test_r11_a_base_url_with_a_query_or_fragment_is_refused(client, ai_settings, url):
+    r = save(client, ai_base_url=url, ai_api_key_action="set", ai_api_key="k")
+    assert r.status_code == 400 and "must not have a query" in r.json()["error"]
+    assert not (ai_settings.data_dir / SETTINGS_FILE).exists()
+
+
+def test_r11_a_read_error_falls_back_to_env(ai_settings, monkeypatch):
+    def boom(_path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(config, "read_text", boom)
+    ai_settings.apply_saved()
+    assert ai_settings.ai_model == "gpt-4o-mini" and config.read_saved(ai_settings.data_dir) == {}

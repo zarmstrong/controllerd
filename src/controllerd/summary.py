@@ -90,6 +90,9 @@ def problem(settings: Settings) -> str:
             return "CONTROLLERD_AI_BASE_URL must be an http(s) URL"
         if parts.username or parts.password:
             return "CONTROLLERD_AI_BASE_URL must not hold credentials (use CONTROLLERD_AI_API_KEY)"
+        if parts.query or parts.fragment or "?" in settings.ai_base_url or "#" in settings.ai_base_url:
+            # The API's path is appended to it: a query or fragment would swallow it.
+            return "CONTROLLERD_AI_BASE_URL must not have a query (?) or fragment (#)"
     return ""
 
 

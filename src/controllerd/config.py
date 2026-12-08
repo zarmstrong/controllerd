@@ -63,7 +63,10 @@ def read_saved_file(data_dir) -> dict:
 
 
 def _saved_file(data_dir) -> dict:
-    text = read_text(str(Path(data_dir) / SETTINGS_FILE))
+    try:
+        text = read_text(str(Path(data_dir) / SETTINGS_FILE))
+    except OSError:  # a read error after opening (EIO): as if there were none
+        return {}
     try:
         data = json.loads(text) if text else {}
     except ValueError:
