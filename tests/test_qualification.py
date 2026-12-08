@@ -1079,6 +1079,69 @@ def test_a_signal_entering_the_teardown_does_not_skip_it(tmp_path):
     assert steps(doc)["teardown_scope"]["status"] == PASS
 
 
+def test_a_signal_as_the_teardown_block_begins_does_not_skip_it(tmp_path):
+    """Codex r7: the signal landing before finish() reaches its disarm guard
+    (as finish() is entered) must not skip the teardown either."""
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    signals = qmain.Signals()  # armed, handlers not installed: invoked by hand
+    fired = []
+
+    def tracer(frame, event, _arg):
+        if event == "call" and frame.f_code.co_name == "finish" and not fired:
+            fired.append(True)
+            signals.handler(signal.SIGTERM, None)  # raises Interrupted here
+        return None
+
+    removed = []
+
+    def remove(c):
+        removed.append(True)
+        return teardown.teardown(c)
+
+    reg = local_registry(("fine", lambda c: "ok", ()))
+    old = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        code, doc = execute(tmp_path, d, ctx, reg, signals=signals, remove=remove)
+    finally:
+        sys.settrace(old)
+    assert fired, "the signal was never injected (no finish() in execute)"
+    assert removed, "the teardown was skipped"
+    assert doc["outcome"] == "interrupted" and code == errors.EXIT_INTERRUPTED
+
+
+def test_teardown_removes_the_console_image_nobody_recorded(tmp_path):
+    """Codex r7: build.sh tags controllerd:local without a run label; if the
+    run fails before a scenario records it, the teardown must still find it
+    (and the scope check must notice it if it can't be removed)."""
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    ctx.preexisting = teardown.snapshot(ctx)
+    d.add("image", "sha256:built", {}, "controllerd:local")  # built during the run, never recorded
+    assert teardown.teardown(ctx) == []
+    assert "sha256:built" not in d.ids("image"), "the console image was left behind"
+    assert teardown.verify_scope(ctx)[0]
+    # It can't be removed: the scope check says so instead of passing.
+    d2 = FakeDaemon()
+    ctx2 = make_ctx(tmp_path / "2", d2)
+    ctx2.preexisting = teardown.snapshot(ctx2)
+    d2.add("image", "sha256:built", {}, "controllerd:local")
+    d2.handlers.append((lambda a: a[1:3] == ["image", "rm"], lambda a, i: Result(a, 1, "", "image is in use")))
+    teardown.teardown(ctx2)
+    ok, detail = teardown.verify_scope(ctx2)
+    assert not ok and "image" in detail, detail
+    # A controllerd:local that predates the run is never touched.
+    d3 = FakeDaemon()
+    d3.add("image", "sha256:old", {}, "controllerd:local")
+    ctx3 = make_ctx(tmp_path / "3", d3)
+    ctx3.preexisting = teardown.snapshot(ctx3)
+    teardown.teardown(ctx3)
+    assert "sha256:old" in d3.ids("image")
+
+
 def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):
     """Codex r5: image removal errors are tolerated in the teardown, so the
     scope check must notice a recorded (unlabelled) image that is still there."""

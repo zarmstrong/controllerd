@@ -157,32 +157,12 @@ def execute(
     """Run everything; the teardown runs whatever happens before it. Returns the exit code."""
     outcome = "completed"
     have_snapshot = False
-    try:
-        t0 = time.monotonic()
-        try:
-            ctx.preexisting = snapshot(ctx)
-            have_snapshot = True
-            detail = setup(ctx)
-            results.record("fixture", PASS, time.monotonic() - t0, detail, fixture.__doc__ or "")
-            ready = True
-        except (DeadlineExceeded, Interrupted):
-            results.record("fixture", FAIL, time.monotonic() - t0, "stopped during setup", fixture.__doc__ or "")
-            for sc in registry:
-                results.record(sc.name, SKIP, 0, "not run: stopped during setup", sc.doc)
-            raise
-        except Exception as exc:  # noqa: BLE001
-            results.record("fixture", FAIL, time.monotonic() - t0, describe(exc), fixture.__doc__ or "")
-            ready = False
-        run_scenarios(ctx, results, registry, ready)
-    except DeadlineExceeded:
-        outcome = "deadline"
-    except Interrupted:
-        outcome = "interrupted"
-    except RunAborted:
-        outcome = "aborted"  # exits EXIT_FAIL: the verdict is fail
-    finally:
-        # A signal (or the alarm) landing as the run enters this block must
-        # not skip the teardown: the handlers raise once, so retry the disarm.
+    finished = False
+
+    def finish() -> int:
+        nonlocal outcome, finished
+        # A signal (or the alarm) landing here must not skip the teardown:
+        # the handlers raise only once, so retry the disarm.
         while True:
             try:
                 if signals is not None:
@@ -225,6 +205,44 @@ def execute(
         )
         results.write()
         print(results.summary(), flush=True)
+        finished = True
+        return code
+
+    try:
+        t0 = time.monotonic()
+        try:
+            ctx.preexisting = snapshot(ctx)
+            have_snapshot = True
+            detail = setup(ctx)
+            results.record("fixture", PASS, time.monotonic() - t0, detail, fixture.__doc__ or "")
+            ready = True
+        except (DeadlineExceeded, Interrupted):
+            results.record("fixture", FAIL, time.monotonic() - t0, "stopped during setup", fixture.__doc__ or "")
+            for sc in registry:
+                results.record(sc.name, SKIP, 0, "not run: stopped during setup", sc.doc)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            results.record("fixture", FAIL, time.monotonic() - t0, describe(exc), fixture.__doc__ or "")
+            ready = False
+        run_scenarios(ctx, results, registry, ready)
+    except DeadlineExceeded:
+        outcome = "deadline"
+    except Interrupted:
+        outcome = "interrupted"
+    except RunAborted:
+        outcome = "aborted"  # exits EXIT_FAIL: the verdict is fail
+    finally:
+        try:
+            code = finish()
+        except (Interrupted, DeadlineExceeded) as exc:
+            # The one raise the handlers allow landed as finish() began,
+            # before it could disarm them: finish now (nothing raises any
+            # more). CPython runs handlers at calls and backward jumps, so the
+            # call above is the first point one can land after the try body.
+            if finished:
+                raise
+            outcome = "interrupted" if isinstance(exc, Interrupted) else "deadline"
+            code = finish()
     return code
 
 

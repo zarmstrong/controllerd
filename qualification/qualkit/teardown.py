@@ -8,7 +8,8 @@ existed before the run, in this order:
 3. `docker compose down --remove-orphans` for the fixture project, without
    -v: that would also take a pre-existing named volume compose reused;
 4. remove the networks, volumes and images carrying the project or run
-   label, and the images the run recorded.
+   label, the images the run recorded, and the image tagged
+   controllerd:local if the run created it (it carries no run label).
 
 There is no prune of any kind here, and there must never be: the daemon may
 hold resources this run knows nothing about."""
@@ -20,10 +21,11 @@ from typing import Dict, List, Set, Tuple
 
 from .context import Context
 from .errors import CommandTimeout, DeadlineExceeded
-from .layout import HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
+from .layout import CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
 
 KINDS = ("container", "network", "volume", "image")
 CONSOLE_SERVICE = "controllerd"  # its compose service name in compose.yaml
+RUN_TAGS = (CONSOLE_IMAGE,)  # controllerd:local, built by build.sh and the self-update helper
 
 
 def _list_argv(kind: str, label: str = "", running: bool = False, extra: str = "") -> List[str]:
@@ -134,6 +136,19 @@ def teardown(ctx: Context) -> List[str]:
             if not res.ok:
                 problems.append(f"killing the console: exit {res.code}: {res.tail(ctx.redact, 2)}")
 
+    def fixed_tags():
+        # Images the run builds under fixed, unlabelled tags (the revision's
+        # compose.yaml is used unmodified): recorded here, so they are removed
+        # and checked even when the run failed before a scenario recorded
+        # them (console never healthy, a self-update that failed half-way).
+        for tag in RUN_TAGS:
+            res = ctx.runner.run(["docker", "image", "inspect", "--format", "{{.Id}}", "--", tag],
+                                 timeout=60, quiet=True)
+            image_id = res.out.strip() if res.ok else ""
+            if image_id and image_id not in ctx.preexisting.get("image", set()) and image_id not in ctx.images:
+                ctx.images.append(image_id)
+
+    step("fixed tags", fixed_tags)
     step("console", kill_console)
     # Containers before compose down, with their anonymous volumes (rm -v
     # never takes a named one). compose down then runs WITHOUT -v: it would
