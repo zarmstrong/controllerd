@@ -556,6 +556,13 @@ def test_guard_docker_happy_path_is_read_only():
     # Codex r12: build.sh would move the tag and the teardown remove the build,
     # leaving the older image untagged.
     (lambda d: d.add("image", "sha256:older", {}, "controllerd:local"), "existing-resources"),
+    # Codex r20: a failed helper listing or console inspect is not "absent".
+    (lambda d: d.handlers.append((lambda a: a[1:2] == ["ps"] and any("name=" in x for x in a),
+                                  lambda a, i: Result(a, 1, "", "Error response from daemon: busy"))),
+     "docker-unavailable"),
+    (lambda d: d.handlers.append((lambda a: a[1:3] == ["container", "inspect"],
+                                  lambda a, i: Result(a, 1, "", "Error response from daemon: busy"))),
+     "docker-unavailable"),
     (lambda d: d.handlers.append((lambda a: a[1:3] == ["image", "inspect"],
                                   lambda a, i: Result(a, 1, "", "Cannot connect to the Docker daemon"))),
      "docker-unavailable"),

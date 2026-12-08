@@ -87,10 +87,17 @@ def check_docker(runner, project: str) -> None:
             if res.out.strip():
                 found.append(f"{kind}s labelled {label}")
     res = query(["docker", "ps", "-aq", "--filter", f"name={HELPER_PREFIX}"])
-    if res.ok and res.out.strip():
+    if not res.ok:
+        raise Refusal("docker-unavailable", "listing helper containers failed: " + res.tail(runner.redact, 1))
+    if res.out.strip():
         found.append(f"containers named {HELPER_PREFIX}*")
-    if query(["docker", "container", "inspect", "--format", "{{.Id}}", CONSOLE_CONTAINER]).ok:
+    # Only an explicit "no such container" means absent; any other failure
+    # is a daemon we can't read, not a fresh host.
+    res = query(["docker", "container", "inspect", "--format", "{{.Id}}", CONSOLE_CONTAINER])
+    if res.ok:
         found.append(f"a container named {CONSOLE_CONTAINER}")
+    elif "no such container" not in (res.err + res.out).lower():
+        raise Refusal("docker-unavailable", f"cannot inspect {CONSOLE_CONTAINER}: " + res.tail(runner.redact, 1))
     # build.sh moves the controllerd:local tag to the run's build and the
     # teardown removes that image: an older image under the tag would be left
     # untagged. A fresh VM has none.
