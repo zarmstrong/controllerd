@@ -53,6 +53,11 @@ def endpoint(provider: str, base_url: str) -> str:
     return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
 
 
+def read_saved_file(data_dir) -> dict:
+    """The whole Settings-page file ({} if missing, unreadable or not JSON)."""
+    return _saved_file(data_dir)
+
+
 def _saved_file(data_dir) -> dict:
     text = read_text(str(Path(data_dir) / SETTINGS_FILE))
     try:

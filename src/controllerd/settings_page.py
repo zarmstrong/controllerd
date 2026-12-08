@@ -22,7 +22,7 @@ import urllib.parse
 from typing import Dict, List, Tuple
 
 from . import summary
-from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, saved_state
+from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, read_saved_file, saved_state
 from .config import endpoint as config_endpoint
 
 MAX_PER_CHECK = 1000
@@ -53,8 +53,7 @@ def view(settings: Settings, store) -> dict:
     """What the page shows. Never the API key itself."""
     saved = read_saved(settings.data_dir)
     env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
-    meta = store.read(SETTINGS_FILE, {})
-    meta = meta if isinstance(meta, dict) else {}
+    meta = read_saved_file(settings.data_dir)  # tolerant: a broken file mustn't break the page that repairs it
     fields = {}
     for name, (var, _kind) in EDITABLE.items():
         if name == "ai_api_key":
@@ -193,25 +192,36 @@ def save(settings: Settings, store, form: dict, user: str) -> List[str]:
 _SAVING = threading.Lock()
 
 
+def _key_state(settings: Settings) -> tuple:
+    """What decides whether (and where) the key may be used, besides the
+    fields themselves: where it's saved, the server it's for, a block."""
+    values, key_for = saved_state(settings.data_dir)
+    return ("ai_api_key" in values, values.get("ai_api_key"), key_for, settings.ai_key_problem)
+
+
+KEY_NOTES = {"set": "entered again", "env": "the .env one", "none": "none", "keep": "kept"}
+
+
 def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
     before = {name: getattr(settings, name) for name in EDITABLE}
-
-    def fn(_data):
-        # Under the file's lock, against what's saved now (another save may
-        # have finished a moment ago). The whole set is replaced: the form
-        # sends every field.
+    key_before = _key_state(settings)
+    # The file's lock (as Store.update takes it), but the old file isn't
+    # parsed: an unreadable one is replaced, not an error (this page is how
+    # it gets repaired).
+    with store.lock(SETTINGS_FILE):
+        # Against what's saved now (another process may have saved a moment
+        # ago). The whole set is replaced: the form sends every field.
         settings.apply_saved()
         values, key_for = parse(settings, form)
         data = {"version": 1, "values": values, "updated_by": user, "updated_at": time.time()}
         if key_for:
             data["key_for"] = key_for
-        return data
-
-    store.update(SETTINGS_FILE, {}, fn)
+        store.write(SETTINGS_FILE, data)
     settings.apply_saved()
     changed = [LABELS[name] for name in EDITABLE if getattr(settings, name) != before[name]]
-    if isinstance(form, dict) and form.get("ai_api_key_action") == "set" and LABELS["ai_api_key"] not in changed:
-        # The same key entered again (say for the server .env now names):
-        # nothing reads differently, but requests may now be allowed.
-        changed.append(LABELS["ai_api_key"] + " (entered again)")
+    if LABELS["ai_api_key"] not in changed and _key_state(settings) != key_before:
+        # The same key, from somewhere else or for another server (say
+        # entered again for the server .env now names): nothing reads
+        # differently, but requests may now be allowed, or not.
+        changed.append(f"{LABELS['ai_api_key']} ({KEY_NOTES.get(form.get('ai_api_key_action'), 'source')})")
     return changed

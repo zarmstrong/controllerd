@@ -508,6 +508,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 changed = settings_page.save(settings, console.store, body, user)
             except settings_page.Invalid as exc:
                 return JSONResponse({"error": str(exc)}, status_code=400)
+            except OSError as exc:  # the data directory: never the values
+                return JSONResponse({"error": f"Couldn't save the settings: {type(exc).__name__}"}, status_code=500)
             if changed:
                 # Which settings, never their values (the key is one of them).
                 print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)

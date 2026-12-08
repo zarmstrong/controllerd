@@ -330,14 +330,13 @@ def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, m
     update must not leave A in the live settings."""
     import threading
 
-    real_update, real_read = Store.update, config.saved_state
+    real_write, real_read = Store.write, config.saved_state
     a_wrote, b_done = threading.Event(), threading.Event()
 
-    def update(self, name, default, fn):
-        out = real_update(self, name, default, fn)
+    def write(self, name, data):
+        real_write(self, name, data)
         if threading.current_thread().name == "save-a":
             a_wrote.set()
-        return out
 
     def saved_state(data_dir):
         out = real_read(data_dir)
@@ -345,7 +344,7 @@ def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, m
             b_done.wait(2)  # A paused between reading its file and applying it
         return out
 
-    monkeypatch.setattr(Store, "update", update)
+    monkeypatch.setattr(Store, "write", write)
     monkeypatch.setattr(config, "saved_state", saved_state)
     store = Store(ai_settings.data_dir)
     ta = threading.Thread(name="save-a", target=settings_page.save,
@@ -395,3 +394,24 @@ def test_r3_the_same_key_entered_again_is_reported_and_logged(client, ai_setting
     assert r.json()["changed"] == ["API key (entered again)"]
     err = capsys.readouterr().err
     assert "settings changed by zach: API key (entered again)" in err and KEY not in err
+
+
+# -- review round 5 ------------------------------------------------------------------------------------------
+def test_r5_a_broken_file_doesnt_break_the_page_that_repairs_it(client, ai_settings):
+    path = ai_settings.data_dir / SETTINGS_FILE
+    path.write_bytes(b'{"values": {"ai_model": "\xff\xfe broken"}}')
+    assert client.get("/settings").status_code == 200
+    r = save(client, ai_model="gpt-5-mini")
+    assert r.status_code == 200, r.text
+    assert saved_file(ai_settings)["values"] == {"ai_model": "gpt-5-mini"}
+
+
+def test_r5_back_to_the_env_key_is_reported_and_logged(client, ai_settings, capsys):
+    """(r5) A key saved here equal to the .env one; "use the .env key" changes
+    no value but where the key comes from: reported and logged."""
+    save(client, ai_api_key_action="set", ai_api_key=KEY)
+    capsys.readouterr()
+    r = save(client, ai_api_key_action="env")
+    assert r.json()["changed"] == ["API key (the .env one)"]
+    assert "settings changed by zach: API key (the .env one)" in capsys.readouterr().err
+    assert save(client).json()["changed"] == []  # a plain save: nothing
