@@ -1,4 +1,5 @@
 {% from "_icons.html" import icon %}
+{% from "_ai.html" import ai_summary %}
 {% if not snap %}
 <div class="empty">
   <p>No snapshot yet. Run <strong>Check for updates</strong> to fetch every repo and image.</p>
@@ -36,6 +37,7 @@
       </ul>
       {% endif %}
       {% if r.incoming %}
+      {{ ai_summary(ai, r.path ~ "#incoming") }}
       <details class="incoming" data-key="in:{{ r.path }}">
         <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("commit") }}<span>{{ r.incoming|length }}{% if r.behind > r.incoming|length %} of {{ r.behind }}{% endif %} incoming commit{{ 's' if r.behind != 1 }}</span></summary>
         <ol data-paged="in:{{ r.path }}" data-per-page="15">

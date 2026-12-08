@@ -8,7 +8,7 @@ import time
 import urllib.request
 from typing import Optional, List, Tuple
 
-from . import engine, images
+from . import engine, images, summary
 from .config import Settings
 from .procs import CancelToken, LogFn
 from .store import Store
@@ -118,15 +118,42 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
         return notified
 
     with store.lock("notify", cancel=cancel or CancelToken()):
-        store.update("notified.json", {}, prune)
+        record = store.update("notified.json", {}, prune)
+        # The record of summaries sent goes with the notice record it belongs
+        # to: an update that comes back (a rollback) is announced afresh.
+        _mark_sent(store, {}, [], record, lambda _line: None)
 
 
-def _line(repo: dict) -> str:
+def _line(repo: dict, ai: Optional[dict] = None, room: int = 0) -> str:
     line = _state_line(repo)
     error = repo.get("error") or ""
     if error and error not in line:
         line += f" (check failed: {error})"
+    if ai:
+        # The AI summary as sub-bullets under the row's own line. With room
+        # short, whole bullets go from the end (notable changes come after
+        # the warnings), saying so, rather than the row being cut mid-text.
+        bullets = [f"\n  - {_plain(text)}" for text in summary.lines(ai)]
+        more = "\n  - (the rest of the AI summary is in the console)"
+        full = line + "".join(bullets)
+        if not room or len(full) <= room:
+            return full
+        if len(line) + len(bullets[0]) + len(more) > room:
+            # Even the hint doesn't fit (an image run by dozens of services):
+            # the state line gives way, so the summary that's recorded as
+            # sent really went out.
+            line = line[: max(0, room - len(bullets[0]) - len(more) - 3)] + "..."
+        while len(bullets) > 1 and len(line) + sum(map(len, bullets)) + len(more) > room:
+            bullets.pop()
+        line += "".join(bullets) + more
     return line
+
+
+def _plain(text: str) -> str:
+    """Model-written text for a notice: one line, no code spans or mentions
+    (allowed_mentions blocks pings; this keeps the text readable too)."""
+    text = " ".join(str(text).split()).replace("`", "'")
+    return text.replace("@", "@\u200b")
 
 
 def _state_line(repo: dict) -> str:
@@ -159,9 +186,13 @@ def _state_line(repo: dict) -> str:
 MAX_MESSAGE = 1900  # Discord allows 2000 characters
 
 
-def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[dict]]]:
-    """Messages of at most MAX_MESSAGE characters, each with the repos it covers."""
-    header = "**controllerd: updates available**"
+LATE_HEADER = "**controllerd: AI summaries of updates announced earlier**"
+
+
+def format_messages(items: List[dict], public_url: str, summaries: Optional[dict] = None,
+                    header: str = "**controllerd: updates available**") -> List[Tuple[str, List[dict]]]:
+    """Messages of at most MAX_MESSAGE characters, each with the repos it
+    covers. summaries: path -> AI summary, shown under the row's line."""
     footer = f"Build from the console: <{public_url}>" if public_url else ""
     room = MAX_MESSAGE - len(header) - len(footer) - 2
     messages: List[Tuple[str, List[dict]]] = []
@@ -176,7 +207,7 @@ def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[
             repos.clear()
 
     for repo in items:
-        line = _line(repo)
+        line = _line(repo, (summaries or {}).get(repo["path"]), room)
         if len(line) > room:
             line = line[: room - 3] + "..."
         if size + len(line) + 1 > room:
@@ -189,8 +220,8 @@ def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[
     return messages
 
 
-def format_message(items: List[dict], public_url: str) -> str:
-    return "\n\n".join(text for text, _ in format_messages(items, public_url))
+def format_message(items: List[dict], public_url: str, summaries: Optional[dict] = None) -> str:
+    return "\n\n".join(text for text, _ in format_messages(items, public_url, summaries))
 
 
 def send_discord(url: str, content: str) -> None:
@@ -250,13 +281,15 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
     if notified.get(SEEN_AT, 0) > taken:
         return 0  # a newer check already announced (or cleared) these states
     items, record = pending(snapshot, notified)
+    items_pending = {r["path"] for r in items}
     record[SEEN_AT] = taken
     if items:
         if not settings.discord_webhook_url:
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
             return 0
         sent: List[dict] = []
-        for text, repos in format_messages(items, settings.public_url):
+        ai = _summaries(settings, store, items, log)
+        for text, repos in format_messages(items, settings.public_url, {p: s for p, (_k, s) in ai.items()}):
             if cancel.cancelled:
                 log("Cancelled: the remaining notices go out with the next check")
                 break
@@ -274,6 +307,7 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                     record[key] = notified[key]
                 else:
                     record.pop(key, None)
+        _mark_sent(store, ai, sent, record, log)
         if sent:
             log(f"Notified Discord about {len(sent)} repo(s)")
         # Written even when nothing went out: other repos' recoveries (their
@@ -281,5 +315,85 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         # same state would match the stale key and go unannounced.
         items = sent
     store.update("notified.json", {}, lambda _old: record)
+    if not items:
+        _mark_sent(store, {}, [], record, log)  # forget resolved rows
+    if settings.discord_webhook_url and not cancel.cancelled:
+        _late_summaries(settings, store, snapshot, items_pending, record, log, sender, cancel)
     cancel.check()  # what was sent is recorded either way
     return len(items)
+
+
+def _summaries(settings: Settings, store: Store, rows: List[dict], log: LogFn) -> dict:
+    """path -> (cache key, AI summary) for a notice; only with automatic
+    summaries on. Never fails the notice."""
+    try:
+        return summary.for_rows(settings, store, rows)
+    except Exception as exc:  # noqa: BLE001 - a notice goes out without them
+        log(f"AI summaries left out of the notice: {type(exc).__name__}")
+        return {}
+
+
+def _sent_key(row: dict, ai: dict) -> str:
+    """Which summary of which announced update a notice carried: a new
+    update with the same changelog is a new announcement."""
+    return f"{_key(row)}|{ai[row['path']][0]}"
+
+
+def _mark_sent(store: Store, ai: dict, sent: List[dict], record: dict, log: LogFn) -> None:
+    """Each announcement sets what its row's notice carried: the summary,
+    or none (an announcement without one, say with auto summaries off,
+    clears an older record, so the summary follows later). A row's record
+    lives as long as the notice record keeps its announced key (through a
+    failed or refused check too): once that goes, a relapse is news again."""
+    try:
+        done = summary.sent(store)
+    except Exception:  # noqa: BLE001 - treated as nothing sent yet
+        done = {}
+    carried = {}
+    for r in sent:
+        if r["path"] in ai:
+            carried[r["path"]] = _sent_key(r, ai)
+        elif not done.get(r["path"], "").startswith(f"{record.get(r['path'])}|"):
+            # Announced without a summary: what it announced has none sent.
+            # (A failed check's notice keeps the announced update, and with
+            # it the summary already sent for that.)
+            carried[r["path"]] = ""
+    live = [p for p in record if p != SEEN_AT and not p.endswith(ERROR_SUFFIX)]
+    try:
+        summary.mark_sent(store, carried, live)
+    except Exception as exc:  # noqa: BLE001 - at worst a summary is posted twice
+        log(f"AI summaries sent weren't recorded: {type(exc).__name__}")
+
+
+def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_paths: set, record: dict,
+                    log: LogFn, sender, cancel: CancelToken) -> None:
+    """Summaries made after their row was announced (the per-check cap, a
+    failed request retried later): posted once, under their own header.
+    Only rows still in the state their notice announced."""
+    if not (settings.ai_auto and summary.enabled(settings)):
+        return
+    images_failed = bool(snapshot.get("images_error"))
+    rows = [r for r in _rows(snapshot)
+            if r["path"] not in pending_paths and _announced(r) and not r.get("error")
+            and not (r.get("kind") == "image" and images_failed) and record.get(r["path"]) == _key(r)]
+    ai = _summaries(settings, store, rows, log)
+    try:
+        done = summary.sent(store)
+    except Exception:  # noqa: BLE001 - treated as nothing sent yet
+        done = {}
+    late = [r for r in rows if r["path"] in ai and done.get(r["path"]) != _sent_key(r, ai)]
+    if not late:
+        return
+    sent: List[dict] = []
+    for text, repos in format_messages(late, settings.public_url, {p: s for p, (_k, s) in ai.items()}, LATE_HEADER):
+        if cancel.cancelled:
+            break
+        try:
+            _send(sender, settings.discord_webhook_url, text, cancel)
+        except Exception as exc:  # noqa: BLE001 - tried again with the next check
+            log(f"Discord notification (AI summaries) failed: {exc}")
+            break
+        sent += repos
+    if sent:
+        log(f"Sent AI summaries of {len(sent)} update(s) announced earlier")
+    _mark_sent(store, ai, sent, record, log)

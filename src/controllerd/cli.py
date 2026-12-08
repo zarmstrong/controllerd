@@ -10,7 +10,7 @@ import signal
 import sys
 from typing import List, Optional
 
-from . import __version__, engine, images, procs, notify
+from . import __version__, engine, images, procs, notify, summary
 from .config import Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -95,11 +95,15 @@ def print_images(snap: dict) -> None:
         print(f"{r['ref']:<{width}}  {label} {'; '.join(extra)}")
 
 
-def print_changelog(row: dict) -> None:
-    for title, cl in (("Changelog", row.get("changelog")), (f"Up to {(row.get('newer_tags') or ['?'])[0]}", row.get("tag_changelog"))):
+def print_changelog(row: dict, ai: Optional[dict] = None) -> None:
+    """ai: which changelog (summary.CHANGELOG, .TAG_CHANGELOG) -> its cached AI summary."""
+    for which, title, cl in ((summary.CHANGELOG, "Changelog", row.get("changelog")),
+                             (summary.TAG_CHANGELOG, f"Up to {(row.get('newer_tags') or ['?'])[0]}", row.get("tag_changelog"))):
         if not cl:
             continue
         print(c(f"{title}: {cl.get('from') or '?'} -> {cl.get('to') or '?'}", "1"))
+        for i, line in enumerate(summary.lines((ai or {})[which]) if (ai or {}).get(which) else []):
+            print(c(f"  {line}", "35") if i == 0 else f"    - {line}")
         for n in ([cl["error"]] if cl.get("error") else []) + cl.get("notes", []):
             print(f"  ({n})")
         for rel in cl.get("releases", []):
@@ -110,6 +114,16 @@ def print_changelog(row: dict) -> None:
             print(f"  {cl.get('total_commits')} commit(s) in the image's source: {cl.get('compare_url', '')}")
             for cmt in cl["commits"][:15]:
                 print(f"    {cmt['sha'][:8]} {cmt['subject']}")
+
+
+def _ai_summaries(settings: Settings, store: Store, row: dict) -> dict:
+    """The cached AI summaries of an image row's changelogs (never asks the model)."""
+    try:
+        rows = summary.view(settings, store, {"images": [row]})["rows"]
+    except Exception:  # noqa: BLE001 - the changelog prints without them
+        return {}
+    return {which: (rows.get(summary.target_id(row, which)) or {}).get("summary")
+            for which in (summary.CHANGELOG, summary.TAG_CHANGELOG)}
 
 
 def cmd_status(settings: Settings, store: Store, args) -> int:
@@ -298,7 +312,7 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
     if args.changelog:  # read-only: the last check's answer, no lock needed
         row = ops.find_image(args.image)
         print(f"{row['ref']}: {row['label']}")
-        print_changelog(row)
+        print_changelog(row, _ai_summaries(settings, store, row))
         return 0
     interrupted = False
     with store.run_lock(timeout=args.wait_lock):
@@ -308,7 +322,7 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
             row = ops.find_image(args.image)
             if not args.yes:
                 print(f"{row['ref']}: {row['label']}")
-                print_changelog(row)
+                print_changelog(row, _ai_summaries(settings, store, row))
                 if sys.stdin.isatty() and not ask(f"Pull {row['ref']} and restart {', '.join(row['services'])}?"):
                     return 1
             return 0 if ops.pull_images(row["ref"]) else 1
@@ -331,6 +345,14 @@ def cmd_check(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     with store.run_lock(timeout=args.wait_lock):
         snap = ops.check(fetch=True)
+    try:
+        # With CONTROLLERD_AI_AUTO_SUMMARIZE=1 (outside the run lock: no git
+        # or Compose), before the notice that shows them.
+        summary.auto_summarize(settings, store, snap, log)
+    except procs.Cancelled:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the check's own outcome stands
+        log(f"AI summaries skipped: {type(exc).__name__}")
     if args.notify:
         notify.notify(settings, store, snap, log)
     return 0

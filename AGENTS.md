@@ -19,6 +19,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 - `src/controllerd/ops.py`: pull / switch / build actions (stdlib only)
 - `src/controllerd/images.py`, `registry.py`: registry-image checks, changelogs
   from GitHub (stdlib only; tests use fake registries and never the network)
+- `src/controllerd/summary.py`: opt-in AI summaries of changelogs (stdlib only;
+  sends only the compiled changelog; tests use a loopback fake API)
 - `src/controllerd/cli.py`: CLI; everything except `serve` must keep working on
   the host's system python3 with no third-party packages
 - `src/controllerd/web.py`, `jobs.py`, `auth.py`, `templates/`, `static/`: console

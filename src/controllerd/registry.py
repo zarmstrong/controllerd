@@ -28,6 +28,8 @@ TIMEOUT = 15.0  # per socket operation
 DEADLINE = 30.0  # for one whole request, the body included
 MAX_BODY = 8 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024  # a source repo's changelog file
+# Request headers that carry credentials: never sent on to another host.
+SECRET_HEADERS = {"authorization", "x-api-key"}
 
 INDEX_TYPES = (
     "application/vnd.oci.image.index.v1+json",
@@ -156,35 +158,36 @@ class _Conn:
 
 def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
              cancel: Optional[CancelToken] = None, max_body: int = MAX_BODY,
-             body: Optional[bytes] = None) -> _Response:
-    """One HTTP request, bounded as a whole by DEADLINE and given up on as
+             body: Optional[bytes] = None, deadline: float = DEADLINE, timeout: float = TIMEOUT) -> _Response:
+    """One HTTP request, bounded as a whole by deadline and given up on as
     soon as the job is cancelled. A socket timeout bounds each read, not the
     request: a server trickling its status line or headers would otherwise
     hold the check (and the run lock) indefinitely. So the request runs in a
     daemon thread that is waited on in short slices; on giving up, its socket
     is shut down, which ends the thread's blocked read at once.
-    Redirects (registries send blob reads to a CDN) are followed without the
-    Authorization header."""
+    timeout bounds each socket operation (a model API may think for a minute
+    before its first byte). Redirects (registries send blob reads to a CDN)
+    are followed without the credential headers (SECRET_HEADERS)."""
     done = threading.Event()
     result: list = []
     holder = _Conn()
 
     def run() -> None:
         try:
-            result.append(_request_sync(url, method, headers, cancel, max_body, holder, body))
+            result.append(_request_sync(url, method, headers, cancel, max_body, holder, body, timeout))
         except BaseException as exc:  # noqa: BLE001 - handed to the caller
             result.append(exc)
         finally:
             done.set()
 
     threading.Thread(target=run, daemon=True, name="registry-request").start()
-    deadline = time.monotonic() + DEADLINE
+    give_up = time.monotonic() + deadline
     try:
         while not done.wait(0.2):
             if cancel is not None:
                 cancel.check()
-            if time.monotonic() > deadline:
-                raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: no complete answer within {DEADLINE:.0f}s")
+            if time.monotonic() > give_up:
+                raise RegistryError(f"{urllib.parse.urlsplit(url).netloc}: no complete answer within {deadline:.0f}s")
     except BaseException:
         holder.abandon()
         raise
@@ -194,7 +197,8 @@ def _request(url: str, method: str = "GET", headers: Optional[dict] = None,
 
 
 def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Optional[CancelToken],
-                  max_body: int, holder: Optional[_Conn] = None, body: Optional[bytes] = None) -> _Response:
+                  max_body: int, holder: Optional[_Conn] = None, body: Optional[bytes] = None,
+                  timeout: float = TIMEOUT) -> _Response:
     holder = holder or _Conn()
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     for _hop in range(5):
@@ -206,7 +210,7 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
             raise RegistryError(f"unsupported URL: {parts.scheme}://{host}")
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         kwargs = {"context": _ssl_context()} if parts.scheme == "https" else {}
-        conn = cls(parts.hostname, parts.port, timeout=TIMEOUT, **kwargs)
+        conn = cls(parts.hostname, parts.port, timeout=timeout, **kwargs)
         try:
             # Connected first, so the socket exists when the holder sees it
             # (and is cut right away if the request was given up meanwhile).
@@ -227,7 +231,7 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
                 # (a renamed GitHub repo redirects within api.github.com);
                 # a blob store elsewhere must not see them.
                 if (there.scheme, there.netloc) != (parts.scheme, parts.netloc):
-                    hdrs = {k: v for k, v in hdrs.items() if k.lower() != "authorization"}
+                    hdrs = {k: v for k, v in hdrs.items() if k.lower() not in SECRET_HEADERS}
                 url = nxt
                 continue
             chunks, size = [], 0

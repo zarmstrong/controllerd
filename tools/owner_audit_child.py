@@ -549,7 +549,9 @@ def run(args) -> int:
     _install_signals(procs)
     settings = Settings.from_env()
     learn_secrets({"CONTROLLERD_DISCORD_WEBHOOK_URL": settings.discord_webhook_url or "",
-                   "CONTROLLERD_GITHUB_TOKEN": settings.github_token or ""})
+                   "CONTROLLERD_GITHUB_TOKEN": settings.github_token or "",
+                   # (getattr: an older revision under audit has no AI settings)
+                   "CONTROLLERD_AI_API_KEY": getattr(settings, "ai_api_key", "") or ""})
     if args.mode == "settings":
         # Absolute from the owner's working directory (this process runs there),
         # so the parent locks and both revisions read the same directories.
