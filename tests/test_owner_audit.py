@@ -1249,14 +1249,48 @@ def test_truncated_long_setting_is_redacted(deploy, where):
 
 
 @pytest.mark.parametrize("load", [load_audit, load_child])
-def test_redact_prefixes(load):
+def test_redact_values(load):
     mod = load()
     secret = "abcdefghijklmnop-rest-of-the-secret"
     known = {secret: "NAME"}
     text = f"x '{secret[:20]}' y {secret} z abcdefghijklmno"
-    out = mod.redact_prefixes(text, known)
+    out = mod.redact_values(text, known)
     assert out == "x '<redacted:NAME>' y <redacted:NAME> z abcdefghijklmno"  # 15 chars: below PREFIX_MIN
-    assert mod.redact_prefixes("short-secret", {"short-secret": "S"}) == "short-secret"  # exact replace handles it
+    assert mod.redact_values("a short-secret b", {"short-secret": "S"}) == "a <redacted:S> b"
+    assert mod.redact_values("a short-secr b", {"short-secret": "S"}) == "a short-secr b"  # short: exact only
+    assert mod.redact_values("nothing here", known) == "nothing here"
+
+
+# -- round 5: values that overlap or share a prefix can't shield each other ----------------------
+
+TAIL = "q8Zx41LmNa-tail-" + "0123456789" * 25  # long: int() shows only a prefix of the value
+
+
+@pytest.mark.parametrize("load", [load_audit, load_child])
+def test_shared_prefix_values_both_redact(load):
+    """The raw and the interpolated form of one setting share a prefix; the
+    longer raw form must not consume it and leave the interpolated tail."""
+    mod = load()
+    raw = "long-setting-prefix-${BASE}-" + TAIL
+    interpolated = "long-setting-prefix-abc-" + TAIL
+    known = {raw: "RAW", interpolated: "INTERP"}
+    for text in (f"bad: '{interpolated}'", f"bad: '{interpolated[:200]}'", f"{raw} and {interpolated}"):
+        out = mod.redact_values(text, known)
+        assert "q8Zx41LmNa" not in out and "abc-" not in out, out
+    # Overlapping matches (one value inside another's span) collapse to one marker.
+    assert mod.redact_values("<abcdefghijklmnopqrstuvwxyz>", {"abcdefghijklmnopqrst": "A", "klmnopqrstuvwxyz": "B"}) \
+        == "<<redacted:A>>"
+
+
+def test_interpolated_long_setting_is_redacted_end_to_end(deploy):
+    env_file = deploy.tmp / "ctl.env"
+    env_file.write_text("BASE=abc\nCONTROLLERD_CHECK_INTERVAL=\"long-setting-prefix-${BASE}-" + TAIL + "\"\n")
+    before = deploy.state()
+    res = deploy.run(env=owner_env(CONTROLLERD_ENV_FILE=str(env_file)))
+    assert res.returncode == 4, res.stderr
+    assert "<redacted:CONTROLLERD_CHECK_INTERVAL>" in res.stderr
+    assert "q8Zx41LmNa" not in res.stdout + res.stderr
+    assert not deploy.out.exists() and deploy.state() == before
 
 
 def test_revision_loader_values_are_learned(tmp_path):

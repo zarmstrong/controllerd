@@ -116,33 +116,46 @@ def learn_error_secrets(pairs) -> None:
 PREFIX_MIN = 16  # a shown prefix this long of a known value is redacted too
 
 
-def redact_prefixes(text: str, known) -> str:
-    """Redact truncated copies of known values: Python cuts long values in
-    messages (int()'s "invalid literal ... '<first 200 chars>"), so a value
-    can appear as a prefix only. Same rule as owner-audit.py's."""
-    for value, name in sorted(known.items(), key=lambda kv: (-len(kv[0]), kv[0])):
-        if len(value) < PREFIX_MIN:
+def redact_values(text: str, known) -> str:
+    """Replace known values (value -> name) in text. Values of PREFIX_MIN or
+    more characters are also redacted where only a prefix of them shows:
+    Python cuts long values in messages (int()'s "invalid literal ...
+    '<first 200 chars>"). Every match is found in the original text and the
+    union of the matched spans is redacted, so values that overlap or share a
+    prefix can't shield each other. Same rule as owner-audit.py's."""
+    spans = []
+    for value, name in known.items():
+        if not value:
             continue
-        head, start = value[:PREFIX_MIN], 0
-        while True:
-            at = text.find(head, start)
-            if at < 0:
-                break
-            end = at + PREFIX_MIN
+        head = value[:PREFIX_MIN]
+        at = text.find(head)
+        while at >= 0:
+            end = at + len(head)
             while end < len(text) and end - at < len(value) and text[end] == value[end - at]:
                 end += 1
-            mark = f"<redacted:{name}>"
-            text = text[:at] + mark + text[end:]
-            start = at + len(mark)
-    return text
+            if end - at == len(value) or len(head) == PREFIX_MIN:
+                spans.append((at, end, name))
+            at = text.find(head, at + 1)
+    merged = []  # [start, end, name, -length of the naming match]: overlapping spans join; the longest match names it
+    for start, end, name in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            last = merged[-1]
+            if (start - end, name) < (last[3], last[2]):
+                last[2], last[3] = name, start - end
+            last[1] = max(last[1], end)
+        else:
+            merged.append([start, end, name, start - end])
+    out, pos = [], 0
+    for start, end, name, _ in merged:
+        out += [text[pos:start], f"<redacted:{name}>"]
+        pos = end
+    return "".join(out) + text[pos:]
 
 
 def redact_known(text: str) -> str:
     known = dict(_error_secrets)
     known.update({value: name for name, value in _secrets.items()})
-    for value, name in sorted(known.items(), key=lambda kv: (-len(kv[0]), kv[0])):
-        text = text.replace(value, f"<redacted:{name}>")
-    return redact_prefixes(text, known)
+    return redact_values(text, known)
 
 
 def _read_small(path: str, limit: int = 1 << 20):
