@@ -1891,6 +1891,21 @@ def test_registry_is_ordered_documented_and_validated():
         scenarios.scenario("c", registry=reg)(undocumented)
 
 
+@pytest.mark.parametrize("raw", [
+    b"HTTP/1.0 200 OK\r\nContent-Length: 200\r\n\r\nok",  # closed early
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n",  # no last chunk
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nok",  # chunk cut short
+    b"HTTP/1.0 200 OK\r\nContent-Length: x\r\n\r\nok",
+])
+def test_raw_http_rejects_incomplete_framing(raw):
+    """Codex r16: a response cut short (Content-Length or chunks) must not
+    parse as a complete 200 "ok"."""
+    with pytest.raises(ValueError):
+        rawhttp.parse(raw)
+    assert rawhttp.parse(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok").text == "ok"
+    assert rawhttp.parse(b"HTTP/1.0 200 OK\r\n\r\nok").text == "ok"  # no length: read to close
+
+
 def test_raw_http_timeout_bounds_the_whole_response():
     """Codex r15: a peer trickling bytes (each before the read timeout) must
     not keep a probe open past its timeout."""

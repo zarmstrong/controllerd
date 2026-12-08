@@ -114,18 +114,30 @@ def parse(data: bytes) -> Response:
     resp = Response(int(parts[1]), parts[2] if len(parts) > 2 else "", headers, body)
     if (resp.header("transfer-encoding") or "").lower() == "chunked":
         resp.body = _dechunk(body)
-    elif (length := resp.header("content-length")) is not None and length.isdigit():
+    elif (length := resp.header("content-length")) is not None:
+        if not length.isdigit():
+            raise ValueError(f"bad Content-Length {length[:20]!r}")
+        if len(body) < int(length):
+            raise ValueError(f"incomplete HTTP response: {len(body)} of {length} body bytes")
         resp.body = body[: int(length)]
     return resp
 
 
 def _dechunk(body: bytes) -> bytes:
+    """Chunked body; a missing last chunk or a cut chunk is an error, never
+    a shorter body."""
     out, rest = [], body
-    while rest:
-        size_line, _, rest = rest.partition(b"\r\n")
-        size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+    while True:
+        size_line, sep, rest = rest.partition(b"\r\n")
+        if not sep:
+            raise ValueError("incomplete chunked body: no last chunk")
+        try:
+            size = int(size_line.split(b";", 1)[0].strip(), 16)
+        except ValueError:
+            raise ValueError(f"bad chunk size {size_line[:20]!r}") from None
         if size == 0:
-            break
+            return b"".join(out)
+        if len(rest) < size + 2 or rest[size:size + 2] != b"\r\n":
+            raise ValueError("incomplete chunked body: a chunk was cut short")
         out.append(rest[:size])
         rest = rest[size + 2:]
-    return b"".join(out)
