@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -41,13 +42,16 @@ def endpoint(provider: str, base_url: str) -> str:
     """Where requests go: scheme://host[:port] of the base URL (or the
     provider's own API); what an API key is bound to."""
     url = (base_url or PROVIDERS.get(provider, "")).rstrip("/")
+    # Not a URL with a host: named by a hash, never the text (its path or
+    # query may hold a token, and this ends up in messages and logs).
+    invalid = f"an invalid URL (#{hashlib.sha256(url.encode()).hexdigest()[:8]})"
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
     except ValueError:
-        return url
+        return invalid
     if not parts.hostname:
-        return url
+        return invalid
     default = {"http": 80, "https": 443}.get(parts.scheme)
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")

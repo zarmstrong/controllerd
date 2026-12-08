@@ -440,3 +440,18 @@ def test_r8_dropping_an_override_equal_to_env_is_reported(client, ai_settings, c
     assert r.json()["changed"] == ["model"]
     assert "settings changed by zach: model" in capsys.readouterr().err
     assert "ai_model" not in saved_file(ai_settings)["values"]
+
+
+# -- review round 10 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("url", ["https://gateway.example:bad/private?token=SECRET", "gateway/private?token=SECRET"])
+def test_r10_a_malformed_url_never_lands_in_a_message(ai_settings, url):
+    """(r10) .env changed to a malformed URL after a key was saved here: the
+    key's problem names neither its path nor its query."""
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(json.dumps(
+        {"values": {"ai_api_key": "k"}, "key_for": "https://api.openai.com"}))
+    ai_settings.ai_base_url = url
+    ai_settings.apply_saved()
+    assert ai_settings.ai_key_problem and "SECRET" not in ai_settings.ai_key_problem
+    assert "private" not in ai_settings.ai_key_problem and "invalid URL" in ai_settings.ai_key_problem
+    assert config.endpoint("openai", url) != config.endpoint("openai", url + "x")
