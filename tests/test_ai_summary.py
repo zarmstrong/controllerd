@@ -29,6 +29,7 @@ class FakeModel:
         self.reply = None  # a dict (sent as JSON) or bytes
         self.answer = json.dumps(ANSWER)
         self.redirect = ""
+        self.delay = 0.0  # seconds before the answer's first byte
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -39,6 +40,7 @@ class FakeModel:
                 body = self.rfile.read(int(self.headers.get("content-length") or 0))
                 fake.requests.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()},
                                       "body": json.loads(body or b"{}")})
+                time.sleep(fake.delay)
                 if fake.redirect:
                     self.send_response(307)
                     self.send_header("Location", fake.redirect)
@@ -551,3 +553,61 @@ def test_check_job_summarizes_before_it_notifies(ai, model):
     finally:
         notify.notify = real
     assert ("notify", True) in order and len(model.requests) == 1
+
+
+# -- review round 1 ------------------------------------------------------------------------------------------
+def test_r1_a_model_that_thinks_longer_than_a_socket_timeout(ai, model, monkeypatch):
+    """(r1) A model sends nothing until it has finished: the per-read timeout
+    must be the request's deadline, not the registries' 15s."""
+    monkeypatch.setattr(registry, "TIMEOUT", 0.3)  # stands in for 15s
+    model.delay = 1.0
+    assert summary.ask_model(ai, "x")["hint"] == ANSWER["hint"]
+
+
+def test_r1_concurrent_requests_for_one_changelog_ask_once(ai, model):
+    """(r1) Two runs at once (a CLI check and a console job): one request,
+    and both get the summary."""
+    model.delay = 0.5
+    row = image_row()
+    text = summary.source_text(ai, row, summary.CHANGELOG)
+    got = []
+
+    def run():
+        got.append(summary.summarize(ai, Store(ai.data_dir), row, summary.CHANGELOG, text)["summary"]["hint"])
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    assert got == [ANSWER["hint"]] * 2 and len(model.requests) == 1
+
+
+def test_r1_a_failure_never_replaces_a_summary(ai):
+    store = Store(ai.data_dir)
+    summary._save(store, "k", {"at": 1, "summary": ANSWER})
+    summary._save(store, "k", {"at": 2, "error": "HTTP 500"})
+    assert store.read(summary.FILE, {})["k"]["summary"] == ANSWER
+
+
+def test_r1_a_malformed_base_url_turns_summaries_off_not_the_dashboard(console, ai, model):
+    ai.ai_base_url = "http://[::1:11434/v1"
+    assert "valid URL" in summary.problem(ai)
+    assert summary.view(ai, Store(ai.data_dir), snap_of(image_row()))["problem"]
+    save(ai, image_row())
+    page = console.get("/partials/repos")
+    assert page.status_code == 200 and "AI summaries are off" in page.text
+    ai.ai_base_url = "http://localhost:notaport/v1"
+    assert "valid URL" in summary.problem(ai)
+
+
+def test_r1_unread_release_notes_are_not_sent_as_empty(ai):
+    cl = changelog(releases=[{"tag": "v1.0.5", "name": "v1.0.5", "body": "", "unresolved": True},
+                             {"tag": "v1.1.0", "name": "v1.1.0", "body": "", "unresolved": False}],
+                   notes=["Release notes of 1 older version(s) weren't looked up"], error="github: HTTP 403",
+                   complete=False)
+    text = summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    assert "## v1.0.5\n(release notes not looked up" in text
+    assert "## v1.1.0\n(no release notes)" in text  # read, and really empty
+    assert "weren't looked up" in text and "Error: github: HTTP 403" in text and "may be incomplete" in text
+    assert "don't answer \"yes\"" in summary.SYSTEM

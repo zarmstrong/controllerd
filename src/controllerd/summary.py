@@ -15,6 +15,7 @@ Stdlib only: the CLI's check runs this on the host's system python3.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
@@ -25,11 +26,12 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from . import engine, images
 from .config import Settings
 from .procs import Cancelled, CancelToken
+from .store import Busy
 from . import registry
 from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
-PROMPT_VERSION = "1"  # part of the cache key: a new prompt summarizes again
+PROMPT_VERSION = "2"  # part of the cache key: a new prompt summarizes again
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
@@ -58,7 +60,9 @@ SYSTEM = (
     'migrations, a major version jump or anything to read first; "no" only when the notes say not to '
     "upgrade yet or report a serious regression.\n"
     "- hint: one line, at most 120 characters: whether it is safe to update and why.\n"
-    "Each item is plain text under 120 characters. Don't invent changes the changelog doesn't mention."
+    "Each item is plain text under 120 characters. Don't invent changes the changelog doesn't mention.\n"
+    "When the changelog says release notes are missing, couldn't be read or weren't looked up, or that it "
+    'may be incomplete, say so in the hint and don\'t answer "yes": what is missing may hold a breaking change.'
 )
 
 
@@ -72,7 +76,11 @@ def problem(settings: Settings) -> str:
     if settings.ai_provider not in PROVIDERS:
         return f"CONTROLLERD_AI_PROVIDER must be one of {', '.join(PROVIDERS)}"
     if settings.ai_base_url:
-        parts = urllib.parse.urlsplit(settings.ai_base_url)
+        try:
+            parts = urllib.parse.urlsplit(settings.ai_base_url)
+            parts.port  # noqa: B018 - raises ValueError for a bad port
+        except ValueError:
+            return "CONTROLLERD_AI_BASE_URL isn't a valid URL"
         if parts.scheme not in ("http", "https") or not parts.hostname:
             return "CONTROLLERD_AI_BASE_URL must be an http(s) URL"
         if parts.username or parts.password:
@@ -113,6 +121,12 @@ def _changelog_text(cl: dict) -> str:
     if repo:
         head.append(f"Project: {repo}")
     head.append(f"Update: {cl.get('from') or '?'} -> {cl.get('to') or '?'}")
+    # What the compiler couldn't read: the model must not take it for "nothing to see".
+    caveats = list(cl.get("notes") or []) + ([f"Error: {cl['error']}"] if cl.get("error") else [])
+    if cl.get("complete") is False:
+        caveats.append("This changelog may be incomplete")
+    if caveats:
+        head.append("Notes: " + "; ".join(str(c) for c in caveats))
     parts = ["\n".join(head)]
     for rel in cl.get("releases") or []:
         title = rel.get("name") or rel.get("tag") or "?"
@@ -121,6 +135,8 @@ def _changelog_text(cl: dict) -> str:
         if rel.get("prerelease"):
             title += " [pre-release]"
         body = (rel.get("body") or "").strip()
+        if rel.get("unresolved"):
+            body = "(release notes not looked up: unknown, not necessarily empty)"
         parts.append(f"## {title}\n{body or '(no release notes)'}")
     if cl.get("commits"):
         total = cl.get("total_commits") or len(cl["commits"])
@@ -266,6 +282,8 @@ def parse_answer(text: str) -> dict:
 
 def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = None,
               deadline: float = DEADLINE) -> dict:
+    # Each socket read may wait as long as the whole request: a model
+    # answering in one piece sends nothing until it has finished thinking.
     """One summary from the configured model. Raises SummaryError (with a
     message that never holds the key or the URL's path), or Cancelled."""
     url, headers, body = _request_for(settings, text)
@@ -274,7 +292,7 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
         # Looked up at call time (not bound at import), so the tests' network
         # guard on registry._request covers it.
         resp = registry._request(url, method="POST", headers=headers, cancel=cancel, max_body=MAX_ANSWER,
-                                 body=body, deadline=deadline)
+                                 body=body, deadline=deadline, timeout=deadline)
     except RegistryError as exc:
         raise SummaryError(_scrub(str(exc), settings)) from None  # "host: what went wrong"
     if resp.status != 200:
@@ -319,6 +337,8 @@ def _entries(store) -> Dict[str, dict]:
 def _save(store, key: str, entry: dict) -> None:
     def fn(data):
         data = data if isinstance(data, dict) else {}
+        if entry.get("error") and (data.get(key) or {}).get("summary"):
+            return data  # another run summarized it meanwhile: keep that
         data[key] = entry
         if len(data) > MAX_ENTRIES:
             for old in sorted(data, key=lambda k: (data[k] or {}).get("at") or 0)[: len(data) - MAX_ENTRIES]:
@@ -337,15 +357,32 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):
         return cached
-    entry = {"target": target_id(row, which), "model": settings.ai_model, "at": int(time.time())}
+    give_up = time.monotonic() + deadline
+    busy = SummaryError("another summary is still being made; try again shortly")
     try:
-        entry["summary"] = ask_model(settings, text, cancel=cancel, deadline=deadline)
-    except SummaryError as exc:
-        entry["error"] = str(exc)
+        # One request at a time across the CLI and the console, so the same
+        # changelog isn't sent twice at once (the second finds it cached).
+        lock = store.lock("summaries-request", timeout=deadline, cancel=cancel)
+        lock.__enter__()
+    except Busy:
+        raise busy from None
+    with contextlib.ExitStack() as held:
+        held.push(lock)
+        cached = _entries(store).get(key)
+        if cached and cached.get("summary"):
+            return cached
+        left = give_up - time.monotonic()
+        if left < 1:
+            raise busy
+        entry = {"target": target_id(row, which), "model": settings.ai_model, "at": int(time.time())}
+        try:
+            entry["summary"] = ask_model(settings, text, cancel=cancel, deadline=left)
+        except SummaryError as exc:
+            entry["error"] = str(exc)
+            _save(store, key, entry)
+            raise
         _save(store, key, entry)
-        raise
-    _save(store, key, entry)
-    return entry
+        return entry
 
 
 def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Callable[[str], None],
