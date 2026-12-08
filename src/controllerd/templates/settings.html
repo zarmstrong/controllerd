@@ -61,7 +61,7 @@
           <label><input type="radio" name="ai_api_key_action" value="keep" checked> Keep {{ "it" if s.key.from else "as is" }}</label>
           <label><input type="radio" name="ai_api_key_action" value="set"> Enter a new key</label>
           {% if s.key.from %}<label><input type="radio" name="ai_api_key_action" value="none"> No key</label>{% endif %}
-          {% if s.key.saved and s.key.env %}<label><input type="radio" name="ai_api_key_action" value="env"> Use the <code>.env</code> key</label>{% endif %}
+          {% if s.key.saved %}<label><input type="radio" name="ai_api_key_action" value="env"> {% if s.key.env %}Use the <code>.env</code> key{% else %}Follow <code>.env</code> (no key there now){% endif %}</label>{% endif %}
         </div>
         <input id="ai_api_key" name="ai_api_key" type="password" autocomplete="new-password" spellcheck="false"
                placeholder="New API key" hidden>

@@ -473,3 +473,17 @@ def test_r11_a_read_error_falls_back_to_env(ai_settings, monkeypatch):
     monkeypatch.setattr(config, "read_text", boom)
     ai_settings.apply_saved()
     assert ai_settings.ai_model == "gpt-4o-mini" and config.read_saved(ai_settings.data_dir) == {}
+
+
+# -- review round 12 -----------------------------------------------------------------------------------------
+def test_r12_no_key_saved_here_can_go_back_to_following_env(client, ai_settings):
+    """(r12) "No key" saved over a .env key; the .env key is then removed: the
+    page still offers to drop the saved "no key", so a key added to .env
+    later is used."""
+    save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="none")
+    ai_settings.env_values["ai_api_key"] = ""  # .env edited, console restarted
+    ai_settings.apply_saved()
+    page = client.get("/settings").text
+    assert 'value="env"' in page and "no key there now" in page
+    assert save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="env").status_code == 200
+    assert "ai_api_key" not in saved_file(ai_settings)["values"]
