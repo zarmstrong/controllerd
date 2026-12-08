@@ -151,10 +151,12 @@ def _read_settings_text(path: Path) -> str:
         os.set_blocking(fd, True)
         with os.fdopen(fd, "rb") as fh:
             fd = -1
-            raw = fh.read()
+            raw = fh.read(MAX_FILE + 1)  # bounded: a huge (or sparse) file is never read whole
     finally:
         if fd >= 0:
             os.close(fd)
+    if len(raw) > MAX_FILE:
+        raise ValueError("far larger than the Settings page writes")
     return raw.decode("utf-8").removeprefix("\ufeff")
 
 

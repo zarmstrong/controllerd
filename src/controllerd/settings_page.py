@@ -120,7 +120,7 @@ def _bool(form: dict, name: str) -> bool:
 
 def _int(form: dict, name: str) -> int:
     value = form.get(name)
-    if isinstance(value, str) and re.fullmatch(r"\s*\d+\s*", value):
+    if isinstance(value, str) and re.fullmatch(r"\s*\d{1,9}\s*", value):  # bounded: int() of a huge one raises
         value = int(value)
     if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_PER_CHECK:
         raise Invalid(f"The {LABELS[name]} must be a whole number from 0 to {MAX_PER_CHECK}")
@@ -227,32 +227,34 @@ KEY_NOTES = {"set": "entered again", "env": "the .env one", "none": "none", "kee
 
 
 def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
-    # Before, as the file says now (not the console's settings as last
-    # applied: the file may have broken, or been repaired, since).
-    was = summary.current(settings)
-    before = {name: getattr(was, name) for name in EDITABLE}
-    saved_before = read_saved(settings.data_dir)
-    key_before = _key_state(was)
-    # The file's lock (as Store.update takes it), but the old file isn't
-    # parsed: an unreadable one is replaced, not an error (this page is how
-    # it gets repaired).
+    # All under the file's lock (as Store.update takes it), so another
+    # process's save can't land between "before", the write and "after" and
+    # have its changes reported (and logged) as this user's. The old file
+    # isn't parsed strictly: an unreadable one is replaced, not an error
+    # (this page is how it gets repaired).
     with store.lock(SETTINGS_FILE):
-        # Against what's saved now (another process may have saved a moment
-        # ago). The whole set is replaced: the form sends every field.
+        # Before, as the file says now (not the console's settings as last
+        # applied: the file may have broken, or been repaired, since).
         settings.apply_saved()
+        was = summary.current(settings)
+        before = {name: getattr(was, name) for name in EDITABLE}
+        saved_before = read_saved(settings.data_dir)
+        key_before = _key_state(was)
+        # The whole set is replaced: the form sends every field.
         values, key_for = parse(settings, form)
         data = {"version": 1, "values": values, "updated_by": _shown_name(user), "updated_at": time.time()}
         if key_for:
             data["key_for"] = key_for
         store.write(SETTINGS_FILE, data)
-    settings.apply_saved()
-    saved_after = read_saved(settings.data_dir)
+        settings.apply_saved()
+        saved_after = read_saved(settings.data_dir)
+        key_after = _key_state(settings)
     # A value, or where it comes from: a field no longer saved here (now the
     # .env one, even if it reads the same) is a change to report and log.
     changed = [LABELS[name] for name in EDITABLE
                if getattr(settings, name) != before[name]
                or (name != "ai_api_key" and (name in saved_before) != (name in saved_after))]
-    if LABELS["ai_api_key"] not in changed and _key_state(settings) != key_before:
+    if LABELS["ai_api_key"] not in changed and key_after != key_before:
         # The same key, from somewhere else or for another server (say
         # entered again for the server .env now names): nothing reads
         # differently, but requests may now be allowed, or not.

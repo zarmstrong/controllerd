@@ -728,3 +728,72 @@ def test_r23_values_the_page_never_writes_are_broken(client, ai_settings, text):
     assert summary.problem(ai_settings) == config.BROKEN
     assert client.get("/settings").status_code == 200
     assert save(client).status_code == 200 and not summary.problem(ai_settings)
+
+
+# -- review round 24 -----------------------------------------------------------------------------------------
+def test_r24_a_huge_file_is_never_read_whole(ai_settings, monkeypatch):
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    with open(ai_settings.data_dir / SETTINGS_FILE, "wb") as fh:
+        fh.truncate(512 * 1024 * 1024)  # sparse
+    asked = []
+    real_fdopen = os.fdopen
+
+    class Counting:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def read(self, size=-1):
+            asked.append(size)
+            return self.fh.read(size)
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a, **k: Counting(real_fdopen(fd, *a, **k)))
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN
+    assert asked and all(0 < n <= config.MAX_FILE + 1 for n in asked)
+
+
+def test_r24_another_process_saving_meanwhile_isnt_reported_as_this_save(ai_settings, monkeypatch):
+    import threading
+
+    store = Store(ai_settings.data_dir)
+    ai_settings.apply_saved()
+    real_write, real_state = Store.write, config.saved_state
+    a_wrote, b_done = threading.Event(), threading.Event()
+
+    def process_b():  # another console process: its own lock and write
+        other = Store(ai_settings.data_dir)
+        with other.lock(SETTINGS_FILE):
+            real_write(other, SETTINGS_FILE, {"version": 1, "values": {"ai_summarize_repos": True}})
+        b_done.set()
+
+    def write(self, name, data):
+        real_write(self, name, data)
+        if threading.current_thread().name == "save-a" and not a_wrote.is_set():
+            a_wrote.set()
+            threading.Thread(target=process_b, daemon=True).start()
+
+    def saved_state(data_dir):
+        if threading.current_thread().name == "save-a" and a_wrote.is_set():
+            b_done.wait(1)  # B lands here if it can
+        return real_state(data_dir)
+
+    monkeypatch.setattr(Store, "write", write)
+    monkeypatch.setattr(config, "saved_state", saved_state)
+    monkeypatch.setattr(summary, "saved_state", saved_state)
+    out = {}
+    t = threading.Thread(name="save-a", target=lambda: out.update(
+        changed=settings_page.save(ai_settings, store, form(ai_model="gpt-5-mini"), "a")))
+    t.start()
+    t.join(10)
+    assert "source repos" not in out["changed"] and "model" in out["changed"]
+
+
+def test_r24_a_huge_number_is_a_validation_error(client):
+    r = save(client, ai_max_per_check="9" * 5000)
+    assert r.status_code == 400 and "whole number" in r.json()["error"]
