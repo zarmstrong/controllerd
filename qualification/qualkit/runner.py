@@ -217,23 +217,28 @@ class Runner:
         alive after its leader is gone, and must not go on changing fixture
         resources while teardown runs."""
         pgid = proc.pid  # start_new_session: the leader's pid is the group id
-        self._signal_group(pgid, signal.SIGTERM)
-        end = time.monotonic() + self.GRACE
         try:
-            proc.wait(timeout=self.GRACE)
-        except subprocess.TimeoutExpired:
-            pass
-        while self._group_alive(pgid) and time.monotonic() < end:
-            time.sleep(0.1)
-        self._signal_group(pgid, signal.SIGKILL)
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            proc.communicate(timeout=1)
-        except Exception:  # noqa: BLE001 - pipes of a killed group
-            pass
+            self._signal_group(pgid, signal.SIGTERM)
+            end = time.monotonic() + self.GRACE
+            try:
+                proc.wait(timeout=self.GRACE)
+            except subprocess.TimeoutExpired:
+                pass
+            while self._group_alive(pgid) and time.monotonic() < end:
+                time.sleep(0.1)
+        finally:
+            # Also when a signal (Interrupted) or the alarm lands during the
+            # grace wait: the group is killed before that propagates. The
+            # handlers raise only once, so this part is not interrupted.
+            self._signal_group(pgid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                proc.communicate(timeout=1)
+            except Exception:  # noqa: BLE001 - pipes of a killed group
+                pass
 
     @staticmethod
     def _signal_group(pgid: int, sig: int) -> None:

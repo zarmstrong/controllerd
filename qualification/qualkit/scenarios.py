@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Tuple
 
 from . import rawhttp
 from .context import Context
-from .errors import ScenarioFailed
+from .errors import CommandTimeout, ScenarioFailed
 from .fixture import push_change
 from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL
 
@@ -97,9 +97,26 @@ print(h.hexdigest())
 
 
 def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = None):
-    """A command inside the console, as the README runs it (docker exec controllerd ...)."""
-    return ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
-                      timeout=timeout, input=input)
+    """A command inside the console, as the README runs it (docker exec controllerd ...).
+
+    Killing the local `docker exec` client on a timeout leaves the command
+    running inside the container (the daemon owns it), where it could go on
+    building and holding the run lock while the next scenario or the
+    teardown runs. So a timeout kills the console container, which ends
+    every process in it; later scenarios then find it stopped and fail."""
+    try:
+        return ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
+                          timeout=timeout, input=input)
+    except CommandTimeout:
+        kill_console(ctx)
+        raise
+
+
+def kill_console(ctx: Context) -> None:
+    """SIGKILL this run's console container (and with it every exec'd command)."""
+    ctx.state["console_killed"] = True
+    # A failure is logged by the runner; the teardown kills it again first.
+    ctx.docker("kill", CONSOLE_CONTAINER, timeout=60)
 
 
 def package_digests(ctx: Context) -> Tuple[str, str]:
@@ -175,23 +192,30 @@ def secret_values(path: Path) -> List[str]:
 # The run state that moves when a container is started, restarted or stopped
 # without being recreated (same ID): an update must not do that either.
 RUN_STATE = ("Status", "Running", "StartedAt", "FinishedAt", "ExitCode")
+BYSTANDERS = ("qjob", "qtfd", "qproxy")
 
 
-def bystanders(ctx: Context) -> Dict[str, Tuple[str, dict, dict]]:
+def bystanders(ctx: Context, services: Tuple[str, ...] = BYSTANDERS,
+               console: bool = False) -> Dict[str, Tuple[str, dict, dict]]:
     """Container ID, labels and run state of the services an update must
-    leave alone."""
+    leave alone (and of the console, when it must stay up too)."""
+    infos = {svc: ctx.service_container(svc) for svc in services}
+    if console:
+        info = ctx.inspect(CONSOLE_CONTAINER)
+        if not info:
+            raise ScenarioFailed("cannot inspect the controllerd container")
+        infos["console"] = info
     out = {}
-    for svc in ("qjob", "qtfd"):
-        info = ctx.service_container(svc)
+    for name, info in infos.items():
         state = info.get("State") or {}
         run = {k: state.get(k) for k in RUN_STATE}
         run["RestartCount"] = info.get("RestartCount")
-        out[svc] = (info["Id"], (info.get("Config") or {}).get("Labels") or {}, run)
+        out[name] = (info["Id"], (info.get("Config") or {}).get("Labels") or {}, run)
     return out
 
 
 def check_bystanders(ctx: Context, before: Dict[str, Tuple[str, dict, dict]], when: str) -> None:
-    after = bystanders(ctx)
+    after = bystanders(ctx, tuple(n for n in before if n != "console"), console="console" in before)
     for svc, (cid, labels, run) in before.items():
         now_id, now_labels, now_run = after[svc]
         if now_id != cid:
@@ -323,12 +347,36 @@ def bootstrap_login(ctx: Context) -> str:
     return f"user {USERNAME} created via compose exec; signed in through the proxy; dashboard 200"
 
 
+def _stat_sig(path: Path) -> Tuple[int, int, int]:
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return (0, 0, 0)
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def snapshot_problems(snap: dict, expected: Tuple[str, ...], what: str) -> None:
+    """Raise unless every expected repo is in the snapshot, up to date, with
+    no error or blocker, and nothing was skipped."""
+    repos = {r.get("name"): r for r in snap.get("repos", [])}
+    missing = [n for n in expected if n not in repos]
+    if missing:
+        raise ScenarioFailed(f"{what} does not list {', '.join(missing)} (found {', '.join(sorted(map(str, repos)))})")
+    bad = [f"{n}: {repos[n].get('state')} {repos[n].get('error') or ''} {'; '.join(repos[n].get('blockers') or [])}".strip()
+           for n in expected
+           if repos[n].get("state") != "ok" or repos[n].get("error") or repos[n].get("blockers")]
+    if bad:
+        raise ScenarioFailed(f"not up to date after setup ({what}): " + " | ".join(bad))
+    if snap.get("skipped"):
+        raise ScenarioFailed(f"{what} skipped services: " + ", ".join(str(s.get("service", "?")) for s in snap["skipped"]))
+
+
 @scenario("status")
 def status(ctx: Context) -> str:
     """`controllerd status --json` and `controllerd check` inside the console
     find the three source-built fixture repos (qapp, qproxy, controllerd),
-    each up to date with no error or blocker, and skip nothing; check saves
-    the snapshot the console shows."""
+    each up to date with no error or blocker, and skip nothing; check writes
+    a new snapshot.json (the one the console shows) that says the same."""
     res = ctx.must(console_exec(ctx, "controllerd", "status", "--json", "--wait-lock", "120", timeout=600),
                    "controllerd status --json")
     try:
@@ -337,23 +385,20 @@ def status(ctx: Context) -> str:
         raise ScenarioFailed("controllerd status --json printed no JSON") from None
     repos = {r.get("name"): r for r in snap.get("repos", [])}
     expected = ("controllerd", "qapp", "qproxy")
-    missing = [n for n in expected if n not in repos]
-    if missing:
-        raise ScenarioFailed(f"status does not list {', '.join(missing)} (found {', '.join(sorted(map(str, repos)))})")
-    bad = [f"{n}: {repos[n].get('state')} {repos[n].get('error') or ''} {'; '.join(repos[n].get('blockers') or [])}".strip()
-           for n in expected
-           if repos[n].get("state") != "ok" or repos[n].get("error") or repos[n].get("blockers")]
-    if bad:
-        raise ScenarioFailed("not up to date after setup: " + " | ".join(bad))
-    if snap.get("skipped"):
-        raise ScenarioFailed("status skipped services: " + ", ".join(s.get("service", "?") for s in snap["skipped"]))
+    snapshot_problems(snap, expected, "status")
+    path = ctx.layout.data / "snapshot.json"
+    # status --json saves a snapshot too: check must write a new one.
+    was = _stat_sig(path)
     ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600), "controllerd check")
+    if _stat_sig(path) == was:
+        raise ScenarioFailed("controllerd check did not write snapshot.json")
     try:
-        saved = json.loads((ctx.layout.data / "snapshot.json").read_text())
+        saved = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
         raise ScenarioFailed(f"check saved no readable snapshot.json: {exc}") from None
-    if sorted(r.get("name") for r in saved.get("repos", [])) != sorted(repos):
+    if sorted(str(r.get("name")) for r in saved.get("repos", [])) != sorted(map(str, repos)):
         raise ScenarioFailed("snapshot.json lists other repos than status")
+    snapshot_problems(saved, expected, "the snapshot check saved")
     return "status and check list controllerd, qapp, qproxy: up to date, no errors, nothing skipped"
 
 
@@ -363,13 +408,12 @@ def update_service(ctx: Context) -> str:
     --no-prompt` inside the console: the checkout fast-forwards to it, qapp is
     rebuilt and recreated on a new image that serves the new code, its build
     record in state.json names the commit and image, and nothing else is
-    recreated: not the console or the proxy, and neither the exited service
-    nor the tfd.yml service, whose container IDs and (mixed) labels stay as
-    they were."""
+    recreated, started, restarted or stopped: not the console or the proxy,
+    and neither the exited service nor the tfd.yml service, whose container
+    IDs, run state (status, start and finish times, restart count) and
+    (mixed) labels stay as they were."""
     qapp = ctx.service_container("qapp")
-    proxy_id = ctx.service_container("qproxy")["Id"]
-    console_id = (ctx.inspect(CONSOLE_CONTAINER) or {}).get("Id")
-    before = bystanders(ctx)
+    before = bystanders(ctx, console=True)
     ctx.note_image(qapp.get("Image", ""))
     new = push_change(ctx, "qapp", "VERSION", "2\n", "qapp: version 2")
     ctx.must(console_exec(ctx, "controllerd", "update", "--no-prompt", "--wait-lock", "120", timeout=1200),
@@ -390,10 +434,6 @@ def update_service(ctx: Context) -> str:
     ip = ctx.container_ip(after, ctx.default_network())
     served = retry(lambda: _expect_qapp(ip, "2"), 30, ctx)
     check_bystanders(ctx, before, "the update")
-    if ctx.service_container("qproxy")["Id"] != proxy_id:
-        raise ScenarioFailed("the proxy was recreated by qapp's update")
-    if (ctx.inspect(CONSOLE_CONTAINER) or {}).get("Id") != console_id:
-        raise ScenarioFailed("the console was recreated by qapp's update")
     return f"qapp fast-forwarded to {new[:12]}, rebuilt and recreated ({served}); qjob, qtfd, qproxy, console untouched"
 
 

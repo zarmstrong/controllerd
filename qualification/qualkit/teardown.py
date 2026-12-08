@@ -1,4 +1,6 @@
-"""Scoped teardown. Removes only what this run made: the fixture project
+"""Scoped teardown. Removes only what this run made: it first kills the
+run's console and any running self-update helper (so nothing exec'd in them
+keeps changing the stack), then the fixture project
 (`docker compose down -v --remove-orphans`), then containers, networks,
 volumes and images carrying the project or run label, the console's
 self-update helpers (recorded, or by name and new since the run started)
@@ -15,20 +17,23 @@ from .errors import CommandTimeout, DeadlineExceeded
 from .layout import HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
 
 KINDS = ("container", "network", "volume", "image")
+CONSOLE_SERVICE = "controllerd"  # its compose service name in compose.yaml
 
 
-def _list_argv(kind: str, label: str = "") -> List[str]:
+def _list_argv(kind: str, label: str = "", running: bool = False, extra: str = "") -> List[str]:
     flt = ["--filter", f"label={label}"] if label else []
+    if extra:
+        flt += ["--filter", f"label={extra}"]
     return {
-        "container": ["docker", "ps", "-aq", "--no-trunc", *flt],
+        "container": ["docker", "ps", "-q" if running else "-aq", "--no-trunc", *flt],
         "network": ["docker", "network", "ls", "-q", "--no-trunc", *flt],
         "volume": ["docker", "volume", "ls", "-q", *flt],
         "image": ["docker", "image", "ls", "-aq", "--no-trunc", *flt],
     }[kind]
 
 
-def _ids(ctx: Context, kind: str, label: str = "") -> Set[str]:
-    res = ctx.runner.run(_list_argv(kind, label), timeout=60, quiet=True)
+def _ids(ctx: Context, kind: str, label: str = "", running: bool = False, extra: str = "") -> Set[str]:
+    res = ctx.runner.run(_list_argv(kind, label, running, extra), timeout=60, quiet=True)
     if not res.ok:
         raise RuntimeError(f"listing {kind}s failed: {res.tail(ctx.redact, 1)}")
     return {line.strip() for line in res.out.splitlines() if line.strip()}
@@ -106,6 +111,24 @@ def teardown(ctx: Context) -> List[str]:
                 problems.append(f"removing {kind}s: exit {res.code}: {res.tail(ctx.redact, 2)}")
         return fn
 
+    def kill_console():
+        # First: commands exec'd into the console (an update still building
+        # after its client timed out or was interrupted) die with it, and so
+        # does a running self-update helper, so neither can recreate anything
+        # while the rest of the teardown runs.
+        running = _ids(ctx, "container", f"{PROJECT_LABEL}={ctx.project}", running=True,
+                       extra=f"com.docker.compose.service={CONSOLE_SERVICE}")
+        res = ctx.runner.run(["docker", "ps", "-q", "--no-trunc", "--filter", f"name={HELPER_PREFIX}"],
+                             timeout=60, quiet=True)
+        if res.ok:
+            running |= {line.strip() for line in res.out.splitlines() if line.strip()}
+        ids = sorted(running - ctx.preexisting.get("container", set()))
+        if ids:
+            res = ctx.runner.run(["docker", "kill", *ids], timeout=60)
+            if not res.ok:
+                problems.append(f"killing the console: exit {res.code}: {res.tail(ctx.redact, 2)}")
+
+    step("console", kill_console)
     step("compose down", compose_down)
     step("containers", remove("container", ["docker", "rm", "-f", "-v"]))
     step("networks", remove("network", ["docker", "network", "rm"]))

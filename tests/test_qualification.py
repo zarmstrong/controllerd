@@ -67,6 +67,7 @@ class FakeDaemon:
         self.redact = Redactor()
         self.logged = []
         self.handlers = []  # (predicate(argv), fn(argv, input) -> Result)
+        self.killed = []
 
     def log(self, line):
         self.logged.append(line)
@@ -159,6 +160,12 @@ class FakeDaemon:
                 for rid in self._match(kind, [f"label={PROJECT_LABEL}={project}"]):
                     del self.res[kind][rid]
             return ok()
+        if a[:1] == ["kill"]:
+            for rid in [x for x in a[1:] if not x.startswith("-")]:
+                if self._find("container", rid) is None:
+                    return fail(f"No such container: {rid}")
+                self.killed.append(rid)
+            return ok()
         removers = {("rm",): "container", ("network", "rm"): "network", ("volume", "rm"): "volume", ("image", "rm"): "image"}
         for head, kind in removers.items():
             if tuple(a[: len(head)]) == head:
@@ -182,7 +189,7 @@ def populate_run(daemon):
     """Resources as a run leaves them: compose-labelled, run-labelled, recorded."""
     proj = {PROJECT_LABEL: PROJECT}
     run = {RUN_LABEL: RUN_ID}
-    daemon.add("container", "c-console", proj, "controllerd")
+    daemon.add("container", "c-console", {**proj, "com.docker.compose.service": "controllerd"}, "controllerd")
     daemon.add("container", "c-qapp", {**proj, **run}, f"{PROJECT}-qapp-1")
     daemon.add("container", "c-orphan", run, "qual-orphan")  # run label only (compose down misses it)
     daemon.add("container", "c-helper", {}, "controllerd-self-update-20260101-000000-abc123")
@@ -606,7 +613,15 @@ def test_teardown_removes_only_the_runs_resources(tmp_path):
     assert_scoped(d, ctx)
     down = [c for c in d.calls if c[1:2] == ["compose"]]
     assert down and down[0][-5:] == ["down", "-v", "--remove-orphans", "--timeout", "20"]
-    assert d.calls[0] == down[0], "compose down comes first"
+    # Codex r2: the console and running self-update helpers are killed first
+    # (commands exec'd into them die with them), then compose down; nothing
+    # else is removed before compose down.
+    kills = [i for i, c in enumerate(d.calls) if c[1:2] == ["kill"]]
+    first_down = d.calls.index(down[0])
+    assert kills and max(kills) < first_down, "the console is killed before compose down"
+    assert sorted(d.killed) == ["c-console", "c-helper"]
+    destructive = destructive_calls(d)
+    assert all(c[1:2] == ["kill"] for c in d.calls[:first_down] if c in destructive), "only kills precede compose down"
     ok, detail = teardown.verify_scope(ctx)
     assert ok, detail
 
@@ -825,6 +840,105 @@ def test_runner_timeout_kills_descendants_that_ignore_sigterm(tmp_path):
             os.kill(pid, signal.SIGKILL)
 
 
+def test_runner_kills_the_group_when_a_signal_lands_during_the_grace_wait(tmp_path):
+    """Codex r2: SIGTERM to the harness (Interrupted) while _stop waits out the
+    grace period must not skip the SIGKILL: the command would keep running
+    into the teardown."""
+    pidfile = tmp_path / "cmd.pid"
+    stubborn = ("import os, signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)")
+    r = Runner(Deadline(120), Redactor(), dict(os.environ), log=lambda _l: None)
+    r.GRACE = 30.0  # the signal arrives well inside it
+
+    def interrupt(signum, _frame):
+        raise errors.Interrupted(signum)
+
+    saved = signal.signal(signal.SIGALRM, interrupt)
+    pid = None
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 2.5)  # the command times out at 1.0s
+        t0 = time.monotonic()
+        with pytest.raises(errors.Interrupted):
+            r.run([sys.executable, "-c", stubborn, str(pidfile)], timeout=1.0)
+        assert time.monotonic() - t0 < 15
+        pid = int(pidfile.read_text())
+        end = time.monotonic() + 3
+        while not _gone_or_zombie(pid) and time.monotonic() < end:
+            time.sleep(0.05)
+        assert _gone_or_zombie(pid), "the command survived a signal during the grace wait"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, saved)
+        if pid is not None and not _gone_or_zombie(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_console_exec_timeout_kills_the_console(tmp_path):
+    """Codex r2: killing the local docker exec client leaves the command
+    running inside the container; a timeout must kill the console."""
+    d = FakeDaemon()
+    populate_run(d)
+    ctx = make_ctx(tmp_path, d)
+
+    def hang(argv, _input):
+        raise errors.CommandTimeout("docker exec controllerd ... timed out after 5s")
+
+    d.handlers.append((lambda a: a[1:2] == ["exec"], hang))
+    with pytest.raises(errors.CommandTimeout):
+        scenarios.console_exec(ctx, "controllerd", "update", "--no-prompt")
+    assert d.killed == ["controllerd"]
+    d.killed.clear()
+    d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 0, "ok\n", ""))]
+    assert scenarios.console_exec(ctx, "controllerd", "--version").ok
+    assert d.killed == [], "a command that finishes never kills the console"
+
+
+def status_ctx(tmp_path, check_writes=None):
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    ctx.layout.data.mkdir(parents=True)
+    good = {"repos": [{"name": n, "state": "ok", "error": "", "blockers": []} for n in ("controllerd", "qapp", "qproxy")],
+            "skipped": []}
+    snap = ctx.layout.data / "snapshot.json"
+    snap.write_text(json.dumps(good))  # what status --json saved
+
+    def exec_(argv, _input):
+        if "status" in argv:
+            return Result(argv, 0, json.dumps(good), "")
+        if "check" in argv:
+            if check_writes is not None:
+                tmp = snap.with_suffix(".tmp")
+                tmp.write_text(json.dumps(check_writes(good)))
+                os.replace(tmp, snap)
+            return Result(argv, 0, "", "")
+        return Result(argv, 1, "", "unexpected")
+
+    d.handlers.append((lambda a: a[1:2] == ["exec"], exec_))
+    return ctx
+
+
+def test_status_requires_check_to_write_a_clean_snapshot(tmp_path):
+    """Codex r2: status --json already saves snapshot.json, so a check that
+    writes nothing (or writes errors) must not pass."""
+    assert "up to date" in scenarios.status(status_ctx(tmp_path / "a", check_writes=lambda g: g))
+    with pytest.raises(errors.ScenarioFailed, match="did not write snapshot.json"):
+        scenarios.status(status_ctx(tmp_path / "b"))
+
+    def with_error(g):
+        g = json.loads(json.dumps(g))
+        g["repos"][1].update(state="error", error="fetch failed")
+        return g
+
+    with pytest.raises(errors.ScenarioFailed, match="qapp: error fetch failed"):
+        scenarios.status(status_ctx(tmp_path / "c", check_writes=with_error))
+
+    def with_skip(g):
+        return {**g, "skipped": [{"service": "qapp"}]}
+
+    with pytest.raises(errors.ScenarioFailed, match="skipped services: qapp"):
+        scenarios.status(status_ctx(tmp_path / "d", check_writes=with_skip))
+
+
 def _bystander_ctx(infos):
     class Ctx:
         def service_container(self, svc):
@@ -843,7 +957,8 @@ def test_check_bystanders_catches_a_started_or_restarted_container():
     """Codex r1: an update that only starts the exited qjob (or restarts
     qtfd) keeps the container ID and labels; the run state must give it away."""
     infos = {"qjob": _container("j"), "qtfd": _container("t", status="running", running=True,
-                                                         finished="0001-01-01T00:00:00Z")}
+                                                         finished="0001-01-01T00:00:00Z"),
+             "qproxy": _container("p", status="running", running=True, finished="0001-01-01T00:00:00Z")}
     ctx = _bystander_ctx(infos)
     before = scenarios.bystanders(ctx)
     scenarios.check_bystanders(ctx, before, "the update")  # unchanged: fine
@@ -857,6 +972,37 @@ def test_check_bystanders_catches_a_started_or_restarted_container():
     infos["qtfd"] = _container("t", started="2026-01-01T00:09:00Z", status="running", running=True,
                                finished="0001-01-01T00:00:00Z")
     with pytest.raises(errors.ScenarioFailed, match="qtfd was started, restarted or stopped"):
+        scenarios.check_bystanders(ctx, before, "the update")
+
+
+def test_update_bystanders_include_the_proxy_and_the_console():
+    """Codex r2: a restart of the proxy or the console keeps its container ID;
+    qapp's update must catch it from the run state, like qjob/qtfd."""
+    running = dict(status="running", running=True, finished="0001-01-01T00:00:00Z")
+    infos = {"qjob": _container("j"), "qtfd": _container("t", **running), "qproxy": _container("p", **running)}
+    console = {"cur": _container("c", **running)}
+
+    class Ctx:
+        def service_container(self, svc):
+            return infos[svc]
+
+        def inspect(self, ref, kind="container"):
+            assert ref == "controllerd"
+            return console["cur"]
+
+    ctx = Ctx()
+    assert "qproxy" in scenarios.bystanders(ctx), "the proxy is a bystander of every update by default"
+    before = scenarios.bystanders(ctx, console=True)
+    scenarios.check_bystanders(ctx, before, "the update")
+    infos["qproxy"] = _container("p", **{**running, "started": "2026-01-01T00:07:00Z"})
+    with pytest.raises(errors.ScenarioFailed, match="qproxy was started, restarted or stopped"):
+        scenarios.check_bystanders(ctx, before, "the update")
+    infos["qproxy"] = _container("p", **running)
+    console["cur"] = _container("c", **{**running, "started": "2026-01-01T00:07:00Z"})
+    with pytest.raises(errors.ScenarioFailed, match="console was started, restarted or stopped"):
+        scenarios.check_bystanders(ctx, before, "the update")
+    console["cur"] = _container("c2", **running)
+    with pytest.raises(errors.ScenarioFailed, match="console was recreated"):
         scenarios.check_bystanders(ctx, before, "the update")
 
 
