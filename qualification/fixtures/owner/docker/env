@@ -1,0 +1,3 @@
+# Rendered to /opt/docker/.env (mode 0600). Synthetic values only.
+TZ=UTC
+CONTROLLERD_PUBLIC_URL=https://controllerd.qualification.invalid

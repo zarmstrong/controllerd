@@ -1,0 +1,72 @@
+# Disposable-Docker qualification (qualification/README.md).
+#
+# Builds a synthetic owner stack with real Docker on a fresh GitHub-hosted
+# VM and runs the scenarios against the revision under test. It never runs
+# on the production host: the harness refuses anywhere but a GitHub-hosted
+# runner (or an explicit throwaway VM).
+#
+# Trust: manual runs, and pull requests from branches of THIS repository
+# only (fork PRs are skipped by the job's `if:`; no privileged PR trigger).
+# Read-only token, no secrets, actions pinned to full commit SHAs, and the
+# `qualification` environment (deployment refs: main, autopilot/*,
+# refs/pull/*/merge).
+name: Qualification
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Dockerfile"
+      - "docker/**"
+      - "requirements*.txt"
+      - "pyproject.toml"
+      - "compose.yaml"
+      - "build.sh"
+      - ".dockerignore"
+      - "qualification/**"
+      - ".github/workflows/qualification.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: qualification
+    timeout-minutes: 50
+    steps:
+      - name: Check out the revision under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history: the harness pushes the commit to a local bare
+          # origin, which a shallow clone can't do.
+          fetch-depth: 0
+
+      - name: Qualify (disposable runner, real Docker)
+        # The runner's sudo ignores -E (it resets the environment), so the
+        # variables the harness checks and its run id are passed explicitly.
+        run: >-
+          sudo env CONTROLLERD_QUALIFICATION=disposable
+          GITHUB_ACTIONS="$GITHUB_ACTIONS"
+          RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT"
+          GITHUB_RUN_ID="$GITHUB_RUN_ID"
+          GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT"
+          python3 qualification/qualify.py
+          --source "$GITHUB_WORKSPACE"
+          --results "$RUNNER_TEMP/qualification.json"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification.json
+          if-no-files-found: warn
+          retention-days: 30
