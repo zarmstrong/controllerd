@@ -296,7 +296,6 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                 log(f"Discord notification failed: {exc}")
                 break
             sent += repos
-        _mark_sent(store, ai, sent, snapshot, log)
         unsent = {r["path"] for r in items} - {r["path"] for r in sent}
         for path in unsent:
             # Not announced: keep the old record so the next check tries again.
@@ -305,6 +304,7 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                     record[key] = notified[key]
                 else:
                     record.pop(key, None)
+        _mark_sent(store, ai, sent, record, log)
         if sent:
             log(f"Notified Discord about {len(sent)} repo(s)")
         # Written even when nothing went out: other repos' recoveries (their
@@ -313,7 +313,7 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         items = sent
     store.update("notified.json", {}, lambda _old: record)
     if not items:
-        _mark_sent(store, {}, [], snapshot, log)  # forget resolved rows
+        _mark_sent(store, {}, [], record, log)  # forget resolved rows
     if settings.discord_webhook_url and not cancel.cancelled:
         _late_summaries(settings, store, snapshot, items_pending, record, log, sender, cancel)
     cancel.check()  # what was sent is recorded either way
@@ -336,15 +336,14 @@ def _sent_key(row: dict, ai: dict) -> str:
     return f"{_key(row)}|{ai[row['path']][0]}"
 
 
-def _mark_sent(store: Store, ai: dict, sent: List[dict], snapshot: dict, log: LogFn) -> None:
+def _mark_sent(store: Store, ai: dict, sent: List[dict], record: dict, log: LogFn) -> None:
     """Each announcement sets what its row's notice carried: the summary,
     or none (an announcement without one, say with auto summaries off,
-    clears an older record, so the summary follows later). Rows no longer
-    in an announced state are forgotten: a later relapse is news again."""
+    clears an older record, so the summary follows later). A row's record
+    lives as long as the notice record keeps its announced key (through a
+    failed or refused check too): once that goes, a relapse is news again."""
     carried = {r["path"]: _sent_key(r, ai) if r["path"] in ai else "" for r in sent}
-    images_failed = bool(snapshot.get("images_error"))
-    live = [r["path"] for r in _rows(snapshot)
-            if _announced(r) or (r.get("kind") == "image" and images_failed)]
+    live = [p for p in record if p != SEEN_AT and not p.endswith(ERROR_SUFFIX)]
     try:
         summary.mark_sent(store, carried, live)
     except Exception as exc:  # noqa: BLE001 - at worst a summary is posted twice
@@ -382,4 +381,4 @@ def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_pa
         sent += repos
     if sent:
         log(f"Sent AI summaries of {len(sent)} update(s) announced earlier")
-    _mark_sent(store, ai, sent, snapshot, log)
+    _mark_sent(store, ai, sent, record, log)

@@ -473,15 +473,18 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         entry = cached.get(cache_key(settings, text)) or {}
         if entry.get("summary") or _recent_failure(entry, now):
             continue
-        todo.append((row, which, text))
+        todo.append((row, which, text, entry))
     if not todo:
         return 0
+    # Never tried first, then the longest-failed: rows that keep failing
+    # (an input the model refuses) can't take the cap from the rest.
+    todo.sort(key=lambda t: (bool(t[3].get("error")), t[3].get("at") or 0))
     limit = max(0, settings.ai_max_per_check)
     if len(todo) > limit:
         log(f"AI summaries: {len(todo)} wanted, {limit} per check; the rest follow with the next checks")
     made = 0
     started = time.monotonic()
-    for row, which, text in todo[:limit]:
+    for row, which, text, _entry in todo[:limit]:
         left = AUTO_BUDGET - (time.monotonic() - started)
         if left < MIN_REQUEST:
             log("AI summaries: out of time for this check; the rest follow with the next one")

@@ -786,3 +786,43 @@ def test_r5_a_reannounced_update_gets_its_summary_again(ai, model):
     ai.ai_auto = True
     send({**snap_of(d), "started_at": 4})
     assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)
+
+
+# -- review round 6 ------------------------------------------------------------------------------------------
+def test_r6_rows_that_keep_failing_dont_starve_the_rest(ai, model, monkeypatch):
+    """(r6) cap 1, hourly checks, A always fails: B gets its turn."""
+    ai.ai_auto, ai.ai_max_per_check = True, 1
+    store = Store(ai.data_dir)
+    a = image_row(path="image:a", name="a", changelog=changelog(to="1.1.0"))
+    b = image_row(path="image:b", name="b", changelog=changelog(to="1.2.0"))
+    asked = []
+
+    def ask(settings, text, cancel=None, deadline=summary.DEADLINE):
+        asked.append("b" if "-> 1.2.0" in text else "a")
+        if asked[-1] == "a":
+            raise summary.SummaryError("HTTP 400: too long")
+        return ANSWER
+
+    monkeypatch.setattr(summary, "ask_model", ask)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(summary.time, "time", lambda: clock[0])
+    for _ in range(3):
+        summary.auto_summarize(ai, store, snap_of(a, b), print)
+        clock[0] += summary.RETRY_AFTER + 1
+    assert asked[:2] == ["a", "b"]
+
+
+def test_r6_a_refused_registry_check_doesnt_repeat_the_summary(ai, model):
+    """(r6) UPDATE (with summary) -> NOT_PUBLIC (announced digest kept) ->
+    the same UPDATE: no second summary notice."""
+    ai.ai_auto = True
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    sent = []
+    d = image_row()
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    send = lambda snap: notify.notify(ai, store, snap, print, sender=lambda u, t: sent.append(t))  # noqa: E731
+    send({**snap_of(d), "started_at": 1})
+    send({**snap_of(image_row(images.NOT_PUBLIC)), "started_at": 2})
+    send({**snap_of(d), "started_at": 3})
+    assert len(sent) == 1
