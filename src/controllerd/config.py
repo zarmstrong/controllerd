@@ -92,12 +92,14 @@ def _saved_file(data_dir) -> tuple:
         # lost: broken too, not ignored.
         if kind is None or type(value) is not kind:  # noqa: E721 - bool isn't an int here
             return {}, True
-        if kind is str and not _clean_text(value):
+        if kind is str and not clean_text(value):
             return {}, True  # nothing the page saves (a lone surrogate, a control character)
     return data, False
 
 
-def _clean_text(value: str) -> bool:
+def clean_text(value: str) -> bool:
+    """Text the Settings page may save (and read back): valid Unicode with
+    no control characters. The page's validation and the reader share it."""
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:

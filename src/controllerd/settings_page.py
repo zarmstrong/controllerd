@@ -23,6 +23,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import summary
 from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, read_saved_file, saved_state
+from .config import clean_text
 from .config import endpoint as config_endpoint
 
 MAX_PER_CHECK = 1000
@@ -99,6 +100,8 @@ def _text(form: dict, name: str, limit: int = MAX_TEXT) -> str:
         raise Invalid(f"The {LABELS[name]} is too long")
     if re.search(r"[\x00-\x1f\x7f]", value):
         raise Invalid(f"The {LABELS[name]} has control characters in it")
+    if not clean_text(value):  # what the reader accepts, or the saved file would read as broken
+        raise Invalid(f"The {LABELS[name]} isn't valid text")
     return value
 
 

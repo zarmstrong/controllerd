@@ -664,3 +664,15 @@ def test_r19_a_saved_string_nothing_could_save_is_broken(client, ai_settings, va
 
 def test_r19_endpoint_of_a_surrogate_url_doesnt_raise():
     assert "invalid URL" in config.endpoint("openai", "https://\ud800.example:x/v1")
+
+
+# -- review round 20 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("field", ["ai_model", "ai_base_url", "ai_api_key"])
+def test_r20_the_page_refuses_text_its_reader_would_call_broken(client, ai_settings, field):
+    over = {field: "bad\ud800value"}
+    if field == "ai_api_key":
+        over["ai_api_key_action"] = "set"
+    r = client.post("/api/settings", content=json.dumps(form(**over)),
+                    headers={"X-CSRF-Token": client.csrf, "Content-Type": "application/json"})
+    assert r.status_code == 400 and "isn't valid text" in r.json()["error"]
+    assert not (ai_settings.data_dir / SETTINGS_FILE).exists()
