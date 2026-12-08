@@ -238,8 +238,8 @@ def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
         # entered again for the server .env now names): nothing reads
         # differently, but requests may now be allowed, or not.
         changed.append(f"{LABELS['ai_api_key']} ({KEY_NOTES.get(form.get('ai_api_key_action'), 'source')})")
-    if was.ai_settings_problem != settings.ai_settings_problem and not changed:
+    if summary.enabled(was) != summary.enabled(settings) and not changed:
         # Nothing reads differently, but summaries pause or resume (a broken
         # file repaired, a key bound to this server again).
-        changed.append("AI summaries " + ("paused" if settings.ai_settings_problem else "resumed"))
+        changed.append("AI summaries " + ("resumed" if summary.enabled(settings) else "paused"))
     return changed

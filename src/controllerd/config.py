@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -73,11 +74,11 @@ def _saved_file(data_dir) -> tuple:
     (source repos, automatic summaries): summaries pause instead."""
     path = Path(data_dir) / SETTINGS_FILE
     try:
-        text = read_text(str(path))
-    except OSError:  # a read error after opening (EIO)
-        return {}, True
-    if text is None:
-        return {}, os.path.lexists(path)  # missing: nothing saved; there but unreadable: broken
+        text = _read_settings_text(path)
+    except FileNotFoundError:
+        return {}, False  # nothing saved
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}, True  # there, but not readable as this writes it
     try:
         data = json.loads(text)
     except ValueError:
@@ -87,9 +88,29 @@ def _saved_file(data_dir) -> tuple:
     values = data["values"]
     for name, value in values.items():
         kind = EDITABLE.get(name, (None, None))[1]
-        if kind is not None and type(value) is not kind:  # noqa: E721 - bool isn't an int here
+        # An unknown name (a damaged one, say) could be a choice that is now
+        # lost: broken too, not ignored.
+        if kind is None or type(value) is not kind:  # noqa: E721 - bool isn't an int here
             return {}, True
     return data, False
+
+
+def _read_settings_text(path: Path) -> str:
+    """The file's text, strictly: FileNotFoundError if there is none; any
+    other OSError, a special file (never blocked on) or bytes that aren't
+    UTF-8 raise too, so a damaged file is never half-read."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return raw.decode("utf-8").removeprefix("\ufeff")
 
 
 def read_saved(data_dir) -> dict:

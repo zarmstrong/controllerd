@@ -226,7 +226,8 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   `.env` later points elsewhere, summaries stop and say so until the key is
   entered again). Saves
   are logged (who, and which settings, never the values). If
-  `data/settings.json` is there but can't be read, AI summaries pause (the
+  `data/settings.json` is there but can't be read, or holds anything this
+  version doesn't write (a damaged file), AI summaries pause (the
   page says why) rather than falling back to `.env`, which could turn back on
   something the page turned off; saving the page again repairs it. An older image
   ignores `data/settings.json` (after a rollback, `.env` applies again).

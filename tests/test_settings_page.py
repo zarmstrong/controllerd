@@ -471,7 +471,7 @@ def test_r11_a_read_error_falls_back_to_env(ai_settings, monkeypatch):
     def boom(_path):
         raise OSError(5, "Input/output error")
 
-    monkeypatch.setattr(config, "read_text", boom)
+    monkeypatch.setattr(config, "_read_settings_text", boom)
     ai_settings.apply_saved()
     assert ai_settings.ai_model == "gpt-4o-mini" and config.read_saved(ai_settings.data_dir) == {}
     assert summary.problem(ai_settings) == config.BROKEN
@@ -519,7 +519,7 @@ def test_r14_an_unreadable_file_pauses_summaries_instead_of_reverting_to_env(ai_
     def boom(_path):
         raise OSError(5, "Input/output error")
 
-    monkeypatch.setattr(config, "read_text", boom)
+    monkeypatch.setattr(config, "_read_settings_text", boom)
     now = summary.current(ai_settings)  # what a scheduled check works with
     # Never "repos on" with summaries enabled: .env's value is back, but paused.
     assert not (now.ai_summarize_repos and now.ai_auto and summary.enabled(now))
@@ -579,3 +579,42 @@ def test_r16_repairing_with_the_same_values_is_reported(client, ai_settings, cap
     r = save(client)  # the shown values, unchanged
     assert r.json()["changed"] == ["AI summaries resumed"]
     assert "settings changed by zach: AI summaries resumed" in capsys.readouterr().err
+
+
+# -- review round 17 -----------------------------------------------------------------------------------------
+def test_r17_an_unopenable_file_is_broken_not_missing(ai_settings, monkeypatch):
+    """(r17) Open fails with something other than "no such file" (EIO,
+    EACCES): the saved choices are unknown, so summaries pause."""
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(json.dumps({"values": {"ai_summarize_repos": False}}))
+    real_open = os.open
+
+    def eio(path, *a, **k):
+        if str(path).endswith(SETTINGS_FILE):
+            raise OSError(5, "Input/output error")
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(os, "open", eio)
+    monkeypatch.setattr(os.path, "lexists", lambda _p: False)  # its own errors read as "not there"
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) and not summary.enabled(ai_settings)
+
+
+def test_r17_damaged_bytes_in_a_name_are_broken_not_ignored(ai_settings):
+    """(r17) Invalid UTF-8 inside a setting's name: not decoded with
+    replacement characters and the setting dropped, but broken."""
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_bytes(b'{"values": {"ai_summarize_r\xffpos": false}}')
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) and not summary.enabled(ai_settings)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text('{"values": {"ai_summarize_rXpos": false}}')
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) and not summary.enabled(ai_settings)
+
+
+def test_r17_repairing_while_nothing_is_configured_doesnt_claim_resumed(client, ai_settings):
+    ai_settings.env_values.update(ai_model="", ai_api_key="")
+    (ai_settings.data_dir / SETTINGS_FILE).write_text("not json")
+    ai_settings.apply_saved()
+    r = save(client, ai_model="")
+    assert "AI summaries resumed" not in r.json()["changed"]
