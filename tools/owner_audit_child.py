@@ -15,8 +15,9 @@ and prints one JSON document on stdout:
             inspect_repo(..., fetch=False), whose "assume" records are dropped.
             Besides "computed" it returns, for the parent only (never
             written): "secrets" (values to redact everywhere) and "git_dirs"
-            (each eligible repo's git dir and common dir, which --out must
-            stay out of).
+            (every repo's git dirs and common dirs, its submodules' included,
+            blocked repos too, which --out must stay out of; see
+            protected_git_dirs: filesystem reads only, no git command).
 
 Never called: check_all, Store (its constructor mkdirs and chmods), the web
 modules, notify, or any fetch/pull/switch/build. Build records are read from
@@ -35,7 +36,11 @@ the repo itself passed) plus each path in .gitmodules. A repo that fails is
 skipped and reported; the parent then marks the whole audit as blocked.
 
 If the audit fails, the traceback is printed with every secret value learned
-so far (controllerd's own settings, compose's environment) replaced.
+so far replaced: before anything is imported or resolved, every possible
+secret among the CONTROLLERD_* variables and the env file Settings would read
+(any key; see env_file_values), then controllerd's own settings and compose's
+environment. The first group only redacts error output (it can hold
+non-secrets such as a service name); the report redacts the second.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ NOT_SECRET = {"PATH", "HOME", "PWD", "OLDPWD", "COMPOSE_PROJECT_NAME", "DOCKER_H
 NOT_SECRET_PREFIXES = ("DOCKER_CLI_PLUGIN_", "GIT_CONFIG_", "GIT_TRACE", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH")
 
 _secrets: dict = {}  # name -> value, everything learned so far
+_error_secrets: dict = {}  # value -> name: possible secrets, redacted from error output only
 _listdir = os.listdir  # (tests make a directory unreadable through this)
 
 
@@ -95,10 +101,176 @@ def learn_secrets(mapping) -> None:
     _secrets.update(secret_values(mapping))
 
 
+def learn_error_secrets(pairs) -> None:
+    """(name, value) pairs that may be secrets, for error output only."""
+    for name, value in pairs:
+        for found in secret_values({name: value}).values():
+            _error_secrets.setdefault(found, name)
+
+
 def redact_known(text: str) -> str:
-    for name, value in sorted(_secrets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+    known = dict(_error_secrets)
+    known.update({value: name for name, value in _secrets.items()})
+    for value, name in sorted(known.items(), key=lambda kv: (-len(kv[0]), kv[0])):
         text = text.replace(value, f"<redacted:{name}>")
     return text
+
+
+def _read_small(path: str, limit: int = 1 << 20):
+    """A regular file's text (up to limit bytes), or None. Never blocks on a FIFO."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while size < limit:
+            chunk = os.read(fd, limit - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def env_file_values(path: str) -> list:
+    """(KEY, value) candidates of a compose-style .env file, read like
+    controllerd.config._load_env_file reads single-line values (a BOM,
+    comments, `export`, KEY=VALUE or KEY: VALUE, quotes, " #" comments), each
+    both as written and unquoted/uncommented; no interpolation."""
+    text = _read_small(path)
+    out = []
+    for line in (text or "").removeprefix("﻿").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$", line)
+        if not m:
+            continue
+        key, raw = m.group(1), m.group(2).strip()
+        forms = [raw]
+        if raw[:1] in ("'", '"'):
+            end = raw.find(raw[0], 1)
+            forms.append(raw[1:end] if end > 0 else raw[1:])
+        else:
+            forms.append(re.split(r"[ \t]#", raw, maxsplit=1)[0])
+        out.extend((key, f.strip()) for f in forms)
+    return out
+
+
+# -- git directories, from the filesystem only ---------------------------------------
+
+def _with_common_dir(gitdir: str) -> list:
+    """[git dir, common dir (its commondir file's target)]; the common dir only if different."""
+    dirs = [os.path.realpath(gitdir)]
+    text = _read_small(os.path.join(gitdir, "commondir"), 4096)
+    if text and text.strip():
+        common = os.path.realpath(os.path.join(gitdir, text.strip()))
+        if common not in dirs:
+            dirs.append(common)
+    return dirs
+
+
+def worktree_git_dirs(worktree: str) -> list:
+    """The git dir of a work tree (its .git directory, or a .git file's
+    `gitdir:` target, relative to the work tree) and its common dir; [] if
+    it has neither."""
+    dotgit = os.path.join(worktree, ".git")
+    if os.path.isdir(dotgit):
+        return _with_common_dir(dotgit)
+    text = _read_small(dotgit, 4096)
+    first = (text or "").splitlines()[0] if text else ""
+    if not first.startswith("gitdir:") or not first[len("gitdir:"):].strip():
+        return []
+    return _with_common_dir(os.path.join(worktree, first[len("gitdir:"):].strip()))
+
+
+def _gitmodules_paths(worktree: str) -> list:
+    """Every `path = ...` value in the work tree's .gitmodules, read as text."""
+    out = []
+    for line in (_read_small(os.path.join(worktree, ".gitmodules")) or "").splitlines():
+        m = re.match(r"\s*path\s*=\s*(.*?)\s*$", line, re.I)
+        if m and m.group(1):
+            value = m.group(1)
+            out.append(value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value)
+    return out
+
+
+def _core_worktree(gitdir: str):
+    """core.worktree of a git dir's config file (relative to the git dir), or None."""
+    section = ""
+    for line in (_read_small(os.path.join(gitdir, "config")) or "").splitlines():
+        s = line.strip()
+        if s.startswith("["):
+            section = s.strip("[]").strip().lower()
+            continue
+        m = re.match(r"worktree\s*=\s*(.*?)\s*$", s, re.I)
+        if section == "core" and m and m.group(1):
+            value = m.group(1)
+            value = value[1:-1] if len(value) >= 2 and value[0] == value[-1] == '"' else value
+            return os.path.join(gitdir, value)
+    return None
+
+
+def _module_git_dirs(gitdir: str, limit: int = 64) -> list:
+    """Git dirs under <gitdir>/modules, at any nesting (a submodule named
+    a/b lives in modules/a/b; its own submodules in modules/a/b/modules)."""
+    found, seen = [], set()
+    pending = [(os.path.join(gitdir, "modules"), 0)]
+    while pending:
+        path, depth = pending.pop()
+        real = os.path.realpath(path)
+        if real in seen or depth > limit:
+            continue
+        seen.add(real)
+        try:
+            names = sorted(os.listdir(real))
+        except OSError:
+            continue
+        for name in names:
+            sub = os.path.join(real, name)
+            if not os.path.isdir(sub):
+                continue
+            if os.path.isfile(os.path.join(sub, "HEAD")):  # a git dir
+                found.append(sub)
+                pending.append((os.path.join(sub, "modules"), depth + 1))
+            else:
+                pending.append((sub, depth + 1))
+    return found
+
+
+def protected_git_dirs(worktree: str, max_depth: int = None) -> list:
+    """Every git dir and common dir of worktree's repo and, recursively, of
+    its submodules: the .git directory or `gitdir:` file of each work tree,
+    the paths in each .gitmodules, every git dir under each git dir's and
+    common dir's modules/ (and their core.worktree work trees). Filesystem
+    reads only (no git command runs), so this works for repos the guard
+    blocked: --out must stay out of all of them."""
+    max_depth = MAX_DEPTH if max_depth is None else max_depth
+    found, seen = [], set()
+    pending = [(worktree, 0)]
+    while pending:
+        path, depth = pending.pop(0)
+        real = os.path.realpath(path)
+        if real in seen or depth > max_depth:
+            continue
+        seen.add(real)
+        dirs = worktree_git_dirs(real)
+        found.extend(d for d in dirs if d not in found)
+        pending.extend((os.path.join(real, rel), depth + 1) for rel in _gitmodules_paths(real))
+        for gitdir in list(dirs):
+            for module in _module_git_dirs(gitdir):
+                found.extend(d for d in _with_common_dir(module) if d not in found)
+                wt = _core_worktree(module)
+                if wt:
+                    pending.append((wt, depth + 1))
+    return found
 
 
 # -- the git execution guard ----------------------------------------------------------
@@ -180,6 +352,8 @@ def check_repo(repo: str, max_depth: int = None):
         if real in seen:
             continue
         seen.add(real)
+        # Read from the filesystem first: kept even if this repo is blocked.
+        git_dirs.extend(d for d in worktree_git_dirs(real) if d not in git_dirs)
         if depth > max_depth:
             reasons.append(f"{path}: submodules nested more than {max_depth} levels deep")
             continue
@@ -251,6 +425,12 @@ def _install_signals(procs) -> None:
 def run(args) -> int:
     sys.dont_write_bytecode = True
     src = os.path.realpath(args.src)
+    # Before anything can fail with a setting's value in its message: every
+    # CONTROLLERD_* value and every value of the env file Settings.from_env()
+    # reads (config.REPO_ROOT is <tree>, the parent of src).
+    learn_error_secrets((k, v) for k, v in os.environ.items() if k.startswith("CONTROLLERD_"))
+    learn_error_secrets(env_file_values(os.environ.get("CONTROLLERD_ENV_FILE",
+                                                       os.path.join(os.path.dirname(src), ".env"))))
     sys.path.insert(0, src)
     import controllerd
 
@@ -287,10 +467,11 @@ def run(args) -> int:
     statuses, blocked, git_dirs = {}, {}, {}
     for repo in repos:
         reasons, dirs = check_repo(repo.path)
+        # Blocked or not: --out stays out of all of them.
+        git_dirs[repo.path] = dirs + [d for d in protected_git_dirs(repo.path) if d not in dirs]
         if reasons:
             blocked[repo.path] = "; ".join(reasons)
             continue
-        git_dirs[repo.path] = dirs
         status, _assume = engine.inspect_repo(settings, repo, built, fetch=False)
         del _assume  # what a check would record as "assumed": never kept here
         statuses[repo.path] = status.to_dict()

@@ -27,6 +27,17 @@ Safety (stdlib only; see AGENTS.md, "Tests and real Docker"):
   also overrides trace2.*Target in the system/global config) and, as its only
   process git config, CHILD_GIT_CONFIG: read-only git commands write no index,
   commit-graph or gc output, and run no gpg. It takes no lock of its own.
+- No inherited GIT_* variable reaches any git command (the children's, or
+  the version probe): repository location and discovery (GIT_DIR,
+  GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR,
+  GIT_CEILING_DIRECTORIES, ...) would make a submodule's guard read its
+  parent's config, and programs (GIT_SSH_COMMAND, GIT_EXTERNAL_DIFF,
+  GIT_PAGER, ...) could run. The only exception is GIT_CONFIG_NOSYSTEM,
+  passed through as is: it only removes the system config, for the guard and
+  the commands alike. GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM and GIT_CONFIG
+  substitute config files, so dropping them would audit with other config
+  than the owner's git and CLI read: if any is set, the audit is refused up
+  front (put that config in $HOME/.gitconfig or /etc/gitconfig instead).
 - Inherited process git config (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT/
   KEY_n/VALUE_n) is never passed on. If it sets a guarded key (see below), the
   audit is BLOCKED up front: nothing runs.
@@ -37,16 +48,23 @@ Safety (stdlib only; see AGENTS.md, "Tests and real Docker"):
 - Secrets: compose's environment values and controllerd's webhook and token
   are replaced by <redacted:NAME> everywhere in the report and on stderr;
   build args, environment and secrets in compose_services keep only keys.
+  Error output (a failed revision's stderr, refusals) also hides every
+  possible secret among this process's CONTROLLERD_* values (and each child
+  those of the env file it reads), learned before settings are resolved.
 - Nothing is written to the data dir, the compose dir, the repo root, the two
-  source trees, the audited repos or any of their git directories: --out
-  refuses paths inside them, and refuses an existing path (it is created
-  exclusively, never overwritten or followed).
+  source trees, the audited repos, their submodules or any of their git
+  directories: --out's directory is opened once at the start and pinned (a
+  symlink or rename later can't redirect it); what it really is
+  (/proc/self/fd, so Linux only) is checked against all of those before and
+  after the revisions run, and the report is created in it exclusively
+  (never overwriting or following an existing path).
 
 Exit codes: 0 identical, 1 differences, 2 blocked (repos skipped by the git
 config guard, or guarded keys in inherited process git config), 3 refused
 (missing or busy run lock, bad arguments, --out exists or is in a protected
-place, unreadable process git config, a non-absolute resolved path), 4 a
-revision failed to compute (see stderr), 128+N cancelled by signal N.
+place, unreadable process git config, GIT_CONFIG_GLOBAL/GIT_CONFIG_SYSTEM/
+GIT_CONFIG set, a non-absolute resolved path), 4 a revision failed to compute
+(see stderr), 128+N cancelled by signal N.
 """
 
 from __future__ import annotations
@@ -63,7 +81,7 @@ from typing import Any, Dict, List, Optional
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, TOOLS)
 
-from owner_audit_child import GUARD_REGEXP  # noqa: E402
+from owner_audit_child import GUARD_REGEXP, protected_git_dirs, secret_values  # noqa: E402
 from runlock_ro import LockBusy, LockMissing, hold_run_lock  # noqa: E402
 
 CHILD = os.path.join(TOOLS, "owner_audit_child.py")
@@ -113,6 +131,9 @@ class Cancelled(BaseException):
 # -- redaction and diff -------------------------------------------------------------
 
 _secrets: Dict[str, str] = {}  # value -> name, from the children; never written
+# value -> name: every possible secret among the owner's CONTROLLERD_* values.
+# Error output only (it can hold non-secrets, such as a service name).
+_error_secrets: Dict[str, str] = {}
 
 
 def add_secrets(found: Dict[str, str]) -> None:
@@ -121,12 +142,27 @@ def add_secrets(found: Dict[str, str]) -> None:
             _secrets.setdefault(value, name)
 
 
-def redact_text(text: str) -> str:
-    for value in sorted(_secrets, key=lambda v: (-len(v), v)):  # longest first
-        text = text.replace(value, f"<redacted:{_secrets[value]}>")
+def learn_owner_env(environ: Dict[str, str]) -> None:
+    found = secret_values({k: v for k, v in environ.items() if k.startswith("CONTROLLERD_")})
+    for name, value in sorted(found.items()):
+        _error_secrets.setdefault(value, name)
+
+
+def _replace(text: str, known: Dict[str, str]) -> str:
+    for value in sorted(known, key=lambda v: (-len(v), v)):  # longest first
+        text = text.replace(value, f"<redacted:{known[value]}>")
     text = _WEBHOOK.sub("https://discord.com/api/webhooks/<redacted>", text)
     text = _URL_USERINFO.sub(r"\1<redacted>@", text)
     return _TOKEN.sub("<redacted-token>", text)
+
+
+def redact_text(text: str) -> str:
+    return _replace(text, _secrets)
+
+
+def redact_error(text: str) -> str:
+    """redact_text, plus the owner's possible secrets: for error output."""
+    return _replace(text, {**_error_secrets, **_secrets})
 
 
 def redact(value: Any) -> Any:
@@ -224,11 +260,28 @@ def check_process_config(environ: Dict[str, str]) -> None:
                       + ", ".join(guarded) + "; run the audit without it")
 
 
+# Inherited GIT_* variables that substitute config files: refused, not dropped.
+GIT_CONFIG_FILE_VARS = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG")
+# The only inherited GIT_* variable passed on (it only removes config).
+GIT_PASSED = ("GIT_CONFIG_NOSYSTEM",)
+
+
+def check_git_env(environ: Dict[str, str]) -> None:
+    found = [k for k in GIT_CONFIG_FILE_VARS if k in environ]
+    if found:
+        raise Refused(", ".join(found) + " set: the audit's git commands drop every inherited GIT_* variable, so "
+                      "they would read other config than your git and the CLI do; unset it (put that config in "
+                      "$HOME/.gitconfig or the system config)")
+
+
 def child_env(overrides: Dict[str, str]) -> Dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not (k.startswith("GIT_TRACE") or _process_config_var(k))}
+    """os.environ without any GIT_* variable (but GIT_CONFIG_NOSYSTEM), plus
+    overrides and the audit's own git settings."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in GIT_PASSED}
     env.update(overrides)
     env.update({k: "0" for k in GIT_TRACE_OFF})
-    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "PYTHONDONTWRITEBYTECODE": "1", MARKER: "1"})
+    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+                "PYTHONDONTWRITEBYTECODE": "1", MARKER: "1"})
     for n, (key, value) in enumerate(CHILD_GIT_CONFIG):
         env[f"GIT_CONFIG_KEY_{n}"] = key
         env[f"GIT_CONFIG_VALUE_{n}"] = value
@@ -295,7 +348,7 @@ def run_child(tree: str, mode: str, env: Dict[str, str], timeout: float, cwd: st
     finally:
         _current = None
     if proc.returncode != 0:
-        tail = "\n".join(redact_text(err).strip().splitlines()[-15:])
+        tail = "\n".join(redact_error(err).strip().splitlines()[-15:])
         raise ChildFailed(f"{tree} ({mode}): exited {proc.returncode}\n{tail}")
     try:
         result = json.loads(out)
@@ -326,55 +379,82 @@ def _inside(path: str, root: str) -> bool:
 
 
 def git_dirs_of(path: str) -> List[str]:
-    """The git dir and common dir of the checkout containing path, read from
-    its .git file/directory and commondir (no git command)."""
+    """Every git dir and common dir of the checkout containing path (the
+    nearest ancestor with a .git) and, recursively, of its submodules, read
+    from the filesystem (protected_git_dirs; no git command)."""
     cur = os.path.realpath(path)
-    while True:
-        dotgit = os.path.join(cur, ".git")
-        if os.path.isdir(dotgit):
-            gitdir = dotgit
-            break
-        if os.path.isfile(dotgit):
-            try:
-                with open(dotgit, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read(4096)
-            except OSError:
-                return []
-            if not text.startswith("gitdir:"):
-                return []
-            gitdir = os.path.join(cur, text[len("gitdir:"):].strip())
-            break
+    while not os.path.lexists(os.path.join(cur, ".git")):
         parent = os.path.dirname(cur)
         if parent == cur:
             return []
         cur = parent
-    dirs = [os.path.realpath(gitdir)]
-    commondir = os.path.join(gitdir, "commondir")
-    if os.path.isfile(commondir):
+    return protected_git_dirs(cur)
+
+
+class OutDir:
+    """--out's directory, pinned: opened once (O_DIRECTORY), checked by what
+    the open descriptor really is (/proc/self/fd), and the report created in
+    it relative to that descriptor. A symlink or rename along the path after
+    the start can't redirect the report."""
+
+    FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def __init__(self, out: str) -> None:
+        self.shown = out
+        path = os.path.abspath(out)
+        self.name = os.path.basename(path)
+        if not self.name or self.name in (".", "..") or "/" in self.name:
+            raise Refused(f"--out {out}: not a file name")
+        if not os.path.isdir("/proc/self/fd"):
+            raise Refused("--out needs /proc/self/fd (Linux) to pin its directory; write to stdout instead")
         try:
-            with open(commondir, encoding="utf-8", errors="replace") as fh:
-                dirs.append(os.path.realpath(os.path.join(gitdir, fh.read(4096).strip())))
+            self.fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except (FileNotFoundError, NotADirectoryError):
+            raise Refused(f"--out {out}: its directory doesn't exist") from None
+        except OSError as exc:
+            raise Refused(f"--out {out}: can't open its directory: {exc}") from None
+        try:
+            os.lstat(self.name, dir_fd=self.fd)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            self.close()
+            raise Refused(f"--out {out}: {exc}") from None
+        self.close()
+        raise Refused(f"--out {out} already exists; it is never overwritten")
+
+    def real(self) -> str:
+        """Where the pinned directory is now; refused if it was removed."""
+        link = os.readlink(f"/proc/self/fd/{self.fd}")
+        fst = os.fstat(self.fd)
+        try:
+            st = os.stat(link) if os.path.isabs(link) else None
         except OSError:
-            pass
-    return dirs
+            st = None
+        if st is None or (st.st_dev, st.st_ino) != (fst.st_dev, fst.st_ino):
+            raise Refused(f"--out {self.shown}: its directory was moved away or removed ({link})")
+        return link
 
+    def check(self, protected: List[str], what: str) -> None:
+        real = self.real()
+        for root in protected:
+            if root and _inside(real, root):
+                raise Refused(f"--out {self.shown} is inside {what} ({root})")
 
-def check_out_path(out: str, protected: List[str], what: str) -> None:
-    parent = os.path.realpath(os.path.dirname(out))
-    for root in protected:
-        if root and _inside(parent, root):
-            raise Refused(f"--out {out} is inside {what} ({root})")
+    def write(self, text: str) -> None:
+        """Create the report exclusively: an existing path (file, link,
+        hardlink to anything) is never opened for writing."""
+        try:
+            fd = os.open(self.name, self.FLAGS, 0o600, dir_fd=self.fd)
+        except FileExistsError:
+            raise Refused(f"--out {self.shown} already exists; it is never overwritten") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
 
-
-def write_out(out: str, text: str) -> None:
-    """Create out exclusively: an existing path (file, link, hardlink to
-    anything) is never opened for writing."""
-    try:
-        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        raise Refused(f"--out {out} already exists; it is never overwritten") from None
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
 
 
 # -- main --------------------------------------------------------------------------------
@@ -404,14 +484,19 @@ def _on_signal(signum, _frame):
 
 
 def audit(args) -> int:
+    learn_owner_env(dict(os.environ))
     incumbent, candidate = _tree(args.incumbent), _tree(args.candidate)
+    check_git_env(dict(os.environ))
     check_process_config(dict(os.environ))
-    out = os.path.abspath(args.out) if args.out else None
-    if out:
-        if os.path.lexists(out):
-            raise Refused(f"--out {args.out} already exists; it is never overwritten")
-        if not os.path.isdir(os.path.dirname(out)):
-            raise Refused(f"--out {args.out}: its directory doesn't exist")
+    out = OutDir(args.out) if args.out else None
+    try:
+        return _audit(args, incumbent, candidate, out)
+    finally:
+        if out:
+            out.close()
+
+
+def _audit(args, incumbent: str, candidate: str, out: Optional[OutDir]) -> int:
     overrides = {}
     for opt, var in (("data_dir", "CONTROLLERD_DATA_DIR"), ("compose_dir", "CONTROLLERD_COMPOSE_DIR"),
                      ("repo_root", "CONTROLLERD_REPO_ROOT"), ("env_file", "CONTROLLERD_ENV_FILE")):
@@ -430,10 +515,10 @@ def audit(args) -> int:
     pinned = {"CONTROLLERD_DATA_DIR": resolved["data_dir"], "CONTROLLERD_COMPOSE_DIR": resolved["compose_dir"],
               "CONTROLLERD_REPO_ROOT": resolved["repo_root"], "CONTROLLERD_ENV_FILE": resolved["env_file"]}
     env = child_env(pinned)
+    protected = [resolved["data_dir"], resolved["compose_dir"], resolved["repo_root"], incumbent, candidate,
+                 *git_dirs_of(incumbent), *git_dirs_of(candidate)]
     if out:
-        protected = [resolved["data_dir"], resolved["compose_dir"], resolved["repo_root"], incumbent, candidate,
-                     *git_dirs_of(incumbent), *git_dirs_of(candidate)]
-        check_out_path(out, protected, "the deployment, a source tree or its git directory")
+        out.check(protected, "the deployment, a source tree or its git directory")
     with hold_run_lock(resolved["data_dir"], wait=args.lock_wait):
         versions = tool_versions(env)
         results = {}
@@ -443,8 +528,9 @@ def audit(args) -> int:
     repos |= {p for r in results.values() for p in r.get("blocked", {})}
     git_dirs = {d for r in results.values() for ds in (r.pop("git_dirs", None) or {}).values() for d in ds}
     git_dirs |= {d for p in repos for d in git_dirs_of(p)}
-    if out:
-        check_out_path(out, sorted(repos | git_dirs), "an audited repo or its git directory")
+    if out:  # the pinned directory as it is now, against everything protected
+        out.check(protected, "the deployment, a source tree or its git directory")
+        out.check(sorted(repos | git_dirs), "an audited repo or its git directory")
     for r in results.values():
         if isinstance(r.get("computed"), dict) and "compose_services" in r["computed"]:
             r["computed"]["compose_services"] = mask_sensitive(r["computed"]["compose_services"])
@@ -469,7 +555,7 @@ def audit(args) -> int:
     })
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if out:
-        write_out(out, text)
+        out.write(text)
     else:
         sys.stdout.write(text)
     counts = ", ".join(f"{len(v)} {k}" for k, v in changes.items())
@@ -499,10 +585,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         return audit(args)
     except Refused as exc:
-        print(f"owner-audit: refused: {redact_text(str(exc))}", file=sys.stderr)
+        print(f"owner-audit: refused: {redact_error(str(exc))}", file=sys.stderr)
         return EXIT_REFUSED
     except Blocked as exc:
-        print(f"owner-audit: BLOCKED: {redact_text(str(exc))}", file=sys.stderr)
+        print(f"owner-audit: BLOCKED: {redact_error(str(exc))}", file=sys.stderr)
         return EXIT_BLOCKED
     except LockMissing as exc:
         print(f"owner-audit: refused: run lock missing: {exc}", file=sys.stderr)
@@ -512,7 +598,7 @@ def main(argv: Optional[List[str]] = None) -> int:
               file=sys.stderr)
         return EXIT_REFUSED
     except ChildFailed as exc:
-        print(f"owner-audit: failed: {redact_text(str(exc))}", file=sys.stderr)
+        print(f"owner-audit: failed: {redact_error(str(exc))}", file=sys.stderr)
         return EXIT_FAILED
     except Cancelled as exc:
         if _current is not None:

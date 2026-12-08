@@ -45,6 +45,17 @@ def tree_state(*roots):
     return out
 
 
+def owner_env(**extra):
+    """The environment an owner runs the audit with: the test's, minus
+    GIT_CONFIG_GLOBAL (the audit refuses it; $HOME/.gitconfig is the same
+    file, conftest's) and keeping GIT_CONFIG_NOSYSTEM=1 (passed through, so no
+    /etc/gitconfig reaches the test)."""
+    env = dict(os.environ, **extra)
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    assert Path(env["HOME"], ".gitconfig").is_file() and env["GIT_CONFIG_NOSYSTEM"] == "1"
+    return env
+
+
 def copy_src(dest: Path) -> Path:
     shutil.copytree(REPO / "src", dest / "src", ignore=shutil.ignore_patterns("__pycache__"))
     return dest
@@ -120,7 +131,7 @@ class Deployment:
 
     def run(self, *extra, env=None, timeout=180, cwd=None, **kw):
         return subprocess.run(self.argv(*extra, **kw), capture_output=True, text=True, timeout=timeout,
-                              env=env or dict(os.environ), cwd=cwd or self.tmp)
+                              env=owner_env() if env is None else env, cwd=cwd or self.tmp)
 
     def report(self):
         return json.loads(self.out.read_text())
@@ -229,7 +240,7 @@ def test_cancel_releases_lock_without_writes(deploy, monkeypatch, sig):
     monkeypatch.setenv("FAKE_DOCKER_SLEEP", "ps:60")
     before = deploy.state()
     proc = subprocess.Popen(deploy.argv(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            env=dict(os.environ), cwd=deploy.tmp)
+                            env=owner_env(), cwd=deploy.tmp)
     try:
         deadline = time.monotonic() + 60
         while not (deploy.log.exists() and '"ps"' in deploy.log.read_text()):
@@ -306,9 +317,9 @@ def test_process_git_config_blocks_the_audit_up_front(deploy, key, mechanism):
     before = deploy.state()
     value = "true" if "promisor" in key else str(script)
     if mechanism == "count":
-        env = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
+        env = owner_env(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=key, GIT_CONFIG_VALUE_0=value)
     else:
-        env = dict(os.environ, GIT_CONFIG_PARAMETERS=f"'{key}'='{value}'")
+        env = owner_env(GIT_CONFIG_PARAMETERS=f"'{key}'='{value}'")
     res = deploy.run(env=env)
     assert not sentinel.exists(), f"{key} program ran"
     assert res.returncode == 2, res.stderr
@@ -320,7 +331,7 @@ def test_process_git_config_blocks_the_audit_up_front(deploy, key, mechanism):
 
 def test_unreadable_process_git_config_refuses(deploy):
     before = deploy.state()
-    res = deploy.run(env=dict(os.environ, GIT_CONFIG_COUNT="abc"))
+    res = deploy.run(env=owner_env(GIT_CONFIG_COUNT="abc"))
     assert res.returncode == 3 and "process git config" in res.stderr, res.stderr
     assert deploy.state() == before and not deploy.out.exists()
 
@@ -402,8 +413,8 @@ def _nested(deploy) -> Path:
     return deploy.checkout / "sub" / "g"
 
 
-def _assert_blocked_without_sentinel(deploy, before, sentinel, path):
-    res = deploy.run()
+def _assert_blocked_without_sentinel(deploy, before, sentinel, path, env=None):
+    res = deploy.run(env=env)
     assert not sentinel.exists(), "a submodule's filter ran"
     assert res.returncode == 2, res.stderr
     assert deploy.state() == before
@@ -514,16 +525,15 @@ def test_git_tracing_writes_nothing(deploy):
         "global-event": deploy.data / "trace-global.json", "global-normal": co / "trace-global.txt",
         "global-perf": deploy.data / "trace-global-perf.txt", "local-event": co / "trace-local.json",
     }
-    glob = deploy.tmp / "global.gitconfig"
-    glob.write_text(Path(os.environ["GIT_CONFIG_GLOBAL"]).read_text()
-                    + f"[trace2]\n\teventTarget = {targets['global-event']}\n"
-                      f"\tnormalTarget = {targets['global-normal']}\n\tperfTarget = {targets['global-perf']}\n")
     git(co, "config", "trace2.eventTarget", str(targets["local-event"]))
     _old(co / "app" / "Dockerfile")
+    # The owner's global config (after the test's own git commands).
+    glob = Path(os.environ["HOME"]) / ".gitconfig"
+    glob.write_text(glob.read_text() + f"[trace2]\n\teventTarget = {targets['global-event']}\n"
+                    f"\tnormalTarget = {targets['global-normal']}\n\tperfTarget = {targets['global-perf']}\n")
     before = deploy.state()
-    env = dict(os.environ, GIT_CONFIG_GLOBAL=str(glob), GIT_TRACE2_EVENT=str(targets["env-event"]),
-               GIT_TRACE=str(targets["env-plain"]), GIT_TRACE2=str(targets["env-trace2"]),
-               GIT_TRACE_PERFORMANCE=str(targets["env-perf"]))
+    env = owner_env(GIT_TRACE2_EVENT=str(targets["env-event"]), GIT_TRACE=str(targets["env-plain"]),
+                    GIT_TRACE2=str(targets["env-trace2"]), GIT_TRACE_PERFORMANCE=str(targets["env-perf"]))
     res = deploy.run(env=env)
     assert res.returncode == 0, res.stderr
     assert {k: str(p) for k, p in targets.items() if p.exists()} == {}
@@ -566,7 +576,7 @@ def test_child_env_replaces_inherited_process_config(monkeypatch, tmp_path):
 
 def test_inherited_harmless_process_config_is_neutralized(deploy):
     before = deploy.state()
-    res = deploy.run(env=dict(os.environ, GIT_CONFIG_PARAMETERS="'log.showsignature'='true'"))
+    res = deploy.run(env=owner_env(GIT_CONFIG_PARAMETERS="'log.showsignature'='true'"))
     assert res.returncode == 0, res.stderr
     assert deploy.state() == before
 
@@ -722,11 +732,21 @@ def test_write_out_is_exclusive(tmp_path):
     (tmp_path / "link").symlink_to(target)
     for existing in (tmp_path / "file", tmp_path / "link"):
         with pytest.raises(mod.Refused, match="already exists"):
-            mod.write_out(str(existing), "report")
+            mod.OutDir(str(existing))  # up front
         assert existing.read_text() == "keep"
+    late = mod.OutDir(str(tmp_path / "late"))
+    (tmp_path / "late").symlink_to(target)  # appears after the start
+    with pytest.raises(mod.Refused, match="already exists"):
+        late.write("report")
+    late.close()
     assert target.read_text() == "keep"
-    mod.write_out(str(tmp_path / "new"), "report")
+    out = mod.OutDir(str(tmp_path / "new"))
+    out.write("report")
+    out.close()
     assert (tmp_path / "new").read_text() == "report" and (tmp_path / "new").stat().st_mode & 0o777 == 0o600
+    for bad in ("/", str(tmp_path / "missing" / "x")):
+        with pytest.raises(mod.Refused):
+            mod.OutDir(bad)
 
 
 @pytest.mark.parametrize("where", ["incumbent", "candidate", "repo_root", "compose"])
@@ -761,7 +781,14 @@ def test_git_dirs_of_reads_worktree_links(deploy):
     gitdir = os.path.realpath(main / ".git" / "worktrees" / "wt")
     assert mod.git_dirs_of(str(wt / "app")) == [gitdir, os.path.realpath(main / ".git")]
     assert mod.git_dirs_of(str(main)) == [os.path.realpath(main / ".git")]
-    assert mod.git_dirs_of(str(deploy.inc)) == []
+    # A plain directory: the nearest enclosing checkout, wherever the temp dir
+    # lives (a controlled one here, so an enclosing checkout of tmp can't answer).
+    outer = deploy.tmp / "outer"
+    (outer / ".git").mkdir(parents=True)
+    (outer / "inner" / "deeper").mkdir(parents=True)
+    assert mod.git_dirs_of(str(outer / "inner" / "deeper")) == [os.path.realpath(outer / ".git")]
+    (outer / "inner" / ".git").write_text("gitdir: ../linked\n")
+    assert mod.git_dirs_of(str(outer / "inner" / "deeper")) == [os.path.realpath(outer / "linked")]
 
 
 # -- finding 8: relative settings ---------------------------------------------------------------
@@ -769,7 +796,7 @@ def test_git_dirs_of_reads_worktree_links(deploy):
 @pytest.mark.parametrize("how", ["env", "dotenv"])
 def test_relative_settings_lock_and_read_the_same_directory(deploy, how):
     root = deploy.data.parent
-    env = dict(os.environ)
+    env = owner_env()
     env.pop("CONTROLLERD_DATA_DIR", None)
     if how == "env":
         env["CONTROLLERD_DATA_DIR"] = "data"
@@ -795,6 +822,7 @@ def test_non_absolute_resolved_path_refuses(deploy, monkeypatch):
     import argparse
 
     mod = load_audit()
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # (refused; $HOME/.gitconfig is the same file)
     monkeypatch.setattr(mod, "run_child", lambda *a, **kw: {"data_dir": "data", "compose_dir": "/c",
                                                             "repo_root": "/o", "env_file": "/e"})
     args = argparse.Namespace(incumbent=str(deploy.inc), candidate=str(deploy.cand), data_dir=None, compose_dir=None,
@@ -830,4 +858,231 @@ def test_guard_blocks_when_git_cannot_answer(deploy, monkeypatch, failing):
     monkeypatch.setattr(child_mod, "_git", git_)
     reasons, dirs = child_mod.check_repo(str(deploy.checkout))
     assert len(reasons) == 1 and "exit 128" in reasons[0] and "fatal: broken" in reasons[0]
-    assert dirs == ([] if failing == "rev-parse" else [os.path.realpath(deploy.checkout / ".git")])
+    assert dirs == [os.path.realpath(deploy.checkout / ".git")]  # read from the filesystem either way
+
+
+# -- round 2, finding 1: inherited repository variables never reach git ------------------------
+
+def test_inherited_git_dir_does_not_bypass_the_submodule_guard(deploy):
+    """GIT_DIR / GIT_WORK_TREE pointing at the parent would make the
+    grandchild's config check read the parent's config (and find nothing)."""
+    sentinel = deploy.tmp / "SENTINEL"
+    grand = _nested(deploy)
+    _arm_filter(grand, _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n"))
+    before = deploy.state()
+    env = owner_env(GIT_DIR=str(deploy.checkout / ".git"), GIT_WORK_TREE=str(deploy.checkout))
+    _assert_blocked_without_sentinel(deploy, before, sentinel, grand, env=env)
+
+
+def test_child_env_drops_every_inherited_git_variable(monkeypatch):
+    mod = load_audit()
+    inherited = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+                 "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_REPLACE_REF_BASE",
+                 "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_QUARANTINE_PATH",
+                 "GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+                 "GIT_EXTERNAL_DIFF", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PROXY_COMMAND",
+                 "GIT_PROTOCOL_FROM_USER", "GIT_TERMINAL_PROMPT", "GIT_SOMETHING_NEW")
+    for name in inherited:
+        monkeypatch.setenv(name, "/inherited")
+    assert os.environ["GIT_CONFIG_GLOBAL"] and os.environ["GIT_CONFIG_NOSYSTEM"] == "1"  # (conftest's)
+    env = mod.child_env({})
+    own = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": str(len(mod.CHILD_GIT_CONFIG)),
+           **{k: "0" for k in mod.GIT_TRACE_OFF}}
+    for n, (key, value) in enumerate(mod.CHILD_GIT_CONFIG):
+        own.update({f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value})
+    assert {k: v for k, v in env.items() if k.startswith("GIT_")} == own
+
+
+@pytest.mark.parametrize("var", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG"])
+def test_config_file_variables_refuse_up_front(deploy, var):
+    before = deploy.state()
+    env = owner_env()
+    env[var] = str(Path(os.environ["HOME"]) / ".gitconfig")
+    res = deploy.run(env=env)
+    assert res.returncode == 3 and var in res.stderr and "refused" in res.stderr, res.stderr
+    assert deploy.state() == before and not deploy.out.exists()
+    assert not deploy.log.exists()  # nothing ran
+
+
+# -- round 2, finding 2: --out's directory is pinned ---------------------------------------------
+
+def _hook_candidate(deploy, code: str) -> None:
+    """The candidate revision runs code when it lists the running containers
+    (after the parent's first --out check, before its last)."""
+    path = deploy.cand / "src" / "controllerd" / "dockerctl.py"
+    text = path.read_text()
+    old = "    def running(self) -> Dict[str, List[str]]:\n"
+    assert old in text
+    path.write_text(text.replace(old, old + "".join(f"        {line}\n" for line in code.splitlines())))
+
+
+def test_out_parent_symlink_swapped_during_the_audit_cannot_redirect(deploy):
+    safe, link, new = deploy.tmp / "safe", deploy.tmp / "outlink", deploy.tmp / "outlink.new"
+    safe.mkdir()
+    link.symlink_to(safe)
+    data = str(deploy.data)
+    _hook_candidate(deploy, "\n".join([
+        "import os",
+        f"if os.readlink({str(link)!r}) != {data!r}:",
+        f"    os.symlink({data!r}, {str(new)!r})",
+        f"    os.replace({str(new)!r}, {str(link)!r})",
+    ]))
+    before = deploy.state()
+    res = deploy.run("--out", str(link / "report.json"))
+    assert os.readlink(link) == data, "the swap didn't happen"
+    assert res.returncode == 0, res.stderr
+    assert not (deploy.data / "report.json").exists(), "the report followed the swapped symlink"
+    assert json.loads((safe / "report.json").read_text())["status"] == "identical"
+    assert deploy.state() == before
+
+
+def test_out_directory_moved_into_the_deployment_is_refused(deploy):
+    safe, moved = deploy.tmp / "safe", deploy.data / "moved"
+    safe.mkdir()
+    _hook_candidate(deploy, "\n".join([
+        "import os",
+        f"if os.path.isdir({str(safe)!r}):",
+        f"    os.rename({str(safe)!r}, {str(moved)!r})",
+    ]))
+    before = deploy.state()
+    res = deploy.run("--out", str(safe / "report.json"))
+    assert moved.is_dir() and not safe.exists(), "the move didn't happen"
+    assert res.returncode == 3 and "is inside the deployment" in res.stderr, res.stderr
+    assert os.listdir(moved) == []
+    after = deploy.state()
+    del after[str(moved)]
+    # Everything else as it was (the data dir's own times changed with the test's rename).
+    assert {p: s for p, s in after.items() if p != str(deploy.data)} == \
+        {p: s for p, s in before.items() if p != str(deploy.data)}
+
+
+# -- round 2, finding 3: blocked submodules' git directories stay protected -----------------------
+
+def _external_submodule(deploy, rel="extsub"):
+    """checkout/<rel>: a submodule whose git dir lives outside both work trees
+    (tmp/ext/<rel>.git, linked by its .git file; core.worktree points back)."""
+    child = _repo(deploy.tmp / f"src-{rel}")
+    _add_submodule(deploy.checkout, child, rel)
+    sub, ext = deploy.checkout / rel, deploy.tmp / "ext" / f"{rel}.git"
+    ext.parent.mkdir(exist_ok=True)
+    shutil.move(str(deploy.checkout / ".git" / "modules" / rel), str(ext))
+    (sub / ".git").write_text(f"gitdir: {ext}\n")
+    git(deploy.tmp, "config", "--file", str(ext / "config"), "core.worktree", str(sub))
+    assert git(sub, "rev-parse", "--absolute-git-dir") == str(ext)
+    return sub, ext
+
+
+def _arm_parent_filter(deploy, script: Path) -> None:
+    co = deploy.checkout
+    (co / ".gitattributes").write_text("* filter=sentinel\n")
+    git(co, "config", "filter.sentinel.clean", str(script))
+    git(co, "config", "filter.sentinel.smudge", str(script))
+    _old(co / "app" / "Dockerfile")
+
+
+@pytest.mark.parametrize("guarded", ["submodule", "parent"])
+def test_out_in_a_blocked_submodules_external_git_dir_is_refused(deploy, guarded):
+    sentinel = deploy.tmp / "SENTINEL"
+    sub, ext = _external_submodule(deploy)
+    script = _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n")
+    if guarded == "submodule":
+        _arm_filter(sub, script)
+    else:
+        _arm_parent_filter(deploy, script)
+    out = ext / "report.json"
+    before, ext_before = deploy.state(), tree_state(ext)
+    res = deploy.run("--out", str(out))
+    assert not sentinel.exists()
+    assert res.returncode == 3 and "git directory" in res.stderr and str(ext) in res.stderr, res.stderr
+    assert not out.exists()
+    assert tree_state(ext) == ext_before and deploy.state() == before
+
+
+def test_out_in_an_absorbed_git_dir_of_a_blocked_submodule_is_refused(deploy):
+    sentinel = deploy.tmp / "SENTINEL"
+    grand = _nested(deploy)
+    _arm_filter(grand, _sentinel_script(deploy.tmp / "sentinel.sh", sentinel, "cat\n"))
+    absorbed = deploy.checkout / ".git" / "modules" / "sub" / "modules" / "g"
+    assert git(grand, "rev-parse", "--absolute-git-dir") == str(absorbed)
+    before = deploy.state()
+    res = deploy.run("--out", str(absorbed / "report.json"))
+    assert not sentinel.exists()
+    assert res.returncode == 3 and "git directory" in res.stderr, res.stderr
+    assert not (absorbed / "report.json").exists() and deploy.state() == before
+
+
+def test_protected_git_dirs_reads_the_filesystem_only(deploy, monkeypatch):
+    child_mod = load_child()
+    grand = _nested(deploy)
+    sub, ext = _external_submodule(deploy)
+    # A blocked parent: check_repo stops at its config check, yet keeps what it read.
+    git(deploy.checkout, "config", "core.hooksPath", str(deploy.tmp / "hooks"))
+    reasons, dirs = child_mod.check_repo(str(deploy.checkout))
+    assert reasons and dirs == [os.path.realpath(deploy.checkout / ".git")]
+    modules = deploy.checkout / ".git" / "modules"
+    assert git(grand, "rev-parse", "--absolute-git-dir") == str(modules / "sub" / "modules" / "g")
+
+    def no_git(*a, **kw):
+        raise AssertionError(f"a command ran: {a}")
+
+    monkeypatch.setattr(child_mod, "_git", no_git)
+    monkeypatch.setattr(child_mod.subprocess, "run", no_git)
+    found = child_mod.protected_git_dirs(str(deploy.checkout))
+    assert set(found) == {os.path.realpath(p) for p in (deploy.checkout / ".git", modules / "sub",
+                                                        modules / "sub" / "modules" / "g", ext)}
+    # Without .gitmodules, the modules/ walk still finds the absorbed ones.
+    (deploy.checkout / ".gitmodules").unlink()
+    assert set(child_mod.protected_git_dirs(str(deploy.checkout))) >= {
+        os.path.realpath(modules / "sub"), os.path.realpath(modules / "sub" / "modules" / "g")}
+
+
+# -- round 2, finding 4: secrets in failing settings ---------------------------------------------
+
+PLAIN_TOKEN = "plain-Tok3n-" + "q8Zx41LmNa"  # no known token prefix: only learned values redact it
+
+
+@pytest.mark.parametrize("where", ["env", "dotenv", "both"])
+def test_settings_failure_redacts_the_value(deploy, where):
+    env_file = deploy.tmp / "ctl.env"
+    env_file.write_text(f'export CONTROLLERD_CHECK_INTERVAL="{PLAIN_TOKEN}"  # oops\n'
+                        if where in ("dotenv", "both") else "# nothing\n")
+    env = owner_env(CONTROLLERD_ENV_FILE=str(env_file))
+    if where in ("env", "both"):
+        env["CONTROLLERD_CHECK_INTERVAL"] = PLAIN_TOKEN
+    before = deploy.state()
+    res = deploy.run(env=env)
+    assert res.returncode == 4, res.stderr
+    assert "invalid literal for int()" in res.stderr and "<redacted:CONTROLLERD_CHECK_INTERVAL>" in res.stderr
+    assert PLAIN_TOKEN not in res.stdout + res.stderr
+    assert not deploy.out.exists() and deploy.state() == before
+
+
+def test_raw_stderr_of_a_failing_revision_is_redacted_by_the_parent(deploy):
+    """The first child (the incumbent's settings) writes an owner's value
+    straight to stderr: only the parent's own CONTROLLERD_* values hide it."""
+    init = deploy.inc / "src" / "controllerd" / "__init__.py"
+    init.write_text(init.read_text() + "\nimport os as _os\n_os.write(2, ('leak ' + _os.environ"
+                                       "['CONTROLLERD_GITHUB_TOKEN'] + '\\n').encode())\n_os._exit(7)\n")
+    before = deploy.state()
+    res = deploy.run(env=owner_env(CONTROLLERD_GITHUB_TOKEN=PLAIN_TOKEN))
+    assert res.returncode == 4, res.stderr
+    assert "leak <redacted:CONTROLLERD_GITHUB_TOKEN>" in res.stderr
+    assert PLAIN_TOKEN not in res.stdout + res.stderr
+    assert not deploy.out.exists() and deploy.state() == before
+
+
+def test_env_file_values_reads_like_config():
+    from controllerd import config
+
+    child_mod = load_child()
+    path = Path(os.environ["HOME"]) / "sample.env"
+    path.write_text("\ufeff# comment\nexport A=plain-value-1 # c\nB: 'single-quoted-2'\nC=\"double-quoted-3\"\n"
+                    "D = spaced-value-4  \nE=#not-a-comment-5\n")
+    pairs = child_mod.env_file_values(str(path))
+    parsed = config._load_env_file(path)
+    assert set(parsed) == set("ABCDE")
+    for key, value in parsed.items():
+        assert (key, value) in pairs, (key, value)
+    assert child_mod.env_file_values(str(path.parent / "missing.env")) == []
