@@ -22,7 +22,7 @@ import urllib.parse
 from typing import Dict, List, Tuple
 
 from . import summary
-from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, saved_key_endpoint
+from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, saved_state
 from .config import endpoint as config_endpoint
 
 MAX_PER_CHECK = 1000
@@ -120,7 +120,7 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
     env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
     env_settings = copy.copy(settings)
     env_settings.__dict__.update(env)
-    saved = read_saved(settings.data_dir)
+    saved, saved_key_for = saved_state(settings.data_dir)
     wanted = {
         "ai_provider": _text(form, "ai_provider").lower(),
         "ai_base_url": _text(form, "ai_base_url").rstrip("/"),
@@ -147,7 +147,7 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
         wanted["ai_api_key"], store_key, key_for = "", bool(env.get("ai_api_key")), ""
     elif action == "keep" and "ai_api_key" in saved:
         wanted["ai_api_key"], store_key = saved["ai_api_key"], True
-        key_for = saved_key_endpoint(settings.data_dir)
+        key_for = saved_key_for
     elif action in ("keep", "env"):
         wanted["ai_api_key"], key_for = env.get("ai_api_key", ""), env_endpoint
     else:

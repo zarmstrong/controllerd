@@ -874,3 +874,43 @@ def test_r8_resolved_by_an_action_then_back_gets_its_summary_again(ai, model):
     ai.ai_auto = True
     send({**snap_of(d), "started_at": later + 1})
     assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)
+
+
+# -- settings page, review round 2 --------------------------------------------------------------------------
+def test_s2_source_repos_turned_off_while_waiting_for_the_request_lock(ai, model, monkeypatch):
+    """(settings r2) The text was compiled and checked; source repos are
+    turned off while the request waits for the lock: nothing is sent."""
+    ai.ai_summarize_repos = True
+    row = repo_row(incoming=[{"sha": "c" * 40, "subject": "private subject"}])
+    text = summary.source_text(ai, row, summary.INCOMING)
+    store = Store(ai.data_dir)
+    real_lock = Store.lock
+
+    def lock(self, name, *a, **k):
+        if name == "summaries-request":
+            ai.ai_summarize_repos = False  # the save, while this one waited
+        return real_lock(self, name, *a, **k)
+
+    monkeypatch.setattr(Store, "lock", lock)
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai, store, row, summary.INCOMING, text)
+    assert model.requests == []
+
+
+def test_s2_automatic_summaries_turned_off_mid_run_stop_it(ai, model, monkeypatch):
+    """(settings r2) Turned off after the first request of an automatic run:
+    no further requests."""
+    ai.ai_auto = True
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("abc", 1)]
+    real = summary.ask_model
+    asked = []
+
+    def ask(settings, text, **kw):
+        asked.append(text)
+        ai.ai_auto = False  # the save, during the first request
+        return real(settings, text, **kw)
+
+    monkeypatch.setattr(summary, "ask_model", ask)
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    assert len(asked) == 1

@@ -409,19 +409,33 @@ def _save(store, key: str, entry: dict) -> None:
     store.update(FILE, {}, fn)
 
 
+def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str], auto: bool) -> Settings:
+    """A copy of the live settings, if they still allow sending text for
+    this row (to the same model and server, when key is given); else
+    SummaryError. The Settings page may have changed them since the text
+    was compiled (source repos turned off, summaries off, another model)."""
+    settings = copy.copy(live)
+    if not configured(settings) or problem(settings) or (auto and not settings.ai_auto):
+        raise SummaryError((problem(settings) if configured(settings) else "") or "AI summaries are off")
+    if source_text(settings, row, which) != text or (key is not None and cache_key(settings, text) != key):
+        raise SummaryError("the settings changed meanwhile; ask again")
+    return settings
+
+
 def summarize(settings: Settings, store, row: dict, which: str, text: str,
-              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True) -> dict:
+              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True,
+              auto: bool = False) -> dict:
     """The summary of one row's changelog: the cached one, or a new one
     (which is then cached). A failure is cached too (so the console can say
     so) and raised as SummaryError. retry_failed False (automatic runs):
-    a failure younger than RETRY_AFTER is raised again without asking."""
-    settings = copy.copy(settings)  # the Settings page may change them meanwhile
+    a failure younger than RETRY_AFTER is raised again without asking.
+    auto: an automatic run, which stops when automatic summaries are off.
+    settings: the live ones; they're checked again right before the request
+    (after waiting for the request lock), which is made with that copy."""
+    live = settings
     # The text was compiled with the settings of a moment ago: sent only if
     # these would send the same (source repos may have been turned off).
-    if source_text(settings, row, which) != text:
-        raise SummaryError("the settings changed meanwhile; ask again")
-    if not configured(settings) or problem(settings):
-        raise SummaryError(problem(settings) or "AI summaries are off")
+    settings = _allowed(live, row, which, text, None, auto)
     key = cache_key(settings, text)
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):
@@ -446,6 +460,9 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
         left = give_up - time.monotonic()
         if left < 1:
             raise busy
+        # Checked again now, after the wait: what's sent is what the settings
+        # of this moment allow, and the request uses them.
+        settings = _allowed(live, row, which, text, key, auto)
         entry = {"target": target_id(row, which), "model": settings.ai_model, "at": int(time.time())}
         try:
             entry["summary"] = ask_model(settings, text, cancel=cancel, deadline=left)
@@ -469,7 +486,8 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     console's check holds the run lock meanwhile). Never raises (except
     Cancelled): a failure leaves the raw notes. Returns how many new
     summaries were made."""
-    settings = copy.copy(settings)  # one set of settings for the whole run
+    live = settings
+    settings = copy.copy(live)  # for planning the run; each request checks the live ones again
     if not settings.ai_auto or not configured(settings):
         return 0
     if problem(settings):
@@ -509,14 +527,17 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         cancel.check()
         try:
             # The last request gets only what's left of the budget.
-            summarize(settings, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
-                      retry_failed=False)
+            summarize(live, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
+                      retry_failed=False, auto=True)
             made += 1
             log(f"AI summary of {row.get('name') or row['path']}: done")
         except Cancelled:
             raise
         except SummaryError as exc:
             log(f"AI summary of {row.get('name') or row['path']} failed: {exc}")
+            if not live.ai_auto or not enabled(live):
+                log("AI summaries: turned off meanwhile; stopping")
+                break
         except Exception as exc:  # noqa: BLE001 - a summary must never fail the check
             log(f"AI summary of {row.get('name') or row['path']} failed: {type(exc).__name__}")
     return made

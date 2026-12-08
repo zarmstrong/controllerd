@@ -330,7 +330,7 @@ def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, m
     update must not leave A in the live settings."""
     import threading
 
-    real_update, real_read = Store.update, config.read_saved
+    real_update, real_read = Store.update, config.saved_state
     a_wrote, b_done = threading.Event(), threading.Event()
 
     def update(self, name, default, fn):
@@ -339,14 +339,14 @@ def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, m
             a_wrote.set()
         return out
 
-    def read_saved(data_dir):
+    def saved_state(data_dir):
         out = real_read(data_dir)
         if threading.current_thread().name == "save-a" and a_wrote.is_set():
             b_done.wait(2)  # A paused between reading its file and applying it
         return out
 
     monkeypatch.setattr(Store, "update", update)
-    monkeypatch.setattr(config, "read_saved", read_saved)
+    monkeypatch.setattr(config, "saved_state", saved_state)
     store = Store(ai_settings.data_dir)
     ta = threading.Thread(name="save-a", target=settings_page.save,
                           args=(ai_settings, store, form(ai_model="model-a"), "a"))
@@ -373,3 +373,15 @@ def test_r1_keep_keeps_a_dotenv_key_entered_for_another_server(client, ai_settin
         assert r.status_code == 200, r.json()
     assert saved_file(ai_settings)["key_for"] == "https://other.example"
     assert ai_settings.ai_api_key == KEY and not summary.problem(ai_settings)
+
+
+# -- review round 2 ------------------------------------------------------------------------------------------
+def test_r2_the_key_and_its_server_come_from_one_read(ai_settings, monkeypatch):
+    """(r2) A save between reading the values and reading the key's server
+    can't pair key A with server B."""
+    ai_settings.ai_base_url = "https://b.example/v1"  # .env, after an edit
+    docs = iter([{"values": {"ai_api_key": "key-A"}, "key_for": "https://a.example"},
+                 {"values": {"ai_api_key": "key-B"}, "key_for": "https://b.example"}])
+    monkeypatch.setattr(config, "_saved_file", lambda _d: next(docs))
+    ai_settings.apply_saved()
+    assert ai_settings.ai_api_key == "key-A" and "entered for https://a.example" in summary.problem(ai_settings)

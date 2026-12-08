@@ -62,16 +62,21 @@ def _saved_file(data_dir) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def saved_key_endpoint(data_dir) -> str:
-    """The endpoint (scheme://host[:port]) the saved API key was entered for."""
-    value = _saved_file(data_dir).get("key_for")
-    return value if isinstance(value, str) else ""
-
-
 def read_saved(data_dir) -> dict:
     """The Settings page's saved values (field -> value). Anything unreadable
     or of the wrong type is left out: that field keeps its .env value."""
-    values = _saved_file(data_dir).get("values")
+    return _values(_saved_file(data_dir))
+
+
+def saved_state(data_dir) -> tuple:
+    """(values, the endpoint the saved key is for), from one read."""
+    data = _saved_file(data_dir)
+    key_for = data.get("key_for")
+    return _values(data), key_for if isinstance(key_for, str) else ""
+
+
+def _values(data: dict) -> dict:
+    values = data.get("values")
     out = {}
     for name, value in (values.items() if isinstance(values, dict) else ()):
         kind = EDITABLE.get(name, (None, None))[1]
@@ -301,14 +306,15 @@ class Settings:
         after a save: a value no longer saved goes back to the .env one)."""
         if not self.env_values:
             self.env_values = {name: getattr(self, name) for name in EDITABLE}
-        saved = read_saved(self.data_dir)
+        # One read of the file: its values and the key's server belong together.
+        saved, saved_key_for = saved_state(self.data_dir)
         values = {**self.env_values, **saved}
         # A key goes only to the server it was entered for: a key saved on the
         # page to the one saved with it, the .env key to the .env one. Either
         # side may have changed since (.env edited, then a restart).
         env = self.env_values
         if "ai_api_key" in saved:
-            key_for = saved_key_endpoint(self.data_dir)
+            key_for = saved_key_for
         else:
             key_for = endpoint(env["ai_provider"], env["ai_base_url"])
         now = endpoint(values["ai_provider"], values["ai_base_url"])
