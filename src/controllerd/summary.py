@@ -38,6 +38,7 @@ PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.an
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
 MAX_TOKENS = 800  # of the answer
+MAX_REASONING_TOKENS = 4000  # the answer and a reasoning model's thinking
 DEADLINE = 120.0  # seconds for one request, the answer included
 AUTO_BUDGET = 300.0  # seconds a check spends on summaries in all; the rest wait for the next
 MIN_REQUEST = 15.0  # a request with less time left than this isn't started
@@ -228,7 +229,9 @@ def _announced_which(settings: Settings, row: dict) -> str:
 
 
 # -- the model ------------------------------------------------------------------------
-def _request_for(settings: Settings, text: str) -> Tuple[str, dict, bytes]:
+def _request_for(settings: Settings, text: str, reasoning: bool = False) -> Tuple[str, dict, bytes]:
+    """reasoning: the OpenAI-style request for reasoning models, which take
+    max_completion_tokens (counting their reasoning too) and no temperature."""
     base = base_url(settings)
     user = "Summarize this changelog.\n\n<changelog>\n" + text + "\n</changelog>"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
@@ -243,7 +246,25 @@ def _request_for(settings: Settings, text: str) -> Tuple[str, dict, bytes]:
         headers["Authorization"] = f"Bearer {settings.ai_api_key}"
     body = {"model": settings.ai_model, "max_tokens": MAX_TOKENS, "temperature": 0,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]}
+    if reasoning:
+        del body["max_tokens"], body["temperature"]
+        body["max_completion_tokens"] = MAX_REASONING_TOKENS
     return base + "/chat/completions", headers, json.dumps(body).encode()
+
+
+def _rejects_sampling_params(status: int, body: bytes) -> bool:
+    """An OpenAI-style 400 refusing max_tokens or temperature (reasoning
+    models): the request is worth repeating in the reasoning form."""
+    if status != 400:
+        return False
+    try:
+        err = (json.loads(body.decode("utf-8", "replace")) or {}).get("error") or {}
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(err, dict):
+        return False
+    said = f"{err.get('param') or ''} {err.get('message') or ''}"
+    return any(p in said for p in ("max_tokens", "temperature"))
 
 
 def _answer_text(provider: str, data: dict) -> str:
@@ -306,15 +327,26 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
     # answering in one piece sends nothing until it has finished thinking.
     """One summary from the configured model. Raises SummaryError (with a
     message that never holds the key or the URL's path), or Cancelled."""
-    url, headers, body = _request_for(settings, text)
+    give_up = time.monotonic() + deadline
+
+    def post(reasoning: bool):
+        url, headers, body = _request_for(settings, text, reasoning)
+        left = max(1.0, give_up - time.monotonic())
+        try:
+            # Looked up at call time (not bound at import), so the tests'
+            # network guard on registry._request covers it.
+            return url, registry._request(url, method="POST", headers=headers, cancel=cancel, max_body=MAX_ANSWER,
+                                          body=body, deadline=left, timeout=left)
+        except RegistryError as exc:
+            raise SummaryError(_scrub(str(exc), settings)) from None  # "host: what went wrong"
+
+    url, resp = post(False)
+    if (settings.ai_provider == "openai" and _rejects_sampling_params(resp.status, resp.body)
+            and give_up - time.monotonic() > 1):
+        # A reasoning model (o-series, GPT-5): the server said so, at
+        # validation time; local servers keep the widely supported form.
+        url, resp = post(True)
     host = urllib.parse.urlsplit(url).hostname or "?"
-    try:
-        # Looked up at call time (not bound at import), so the tests' network
-        # guard on registry._request covers it.
-        resp = registry._request(url, method="POST", headers=headers, cancel=cancel, max_body=MAX_ANSWER,
-                                 body=body, deadline=deadline, timeout=deadline)
-    except RegistryError as exc:
-        raise SummaryError(_scrub(str(exc), settings)) from None  # "host: what went wrong"
     if resp.status != 200:
         raise SummaryError(f"{host}: HTTP {resp.status}{_api_error(resp.body, settings)}")
     try:
@@ -517,8 +549,10 @@ def mark_sent(store, carried: Dict[str, str], live: Iterable[str]) -> None:
     def fn(data):
         data = data if isinstance(data, dict) else {}
         data.update(carried)
-        return {p: k for p, k in data.items() if p in live}
+        return {p: k for p, k in data.items() if p in live and k}
 
+    if not carried and not store.read(SENT_FILE, {}):
+        return  # nothing to record or forget: no write
     store.update(SENT_FILE, {}, fn)
 
 

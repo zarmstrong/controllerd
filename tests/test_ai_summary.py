@@ -721,3 +721,68 @@ def test_r4_no_host_path_goes_to_the_model(ai):
     row = repo_row(name="/srv/private-user/services/app", path="/srv/private-user/services/app")
     text = summary.source_text(ai, row, summary.INCOMING)
     assert "Project: app" in text and "/srv" not in text and "private-user" not in text
+
+
+# -- review round 5 ------------------------------------------------------------------------------------------
+def test_r5_reasoning_models_get_the_request_they_take(ai, model):
+    """(r5) o-series/GPT-5 refuse max_tokens and temperature with a 400: asked
+    again once with max_completion_tokens; other servers keep max_tokens."""
+    summary.ask_model(ai, "x")
+    assert "max_tokens" in model.requests[0]["body"] and len(model.requests) == 1
+    calls = []
+    real = REAL_REQUEST
+
+    def picky(url, **kw):
+        body = json.loads(kw["body"])
+        calls.append(body)
+        if "max_tokens" in body or "temperature" in body:
+            return registry._Response(400, {}, json.dumps({"error": {
+                "message": "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                           "Use 'max_completion_tokens' instead.", "param": "max_tokens",
+                "code": "unsupported_parameter"}}).encode())
+        return real(url, **kw)
+
+    registry._request = picky
+    try:
+        assert summary.ask_model(ai, "x")["hint"] == ANSWER["hint"]
+    finally:
+        registry._request = real
+    assert len(calls) == 2 and calls[1]["max_completion_tokens"] == summary.MAX_REASONING_TOKENS
+    assert "temperature" not in calls[1] and "max_tokens" not in calls[1]
+
+
+def test_r5_other_400s_are_not_repeated(ai, model):
+    model.status, model.reply = 400, {"error": {"message": "context length exceeded", "param": "messages"}}
+    with pytest.raises(summary.SummaryError, match="HTTP 400"):
+        summary.ask_model(ai, "x")
+    assert len(model.requests) == 1
+
+
+def test_r5_a_summary_marked_sent_went_out_even_for_a_long_state_line(ai):
+    names = [f"a-rather-long-service-name-{i:02d}" for i in range(70)]  # the state line alone is over the room
+    rows = [image_row(services=names, stale_services=names)]
+    assert len(notify._line(rows[0])) > notify.MAX_MESSAGE
+    (text, _), = notify.format_messages(rows, "https://c.example", {rows[0]["path"]: ANSWER})
+    assert len(text) <= notify.MAX_MESSAGE
+    assert "AI summary (safe to update: caution): Read the migration notes first" in text
+
+
+def test_r5_a_reannounced_update_gets_its_summary_again(ai, model):
+    """(r5) D announced with its summary, resolved, auto off, D back (a
+    rollback) and announced bare, auto on: the summary follows."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    sent = []
+    d = image_row()
+    ai.ai_auto = True
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    send = lambda snap: notify.notify(ai, store, snap, print, sender=lambda u, t: sent.append(t))  # noqa: E731
+    send({**snap_of(d), "started_at": 1})
+    assert "AI summary" in sent[0]
+    send({**snap_of(image_row(images.OK)), "started_at": 2})  # resolved
+    ai.ai_auto = False
+    send({**snap_of(d), "started_at": 3})  # back, announced without it
+    assert len(sent) == 2 and "AI summary" not in sent[1]
+    ai.ai_auto = True
+    send({**snap_of(d), "started_at": 4})
+    assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)

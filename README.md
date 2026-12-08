@@ -218,7 +218,9 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
-  `anthropic` speaks Anthropic's Messages API.
+  `anthropic` speaks Anthropic's Messages API. A reasoning model that refuses
+  `max_tokens`/`temperature` (OpenAI's o-series, GPT-5) is asked again once
+  in the form it takes.
 - **What's sent:** only the compiled changelog (release notes, commit
   subjects, the two versions and the source repo's name), cut to about 24,000
   characters. Never the compose file, `.env` or anything else from the host.

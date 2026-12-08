@@ -135,7 +135,12 @@ def _line(repo: dict, ai: Optional[dict] = None, room: int = 0) -> str:
         full = line + "".join(bullets)
         if not room or len(full) <= room:
             return full
-        while bullets and len(line) + sum(map(len, bullets)) + len(more) > room:
+        if len(line) + len(bullets[0]) + len(more) > room:
+            # Even the hint doesn't fit (an image run by dozens of services):
+            # the state line gives way, so the summary that's recorded as
+            # sent really went out.
+            line = line[: max(0, room - len(bullets[0]) - len(more) - 3)] + "..."
+        while len(bullets) > 1 and len(line) + sum(map(len, bullets)) + len(more) > room:
             bullets.pop()
         line += "".join(bullets) + more
     return line
@@ -307,6 +312,8 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         # same state would match the stale key and go unannounced.
         items = sent
     store.update("notified.json", {}, lambda _old: record)
+    if not items:
+        _mark_sent(store, {}, [], snapshot, log)  # forget resolved rows
     if settings.discord_webhook_url and not cancel.cancelled:
         _late_summaries(settings, store, snapshot, items_pending, record, log, sender, cancel)
     cancel.check()  # what was sent is recorded either way
@@ -330,9 +337,16 @@ def _sent_key(row: dict, ai: dict) -> str:
 
 
 def _mark_sent(store: Store, ai: dict, sent: List[dict], snapshot: dict, log: LogFn) -> None:
-    carried = {r["path"]: _sent_key(r, ai) for r in sent if r["path"] in ai}
+    """Each announcement sets what its row's notice carried: the summary,
+    or none (an announcement without one, say with auto summaries off,
+    clears an older record, so the summary follows later). Rows no longer
+    in an announced state are forgotten: a later relapse is news again."""
+    carried = {r["path"]: _sent_key(r, ai) if r["path"] in ai else "" for r in sent}
+    images_failed = bool(snapshot.get("images_error"))
+    live = [r["path"] for r in _rows(snapshot)
+            if _announced(r) or (r.get("kind") == "image" and images_failed)]
     try:
-        summary.mark_sent(store, carried, [r["path"] for r in _rows(snapshot)])
+        summary.mark_sent(store, carried, live)
     except Exception as exc:  # noqa: BLE001 - at worst a summary is posted twice
         log(f"AI summaries sent weren't recorded: {type(exc).__name__}")
 
