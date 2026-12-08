@@ -1228,6 +1228,37 @@ def test_escaped_and_multiline_settings_are_redacted(deploy, written):
     assert not deploy.out.exists() and deploy.state() == before
 
 
+# -- round 4: long values that Python's messages truncate ---------------------------------------
+
+LONG_TOKEN = "long-Tok3n-" + "q8Zx41LmNa" * 31  # 321 chars: int() shows only the first ~200
+
+
+@pytest.mark.parametrize("where", ["env", "dotenv"])
+def test_truncated_long_setting_is_redacted(deploy, where):
+    env_file = deploy.tmp / "ctl.env"
+    env_file.write_text(f"CONTROLLERD_CHECK_INTERVAL={LONG_TOKEN}\n" if where == "dotenv" else "# nothing\n")
+    env = owner_env(CONTROLLERD_ENV_FILE=str(env_file))
+    if where == "env":
+        env["CONTROLLERD_CHECK_INTERVAL"] = LONG_TOKEN
+    before = deploy.state()
+    res = deploy.run(env=env)
+    assert res.returncode == 4, res.stderr
+    assert "invalid literal for int()" in res.stderr and "<redacted:CONTROLLERD_CHECK_INTERVAL>" in res.stderr
+    assert "q8Zx41LmNa" not in res.stdout + res.stderr  # not even the shown prefix
+    assert not deploy.out.exists() and deploy.state() == before
+
+
+@pytest.mark.parametrize("load", [load_audit, load_child])
+def test_redact_prefixes(load):
+    mod = load()
+    secret = "abcdefghijklmnop-rest-of-the-secret"
+    known = {secret: "NAME"}
+    text = f"x '{secret[:20]}' y {secret} z abcdefghijklmno"
+    out = mod.redact_prefixes(text, known)
+    assert out == "x '<redacted:NAME>' y <redacted:NAME> z abcdefghijklmno"  # 15 chars: below PREFIX_MIN
+    assert mod.redact_prefixes("short-secret", {"short-secret": "S"}) == "short-secret"  # exact replace handles it
+
+
 def test_revision_loader_values_are_learned(tmp_path):
     """The revision's own loader (interpolation included) adds its decoding;
     a loader that fails or is missing adds nothing."""

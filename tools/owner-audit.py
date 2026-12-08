@@ -158,9 +158,34 @@ def learn_owner_env(environ: Dict[str, str]) -> None:
         _error_secrets.setdefault(value, name)
 
 
+PREFIX_MIN = 16  # a shown prefix this long of a known value is redacted too
+
+
+def redact_prefixes(text: str, known: Dict[str, str]) -> str:
+    """Redact truncated copies of known values: Python cuts long values in
+    messages (int()'s "invalid literal ... '<first 200 chars>"), so a value
+    can appear as a prefix only. Same rule as owner_audit_child.py's."""
+    for value in sorted(known, key=lambda v: (-len(v), v)):
+        if len(value) < PREFIX_MIN:
+            continue
+        head, start = value[:PREFIX_MIN], 0
+        while True:
+            at = text.find(head, start)
+            if at < 0:
+                break
+            end = at + PREFIX_MIN
+            while end < len(text) and end - at < len(value) and text[end] == value[end - at]:
+                end += 1
+            mark = f"<redacted:{known[value]}>"
+            text = text[:at] + mark + text[end:]
+            start = at + len(mark)
+    return text
+
+
 def _replace(text: str, known: Dict[str, str]) -> str:
     for value in sorted(known, key=lambda v: (-len(v), v)):  # longest first
         text = text.replace(value, f"<redacted:{known[value]}>")
+    text = redact_prefixes(text, known)
     text = _WEBHOOK.sub("https://discord.com/api/webhooks/<redacted>", text)
     text = _URL_USERINFO.sub(r"\1<redacted>@", text)
     return _TOKEN.sub("<redacted-token>", text)

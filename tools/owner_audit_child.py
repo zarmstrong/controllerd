@@ -113,12 +113,36 @@ def learn_error_secrets(pairs) -> None:
                 _error_secrets.setdefault(shown, name)
 
 
+PREFIX_MIN = 16  # a shown prefix this long of a known value is redacted too
+
+
+def redact_prefixes(text: str, known) -> str:
+    """Redact truncated copies of known values: Python cuts long values in
+    messages (int()'s "invalid literal ... '<first 200 chars>"), so a value
+    can appear as a prefix only. Same rule as owner-audit.py's."""
+    for value, name in sorted(known.items(), key=lambda kv: (-len(kv[0]), kv[0])):
+        if len(value) < PREFIX_MIN:
+            continue
+        head, start = value[:PREFIX_MIN], 0
+        while True:
+            at = text.find(head, start)
+            if at < 0:
+                break
+            end = at + PREFIX_MIN
+            while end < len(text) and end - at < len(value) and text[end] == value[end - at]:
+                end += 1
+            mark = f"<redacted:{name}>"
+            text = text[:at] + mark + text[end:]
+            start = at + len(mark)
+    return text
+
+
 def redact_known(text: str) -> str:
     known = dict(_error_secrets)
     known.update({value: name for name, value in _secrets.items()})
     for value, name in sorted(known.items(), key=lambda kv: (-len(kv[0]), kv[0])):
         text = text.replace(value, f"<redacted:{name}>")
-    return text
+    return redact_prefixes(text, known)
 
 
 def _read_small(path: str, limit: int = 1 << 20):
