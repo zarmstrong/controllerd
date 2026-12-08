@@ -626,7 +626,7 @@ def populate_concurrent(daemon):
 def assert_scoped(d, ctx):
     run_ids = {"c-console", "c-qapp", "c-orphan", "c-helper", "n-default", "n-edge", "v-run", "sha256:qapp", "sha256:console"}
     for c in d.calls:
-        assert not any("prune" in a for a in c), c
+        assert not any("prune" in a and a != "--no-prune" for a in c), c
         assert c[1:2] != ["system"], c
     for c in destructive_calls(d):
         if c[1] == "compose":
@@ -1889,6 +1889,49 @@ def test_registry_is_ordered_documented_and_validated():
         scenarios.scenario("b", requires=("later",), registry=reg)(a)
     with pytest.raises(ValueError):
         scenarios.scenario("c", registry=reg)(undocumented)
+
+
+def test_raw_http_timeout_bounds_the_whole_response():
+    """Codex r15: a peer trickling bytes (each before the read timeout) must
+    not keep a probe open past its timeout."""
+    import socket as _socket
+    srv = _socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def trickle():
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(1024)
+            conn.sendall(b"HTTP/1.0 200 OK\r\n")
+            end = time.monotonic() + 5  # bounded, so a pre-fix client returns too (and fails)
+            while not stop.is_set() and time.monotonic() < end:
+                try:
+                    conn.sendall(b"X")
+                except OSError:
+                    return
+                time.sleep(0.2)
+
+    t = threading.Thread(target=trickle, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    try:
+        with pytest.raises((_socket.timeout, TimeoutError, OSError)):
+            rawhttp.send("127.0.0.1", port, rawhttp.build("GET", "/healthz", version="HTTP/1.0"), timeout=1.0)
+        assert time.monotonic() - t0 < 3
+    finally:
+        stop.set()
+        srv.close()
+
+
+def test_teardown_never_prunes_image_parents(tmp_path):
+    """Codex r15: `docker image rm` without --no-prune also deletes untagged
+    parents, which may predate the run."""
+    d, ctx, _problems = run_and_teardown(tmp_path)
+    rms = [c for c in d.calls if c[1:3] == ["image", "rm"]]
+    assert rms and all("--no-prune" in c for c in rms)
 
 
 def test_raw_http_requests_and_responses():

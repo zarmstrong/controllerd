@@ -181,7 +181,9 @@ def teardown(ctx: Context) -> List[str]:
         step("compose down", compose_down)
         step("networks", remove("network", ["docker", "network", "rm"]))
         step("volumes", remove("volume", ["docker", "volume", "rm", "-f"]))
-        step("images", remove("image", ["docker", "image", "rm", "-f"]))
+        # --no-prune: an untagged parent (a legacy-builder chain) that
+        # predates the run must never go with a run image.
+        step("images", remove("image", ["docker", "image", "rm", "-f", "--no-prune"]))
 
     step("console", kill_console)
     removals()

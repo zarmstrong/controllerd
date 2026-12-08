@@ -5,6 +5,7 @@ can't do."""
 from __future__ import annotations
 
 import socket
+import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple
 from urllib.parse import urlencode
@@ -71,10 +72,23 @@ def form(fields: dict) -> bytes:
 
 
 def send(host: str, port: int, raw: bytes, timeout: float = 10.0) -> Response:
+    """One request; `timeout` bounds the whole exchange (connect, send and
+    the full response), not just each read: a peer trickling a byte at a
+    time can't keep it open past that."""
+    end = time.monotonic() + timeout
+
+    def left() -> float:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout(f"no complete response within {timeout:g}s")
+        return remaining
+
     with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(left())
         sock.sendall(raw)
         chunks, size = [], 0
         while True:
+            sock.settimeout(left())
             data = sock.recv(65536)
             if not data:
                 break
