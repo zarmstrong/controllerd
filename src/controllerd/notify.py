@@ -320,7 +320,9 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
     if not items:
         _mark_sent(store, {}, [], record, log)  # forget resolved rows
     if settings.discord_webhook_url and not cancel.cancelled:
-        _late_summaries(settings, store, snapshot, items_pending, record, log, sender, cancel)
+        # Read again: the notice above may have taken a while, and automatic
+        # summaries may have been turned off meanwhile.
+        _late_summaries(summary.current(settings), store, snapshot, items_pending, record, log, sender, cancel)
     cancel.check()  # what was sent is recorded either way
     return len(items)
 

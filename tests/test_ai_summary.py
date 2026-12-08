@@ -982,3 +982,26 @@ def test_s4_a_cap_lowered_while_waiting_for_the_request_lock(ai, model, monkeypa
     monkeypatch.setattr(Store, "lock", lock)
     summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
     assert len(model.requests) == 1
+
+
+def test_s6_turned_off_during_the_notice_no_late_summaries_follow(ai, model):
+    """(settings r6) Automatic summaries turned off while the main notice was
+    being sent: the "announced earlier" follow-up isn't sent."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": False})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    d1 = image_row()
+    notify.notify(ai, store, {**snap_of(d1), "started_at": 1}, print, sender=lambda u, t: None)  # announced bare
+    _save_file(ai, {"ai_auto": True})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(d1), print)  # its summary, made later
+    d2 = image_row(path="image:other", name="other", changelog=changelog(to="2.0.0"))
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False})  # saved while the first notice went out
+
+    notify.notify(ai, store, {**snap_of(d1, d2), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and not sent[0].startswith(notify.LATE_HEADER)

@@ -10,6 +10,10 @@
   const provider = document.getElementById("ai_provider");
   const baseUrl = document.getElementById("ai_base_url");
   const FLASH = "controllerd-settings-saved";
+  const saveButton = form.querySelector('button[type="submit"]');
+  // Firefox may restore a button's disabled state across a reload (the
+  // reload after a save): start enabled.
+  saveButton.disabled = false;
 
   function toast(message) {
     const el = document.getElementById("toast");
@@ -61,7 +65,7 @@
       ai_api_key_action: keyAction(),
     };
     if (body.ai_api_key_action === "set") body.ai_api_key = keyInput.value;
-    const button = form.querySelector('button[type="submit"]');
+    const button = saveButton;
     button.disabled = true;
     try {
       const res = await fetch("/api/settings", {
@@ -77,6 +81,7 @@
       keyInput.value = "";
       const changed = data.changed || [];
       sessionStorage.setItem(FLASH, changed.length ? "Saved: " + changed.join(", ") : "Nothing changed");
+      button.disabled = false;
       location.reload();
     } catch (err) {
       errorEl.textContent = err.message;

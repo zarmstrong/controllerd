@@ -415,3 +415,13 @@ def test_r5_back_to_the_env_key_is_reported_and_logged(client, ai_settings, caps
     assert r.json()["changed"] == ["API key (the .env one)"]
     assert "settings changed by zach: API key (the .env one)" in capsys.readouterr().err
     assert save(client).json()["changed"] == []  # a plain save: nothing
+
+
+def test_r6_the_save_button_starts_enabled():
+    """(r6) Firefox can restore a button's disabled state across the reload
+    that follows a save."""
+    from pathlib import Path
+    from controllerd import web
+
+    js = (Path(web.__file__).parent / "static" / "settings.js").read_text()
+    assert "saveButton.disabled = false;" in js.split('form.addEventListener("submit"')[0]

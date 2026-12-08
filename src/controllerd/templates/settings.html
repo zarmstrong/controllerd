@@ -20,7 +20,7 @@
     The console, its scheduled checks and the host's <code>controllerd</code> commands all use it.
     {% if s.updated_by %}Last saved by {{ s.updated_by }}{% if s.updated_at %} <time data-ts="{{ s.updated_at|int }}" title="{{ s.updated_at|clocktime }}">{{ s.updated_at|reltime }}</time>{% endif %}.{% endif %}</p>
 
-  <form id="settings-form" class="panel settings-panel" novalidate>
+  <form id="settings-form" class="panel settings-panel" novalidate autocomplete="off">
     <header class="panel-head">
       <div>
         <h2><span class="h-icon">{{ icon("notes") }}</span>AI summaries of changelogs</h2>
