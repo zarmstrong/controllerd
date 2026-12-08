@@ -851,3 +851,26 @@ def test_r7_a_failed_check_doesnt_repeat_the_summary(ai, model):
     assert len(sent) == 2 and "HTTP 503" in sent[1]
     send({**snap_of(d), "started_at": 3})
     assert len(sent) == 2
+
+
+# -- review round 8 ------------------------------------------------------------------------------------------
+def test_r8_resolved_by_an_action_then_back_gets_its_summary_again(ai, model):
+    """(r8) Announced with its summary, resolved by a pull (forget_resolved,
+    no check in between), back after a rollback while auto is off, auto on:
+    the summary follows."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    sent = []
+    d = image_row()
+    ai.ai_auto = True
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    send = lambda snap: notify.notify(ai, store, snap, print, sender=lambda u, t: sent.append(t))  # noqa: E731
+    send({**snap_of(d), "started_at": 1})
+    notify.forget_resolved(store, snap_of(image_row(images.OK)), [d["path"]])  # the pull's refresh
+    ai.ai_auto = False
+    later = time.time() + 10  # after the action's stamp
+    send({**snap_of(d), "started_at": later})
+    assert len(sent) == 2 and "AI summary" not in sent[1]
+    ai.ai_auto = True
+    send({**snap_of(d), "started_at": later + 1})
+    assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)

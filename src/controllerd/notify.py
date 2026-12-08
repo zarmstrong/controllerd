@@ -118,7 +118,10 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
         return notified
 
     with store.lock("notify", cancel=cancel or CancelToken()):
-        store.update("notified.json", {}, prune)
+        record = store.update("notified.json", {}, prune)
+        # The record of summaries sent goes with the notice record it belongs
+        # to: an update that comes back (a rollback) is announced afresh.
+        _mark_sent(store, {}, [], record, lambda _line: None)
 
 
 def _line(repo: dict, ai: Optional[dict] = None, room: int = 0) -> str:
