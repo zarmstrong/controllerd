@@ -143,7 +143,20 @@ containers run:
 registry (once per digest) and compiles:
 
 - the version change, installed → new;
-- the versions between the two, from the source repo's full git tag list,
+- the source repo's own changelog, when it keeps one that lists both
+  versions: `CHANGELOG.md` (or `CHANGELOG`, `CHANGES.md`, `HISTORY.md`,
+  `RELEASE_NOTES.md`) read at the new version's tag from
+  raw.githubusercontent.com, which doesn't count against the API's rate
+  limit. Keep a Changelog (`## [1.2.0] - 2026-01-01`) and release-please
+  (`## [1.2.0](compare link) (2026-01-01)`) headings are understood;
+  `Unreleased`/`TBA` sections are skipped. The changelog is the file's
+  sections after the installed version up to the new one (pre-releases in
+  between included: the project wrote them down as steps on the way). The
+  first of those files with version headings counts (a stub without any is
+  skipped); if it doesn't list both versions, or the new version isn't
+  tagged, or the file can't be read (then the changelog is compiled again
+  later), the tag list below is used;
+- otherwise the versions between the two, from the source repo's full git tag list,
   each with its GitHub release notes (a tag without a release is listed as
   "tag only"). Only versions of the same tag shape count, so nightly/develop
   tags of a stable image are left out, and pre-releases only for a
@@ -174,7 +187,8 @@ asks again only when something changes, or every 6 hours while the new
 version's tag, release (or its notes) isn't on GitHub yet. The tag list comes
 from git itself (what `git ls-remote --tags` reads, over HTTPS from
 github.com; public repos only), which is complete and doesn't count against
-the API's rate limit. Release notes come from the newest page of releases (one
+the API's rate limit. A changelog from the source repo's changelog file asks
+the API nothing (only the source commits' compare does). Release notes come from the newest page of releases (one
 API request per repo), and for older versions in between one request per tag,
 at most 20 per changelog. If the tag list can't be read (a private repo), the
 changelog falls back to GitHub's release list, newest 300 releases, and says so.
