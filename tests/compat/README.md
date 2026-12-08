@@ -23,8 +23,8 @@ byte) is the compatibility check. No test fetches git history.
 | Contract | Fixture | Test |
 |---|---|---|
 | `users.json`: `{"users": {name: "scrypt$32768$8$1$salt$digest"}}`, mode 0600, key-sorted; a frozen hash verifies with its password and rejects another; a password change changes the session fingerprint (signs sessions out) | `users.json`, `session.json` | `test_compat_data.py` |
-| `session.key` (one line) and the session cookie: a frozen cookie, signed by an independent stdlib implementation of itsdangerous' `TimestampSigner` as starlette uses it, is accepted (and lapses after max-age); the same payload serializes to the same bytes; cookie name `controllerd_session`, `path=/`, `Max-Age` = `CONTROLLERD_SESSION_MAX_AGE` (default 604800), `httponly`, `samesite=strict`, `secure` (default on) | `session.json`, `session.key` | `test_compat_data.py` |
-| `state.json` build records: exact bytes for frozen records (all eight fields), keys are plain service names, sentinels `build-incomplete` / `changed-during-build`; `config_hash` and `config_snapshot` of a frozen compose JSON; `tree_fingerprint` / `mode_fingerprint` of a frozen repo layout; the build-secret signature formula | `state.json`, `sentinels.json`, `compose_*.{json,txt}`, `fingerprints.json` | `test_compat_data.py` |
+| `session.key` (one line) and the session cookie: a real console login (clock and random CSRF token frozen) issues the frozen cookie byte for byte, and an independent stdlib implementation of itsdangerous' `TimestampSigner` as starlette uses it (the old reader) verifies it to the frozen payload and timestamp; the frozen cookie is accepted (and lapses after max-age); the same payload serializes to the same bytes; cookie name `controllerd_session`, `path=/`, `Max-Age` = `CONTROLLERD_SESSION_MAX_AGE` (default 604800), `httponly`, `samesite=strict`, `secure` (default on) | `session.json`, `session.key` | `test_compat_data.py` |
+| `state.json` build records: exact bytes for frozen records (all eight fields), keys are plain service names, sentinels `build-incomplete` / `changed-during-build`; `stale_services()` on the frozen layout repo uses frozen records (a matching one vouches for an old image; either sentinel, or a mismatched image, config, tree or modes, makes the service stale); `config_hash` and `config_snapshot` of a frozen compose JSON; `tree_fingerprint` / `mode_fingerprint` of a frozen repo layout; the build-secret signature formula | `state.json`, `sentinels.json`, `compose_*.{json,txt}`, `fingerprints.json` | `test_compat_data.py` |
 | `snapshot.json`: a check of a frozen deployment (fakes, no fetch) reproduces it exactly; it and an old-style snapshot without `images`/`images_error` are read by `status_from_dict`, the CLI printer and the console | `snapshot.json`, `snapshot_old.json` | `test_compat_data.py` |
 | `notified.json` keys (`<path>`, `<path>#error`, `__snapshot_started_at__`) and dedup against a frozen record | `notified.json` | `test_compat_data.py` |
 | `jobs.json` records load with `Job(**raw)`, and an unknown field is still **rejected** (strictness is part of the contract: an old image fails loudly instead of silently dropping data); unfinished jobs come back as interrupted | `jobs.json` | `test_compat_data.py` |
@@ -43,7 +43,8 @@ regenerating. If the change is deliberate:
 
 1. Make sure the previous image can still read what the new code writes (or
    that a migration and rollback path exist).
-2. Regenerate: `PYTHONPATH=src python3 tests/compat/make_fixtures.py` shows
+2. Regenerate: `.venv/bin/python tests/compat/make_fixtures.py` (the web
+   stack must be importable: the cookie comes from a real login) shows
    what would change; `--rewrite` writes it. (`users.json` and
    `session.json` change on every run: a fresh random salt.)
 3. Add an explicit **compatibility note** to the PR: which contract changed,

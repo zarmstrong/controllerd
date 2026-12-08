@@ -12,8 +12,11 @@ exist (`config` never needs the daemon), DOCKER_CONFIG is an empty temporary
 directory, HOME is temporary, and no credentials, proxies or COMPOSE_*
 variables are passed, except what the scenario sets. The temporary paths in
 the output are rewritten to placeholders (/fixture/root for the project,
-/fixture/tmp for the rest), then config.json, environment.txt and
-manifest.json are written next to the project sources.
+/fixture/tmp for the rest) and the values that differ on every run are
+normalized (normalize_output: DOCKER_CLI_PLUGIN_SOCKET's random name, a
+trailing newline), so a recapture is byte-identical; then config.json,
+environment.txt and manifest.json are written next to the project sources.
+The manifest records which docker and compose produced them ("captured").
 
 It refuses to run under pytest, and refuses any input outside
 tests/fixtures/compose. Tests replay the files (tests/test_compose_reported.py);
@@ -28,6 +31,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,7 +56,9 @@ SCENARIOS: Dict[str, Dict[str, str]] = {
     "include-changed": {},
 }
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-HAND_WRITTEN = "hand-written; regenerate with tools/capture-compose.py"
+# The docker CLI hands its plugins a socket with a random name on every run.
+PLUGIN_SOCKET = re.compile(r"^DOCKER_CLI_PLUGIN_SOCKET=.*$", re.M)
+PLUGIN_SOCKET_PLACEHOLDER = "DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_<captured>"
 
 # runner(argv, cwd, env) -> (returncode, stdout, stderr)
 Runner = Callable[[List[str], str, Dict[str, str]], Tuple[int, str, str]]
@@ -126,6 +132,21 @@ def rewrite_paths(text: str, project: str, tmp: str) -> str:
     return text
 
 
+def normalize_output(name: str, text: str) -> str:
+    """The captured output without what varies per run: the plugin socket's
+    random name (environment.txt), and always a trailing newline."""
+    if name == "environment.txt":
+        text = PLUGIN_SOCKET.sub(PLUGIN_SOCKET_PLACEHOLDER, text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def provenance(versions: Mapping[str, str]) -> str:
+    """The manifest's "captured" value for outputs made by these versions."""
+    return f"captured with docker {versions['docker']}, compose {versions['compose']}"
+
+
 def scenario_entry(fixtures_dir: str, scenario: str, outputs: Mapping[str, str]) -> dict:
     """The manifest entry of one scenario: inputs, invocation, output hashes."""
     project = os.path.join(fixtures_dir, scenario, "project")
@@ -171,7 +192,7 @@ def capture_scenario(fixtures_dir: str, scenario: str, runner: Runner, tmp_paren
             code, out, err = runner(argv, project, env)
             if code != 0:
                 raise RuntimeError(f"{scenario}: {' '.join(argv)} exited {code}: {err.strip()}")
-            outputs[name] = rewrite_paths(out, project, tmp)
+            outputs[name] = normalize_output(name, rewrite_paths(out, project, tmp))
         return outputs
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -195,36 +216,16 @@ def versions(runner: Runner, cwd: str, env: Dict[str, str]) -> Dict[str, str]:
     return out
 
 
-def write_hand_written_manifest(fixtures_dir: str, names: List[str]) -> int:
-    entries = {}
-    for name in names:
-        check_inputs(fixtures_dir, name, FIXTURES)
-        outputs = {}
-        for file, _ in COMMANDS:
-            with open(os.path.join(fixtures_dir, name, file)) as fh:
-                outputs[file] = fh.read()
-        entries[name] = scenario_entry(fixtures_dir, name, outputs)
-    not_captured = {"docker": "not captured (hand-written)", "compose": "not captured (hand-written to match compose 2.x)"}
-    with open(os.path.join(fixtures_dir, "manifest.json"), "w") as fh:
-        fh.write(json.dumps(build_manifest(entries, not_captured, HAND_WRITTEN), indent=2, sort_keys=True) + "\n")
-    print("wrote manifest.json from the existing output files (no docker run)")
-    return 0
-
-
 def main(argv: Optional[List[str]] = None, runner: Runner = real_runner, fixtures_dir: str = FIXTURES) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--scenario", action="append", choices=sorted(SCENARIOS), help="only these (default: all)")
     p.add_argument("--dry-run", action="store_true", help="capture and compare, write nothing")
-    p.add_argument("--manifest-only", action="store_true",
-                   help="run no docker: rebuild manifest.json from the output files as they are (hand-written)")
     args = p.parse_args(argv)
     try:
         refuse_under_pytest(os.environ)
         if not _inside(fixtures_dir, FIXTURES):
             raise Refused(f"{fixtures_dir} is outside {FIXTURES}")
         names = args.scenario or sorted(SCENARIOS)
-        if args.manifest_only:
-            return write_hand_written_manifest(fixtures_dir, names)
         captured = {name: capture_scenario(fixtures_dir, name, runner) for name in names}
     except Refused as exc:
         print(f"capture-compose: refused: {exc}", file=sys.stderr)
@@ -249,8 +250,7 @@ def main(argv: Optional[List[str]] = None, runner: Runner = real_runner, fixture
                 with open(path, "w") as fh:
                     fh.write(text)
         entries[name] = scenario_entry(fixtures_dir, name, outputs)
-    captured_by = f"captured with docker {found['docker']}, compose {found['compose']}"
-    manifest = build_manifest(entries, found, captured_by)
+    manifest = build_manifest(entries, found, provenance(found))
     if not args.dry_run:
         with open(manifest_path, "w") as fh:
             fh.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")

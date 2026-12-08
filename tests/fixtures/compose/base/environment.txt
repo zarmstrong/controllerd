@@ -1,6 +1,6 @@
 COMPOSE_PROJECT_NAME=cdtest
 DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=docker
-DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_d3fc4ba1bd64b844111d5c631a9d2fda
+DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_<captured>
 DOCKER_CONFIG=/fixture/tmp/docker-config
 DOCKER_HOST=unix:///nonexistent/capture.sock
 FLAVOR=from-dotenv

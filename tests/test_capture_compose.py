@@ -1,8 +1,10 @@
 """tools/capture-compose.py's pure parts, with a fake runner (never real docker)."""
 
+import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -113,10 +115,51 @@ def test_manifest_building(tmp_path):
     assert (manifest["docker_version"], manifest["compose_version"]) == ("Docker version 29", "5.0.0")
 
 
-def test_committed_manifest_is_what_the_tool_builds():
+def test_normalize_output():
+    env = "A=1\nDOCKER_CLI_PLUGIN_SOCKET=@docker_cli_d3fc4ba1bd64b844111d5c631a9d2fda\nB=x=y"
+    assert cc.normalize_output("environment.txt", env) == (
+        "A=1\nDOCKER_CLI_PLUGIN_SOCKET=@docker_cli_<captured>\nB=x=y\n")
+    assert cc.normalize_output("config.json", '{"a": 1}') == '{"a": 1}\n'
+    assert cc.normalize_output("config.json", "") == ""
+    # Only environment.txt's socket line, and idempotent.
+    assert cc.normalize_output("config.json", "DOCKER_CLI_PLUGIN_SOCKET=@x\n") == "DOCKER_CLI_PLUGIN_SOCKET=@x\n"
+    once = cc.normalize_output("environment.txt", env)
+    assert cc.normalize_output("environment.txt", once) == once
+
+
+def test_recapture_is_deterministic(tmp_path):
+    """Two captures whose docker hands out different plugin sockets (and
+    prints no final newline) produce the same bytes."""
+    calls = iter(range(100))
+
+    def runner(argv, cwd, env):
+        n = next(calls)
+        if argv[-1] == "json":
+            return 0, json.dumps({"services": {"app": {"build": {"context": f"{cwd}/app"}}}}), ""
+        return 0, f"DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_{n:032x}\nHOME={env['HOME']}", ""
+
+    first = cc.capture_scenario(cc.FIXTURES, "base", runner, tmp_parent=str(tmp_path))
+    second = cc.capture_scenario(cc.FIXTURES, "base", runner, tmp_parent=str(tmp_path))
+    assert first == second
+    assert first["environment.txt"] == "DOCKER_CLI_PLUGIN_SOCKET=@docker_cli_<captured>\nHOME=/fixture/tmp/home\n"
+    assert first["config.json"].endswith("}\n")
+
+
+def test_committed_manifest_provenance():
+    """The replays are real captures: the manifest names the docker and
+    compose that made them, and every output is what that capture wrote."""
     manifest = json.loads((Path(cc.FIXTURES) / "manifest.json").read_text())
-    assert manifest["captured"] == cc.HAND_WRITTEN
+    docker, compose = manifest["docker_version"], manifest["compose_version"]
+    assert re.match(r"Docker version \d+\.\d+\.\d+", docker), docker
+    assert re.fullmatch(r"v?\d+\.\d+\.\d+\S*", compose), compose
+    assert manifest["captured"] == cc.provenance({"docker": docker, "compose": compose})
+    assert (manifest["placeholder_root"], manifest["placeholder_tmp"]) == (cc.PLACEHOLDER_ROOT, cc.PLACEHOLDER_TMP)
+    assert sorted(manifest["scenarios"]) == sorted(cc.SCENARIOS)
     for name, entry in manifest["scenarios"].items():
         outputs = {f: (Path(cc.FIXTURES) / name / f).read_text() for f, _ in cc.COMMANDS}
+        for file, text in outputs.items():
+            digest = hashlib.sha256((Path(cc.FIXTURES) / name / file).read_bytes()).hexdigest()
+            assert entry["outputs"][file] == digest, f"{name}/{file} differs from its capture"
+            assert cc.normalize_output(file, text) == text, f"{name}/{file} isn't normalized"
         assert cc.scenario_entry(cc.FIXTURES, name, outputs) == entry
         assert entry["env_set"] == cc.SCENARIOS[name]

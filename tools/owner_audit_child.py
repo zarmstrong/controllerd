@@ -5,23 +5,37 @@ with the parent holding the run lock (the marker variable says so; this
 process takes no lock of its own). It imports controllerd from that tree only
 and prints one JSON document on stdout:
 
-  settings: the paths Settings.from_env() resolves (the parent locks data_dir)
+  settings: the paths Settings.from_env() resolves, made absolute (realpath)
+            from the directory the owner runs the audit in (the parent locks
+            data_dir and pins all of them for both revisions)
   audit:    what this revision computes for the live deployment, read-only:
             compose services (`docker compose config --format json` and
             `config --environment`), running containers (`compose ps`),
             container/image inspect, discover() and, per eligible repo,
             inspect_repo(..., fetch=False), whose "assume" records are dropped.
+            Besides "computed" it returns, for the parent only (never
+            written): "secrets" (values to redact everywhere) and "git_dirs"
+            (each eligible repo's git dir and common dir, which --out must
+            stay out of).
 
 Never called: check_all, Store (its constructor mkdirs and chmods), the web
 modules, notify, or any fetch/pull/switch/build. Build records are read from
 state.json as plain JSON.
 
 Before any git command that could run a filter driver, fsmonitor or a hook in
-a repo, the repo (and each submodule path in its .gitmodules) must have none
-of filter.*, core.fsmonitor or core.hooksPath set in any scope (system,
-global, local, worktree, includes, or process config such as
-GIT_CONFIG_COUNT/GIT_CONFIG_PARAMETERS). A repo that does is skipped and
-reported; the parent then marks the whole audit as blocked.
+a repo, the repo must have none of filter.*, core.fsmonitor or core.hooksPath
+set in any scope (system, global, local, worktree, includes; the parent
+refuses process config that sets them), and must not be a partial clone
+(remote.*.promisor=true, remote.*.partialclonefilter, extensions.partialClone,
+or a *.promisor pack): reading a missing object there would fetch it and
+write a pack. The same holds, recursively (up to MAX_DEPTH levels), for every
+initialized submodule: each gitlink in the index (`git ls-files -s`, which
+reads the index without refreshing it or running filters, and runs only after
+the repo itself passed) plus each path in .gitmodules. A repo that fails is
+skipped and reported; the parent then marks the whole audit as blocked.
+
+If the audit fails, the traceback is printed with every secret value learned
+so far (controllerd's own settings, compose's environment) replaced.
 """
 
 from __future__ import annotations
@@ -29,14 +43,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
+import stat
 import subprocess
 import sys
+import traceback
 from dataclasses import asdict
 
 MARKER = "CONTROLLERD_AUDIT_PARENT_HOLDS_LOCK"
-GUARD_REGEXP = r"^(filter\..*|core\.fsmonitor|core\.hookspath)$"
+# Keys whose presence makes git commands run configured programs, or fetch.
+GUARD_REGEXP = (r"^(filter\..*|core\.fsmonitor|core\.hookspath"
+                r"|remote\..*\.promisor|remote\..*\.partialclonefilter|extensions\.partialclone)$")
+MAX_DEPTH = 10  # submodule nesting levels checked; deeper blocks the audit
 REDACTED = "<redacted>"
+# compose environment names that are never secrets (or that the audit sets itself)
+NOT_SECRET = {"PATH", "HOME", "PWD", "OLDPWD", "COMPOSE_PROJECT_NAME", "DOCKER_HOST", "DOCKER_CONFIG", "LC_ALL",
+              "LANG", "USER", "SHELL", "TERM", "HOSTNAME", "PYTHONDONTWRITEBYTECODE", MARKER,
+              "CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_REPO_ROOT", "CONTROLLERD_ENV_FILE"}
+NOT_SECRET_PREFIXES = ("DOCKER_CLI_PLUGIN_", "GIT_CONFIG_", "GIT_TRACE", "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH")
+
+_secrets: dict = {}  # name -> value, everything learned so far
+_listdir = os.listdir  # (tests make a directory unreadable through this)
 
 
 def _git(args, timeout: float = 30) -> subprocess.CompletedProcess:
@@ -45,37 +73,155 @@ def _git(args, timeout: float = 30) -> subprocess.CompletedProcess:
                           stdin=subprocess.DEVNULL, env=env)
 
 
+# -- secrets ---------------------------------------------------------------------------
+
+def secret_values(mapping) -> dict:
+    """name -> value of the entries that may be secrets: at least 6
+    characters, not true/false/digits, not an existing directory, and not
+    one of the standard (or audit-set) variables."""
+    out = {}
+    for name, value in mapping.items():
+        if not isinstance(value, str) or name in NOT_SECRET or name.startswith(NOT_SECRET_PREFIXES):
+            continue
+        if len(value) < 6 or value.lower() in ("true", "false") or value.isdigit():
+            continue
+        if os.path.isabs(value) and os.path.isdir(value):
+            continue
+        out[name] = value
+    return out
+
+
+def learn_secrets(mapping) -> None:
+    _secrets.update(secret_values(mapping))
+
+
+def redact_known(text: str) -> str:
+    for name, value in sorted(_secrets.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        text = text.replace(value, f"<redacted:{name}>")
+    return text
+
+
+# -- the git execution guard ----------------------------------------------------------
+
 def _submodule_paths(repo: str) -> list:
     """Paths listed in the work tree's .gitmodules (read as a config file only)."""
     gitmodules = os.path.join(repo, ".gitmodules")
     if not os.path.isfile(gitmodules):
         return []
     res = _git(["config", "--file", gitmodules, "--get-regexp", r"^submodule\..*\.path$"])
-    top = os.path.realpath(repo).rstrip("/") + "/"
     paths = []
     for line in res.stdout.splitlines():
         _, _, rel = line.partition(" ")
-        full = os.path.realpath(os.path.join(repo, rel))
-        if rel and os.path.isdir(full) and full.startswith(top):
-            paths.append(full)
+        if rel:
+            paths.append(rel)
     return paths
 
 
-def unsafe_git_config(repo: str) -> str:
-    """Why git commands in repo could execute configured programs ("" = none).
+def _config_reasons(path: str) -> list:
+    """Guarded keys set for path's repo, in any scope; [] if none.
     `git config --get-regexp` only reads configuration."""
+    res = _git(["-C", path, "config", "--show-origin", "--show-scope", "-z", "--get-regexp", GUARD_REGEXP])
+    if res.returncode == 1 and not res.stdout.strip("\0"):
+        return []  # nothing set
+    if res.returncode != 0:
+        return [f"{path}: couldn't read git config (exit {res.returncode}): {res.stderr.strip()[-200:]}"]
     reasons = []
-    for path in [repo, *_submodule_paths(repo)]:
-        res = _git(["-C", path, "config", "--show-origin", "--show-scope", "--get-regexp", GUARD_REGEXP])
-        if res.returncode == 1 and not res.stdout.strip():
-            continue  # nothing set
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                reasons.append(f"{path}: {line.strip()}")
-        else:
-            reasons.append(f"{path}: couldn't read git config (exit {res.returncode}): {res.stderr.strip()[-200:]}")
-    return "; ".join(reasons)
+    items = res.stdout.split("\0")
+    # -z with --show-scope --show-origin: scope NUL origin NUL key LF value NUL
+    for i in range(0, len(items) - 2, 3):
+        scope, origin, entry = items[i], items[i + 1], items[i + 2]
+        key, _, value = entry.partition("\n")
+        if re.fullmatch(r"remote\..*\.promisor", key, re.I) and value.strip().lower() not in ("true", "yes", "on", "1", ""):
+            continue  # promisor=false
+        reasons.append(f"{path}: {scope} {origin}: {key}={value}")
+    return reasons
 
+
+def _git_dirs(path: str):
+    """(git dir, common dir) of path's repo, or an error string."""
+    res = _git(["-C", path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])
+    lines = res.stdout.splitlines()
+    if res.returncode != 0 or len(lines) != 2:
+        return f"couldn't find its git directory (exit {res.returncode}): {res.stderr.strip()[-200:]}"
+    return [os.path.realpath(p) for p in lines]
+
+
+def _promisor_packs(common_dir: str) -> list:
+    try:
+        return sorted(n for n in os.listdir(os.path.join(common_dir, "objects", "pack")) if n.endswith(".promisor"))
+    except FileNotFoundError:
+        return []
+
+
+def _gitlinks(path: str):
+    """Paths of the gitlinks (mode 160000) in path's index, or an error string.
+    ls-files reads the index as it is: no refresh, no filters."""
+    res = _git(["-C", path, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z"])
+    if res.returncode != 0:
+        return f"couldn't list its index (exit {res.returncode}): {res.stderr.strip()[-200:]}"
+    links = []
+    for entry in res.stdout.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        if meta.split(" ")[0] == "160000" and rel not in links:
+            links.append(rel)
+    return links
+
+
+def check_repo(repo: str, max_depth: int = None):
+    """(reasons the repo is unsafe to inspect, its git dirs). Checks the repo,
+    then recursively each initialized submodule (gitlinks in the index and
+    .gitmodules paths), each one only after its parent passed."""
+    max_depth = MAX_DEPTH if max_depth is None else max_depth
+    reasons, git_dirs, seen = [], [], set()
+    pending = [(repo, 0)]
+    while pending:
+        path, depth = pending.pop(0)
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        if depth > max_depth:
+            reasons.append(f"{path}: submodules nested more than {max_depth} levels deep")
+            continue
+        found = _config_reasons(path)
+        if found:
+            reasons.extend(found)
+            continue  # nothing else runs there
+        dirs = _git_dirs(path)
+        if isinstance(dirs, str):
+            reasons.append(f"{path}: {dirs}")
+            continue
+        git_dirs.extend(d for d in dirs if d not in git_dirs)
+        packs = _promisor_packs(dirs[1])
+        if packs:
+            reasons.append(f"{path}: partial clone (promisor packs {', '.join(packs)}): reading would fetch")
+            continue
+        links = _gitlinks(path)
+        if isinstance(links, str):
+            reasons.append(f"{path}: {links}")
+            continue
+        for rel in links + [p for p in _submodule_paths(path) if p not in links]:
+            full = os.path.join(path, rel)
+            try:
+                if not stat.S_ISDIR(os.stat(full).st_mode):
+                    continue  # not a checked-out submodule: git doesn't enter it
+                entries = _listdir(full)
+            except FileNotFoundError:
+                continue  # not checked out
+            except OSError as exc:
+                reasons.append(f"{full}: can't read the submodule's directory: {exc}")
+                continue
+            if ".git" in entries:
+                pending.append((full, depth + 1))
+    return reasons, git_dirs
+
+
+def unsafe_git_config(repo: str) -> str:
+    """Why git commands in repo could execute configured programs or fetch ("" = none)."""
+    return "; ".join(check_repo(repo)[0])
+
+
+# -- the audit ---------------------------------------------------------------------------
 
 def _read_built(data_dir: str) -> dict:
     """state.json's build records, read as plain JSON (never through Store)."""
@@ -102,14 +248,7 @@ def _install_signals(procs) -> None:
         signal.signal(sig, handler)
 
 
-def main(argv=None) -> int:
-    p = argparse.ArgumentParser()
-    p.add_argument("--src", required=True)
-    p.add_argument("--mode", choices=("settings", "audit"), required=True)
-    args = p.parse_args(argv)
-    if os.environ.get(MARKER) != "1":
-        print("owner_audit_child: run tools/owner-audit.py instead (it holds the run lock)", file=sys.stderr)
-        return 3
+def run(args) -> int:
     sys.dont_write_bytecode = True
     src = os.path.realpath(args.src)
     sys.path.insert(0, src)
@@ -124,26 +263,34 @@ def main(argv=None) -> int:
 
     _install_signals(procs)
     settings = Settings.from_env()
+    learn_secrets({"CONTROLLERD_DISCORD_WEBHOOK_URL": settings.discord_webhook_url or "",
+                   "CONTROLLERD_GITHUB_TOKEN": settings.github_token or ""})
     if args.mode == "settings":
+        # Absolute from the owner's working directory (this process runs there),
+        # so the parent locks and both revisions read the same directories.
         env_file = os.environ.get("CONTROLLERD_ENV_FILE", str(config.REPO_ROOT / ".env"))
-        json.dump({"data_dir": str(settings.data_dir), "compose_dir": str(settings.compose_dir),
-                   "repo_root": str(settings.repo_root), "env_file": env_file}, sys.stdout, sort_keys=True)
+        json.dump({"data_dir": os.path.realpath(str(settings.data_dir)),
+                   "compose_dir": os.path.realpath(str(settings.compose_dir)),
+                   "repo_root": os.path.realpath(str(settings.repo_root)),
+                   "env_file": os.path.realpath(env_file)}, sys.stdout, sort_keys=True)
         return 0
 
     docker = Docker(settings.compose_dir)
+    environment = docker.compose_env()  # first: its values are what to redact
+    learn_secrets(environment)
     services = docker.compose_services()
-    environment = docker.compose_env()
     running = docker.running()
     repos, skipped = engine.discover(docker, str(settings.repo_root), services)
     containers = sorted({c for cs in running.values() for c in (cs if isinstance(cs, list) else [cs])})
     images = docker.images(containers)
     built = _read_built(str(settings.data_dir))
-    statuses, blocked = {}, {}
+    statuses, blocked, git_dirs = {}, {}, {}
     for repo in repos:
-        reason = unsafe_git_config(repo.path)
-        if reason:
-            blocked[repo.path] = reason
+        reasons, dirs = check_repo(repo.path)
+        if reasons:
+            blocked[repo.path] = "; ".join(reasons)
             continue
+        git_dirs[repo.path] = dirs
         status, _assume = engine.inspect_repo(settings, repo, built, fetch=False)
         del _assume  # what a check would record as "assumed": never kept here
         statuses[repo.path] = status.to_dict()
@@ -172,9 +319,27 @@ def main(argv=None) -> int:
         "meta": {"controllerd_version": getattr(controllerd, "__version__", "?"), "src": src},
         "computed": computed,
         "blocked": blocked,
+        # For the parent only: it redacts these values and drops them.
+        "secrets": dict(sorted(_secrets.items())),
+        "git_dirs": git_dirs,
     }
     json.dump(out, sys.stdout, sort_keys=True, default=str)
     return 0
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--src", required=True)
+    p.add_argument("--mode", choices=("settings", "audit"), required=True)
+    args = p.parse_args(argv)
+    if os.environ.get(MARKER) != "1":
+        print("owner_audit_child: run tools/owner-audit.py instead (it holds the run lock)", file=sys.stderr)
+        return 3
+    try:
+        return run(args)
+    except Exception:  # noqa: BLE001 - reported, secrets replaced
+        sys.stderr.write(redact_known(traceback.format_exc()))
+        return 1
 
 
 if __name__ == "__main__":

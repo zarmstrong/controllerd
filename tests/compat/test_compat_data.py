@@ -154,6 +154,33 @@ def test_same_payload_same_cookie_serialization(tmp_path):
         check("session cookie serialization for the frozen payload", signer.sign(data).decode(), session["cookie"])
 
 
+def test_login_issues_the_frozen_cookie(tmp_path):
+    """The application's own writer: a real console login (clock and random
+    CSRF token frozen) issues exactly the committed cookie, which the old
+    reader (an independent stdlib TimestampSigner) verifies to the committed
+    payload and timestamp."""
+    from .make_fixtures import login_cookie, verify_session
+
+    session = load("session.json")
+    cookie = login_cookie(_app(tmp_path), session["username"], session["password"])
+    check("session cookie issued by a console login (payload fields, serialization, signature)",
+          cookie, session["cookie"])
+    check("login cookie as the old reader decodes it (payload u/fp/csrf/t, timestamp)",
+          verify_session(session["session_key"], cookie), (session["payload"], session["timestamp"]))
+
+
+def test_stdlib_session_verifier():
+    from .make_fixtures import sign_session, verify_session
+
+    payload = {"u": "x", "t": 5}
+    cookie = sign_session("key", payload, 1_790_000_000)
+    assert verify_session("key", cookie) == (payload, 1_790_000_000)
+    with pytest.raises(ValueError):
+        verify_session("other key", cookie)
+    with pytest.raises(ValueError):
+        verify_session("key", cookie[:-1] + ("A" if cookie[-1] != "A" else "B"))
+
+
 def test_cookie_attributes(tmp_path):
     from fastapi.testclient import TestClient
 
@@ -218,11 +245,52 @@ def test_build_writes_frozen_record_shape(settings, docker_for):
     check("state.json record fields written by a build", set(built["app"]), STATE_KEYS)
 
 
-def test_frozen_records_are_used_by_staleness(tmp_path):
-    """Current code reads frozen-format records (usable: every field present)."""
-    rec = load("state.json")["built"]["app"]
-    check_true("frozen record has every field stale_services requires",
-               all(k in rec for k in ("tree", "image", "config", "modes")))
+OLD_IMAGE = 1.0  # an image older than every commit: without a usable record, it's stale
+NEW_IMAGE = 4_102_444_800.0  # 2100: without a record, the age fallback calls it current
+
+
+def test_frozen_records_are_used_by_staleness(tmp_path, monkeypatch):
+    """stale_services() on the frozen layout repo, fed the records an old
+    image wrote (state.json, fields as frozen; only the checkout path and
+    commit are this run's, and the tree/modes fingerprints are the frozen
+    ones of this layout from fingerprints.json)."""
+    if os.path.isfile("/etc/gitattributes"):
+        pytest.skip("/etc/gitattributes makes git normalize: the frozen layout assumes it doesn't")
+    golden, built = load("fingerprints.json"), load("state.json")["built"]
+    repo = layout.make_fingerprint_repo(tmp_path)
+    for k, v in layout.git_env(tmp_path / "gitenv").items():
+        monkeypatch.setenv(k, v)
+    g = Git(str(repo))
+    head = g.rev("HEAD")
+
+    def record(name, **fields):
+        rec = dict(built[name], repo=str(repo), sha=head)
+        rec.update(fields)
+        return rec
+
+    def stale(rec, image_created, image_id=None):
+        svc = engine.ServiceInfo(name="app", container="app_c", context=str(repo / "app"), paths=golden["paths"],
+                                 ignores=layout.fingerprint_ignores(repo), image_created=image_created,
+                                 image_id=image_id or built["app"]["image"], config_hash=built["app"]["config"])
+        names, _assume = engine.stale_services(g, engine.RepoInfo(str(repo), [svc]), head,
+                                               {"app": rec} if rec is not None else {})
+        return names == ["app"]
+
+    usable = record("app", tree=golden["tree"], modes=golden["modes"])
+    check("a frozen record matching the image, config, tree and modes vouches for an old image",
+          (stale(usable, OLD_IMAGE), stale(None, OLD_IMAGE)), (False, True))
+    other_image = "sha256:" + "0" * 64
+    check_true("control: without a usable record, a new image passes the age fallback",
+               not stale(None, NEW_IMAGE) and not stale(dict(usable, tree=""), NEW_IMAGE, other_image))
+    for name, sentinel in (("side", engine.CHANGED_DURING_BUILD), ("worker", engine.INCOMPLETE)):
+        check(f"frozen sentinel record ({name}: tree {sentinel!r}) makes the service stale",
+              (built[name]["tree"], stale(record(name), NEW_IMAGE, other_image)), (sentinel, True))
+    for field, value in (("config", built["web"]["config"]), ("tree", built["web"]["tree"]),
+                         ("modes", built["app"]["modes"])):
+        check_true(f"a frozen record whose {field} doesn't match makes the service stale",
+                   value != usable[field] and stale(dict(usable, **{field: value}), NEW_IMAGE))
+    check_true("a frozen record of another image makes an older image stale",
+               stale(usable, OLD_IMAGE, built["web"]["image"]))
 
 
 # -- compose config hash ------------------------------------------------------------------

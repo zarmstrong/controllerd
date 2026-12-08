@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Regenerate tests/compat/fixtures/ from the current code (stdlib only).
+"""Regenerate tests/compat/fixtures/ from the current code (stdlib plus
+controllerd's own dependencies: the session cookie comes from a real console
+login, so the web stack must be importable, e.g. the project's .venv).
 
-    PYTHONPATH=src python3 tests/compat/make_fixtures.py --rewrite
+    .venv/bin/python tests/compat/make_fixtures.py --rewrite
 
 ONLY for a deliberate, reviewed format change: the fixtures are the frozen
 contracts of tests/compat/BASELINE, and the previous image must still read
@@ -44,11 +46,15 @@ CSRF = "frozen-csrf-token"
 
 
 # -- itsdangerous' TimestampSigner as starlette uses it, in plain stdlib -------------
-# An independent reimplementation: the web stack must accept what this signs
-# and produce the same bytes (tests/compat/test_compat_session.py).
+# An independent reimplementation of the old reader: the cookie a login
+# issues must verify here, with the frozen key, timestamp and payload.
 
 def _b64(data: bytes) -> bytes:
     return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+
+def _unb64(data: bytes) -> bytes:
+    return base64.urlsafe_b64decode(data + b"=" * (-len(data) % 4))
 
 
 def sign_session(secret: str, payload: dict, timestamp: int) -> str:
@@ -60,24 +66,75 @@ def sign_session(secret: str, payload: dict, timestamp: int) -> str:
     return (signed + b"." + sig).decode()
 
 
+def verify_session(secret: str, cookie: str):
+    """(payload, timestamp) of a session cookie, or ValueError if its
+    signature doesn't verify with secret."""
+    signed, _, sig = cookie.encode().rpartition(b".")
+    key = hashlib.sha1(b"itsdangerous.Signer" + b"signer" + secret.encode()).digest()
+    if not signed or not hmac.compare_digest(_b64(hmac.new(key, signed, hashlib.sha1).digest()), sig):
+        raise ValueError("session cookie signature doesn't verify")
+    value, _, ts = signed.rpartition(b".")
+    return json.loads(base64.b64decode(value)), int.from_bytes(_unb64(ts), "big")
+
+
 def frozen_time():
     return mock.patch("time.time", return_value=float(layout.FROZEN_TIME))
+
+
+@contextlib.contextmanager
+def frozen_login():
+    """The clock and the random tokens a console login uses, frozen."""
+    with frozen_time(), mock.patch("secrets.token_urlsafe", return_value=CSRF):
+        yield
+
+
+def login_cookie(app, username: str, password: str) -> str:
+    """The session cookie value a real console login issues (clock and CSRF
+    token frozen): GET /login, then POST it with the form's token."""
+    import re
+
+    from fastapi.testclient import TestClient
+
+    with frozen_login():
+        with TestClient(app, base_url="https://testserver") as client:
+            page = client.get("/login")
+            csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+            r = client.post("/login", data={"username": username, "password": password, "csrf": csrf},
+                            follow_redirects=False)
+    if r.status_code != 303:
+        raise RuntimeError(f"login failed: {r.status_code}")
+    return r.headers["set-cookie"].partition("=")[2].split(";")[0]
+
+
+def login_settings(data_dir: Path):
+    from controllerd.config import Settings
+
+    root = data_dir.parent
+    return Settings(compose_dir=root / "compose", data_dir=data_dir, self_service="controllerd", in_container=False,
+                    public_url="https://controllerd.example", discord_webhook_url="", check_interval=0,
+                    fetch_timeout=30, cookie_secure=True, session_max_age=7 * 24 * 3600, repo_root=root / "opt")
 
 
 def users_and_session(out: Path, tmp: Path) -> None:
     from controllerd import auth
     from controllerd.store import Store
+    from controllerd.web import create_app
 
     store = Store(tmp / "users-data")
     auth.Users(store).set_password("owner", PASSWORD)
     (out / "users.json").write_bytes((store.dir / "users.json").read_bytes())
+    (store.dir / "session.key").write_text(SESSION_KEY + "\n")
     encoded = json.loads((store.dir / "users.json").read_text())["users"]["owner"]
     fingerprint = auth._fingerprint(encoded)
-    payload = {"u": "owner", "fp": fingerprint, "csrf": CSRF, "t": layout.FROZEN_TIME}
+    # The writer is the application's own login, not a reimplementation.
+    cookie = login_cookie(create_app(login_settings(store.dir), start_scheduler=False), "owner", PASSWORD)
+    payload, timestamp = verify_session(SESSION_KEY, cookie)  # the old reader accepts it
+    if timestamp != layout.FROZEN_TIME or cookie != sign_session(SESSION_KEY, payload, timestamp):
+        raise RuntimeError("the login cookie doesn't round-trip through the stdlib signer")
     session = {
         "username": "owner", "password": PASSWORD, "wrong_password": WRONG_PASSWORD, "fingerprint": fingerprint,
         "session_key": SESSION_KEY, "timestamp": layout.FROZEN_TIME, "payload": payload,
-        "cookie": sign_session(SESSION_KEY, payload, layout.FROZEN_TIME),
+        "cookie": cookie,
         "cookie_name": "controllerd_session", "cookie_path": "/", "samesite": "strict", "httponly": True,
         "default_max_age": 7 * 24 * 3600, "default_secure": True,
     }
