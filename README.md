@@ -229,8 +229,11 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   `CONTROLLERD_AI_AUTO_SUMMARIZE=1`, every check also summarizes the rows a
   notice is about (new images, and repos with new commits when enabled), at
   most `CONTROLLERD_AI_MAX_PER_CHECK` (10) new ones per check, and the Discord
-  notice shows each row's summary as bullets. With it off, notices are
-  unchanged.
+  notice shows each row's summary as bullets. A summary made after its row was
+  announced (left for a later check by that cap, or a failed request retried)
+  follows once in a separate "AI summaries of updates announced earlier"
+  notice; so does one for each update still outstanding when you first turn
+  this on. With it off, notices are unchanged.
 - **Cache:** summaries are kept in `data/summaries.json` by a hash of exactly
   what was sent and the model, so an unchanged changelog is never sent again.
   A failed summary leaves the raw notes and says why; a check tries it again

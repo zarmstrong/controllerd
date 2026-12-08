@@ -31,6 +31,7 @@ from . import registry
 from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
+SENT_FILE = "summaries-sent.json"  # row path -> cache key of the summary a notice carried
 PROMPT_VERSION = "3"  # part of the cache key: a new prompt summarizes again
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
@@ -421,7 +422,10 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     cached = _entries(store)
     now = time.time()
     todo = []
+    images_failed = bool((snapshot or {}).get("images_error"))
     for row in _rows(snapshot):
+        if row.get("kind") == "image" and images_failed:
+            continue  # the last check's rows, kept for the dashboard: maybe resolved (as notify.pending)
         which = _announced_which(settings, row)
         text = source_text(settings, row, which) if which else ""
         if not text:
@@ -473,9 +477,9 @@ def view(settings: Settings, store, snapshot: Optional[dict]) -> dict:
     return out
 
 
-def for_rows(settings: Settings, store, rows: Iterable[dict]) -> Dict[str, dict]:
-    """For a Discord notice: path -> cached summary of what each row is
-    announced for. Only with automatic summaries on; empty otherwise."""
+def for_rows(settings: Settings, store, rows: Iterable[dict]) -> Dict[str, Tuple[str, dict]]:
+    """For a Discord notice: path -> (cache key, cached summary) of what each
+    row is announced for. Only with automatic summaries on; empty otherwise."""
     if not settings.ai_auto or not enabled(settings):
         return {}
     cached = _entries(store)
@@ -483,10 +487,30 @@ def for_rows(settings: Settings, store, rows: Iterable[dict]) -> Dict[str, dict]
     for row in rows:
         which = _announced_which(settings, row)
         text = source_text(settings, row, which) if which else ""
-        entry = cached.get(cache_key(settings, text)) if text else None
+        key = cache_key(settings, text) if text else ""
+        entry = cached.get(key) if key else None
         if entry and entry.get("summary"):
-            out[row["path"]] = entry["summary"]
+            out[row["path"]] = (key, entry["summary"])
     return out
+
+
+def sent(store) -> Dict[str, str]:
+    data = store.read(SENT_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def mark_sent(store, carried: Dict[str, str], live: Iterable[str]) -> None:
+    """Remember which summary each row's notice carried (path -> cache key),
+    so one made after the row was announced follows once; forget rows the
+    check no longer lists."""
+    live = set(live)
+
+    def fn(data):
+        data = data if isinstance(data, dict) else {}
+        data.update(carried)
+        return {p: k for p, k in data.items() if p in live}
+
+    store.update(SENT_FILE, {}, fn)
 
 
 def lines(summary: dict) -> List[str]:

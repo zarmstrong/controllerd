@@ -651,3 +651,36 @@ def test_r2_auto_does_not_resend_a_changelog_that_just_failed(ai, model):
     with pytest.raises(summary.SummaryError):
         summary.summarize(ai, Store(ai.data_dir), row, summary.CHANGELOG, summary.source_text(ai, row, summary.CHANGELOG))
     assert len(model.requests) == 2
+
+
+# -- review round 3 ------------------------------------------------------------------------------------------
+def test_r3_a_summary_made_after_the_notice_follows_once(ai, model):
+    """(r3) The cap (or a failed request) leaves a row announced without its
+    summary: it follows once at a later check, under its own header."""
+    ai.ai_auto, ai.ai_max_per_check = True, 1
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    a = image_row(path="image:a", name="a")
+    b = image_row(path="image:b", name="b", changelog=changelog(to="1.2.0"), remote={"digest": "sha256:" + "c" * 64})
+    sent = []
+
+    def check(at):
+        snap = {**snap_of(a, b), "started_at": at}
+        summary.auto_summarize(ai, store, snap, print)
+        notify.notify(ai, store, snap, print, sender=lambda u, t: sent.append(t))
+
+    check(1)
+    assert len(sent) == 1 and sent[0].count("AI summary (safe") == 1  # one summarized, both announced
+    check(2)
+    assert len(sent) == 2 and sent[1].startswith(notify.LATE_HEADER) and sent[1].count("AI summary (safe") == 1
+    assert "`b`" in sent[1] and "`a`" not in sent[1]
+    check(3)
+    assert len(sent) == 2  # once only
+
+
+def test_r3_failed_image_check_spends_nothing_on_old_rows(ai, model):
+    """(r3) The image check failed: its rows are the last check's (maybe
+    resolved), which notify.pending skips; so do summaries."""
+    ai.ai_auto = True
+    snap = {**snap_of(image_row()), "images_error": "images not checked: docker is down"}
+    assert summary.auto_summarize(ai, Store(ai.data_dir), snap, print) == 0 and model.requests == []

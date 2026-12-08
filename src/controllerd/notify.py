@@ -178,10 +178,13 @@ def _state_line(repo: dict) -> str:
 MAX_MESSAGE = 1900  # Discord allows 2000 characters
 
 
-def format_messages(items: List[dict], public_url: str, summaries: Optional[dict] = None) -> List[Tuple[str, List[dict]]]:
+LATE_HEADER = "**controllerd: AI summaries of updates announced earlier**"
+
+
+def format_messages(items: List[dict], public_url: str, summaries: Optional[dict] = None,
+                    header: str = "**controllerd: updates available**") -> List[Tuple[str, List[dict]]]:
     """Messages of at most MAX_MESSAGE characters, each with the repos it
     covers. summaries: path -> AI summary, shown under the row's line."""
-    header = "**controllerd: updates available**"
     footer = f"Build from the console: <{public_url}>" if public_url else ""
     room = MAX_MESSAGE - len(header) - len(footer) - 2
     messages: List[Tuple[str, List[dict]]] = []
@@ -270,19 +273,15 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
     if notified.get(SEEN_AT, 0) > taken:
         return 0  # a newer check already announced (or cleared) these states
     items, record = pending(snapshot, notified)
+    items_pending = {r["path"] for r in items}
     record[SEEN_AT] = taken
     if items:
         if not settings.discord_webhook_url:
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
             return 0
         sent: List[dict] = []
-        try:
-            # Only with automatic summaries on (those made at this check).
-            ai = summary.for_rows(settings, store, items)
-        except Exception as exc:  # noqa: BLE001 - a notice goes out without them
-            log(f"AI summaries left out of the notice: {type(exc).__name__}")
-            ai = {}
-        for text, repos in format_messages(items, settings.public_url, ai):
+        ai = _summaries(settings, store, items, log)
+        for text, repos in format_messages(items, settings.public_url, {p: s for p, (_k, s) in ai.items()}):
             if cancel.cancelled:
                 log("Cancelled: the remaining notices go out with the next check")
                 break
@@ -292,6 +291,7 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
                 log(f"Discord notification failed: {exc}")
                 break
             sent += repos
+        _mark_sent(store, ai, sent, snapshot, log)
         unsent = {r["path"] for r in items} - {r["path"] for r in sent}
         for path in unsent:
             # Not announced: keep the old record so the next check tries again.
@@ -307,5 +307,59 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
         # same state would match the stale key and go unannounced.
         items = sent
     store.update("notified.json", {}, lambda _old: record)
+    if settings.discord_webhook_url and not cancel.cancelled:
+        _late_summaries(settings, store, snapshot, items_pending, record, log, sender, cancel)
     cancel.check()  # what was sent is recorded either way
     return len(items)
+
+
+def _summaries(settings: Settings, store: Store, rows: List[dict], log: LogFn) -> dict:
+    """path -> (cache key, AI summary) for a notice; only with automatic
+    summaries on. Never fails the notice."""
+    try:
+        return summary.for_rows(settings, store, rows)
+    except Exception as exc:  # noqa: BLE001 - a notice goes out without them
+        log(f"AI summaries left out of the notice: {type(exc).__name__}")
+        return {}
+
+
+def _mark_sent(store: Store, ai: dict, sent: List[dict], snapshot: dict, log: LogFn) -> None:
+    carried = {r["path"]: ai[r["path"]][0] for r in sent if r["path"] in ai}
+    try:
+        summary.mark_sent(store, carried, [r["path"] for r in _rows(snapshot)])
+    except Exception as exc:  # noqa: BLE001 - at worst a summary is posted twice
+        log(f"AI summaries sent weren't recorded: {type(exc).__name__}")
+
+
+def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_paths: set, record: dict,
+                    log: LogFn, sender, cancel: CancelToken) -> None:
+    """Summaries made after their row was announced (the per-check cap, a
+    failed request retried later): posted once, under their own header.
+    Only rows still in the state their notice announced."""
+    if not (settings.ai_auto and summary.enabled(settings)):
+        return
+    images_failed = bool(snapshot.get("images_error"))
+    rows = [r for r in _rows(snapshot)
+            if r["path"] not in pending_paths and _announced(r) and not r.get("error")
+            and not (r.get("kind") == "image" and images_failed) and record.get(r["path"]) == _key(r)]
+    ai = _summaries(settings, store, rows, log)
+    try:
+        done = summary.sent(store)
+    except Exception:  # noqa: BLE001 - treated as nothing sent yet
+        done = {}
+    late = [r for r in rows if r["path"] in ai and done.get(r["path"]) != ai[r["path"]][0]]
+    if not late:
+        return
+    sent: List[dict] = []
+    for text, repos in format_messages(late, settings.public_url, {p: s for p, (_k, s) in ai.items()}, LATE_HEADER):
+        if cancel.cancelled:
+            break
+        try:
+            _send(sender, settings.discord_webhook_url, text, cancel)
+        except Exception as exc:  # noqa: BLE001 - tried again with the next check
+            log(f"Discord notification (AI summaries) failed: {exc}")
+            break
+        sent += repos
+    if sent:
+        log(f"Sent AI summaries of {len(sent)} update(s) announced earlier")
+    _mark_sent(store, ai, sent, snapshot, log)
