@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -15,6 +16,47 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 _FILE_ENV: dict = {}
+
+# Values saved on the console's Settings page, in data_dir. They win over the
+# environment and .env, and apply without a rebuild.
+SETTINGS_FILE = "settings.json"
+# What the Settings page may change: field -> (environment variable, type).
+EDITABLE = {
+    "ai_provider": ("CONTROLLERD_AI_PROVIDER", str),
+    "ai_base_url": ("CONTROLLERD_AI_BASE_URL", str),
+    "ai_api_key": ("CONTROLLERD_AI_API_KEY", str),
+    "ai_model": ("CONTROLLERD_AI_MODEL", str),
+    "ai_auto": ("CONTROLLERD_AI_AUTO_SUMMARIZE", bool),
+    "ai_summarize_repos": ("CONTROLLERD_AI_SUMMARIZE_REPOS", bool),
+    "ai_max_per_check": ("CONTROLLERD_AI_MAX_PER_CHECK", int),
+}
+
+
+def _saved_file(data_dir) -> dict:
+    text = read_text(str(Path(data_dir) / SETTINGS_FILE))
+    try:
+        data = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def saved_key_endpoint(data_dir) -> str:
+    """The endpoint (scheme://host[:port]) the saved API key was entered for."""
+    value = _saved_file(data_dir).get("key_for")
+    return value if isinstance(value, str) else ""
+
+
+def read_saved(data_dir) -> dict:
+    """The Settings page's saved values (field -> value). Anything unreadable
+    or of the wrong type is left out: that field keeps its .env value."""
+    values = _saved_file(data_dir).get("values")
+    out = {}
+    for name, value in (values.items() if isinstance(values, dict) else ()):
+        kind = EDITABLE.get(name, (None, None))[1]
+        if kind is not None and type(value) is kind:  # noqa: E721 - bool isn't an int here
+            out[name] = value
+    return out
 
 
 def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
@@ -226,6 +268,18 @@ class Settings:
     ai_summarize_repos: bool = False
     # New summaries one check may ask for (the rest wait for the next check).
     ai_max_per_check: int = 10
+    # The EDITABLE fields as the environment and .env set them, before the
+    # Settings page's values were laid over them (apply_saved).
+    env_values: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def apply_saved(self) -> None:
+        """Lay the Settings page's saved values over the environment's (again
+        after a save: a value no longer saved goes back to the .env one)."""
+        if not self.env_values:
+            self.env_values = {name: getattr(self, name) for name in EDITABLE}
+        # One dict update: a thread reading the settings meanwhile sees the
+        # old values or the new ones (summary.py copies them per request).
+        self.__dict__.update({**self.env_values, **read_saved(self.data_dir)})
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -233,7 +287,7 @@ class Settings:
         # `controllerd check --notify` works without exporting anything.
         global _FILE_ENV
         _FILE_ENV = _load_env_file(Path(os.environ.get("CONTROLLERD_ENV_FILE", str(REPO_ROOT / ".env"))))
-        return cls(
+        settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
             data_dir=Path(_get("CONTROLLERD_DATA_DIR", str(REPO_ROOT / "data"))),
@@ -256,3 +310,5 @@ class Settings:
             ai_summarize_repos=_env_bool("CONTROLLERD_AI_SUMMARIZE_REPOS", False),
             ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10),
         )
+        settings.apply_saved()
+        return settings

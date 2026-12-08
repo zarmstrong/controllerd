@@ -24,6 +24,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 - `src/controllerd/cli.py`: CLI; everything except `serve` must keep working on
   the host's system python3 with no third-party packages
 - `src/controllerd/web.py`, `jobs.py`, `auth.py`, `templates/`, `static/`: console
+- `src/controllerd/settings_page.py`: the console's Settings page (AI settings
+  saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
   (`tests/compat/`: golden compatibility tests; `tests/bare/`: stdlib-only CLI tests)
 - `tools/`: owner tools, stdlib only: `capture-compose.py` (regenerates the

@@ -1,0 +1,107 @@
+{% extends "base.html" %}
+{% from "_icons.html" import icon %}
+{% block title %}Settings · controllerd{% endblock %}
+{% block body %}
+{% include "_topbar.html" %}
+{% macro origin(f, shown) -%}
+  {# Where a field's value comes from, and a way back to the .env one. #}
+  <span class="set-origin">
+    {%- if f.saved %}<span class="pill pill-info" title="Saved on this page; it overrides {{ f.var }} in .env">Set here</span>
+    <button type="button" class="btn btn-ghost btn-sm set-reset" data-field="{{ f.name }}" data-env="{{ f.env_text }}"
+            title="Put back the .env value ({{ f.var }}); saved with the rest">Use .env value{% if shown %} ({{ shown }}){% endif %}</button>
+    {%- else %}<span class="muted" title="{{ f.var }} in .env (or its default)">From .env</span>{% endif -%}
+  </span>
+{%- endmacro %}
+{% set F = s.fields %}
+<main class="settings-shell">
+  <p><a class="settings-back" href="/">{{ icon("back") }}<span>All services</span></a></p>
+  <h1>Settings</h1>
+  <p class="muted settings-intro">Saved here, a setting overrides its <code>.env</code> value and applies right away, with no rebuild.
+    The console, its scheduled checks and the host's <code>controllerd</code> commands all use it.
+    {% if s.updated_by %}Last saved by {{ s.updated_by }}{% if s.updated_at %} <time data-ts="{{ s.updated_at|int }}" title="{{ s.updated_at|clocktime }}">{{ s.updated_at|reltime }}</time>{% endif %}.{% endif %}</p>
+
+  <form id="settings-form" class="panel settings-panel" novalidate>
+    <header class="panel-head">
+      <div>
+        <h2><span class="h-icon">{{ icon("notes") }}</span>AI summaries of changelogs</h2>
+        <p class="muted settings-status" id="ai-status">
+          {%- if not s.on %}Off: set a model, plus an API key (or a base URL for a local server that needs none).
+          {%- elif s.problem %}Not working: {{ s.problem }}
+          {%- else %}On: {{ s.model }} at {{ s.endpoint }}.{% endif -%}
+        </p>
+      </div>
+    </header>
+    <div class="settings-body">
+      <p class="muted">Only a compiled changelog is sent (release notes, commit subjects, versions and the project's name), never the compose file, <code>.env</code> or anything else from this host.</p>
+
+      <div class="set-field">
+        <label for="ai_provider">Provider</label>
+        <select id="ai_provider" name="ai_provider" data-urls='{{ s.provider_urls|tojson }}'>
+          {% for p in s.providers %}<option value="{{ p }}"{% if F.ai_provider.value == p %} selected{% endif %}>{{ {"openai": "OpenAI-compatible (OpenAI, Ollama, vLLM, LM Studio…)", "anthropic": "Anthropic"}.get(p, p) }}</option>{% endfor %}
+        </select>
+        {{ origin(dict(F.ai_provider, name="ai_provider", env_text=F.ai_provider.env), F.ai_provider.env) }}
+      </div>
+
+      <div class="set-field">
+        <label for="ai_base_url">Base URL</label>
+        <input id="ai_base_url" name="ai_base_url" value="{{ F.ai_base_url.value }}" autocomplete="off" spellcheck="false"
+               placeholder="{{ s.provider_urls.get(F.ai_provider.value, '') }}">
+        <p class="hint">Empty: the provider's own API. For a local server, e.g. <code>http://ollama:11434/v1</code>.</p>
+        {{ origin(dict(F.ai_base_url, name="ai_base_url", env_text=F.ai_base_url.env), F.ai_base_url.env or "empty") }}
+      </div>
+
+      <div class="set-field">
+        <label for="ai_api_key">API key</label>
+        <p class="set-key-state" id="key-state">
+          {%- if s.key.from == "here" %}A key is saved here.
+          {%- elif s.key.from == "env" %}A key is set in <code>.env</code> ({{ s.key.var }}).
+          {%- elif s.key.saved %}No key: saved here as none{% if s.key.env %}, over the one in <code>.env</code>{% endif %}.
+          {%- else %}No key set.{% endif %} It's never shown.</p>
+        <div class="set-key-choices" role="radiogroup" aria-label="API key">
+          <label><input type="radio" name="ai_api_key_action" value="keep" checked> Keep {{ "it" if s.key.from else "as is" }}</label>
+          <label><input type="radio" name="ai_api_key_action" value="set"> Enter a new key</label>
+          {% if s.key.from %}<label><input type="radio" name="ai_api_key_action" value="none"> No key</label>{% endif %}
+          {% if s.key.saved and s.key.env %}<label><input type="radio" name="ai_api_key_action" value="env"> Use the <code>.env</code> key</label>{% endif %}
+        </div>
+        <input id="ai_api_key" name="ai_api_key" type="password" autocomplete="new-password" spellcheck="false"
+               placeholder="New API key" hidden>
+        <p class="hint">Changing the provider or base URL to another server needs the key entered again, so a key is never sent somewhere it wasn't entered for.</p>
+      </div>
+
+      <div class="set-field">
+        <label for="ai_model">Model</label>
+        <input id="ai_model" name="ai_model" value="{{ F.ai_model.value }}" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4o-mini">
+        <p class="hint">Empty turns AI summaries off.</p>
+        {{ origin(dict(F.ai_model, name="ai_model", env_text=F.ai_model.env), F.ai_model.env or "empty") }}
+      </div>
+
+      <div class="set-field set-check">
+        <label><input type="checkbox" id="ai_auto" name="ai_auto"{% if F.ai_auto.value %} checked{% endif %}>
+          Summarize at every check, and put the summaries in the Discord notices</label>
+        <p class="hint">Off: summaries are made only when someone clicks Summarize on a row, and Discord notices stay as they are.</p>
+        {{ origin(dict(F.ai_auto, name="ai_auto", env_text="1" if F.ai_auto.env else "0"), "on" if F.ai_auto.env else "off") }}
+      </div>
+
+      <div class="set-field set-check">
+        <label><input type="checkbox" id="ai_summarize_repos" name="ai_summarize_repos"{% if F.ai_summarize_repos.value %} checked{% endif %}>
+          Also summarize source repos' incoming commits</label>
+        <p class="hint">Sends their commit subjects to the model, private repos included. Off: images only.</p>
+        {{ origin(dict(F.ai_summarize_repos, name="ai_summarize_repos", env_text="1" if F.ai_summarize_repos.env else "0"), "on" if F.ai_summarize_repos.env else "off") }}
+      </div>
+
+      <div class="set-field">
+        <label for="ai_max_per_check">New summaries per check</label>
+        <input id="ai_max_per_check" name="ai_max_per_check" type="number" min="0" max="1000" step="1" inputmode="numeric" value="{{ F.ai_max_per_check.value }}">
+        <p class="hint">With automatic summaries on, at most this many requests per check; the rest wait for the next one.</p>
+        {{ origin(dict(F.ai_max_per_check, name="ai_max_per_check", env_text=F.ai_max_per_check.env), F.ai_max_per_check.env) }}
+      </div>
+    </div>
+    <footer class="settings-foot">
+      <p class="alert" id="settings-error" role="alert" hidden></p>
+      <button class="btn btn-primary" type="submit">{{ icon("check") }}<span>Save</span></button>
+    </footer>
+  </form>
+</main>
+<div class="toast" id="toast" role="status" hidden></div>
+{% endblock %}
+{% block scripts %}<script src="/static/settings.js?v={{ asset_version }}" defer></script>{% endblock %}

@@ -215,6 +215,16 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
 - **Off** unless `CONTROLLERD_AI_MODEL` is set, plus `CONTROLLERD_AI_API_KEY`
   or `CONTROLLERD_AI_BASE_URL` (a local model may need no key). Without them
   the console, the CLI and the notices work as before.
+- **Settings page:** the console's **Settings** (top bar) sets all of these
+  without editing `.env` or rebuilding. A value saved there overrides its
+  `.env` one and applies at once, to the console, its scheduled checks and
+  the host's `controllerd` commands; "Use .env value" goes back. They're kept
+  in `data/settings.json` (mode 600). The API key is write-only: the page
+  says whether one is set and where, never what it is. A save that sends
+  requests to another server (a new provider or base URL host) has to enter
+  the key again, so a key never goes anywhere it wasn't entered for. Saves
+  are logged (who, and which settings, never the values). An older image
+  ignores `data/settings.json` (after a rollback, `.env` applies again).
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
@@ -292,6 +302,9 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 
 ### Settings (`.env`)
 
+The AI settings can also be set on the console's Settings page, which
+overrides `.env` (see "AI summaries").
+
 | Variable | Default | |
 |---|---|---|
 | `CONTROLLERD_DISCORD_WEBHOOK_URL` | empty | Discord channel webhook; empty disables notices |
@@ -310,7 +323,7 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
 
 `data/` (git-ignored) holds users, the session key, build records, the last
-snapshot, AI summaries and job logs. It must be the same path on the host and in the
+snapshot, AI summaries, Settings-page values and job logs. It must be the same path on the host and in the
 container (`/opt/controllerd/data`).
 
 ## Development

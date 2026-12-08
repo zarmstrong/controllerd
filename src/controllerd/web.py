@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, images, notify, summary
+from . import __version__, engine, images, notify, settings_page, summary
 from .auth import MAX_USERNAME, RateLimiter, Users
 from .config import Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
@@ -286,9 +286,9 @@ RELEASE_URL = "https://github.com/zarmstrong/controllerd/releases/tag/v{version}
 
 
 def asset_version() -> str:
-    """A short hash of the console's stylesheet and script."""
+    """A short hash of the console's stylesheet and scripts."""
     digest = hashlib.sha256()
-    for name in ("app.css", "app.js"):
+    for name in ("app.css", "app.js", "settings.js"):
         digest.update((HERE / "static" / name).read_bytes())
     return digest.hexdigest()[:12]
 
@@ -306,6 +306,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # old app.css would render the new markup unstyled.
     templates.env.globals["asset_version"] = asset_version()
     templates.env.globals["labels"] = engine.STATE_LABELS
+    settings.apply_saved()  # the Settings page's values (from_env applied them already)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -484,6 +485,36 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return RedirectResponse("/login", status_code=303)
         return templates.TemplateResponse(request, "dashboard.html", page_context(request, user))
 
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_view(request: Request):
+        user = current_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=303)
+        return templates.TemplateResponse(request, "settings.html", {
+            "user": user, "csrf": request.session.get("csrf", ""), "page": "settings",
+            "s": settings_page.view(settings, console.store)})
+
+    @app.post("/api/settings")
+    async def api_settings(request: Request):
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            body = None
+
+        def act():
+            user = require_user(request)
+            require_csrf(request)
+            try:
+                changed = settings_page.save(settings, console.store, body, user)
+            except settings_page.Invalid as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            if changed:
+                # Which settings, never their values (the key is one of them).
+                print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)
+            return JSONResponse({"ok": True, "changed": changed})
+
+        return await asyncio.to_thread(act)
+
     @app.get("/partials/{name}", response_class=HTMLResponse)
     def partial(request: Request, name: str):
         user = require_user(request)
@@ -560,7 +591,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         def act():
             require_user(request)
             if not summary.configured(settings):
-                return JSONResponse({"error": "AI summaries aren't set up (CONTROLLERD_AI_MODEL)"}, status_code=409)
+                return JSONResponse({"error": "AI summaries aren't set up (Settings, or CONTROLLERD_AI_MODEL)"}, status_code=409)
             if summary.problem(settings):
                 return JSONResponse({"error": summary.problem(settings)}, status_code=409)
             target = str(body.get("target", "")) if isinstance(body, dict) else ""

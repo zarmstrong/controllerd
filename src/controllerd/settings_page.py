@@ -1,0 +1,207 @@
+"""The console's Settings page: the AI summary settings, saved in
+data/settings.json (config.SETTINGS_FILE) over the environment's values.
+
+A saved value wins over .env and applies at once (the console's own
+settings are updated in place; the host CLI reads the file at start). A value
+equal to the .env one isn't saved, so the field follows .env again.
+
+The API key is write-only: the page says whether one is set, and where, but
+never shows it. A key isn't carried over to another endpoint: a save that
+changes where requests go must enter the key again.
+
+Stdlib only.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+import time
+import urllib.parse
+from typing import Dict, List, Tuple
+
+from . import summary
+from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, saved_key_endpoint
+
+MAX_PER_CHECK = 1000
+MAX_TEXT = 500  # characters of a model name or base URL
+MAX_KEY = 4096
+
+LABELS = {
+    "ai_provider": "provider",
+    "ai_base_url": "base URL",
+    "ai_api_key": "API key",
+    "ai_model": "model",
+    "ai_auto": "automatic summaries",
+    "ai_summarize_repos": "source repos",
+    "ai_max_per_check": "summaries per check",
+}
+
+
+class Invalid(ValueError):
+    """A value the page can't save; the message says which and why."""
+
+
+def endpoint(settings: Settings) -> str:
+    """Where requests go: scheme, host and port of the base URL (or the
+    provider's own API)."""
+    try:
+        parts = urllib.parse.urlsplit(summary.base_url(settings))
+        port = parts.port
+    except ValueError:
+        return summary.base_url(settings)
+    if not parts.hostname:
+        return summary.base_url(settings)
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
+
+
+def view(settings: Settings, store) -> dict:
+    """What the page shows. Never the API key itself."""
+    saved = read_saved(settings.data_dir)
+    env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
+    meta = store.read(SETTINGS_FILE, {})
+    meta = meta if isinstance(meta, dict) else {}
+    fields = {}
+    for name, (var, _kind) in EDITABLE.items():
+        if name == "ai_api_key":
+            continue
+        fields[name] = {"value": getattr(settings, name), "env": env.get(name), "saved": name in saved, "var": var}
+    key_from = "here" if saved.get("ai_api_key") else ("env" if env.get("ai_api_key") else "")
+    if "ai_api_key" in saved and not saved["ai_api_key"]:
+        key_from = ""  # saved as "no key", over a .env one
+    return {
+        "fields": fields,
+        "key": {"from": key_from, "saved": "ai_api_key" in saved, "env": bool(env.get("ai_api_key")),
+                "var": EDITABLE["ai_api_key"][0]},
+        "providers": list(summary.PROVIDERS),
+        "provider_urls": summary.PROVIDERS,
+        "on": summary.configured(settings),
+        "problem": summary.problem(settings) if summary.configured(settings) else "",
+        "endpoint": endpoint(settings),
+        "model": settings.ai_model,
+        "updated_by": str(meta.get("updated_by") or "")[:64],
+        "updated_at": meta.get("updated_at") if isinstance(meta.get("updated_at"), (int, float)) else None,
+    }
+
+
+def _text(form: dict, name: str, limit: int = MAX_TEXT) -> str:
+    value = form.get(name, "")
+    if not isinstance(value, str):
+        raise Invalid(f"The {LABELS[name]} must be text")
+    value = value.strip()
+    if len(value) > limit:
+        raise Invalid(f"The {LABELS[name]} is too long")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise Invalid(f"The {LABELS[name]} has control characters in it")
+    return value
+
+
+def _bool(form: dict, name: str) -> bool:
+    value = form.get(name, False)
+    if not isinstance(value, bool):
+        raise Invalid(f"The {LABELS[name]} setting must be on or off")
+    return value
+
+
+def _int(form: dict, name: str) -> int:
+    value = form.get(name)
+    if isinstance(value, str) and re.fullmatch(r"\s*\d+\s*", value):
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_PER_CHECK:
+        raise Invalid(f"The {LABELS[name]} must be a whole number from 0 to {MAX_PER_CHECK}")
+    return value
+
+
+def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
+    """The values to save, and the endpoint the saved key is for, from the
+    page's form (every field) and the current settings. Raises Invalid.
+    form: the editable fields, plus ai_api_key_action: "keep" (ai_api_key is
+    ignored), "set" (ai_api_key holds the new key), "none" (no key, even if
+    .env has one) or "env" (the .env key again)."""
+    if not isinstance(form, dict):
+        raise Invalid("Send the settings as a JSON object")
+    missing = [LABELS[n] for n in EDITABLE if n != "ai_api_key" and n not in form]
+    if missing or "ai_api_key_action" not in form:
+        raise Invalid("Send every setting (missing: " + ", ".join(missing + ["API key choice"] * ("ai_api_key_action" not in form)) + ")")
+    env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
+    env_settings = copy.copy(settings)
+    env_settings.__dict__.update(env)
+    saved = read_saved(settings.data_dir)
+    wanted = {
+        "ai_provider": _text(form, "ai_provider").lower(),
+        "ai_base_url": _text(form, "ai_base_url").rstrip("/"),
+        "ai_model": _text(form, "ai_model"),
+        "ai_auto": _bool(form, "ai_auto"),
+        "ai_summarize_repos": _bool(form, "ai_summarize_repos"),
+        "ai_max_per_check": _int(form, "ai_max_per_check"),
+    }
+    if wanted["ai_provider"] not in summary.PROVIDERS:
+        raise Invalid(f"The provider must be one of {', '.join(summary.PROVIDERS)}")
+    action = form.get("ai_api_key_action")
+    if action == "set":
+        key = _text(form, "ai_api_key", MAX_KEY)
+        if not key:
+            raise Invalid("Enter the API key, or choose to keep the current one")
+        if re.search(r"\s", key):
+            raise Invalid("The API key has spaces in it")
+        wanted["ai_api_key"] = key
+    elif action == "none":
+        wanted["ai_api_key"] = ""
+    elif action == "env":
+        wanted["ai_api_key"] = env.get("ai_api_key", "")
+    elif action == "keep":
+        wanted["ai_api_key"] = settings.ai_api_key
+    else:
+        raise Invalid("Unknown choice for the API key")
+
+    candidate = copy.copy(settings)
+    candidate.__dict__.update(wanted)
+    if wanted["ai_base_url"]:
+        bad = summary.problem(candidate)
+        if bad:
+            raise Invalid(bad.replace("CONTROLLERD_AI_BASE_URL", "The base URL")
+                          .replace("CONTROLLERD_AI_API_KEY", "the API key field"))
+    # A key goes only where it was entered for: the .env key to the .env
+    # endpoint, a key saved here to the endpoint it was saved with. Anywhere
+    # else needs it entered again (in steps too: no key and a new URL, then
+    # "use the .env key", is refused as well).
+    new = endpoint(candidate)
+    if action == "set":
+        key_for = new
+    elif wanted["ai_api_key"] and wanted["ai_api_key"] == saved.get("ai_api_key") and action == "keep":
+        key_for = saved_key_endpoint(settings.data_dir)
+    else:
+        key_for = endpoint(env_settings)  # the .env key (or none)
+    if wanted["ai_api_key"] and key_for != new:
+        raise Invalid(f"Requests would go to {new}, but the API key is for {key_for or 'another server'}: "
+                      "enter the API key for it again (a key isn't sent to a server it wasn't entered for), "
+                      "or choose no key")
+
+    # Saved: what differs from .env (the key's "none" too). The rest follows .env.
+    values = {name: value for name, value in wanted.items() if value != env.get(name)}
+    if action == "set" and key_for != endpoint(env_settings):
+        values["ai_api_key"] = wanted["ai_api_key"]  # the .env key, entered for another server: saved with it
+    return values, (key_for if values.get("ai_api_key") else "")
+
+
+def save(settings: Settings, store, form: dict, user: str) -> List[str]:
+    """Validate and save the page's form, then apply it to settings (the
+    console's live ones). Returns the labels of what changed. Raises Invalid."""
+    before = {name: getattr(settings, name) for name in EDITABLE}
+
+    def fn(_data):
+        # Under the file's lock, against what's saved now (another save may
+        # have finished a moment ago). The whole set is replaced: the form
+        # sends every field.
+        settings.apply_saved()
+        values, key_for = parse(settings, form)
+        data = {"version": 1, "values": values, "updated_by": user, "updated_at": time.time()}
+        if key_for:
+            data["key_for"] = key_for
+        return data
+
+    store.update(SETTINGS_FILE, {}, fn)
+    settings.apply_saved()
+    return [LABELS[name] for name in EDITABLE if getattr(settings, name) != before[name]]

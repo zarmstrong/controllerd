@@ -1,7 +1,7 @@
 """AI summaries of changelogs: a few bullets per image (or repo) update.
 
 Opt-in: off unless CONTROLLERD_AI_MODEL is set, plus an API key or a base
-URL. The model only ever sees a compiled changelog (release notes, commit
+URL (in .env, or on the console's Settings page: settings_page.py). The model only ever sees a compiled changelog (release notes, commit
 subjects, the versions and the source repo's name), never the compose file,
 .env or anything else from the host. Source repos' commit subjects are sent
 only with CONTROLLERD_AI_SUMMARIZE_REPOS=1 (they may be private).
@@ -16,6 +16,7 @@ Stdlib only: the CLI's check runs this on the host's system python3.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -329,6 +330,9 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
     # answering in one piece sends nothing until it has finished thinking.
     """One summary from the configured model. Raises SummaryError (with a
     message that never holds the key or the URL's path), or Cancelled."""
+    # The key, endpoint and model of one moment: a save on the Settings page
+    # meanwhile can't pair the new key with the old endpoint.
+    settings = copy.copy(settings)
     give_up = time.monotonic() + deadline
 
     def post(reasoning: bool):
@@ -408,6 +412,7 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
     (which is then cached). A failure is cached too (so the console can say
     so) and raised as SummaryError. retry_failed False (automatic runs):
     a failure younger than RETRY_AFTER is raised again without asking."""
+    settings = copy.copy(settings)  # the Settings page may change them meanwhile
     key = cache_key(settings, text)
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):
@@ -455,6 +460,7 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     console's check holds the run lock meanwhile). Never raises (except
     Cancelled): a failure leaves the raw notes. Returns how many new
     summaries were made."""
+    settings = copy.copy(settings)  # one set of settings for the whole run
     if not settings.ai_auto or not configured(settings):
         return 0
     if problem(settings):

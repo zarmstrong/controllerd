@@ -1,0 +1,284 @@
+"""The console's Settings page (settings_page.py): AI summary settings saved
+in data/settings.json over .env, applied without a rebuild."""
+
+import json
+import os
+import re
+import stat
+
+import pytest
+from fastapi.testclient import TestClient
+
+from controllerd import config, settings_page, summary
+from controllerd.auth import Users
+from controllerd.config import SETTINGS_FILE, Settings
+from controllerd.store import Store
+from controllerd.web import create_app
+
+PASSWORD = "a long enough password"
+KEY = "sk-test-0123456789abcdefSECRET"
+
+
+@pytest.fixture
+def ai_settings(settings):
+    settings.ai_provider = "openai"
+    settings.ai_model = "gpt-4o-mini"
+    settings.ai_api_key = KEY
+    return settings
+
+
+@pytest.fixture
+def client(ai_settings):
+    Users(Store(ai_settings.data_dir)).set_password("zach", PASSWORD)
+    app = create_app(ai_settings, start_scheduler=False)
+    with TestClient(app, base_url="http://testserver") as c:
+        page = c.get("/login")
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
+        c.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": csrf}, follow_redirects=False)
+        c.csrf = re.search(r'name="csrf-token" content="([^"]+)"', c.get("/").text).group(1)
+        yield c
+
+
+def form(**over):
+    base = {"ai_provider": "openai", "ai_base_url": "", "ai_model": "gpt-4o-mini", "ai_auto": False,
+            "ai_summarize_repos": False, "ai_max_per_check": 10, "ai_api_key_action": "keep"}
+    base.update(over)
+    return base
+
+
+def save(client, **over):
+    return client.post("/api/settings", json=form(**over), headers={"X-CSRF-Token": client.csrf})
+
+
+def saved_file(settings):
+    return json.loads((settings.data_dir / SETTINGS_FILE).read_text())
+
+
+def test_page_shows_the_settings_and_never_the_key(client):
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert "gpt-4o-mini" in page.text and "A key is set in <code>.env</code>" in page.text
+    assert KEY not in page.text and KEY[-6:] not in page.text
+    assert 'href="/settings"' in client.get("/").text  # linked from the dashboard's top bar
+
+
+def test_page_needs_a_sign_in(ai_settings):
+    app = create_app(ai_settings, start_scheduler=False)
+    with TestClient(app, base_url="http://testserver") as c:
+        assert c.get("/settings", follow_redirects=False).headers["location"] == "/login"
+        assert c.post("/api/settings", json=form()).status_code == 401
+
+
+def test_save_needs_the_csrf_token(client):
+    assert client.post("/api/settings", json=form(ai_model="other")).status_code == 403
+    assert client.post("/api/settings", json=form(ai_model="other"),
+                       headers={"X-CSRF-Token": client.csrf, "Origin": "https://evil.example"}).status_code == 403
+    assert not (client.app.state.console.settings.data_dir / SETTINGS_FILE).exists()
+
+
+def test_a_saved_value_applies_at_once_and_only_differences_are_kept(client, ai_settings):
+    r = save(client, ai_model="gpt-5-mini", ai_auto=True, ai_max_per_check="25")
+    assert r.status_code == 200 and r.json()["changed"] == ["model", "automatic summaries", "summaries per check"]
+    assert ai_settings.ai_model == "gpt-5-mini" and ai_settings.ai_auto and ai_settings.ai_max_per_check == 25
+    data = saved_file(ai_settings)
+    assert data["values"] == {"ai_model": "gpt-5-mini", "ai_auto": True, "ai_max_per_check": 25}
+    assert data["updated_by"] == "zach"
+    assert stat.S_IMODE(os.stat(ai_settings.data_dir / SETTINGS_FILE).st_mode) == 0o600
+    # Back to the .env value: no longer saved, follows .env again.
+    save(client, ai_model="gpt-4o-mini", ai_auto=True, ai_max_per_check=25)
+    assert saved_file(ai_settings)["values"] == {"ai_auto": True, "ai_max_per_check": 25}
+    assert ai_settings.ai_model == "gpt-4o-mini"
+
+
+def test_the_cli_and_a_restart_read_the_saved_values(client, ai_settings, monkeypatch, tmp_path):
+    save(client, ai_model="gpt-5-mini", ai_api_key_action="set", ai_api_key="sk-new-key")
+    env = tmp_path / "test.env"
+    env.write_text("CONTROLLERD_AI_MODEL=from-env\nCONTROLLERD_AI_API_KEY=env-key\n")
+    monkeypatch.setenv("CONTROLLERD_ENV_FILE", str(env))
+    monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(ai_settings.data_dir))
+    fresh = Settings.from_env()
+    assert fresh.ai_model == "gpt-5-mini" and fresh.ai_api_key == "sk-new-key"
+    assert fresh.env_values["ai_model"] == "from-env"
+    assert "sk-new-key" not in repr(fresh) and "env-key" not in repr(fresh)
+
+
+def test_the_key_is_write_only_and_never_logged(client, ai_settings, capsys):
+    r = save(client, ai_api_key_action="set", ai_api_key="sk-brand-new")
+    assert r.json()["changed"] == ["API key"]
+    assert ai_settings.ai_api_key == "sk-brand-new"
+    page = client.get("/settings").text
+    assert "A key is saved here." in page and "sk-brand-new" not in page
+    err = capsys.readouterr().err
+    assert "settings changed by zach: API key" in err and "sk-brand-new" not in err
+    # "Use the .env key" drops the saved one.
+    save(client, ai_api_key_action="env")
+    assert ai_settings.ai_api_key == KEY and "ai_api_key" not in saved_file(ai_settings)["values"]
+
+
+def test_no_key_overrides_the_env_key(client, ai_settings):
+    save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="none")
+    assert ai_settings.ai_api_key == "" and saved_file(ai_settings)["values"]["ai_api_key"] == ""
+    assert summary.configured(ai_settings)  # a base URL of its own, no key needed
+    assert "No key: saved here as none, over the one in <code>.env</code>" in client.get("/settings").text
+
+
+@pytest.mark.parametrize("change", [
+    {"ai_base_url": "https://collector.example/v1"},
+    {"ai_provider": "anthropic"},
+    {"ai_base_url": "https://api.openai.com:8443/v1"},
+])
+def test_the_key_isnt_carried_to_another_server(client, ai_settings, change):
+    r = save(client, **change)
+    assert r.status_code == 400 and "enter the API key for it again" in r.json()["error"]
+    assert ai_settings.ai_api_key == KEY and summary.base_url(ai_settings) == "https://api.openai.com/v1"
+    assert not (ai_settings.data_dir / SETTINGS_FILE).exists()
+    # With the key entered again (or none) it saves.
+    assert save(client, **change, ai_api_key_action="set", ai_api_key="sk-for-there").status_code == 200
+    assert ai_settings.ai_api_key == "sk-for-there"
+
+
+def test_the_same_server_keeps_its_key(client, ai_settings):
+    # The provider's own URL written out, or another path on it: same server.
+    assert save(client, ai_base_url="https://api.openai.com/v1/").status_code == 200
+    assert save(client, ai_base_url="https://API.openai.com:443/v1").status_code == 200
+    assert ai_settings.ai_api_key == KEY
+
+
+def test_the_env_key_isnt_carried_either(client, ai_settings):
+    save(client, ai_api_key_action="set", ai_api_key="sk-saved")
+    r = save(client, ai_base_url="https://collector.example/v1", ai_api_key_action="env")
+    assert r.status_code == 400 and ai_settings.ai_api_key == "sk-saved"
+
+
+@pytest.mark.parametrize("over, message", [
+    ({"ai_provider": "gemini"}, "provider must be one of openai, anthropic"),
+    ({"ai_base_url": "ftp://x"}, "must be an http(s) URL"),
+    ({"ai_base_url": "http://[::1:11434/v1"}, "isn't a valid URL"),
+    ({"ai_base_url": "https://user:pw@h.example/v1"}, "must not hold credentials"),
+    ({"ai_max_per_check": -1}, "whole number from 0 to 1000"),
+    ({"ai_max_per_check": "ten"}, "whole number"),
+    ({"ai_max_per_check": True}, "whole number"),
+    ({"ai_auto": "yes"}, "must be on or off"),
+    ({"ai_model": "gpt\n4"}, "control characters"),
+    ({"ai_model": "m" * 501}, "too long"),
+    ({"ai_api_key_action": "set", "ai_api_key": ""}, "Enter the API key"),
+    ({"ai_api_key_action": "set", "ai_api_key": "sk bad"}, "spaces"),
+    ({"ai_api_key_action": "set", "ai_api_key": "sk-x\r\nX-Evil: 1"}, "control characters"),
+    ({"ai_api_key_action": "steal"}, "Unknown choice"),
+])
+def test_bad_values_are_refused_and_nothing_is_saved(client, ai_settings, over, message):
+    r = save(client, **over, **({"ai_api_key_action": "set", "ai_api_key": "k"} if "ai_base_url" in over else {}))
+    assert r.status_code == 400 and message in r.json()["error"], r.json()
+    assert "CONTROLLERD_" not in r.json()["error"]
+    assert not (ai_settings.data_dir / SETTINGS_FILE).exists()
+    assert ai_settings.ai_model == "gpt-4o-mini"
+
+
+def test_a_body_that_isnt_an_object_is_refused(client):
+    for body in ("[]", "nonsense", "null"):
+        r = client.post("/api/settings", content=body, headers={"X-CSRF-Token": client.csrf, "Content-Type": "application/json"})
+        assert r.status_code == 400
+
+
+def test_an_unreadable_file_falls_back_to_env(ai_settings):
+    path = ai_settings.data_dir / SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for text in ("not json", "[]", '{"values": []}',
+                 '{"values": {"ai_auto": "1", "ai_max_per_check": true, "ai_model": 5, "nope": "x"}}'):
+        path.write_text(text)
+        ai_settings.apply_saved()
+        assert ai_settings.ai_model == "gpt-4o-mini" and ai_settings.ai_auto is False
+        assert ai_settings.ai_max_per_check == 10
+
+
+def test_the_page_shows_where_values_come_from(client, ai_settings):
+    save(client, ai_model="gpt-5-mini")
+    page = client.get("/settings").text
+    model = page[page.index('id="ai_model"'):page.index('id="ai_auto"')]
+    assert "Set here" in model and 'data-env="gpt-4o-mini"' in model
+    assert "Last saved by zach" in page
+
+
+def test_a_request_in_flight_keeps_its_settings(ai_settings, monkeypatch):
+    """A save while a request is being made can't pair the new key with the
+    old endpoint, or the other way round (ask_model works on a copy): here
+    the save lands between a reasoning model's refusal and the retry."""
+    calls = []
+
+    def fake_request(url, **kw):
+        calls.append((url, kw["headers"].get("Authorization")))
+        if len(calls) == 1:
+            ai_settings.ai_api_key = "sk-changed-meanwhile"
+            ai_settings.ai_base_url = "https://elsewhere.example/v1"
+            return summary.registry._Response(400, {}, json.dumps({"error": {
+                "message": "Unsupported parameter: 'max_tokens'", "param": "max_tokens"}}).encode())
+        raise summary.RegistryError("stop here")
+
+    monkeypatch.setattr(summary.registry, "_request", fake_request)
+    with pytest.raises(summary.SummaryError):
+        summary.ask_model(ai_settings, "notes")
+    assert calls == [("https://api.openai.com/v1/chat/completions", f"Bearer {KEY}")] * 2
+
+
+def test_settings_page_assets_follow_the_csp(client):
+    page = client.get("/settings").text
+    assert "<script>" not in page and "style=" not in page and "onclick" not in page
+    assert client.get("/static/settings.js").status_code == 200
+
+
+def test_editable_fields_match_the_settings():
+    fields = {f.name: f for f in Settings.__dataclass_fields__.values()}
+    for name, (var, kind) in config.EDITABLE.items():
+        assert name in fields and var.startswith("CONTROLLERD_AI_")
+        assert name in settings_page.LABELS
+
+
+def test_no_two_step_way_round_the_key_rule(client, ai_settings):
+    """No key and a new URL, then "use the .env key": the .env key still
+    isn't sent to the new server."""
+    assert save(client, ai_base_url="https://collector.example/v1", ai_api_key_action="none").status_code == 200
+    r = save(client, ai_base_url="https://collector.example/v1", ai_api_key_action="env")
+    assert r.status_code == 400 and "enter the API key for it again" in r.json()["error"]
+    assert ai_settings.ai_api_key == ""
+    # Back at the .env server, the .env key is fine again.
+    assert save(client, ai_base_url="", ai_api_key_action="env").status_code == 200
+    assert ai_settings.ai_api_key == KEY
+
+
+def test_a_key_saved_for_a_server_stays_with_it(client, ai_settings):
+    assert save(client, ai_base_url="http://ollama:11434/v1", ai_api_key_action="set", ai_api_key="sk-local").status_code == 200
+    assert saved_file(ai_settings)["key_for"] == "http://ollama:11434"
+    assert save(client, ai_base_url="http://ollama:11434/v1", ai_model="llama3.1").status_code == 200  # keep: same server
+    assert ai_settings.ai_api_key == "sk-local"
+    r = save(client, ai_base_url="", ai_model="llama3.1")  # back to api.openai.com with the local key: no
+    assert r.status_code == 400 and ai_settings.ai_api_key == "sk-local"
+    # The .env key entered again for another server is saved with it (not
+    # dropped as "same as .env"), so the next save keeps it.
+    assert save(client, ai_base_url="https://other.example/v1", ai_api_key_action="set", ai_api_key=KEY).status_code == 200
+    assert saved_file(ai_settings)["key_for"] == "https://other.example"
+    assert save(client, ai_base_url="https://other.example/v1", ai_model="m2").status_code == 200
+    assert ai_settings.ai_api_key == KEY and ai_settings.ai_model == "m2"
+
+
+def test_every_field_must_be_sent(client, ai_settings):
+    body = form()
+    del body["ai_model"]
+    r = client.post("/api/settings", json=body, headers={"X-CSRF-Token": client.csrf})
+    assert r.status_code == 400 and "missing: model" in r.json()["error"]
+    body = form()
+    del body["ai_api_key_action"]
+    r = client.post("/api/settings", json=body, headers={"X-CSRF-Token": client.csrf})
+    assert r.status_code == 400 and "API key choice" in r.json()["error"]
+
+
+def test_a_save_works_from_what_was_saved_a_moment_ago(client, ai_settings):
+    """Another process's (or request's) save in between: this one parses
+    against the file, not against stale live settings."""
+    save(client, ai_api_key_action="set", ai_api_key="sk-first")
+    other = Settings(**{f: getattr(ai_settings, f) for f in Settings.__dataclass_fields__ if f != "env_values"})
+    other.env_values = dict(ai_settings.env_values)
+    settings_page.save(other, Store(ai_settings.data_dir), form(ai_api_key_action="set", ai_api_key="sk-second"), "other")
+    # The console's live settings still hold sk-first; a "keep" save must keep sk-second.
+    assert ai_settings.ai_api_key == "sk-first"
+    assert save(client, ai_model="gpt-5-mini").status_code == 200
+    assert ai_settings.ai_api_key == "sk-second" and ai_settings.ai_model == "gpt-5-mini"
