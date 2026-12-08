@@ -3,25 +3,23 @@ hand-written reader of compose files): build settings from `docker compose
 config`, the interpolation environment from `config --environment`, and
 "changed during the build" as a difference in compose's resolved settings."""
 
+import hashlib
+import json
+import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from conftest import FakeDocker
 
-from controllerd import engine
+from controllerd import dockerctl, engine
 from controllerd.dockerctl import Docker
 from controllerd.ops import Ops
 from controllerd.store import Store
 
-
-def _compose_available() -> bool:
-    if not shutil.which("docker"):
-        return False
-    return subprocess.run(["docker", "compose", "version"], capture_output=True).returncode == 0
-
-
-needs_compose = pytest.mark.skipif(not _compose_available(), reason="docker compose not installed")
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "compose"
+MANIFEST = json.loads((FIXTURES / "manifest.json").read_text())
 
 
 def make_ops(settings, docker):
@@ -29,33 +27,98 @@ def make_ops(settings, docker):
     return Ops(settings, Store(settings.data_dir), lines.append, docker=docker), lines
 
 
-# -- real compose: only `docker compose config` (reads files, touches nothing) --
+# -- compose's own reading, replayed ---------------------------------------------
+# What `docker compose config --format json` / `config --environment` printed
+# for the fixture projects under tests/fixtures/compose/ (regenerated with
+# tools/capture-compose.py, outside pytest). The replay picks the scenario
+# whose recorded inputs (file hashes, COMPOSE_DISABLE_ENV_FILE) match the
+# project on disk, and checks the invocation against the manifest.
+
+def _project_files(project: Path) -> dict:
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(project):
+        for name in filenames:
+            full = Path(dirpath) / name
+            out[str(full.relative_to(project))] = hashlib.sha256(full.read_bytes()).hexdigest()
+    return out
+
+
+class ComposeReplay:
+    """Stands in for procs.run for `docker ...` commands (others run for real)."""
+
+    def __init__(self, project: Path, real_run):
+        self.project = project
+        self.real_run = real_run
+        self.calls = []
+
+    def scenario(self) -> str:
+        files = _project_files(self.project)
+        scenarios = MANIFEST["scenarios"]
+        env_names = {k for s in scenarios.values() for k in s["env_set"]}
+        hits = [
+            name for name, s in scenarios.items()
+            if s["files"] == files and all(os.environ.get(k) == s["env_set"].get(k) for k in env_names)
+        ]
+        assert len(hits) == 1, f"no single captured scenario matches the project on disk: {hits or files}"
+        return hits[0]
+
+    def __call__(self, cmd, cwd=None, timeout=None, cancel=None, **kw):
+        if list(cmd)[:1] != ["docker"]:
+            return self.real_run(cmd, cwd=cwd, timeout=timeout, cancel=cancel, **kw)
+        self.calls.append((list(cmd), cwd))
+        name = self.scenario()
+        entry = MANIFEST["scenarios"][name]
+        recorded = {tuple(c["argv"]): c["stdout"] for c in entry["commands"]}
+        assert tuple(cmd) in recorded, (
+            f"Docker invoked compose as {list(cmd)}; the captured fixtures were made with "
+            f"{[c['argv'] for c in entry['commands']]} (recapture with tools/capture-compose.py)"
+        )
+        assert cwd is not None and os.path.realpath(cwd) == os.path.realpath(self.project), (
+            f"compose ran in {cwd}, not the project directory {self.project} (manifest cwd {entry['cwd']})"
+        )
+        text = (FIXTURES / name / recorded[tuple(cmd)]).read_text()
+        return subprocess.CompletedProcess(list(cmd), 0, text.replace(MANIFEST["placeholder_root"], str(self.project)), "")
+
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
-    for name in ("COMPOSE_FILE", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE", "FLAVOR",
-                 "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME", "DOCKER_DEFAULT_PLATFORM"):
+    for name in ("FLAVOR", "MODE"):
         monkeypatch.delenv(name, raising=False)
-    (tmp_path / "app").mkdir()
-    (tmp_path / "parts").mkdir()
-    (tmp_path / "docker-compose.yml").write_text(
-        "name: cdtest\n"
-        "include:\n  - parts/extra.yml\n"
-        "services:\n"
-        "  app:\n"
-        "    build:\n"
-        "      context: ./app\n"
-        "      args: [FLAVOR]\n"
-    )
-    (tmp_path / "parts" / "extra.yml").write_text(
-        "services:\n  side:\n    build:\n      context: ../app\n      args:\n        MODE: ${MODE:-plain}\n"
-    )
-    (tmp_path / ".env").write_text("FLAVOR=from-dotenv\n")
-    return tmp_path
+    dest = tmp_path / "project"
+    shutil.copytree(FIXTURES / "base" / "project", dest)
+    return dest
 
 
-@needs_compose
-def test_build_args_follow_compose_env(project, monkeypatch):
+@pytest.fixture
+def replay(project, monkeypatch):
+    r = ComposeReplay(project, dockerctl.procs.run)
+    monkeypatch.setattr(dockerctl.procs, "run", r)
+    return r
+
+
+def test_fixture_manifest_matches_files():
+    assert MANIFEST["captured"], "manifest must say how its outputs were made"
+    for name, entry in MANIFEST["scenarios"].items():
+        assert entry["cwd"] == f"{name}/project"
+        assert _project_files(FIXTURES / entry["cwd"]) == entry["files"], f"{name}: project changed since capture"
+        for command in entry["commands"]:
+            data = (FIXTURES / name / command["stdout"]).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == entry["outputs"][command["stdout"]], f"{name}: output edited"
+        assert entry["compose_disable_env_file"] == ("COMPOSE_DISABLE_ENV_FILE" in entry["env_set"])
+
+
+def test_replay_catches_a_changed_invocation(project, replay, monkeypatch):
+    monkeypatch.setattr(dockerctl, "ALL_PROFILES", ("--profile", "default"))
+    with pytest.raises(AssertionError, match="captured fixtures were made with"):
+        Docker(project).compose_services()
+
+
+def test_replay_catches_another_directory(project, replay, tmp_path):
+    with pytest.raises(AssertionError, match="not the project directory"):
+        Docker(tmp_path).compose_services()
+
+
+def test_build_args_follow_compose_env(project, replay, monkeypatch):
     d = Docker(project)
     first = d.compose_services()["app"]["config_hash"]
     (project / ".env").write_text("FLAVOR=other\n")
@@ -63,8 +126,7 @@ def test_build_args_follow_compose_env(project, monkeypatch):
     assert d.compose_env()["FLAVOR"] == "other"
 
 
-@needs_compose
-def test_disabled_env_file_is_respected(project, monkeypatch):
+def test_disabled_env_file_is_respected(project, replay, monkeypatch):
     d = Docker(project)
     with_file = d.compose_services()["app"]["config_hash"]
     monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
@@ -72,8 +134,7 @@ def test_disabled_env_file_is_respected(project, monkeypatch):
     assert d.compose_services()["app"]["config_hash"] != with_file
 
 
-@needs_compose
-def test_included_file_change_shows_in_snapshot(project):
+def test_included_file_change_shows_in_snapshot(project, replay):
     d = Docker(project)
     before = d.config_snapshot()
     assert d.config_snapshot() == before  # stable

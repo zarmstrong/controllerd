@@ -23,15 +23,46 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   the host's system python3 with no third-party packages
 - `src/controllerd/web.py`, `jobs.py`, `auth.py`, `templates/`, `static/`: console
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
+  (`tests/compat/`: golden compatibility tests; `tests/bare/`: stdlib-only CLI tests)
+- `tools/`: owner tools, stdlib only: `capture-compose.py` (regenerates the
+  compose replays) and `owner-audit.py` (read-only comparison of two revisions)
 
 ## Checks
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q
+# The CLI on a bare interpreter (stdlib unittest; also collected by pytest):
+python3 -m venv /tmp/bare && PYTHONPATH=src /tmp/bare/bin/python -m unittest discover -s tests/bare -t .
 ```
 
 Tests must never run real `docker compose` commands or touch `/opt` checkouts.
+
+- `tests/compat/` freezes on-disk formats (users.json, session.key and the
+  session cookie, state.json, snapshot.json, jobs.json, notified.json),
+  hashes and fingerprints, and the CLI/self-update-helper contracts of the
+  baseline in `tests/compat/BASELINE`: the previous image must read what a new
+  one writes, for rollback. Never regenerate a golden to make a test pass;
+  a deliberate change goes through `tests/compat/make_fixtures.py --rewrite`
+  and needs an explicit compatibility note in the PR (`tests/compat/README.md`).
+- `tests/bare/` is stdlib-only (no pytest import): the CLI's commands on an
+  interpreter with no third-party packages. CI runs it on Python 3.11, 3.12
+  and 3.14; pytest collects it too.
+
+## Tests and real Docker
+
+pytest and test collection are fake-backed: no real Docker, production paths,
+credentials or external network. The conftest guards enforce it: a sanitized
+environment (no `CONTROLLERD_*`, `COMPOSE_*`, `DOCKER_*`, `GIT_*`, tokens or
+proxies beyond what it sets; `Settings.from_env()` resolves only temp
+directories), a `docker` on PATH that refuses and fails the test (unless it
+is marked `allow_docker_stub`), and no connections beyond loopback and
+sockets under the pytest temp root. Use `FakeDocker`, a fake `_compose`, the
+compose replays (`tests/fixtures/compose/`) or `tests/fakes/fake_docker.py`.
+
+Exceptions outside pytest only:
+
+> tools/capture-compose.py runs `config --format json` / `config --environment` on sanitized fixtures, with an invalid DOCKER_HOST and no socket, credentials or production inputs. tools/owner-audit.py is owner-invoked and may read production, under the run lock (read-only adapter) and its execution guard: it skips repos, and recursively their initialized submodules (index gitlinks and .gitmodules), with filter.*, core.fsmonitor or core.hooksPath set or that are partial clones (promisor remotes or packs), and skipped repos block the audit (exit 2; a blocked audit never writes `--out`, its report goes to stdout). Inherited GIT_* variables never reach git (GIT_CONFIG_NOSYSTEM excepted): those that only steer tracing, prompts, pagers, editors, ssh/http or the network are dropped; any other one (repository location, index, replace refs, config files, any process git config, unknown ones...) refuses the audit up front (exit 3). Git tracing is off and lazy fetches are disabled (GIT_NO_LAZY_FETCH). Optional locks alone cannot prevent writes; eligible repos see no persistent writes or mutations, and the tool writes no bytecode into its checkout. Its report redacts compose's environment values and controllerd's secrets, and `--out` is created exclusively, never inside the deployment, the source trees, the audited repos or their git directories (exit 3 otherwise, as are failures to write it; errors never print raw tracebacks). Any other real Compose use needs a separate, fresh, disposable VM/runner/daemon with no production mounts, credentials, network or owner checkouts (public pulls/builds allowed).
 
 ## Rules
 

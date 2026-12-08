@@ -1,0 +1,39 @@
+{
+  "name": "cdtest",
+  "networks": {
+    "default": {
+      "name": "cdtest_default",
+      "ipam": {}
+    }
+  },
+  "services": {
+    "app": {
+      "command": null,
+      "entrypoint": null,
+      "networks": {
+        "default": null
+      },
+      "build": {
+        "context": "/fixture/root/app",
+        "dockerfile": "Dockerfile",
+        "args": {
+          "FLAVOR": "from-dotenv"
+        }
+      }
+    },
+    "side": {
+      "command": null,
+      "entrypoint": null,
+      "networks": {
+        "default": null
+      },
+      "build": {
+        "context": "/fixture/root/app",
+        "dockerfile": "Dockerfile",
+        "args": {
+          "MODE": "plain"
+        }
+      }
+    }
+  }
+}

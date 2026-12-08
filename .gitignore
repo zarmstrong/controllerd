@@ -8,3 +8,5 @@ dist/
 # Runtime state: users, session key, build records, job logs.
 data/
 .env
+# The compose fixture projects' .env files are test inputs, not secrets.
+!tests/fixtures/compose/*/project/.env

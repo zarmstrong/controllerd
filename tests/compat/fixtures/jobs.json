@@ -1,0 +1,38 @@
+[
+  {
+    "created": 1790000000.5,
+    "finished": 1790000060.25,
+    "id": "20260921090000-abc123",
+    "kind": "update",
+    "repo": "/fixture/opt/stack",
+    "started": 1790000001.0,
+    "status": "succeeded",
+    "summary": "built app",
+    "title": "Update stack",
+    "user": "owner"
+  },
+  {
+    "created": 1790003600.0,
+    "finished": 1790003601.0,
+    "id": "20260921100000-def456",
+    "kind": "check",
+    "repo": "",
+    "started": 1790003600.5,
+    "status": "failed",
+    "summary": "fetch failed",
+    "title": "Check",
+    "user": "owner"
+  },
+  {
+    "created": 1790007200.0,
+    "finished": null,
+    "id": "20260921110000-0a1b2c",
+    "kind": "build",
+    "repo": "/fixture/opt/side",
+    "started": 1790007200.5,
+    "status": "running",
+    "summary": "",
+    "title": "Build side",
+    "user": "owner"
+  }
+]

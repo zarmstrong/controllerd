@@ -1,0 +1,348 @@
+{
+  "commands": {
+    "build": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_build",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": null,
+        "dest": "repo",
+        "flags": [],
+        "handler": "cmd_build",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": true,
+        "type": null
+      },
+      {
+        "default": null,
+        "dest": "services",
+        "flags": [
+          "--services"
+        ],
+        "handler": "cmd_build",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "require_clean",
+        "flags": [
+          "--require-clean"
+        ],
+        "handler": "cmd_build",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": "",
+        "dest": "helper",
+        "flags": [
+          "--helper"
+        ],
+        "handler": "cmd_build",
+        "hidden": true,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": "",
+        "dest": "expect_head",
+        "flags": [
+          "--expect-head"
+        ],
+        "handler": "cmd_build",
+        "hidden": true,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      }
+    ],
+    "check": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_check",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": false,
+        "dest": "notify",
+        "flags": [
+          "--notify"
+        ],
+        "handler": "cmd_check",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ],
+    "pull": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_pull",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": null,
+        "dest": "image",
+        "flags": [],
+        "handler": "cmd_pull",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": true,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "yes",
+        "flags": [
+          "--yes",
+          "-y"
+        ],
+        "handler": "cmd_pull",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "changelog",
+        "flags": [
+          "--changelog"
+        ],
+        "handler": "cmd_pull",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ],
+    "serve": [
+      {
+        "default": "0.0.0.0",
+        "dest": "host",
+        "flags": [
+          "--host"
+        ],
+        "handler": "cmd_serve",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": 8080,
+        "dest": "port",
+        "flags": [
+          "--port"
+        ],
+        "handler": "cmd_serve",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "int"
+      }
+    ],
+    "set-password": [
+      {
+        "default": null,
+        "dest": "username",
+        "flags": [
+          "--username"
+        ],
+        "handler": "cmd_set_password",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      }
+    ],
+    "status": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_status",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": false,
+        "dest": "no_fetch",
+        "flags": [
+          "--no-fetch"
+        ],
+        "handler": "cmd_status",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "json",
+        "flags": [
+          "--json"
+        ],
+        "handler": "cmd_status",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ],
+    "switch": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_switch",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": null,
+        "dest": "repo",
+        "flags": [],
+        "handler": "cmd_switch",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": true,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "yes",
+        "flags": [
+          "--yes",
+          "-y"
+        ],
+        "handler": "cmd_switch",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ],
+    "update": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_update",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": false,
+        "dest": "dry_run",
+        "flags": [
+          "--dry-run"
+        ],
+        "handler": "cmd_update",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "no_prompt",
+        "flags": [
+          "--no-prompt"
+        ],
+        "handler": "cmd_update",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ]
+  },
+  "prog": "controllerd",
+  "top": [
+    {
+      "dest": "help",
+      "flags": [
+        "-h",
+        "--help"
+      ]
+    },
+    {
+      "dest": "version",
+      "flags": [
+        "--version"
+      ]
+    },
+    {
+      "dest": "cmd",
+      "flags": []
+    }
+  ]
+}

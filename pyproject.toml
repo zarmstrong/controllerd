@@ -33,3 +33,6 @@ controllerd = ["templates/*.html", "static/*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+  "allow_docker_stub: the test may call the conftest's refusing `docker` stub (asserts on refusal behaviour)",
+]

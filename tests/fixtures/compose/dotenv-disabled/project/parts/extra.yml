@@ -1,0 +1,6 @@
+services:
+  side:
+    build:
+      context: ../app
+      args:
+        MODE: ${MODE:-plain}

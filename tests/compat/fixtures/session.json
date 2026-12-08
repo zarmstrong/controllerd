@@ -1,0 +1,21 @@
+{
+  "username": "owner",
+  "password": "frozen password, 0123456789",
+  "wrong_password": "frozen password, 0123456780",
+  "fingerprint": "0db4f941ddbcfb50",
+  "session_key": "frozen-session-key-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "timestamp": 1790000000,
+  "payload": {
+    "u": "owner",
+    "fp": "0db4f941ddbcfb50",
+    "csrf": "frozen-csrf-token",
+    "t": 1790000000
+  },
+  "cookie": "eyJ1IjogIm93bmVyIiwgImZwIjogIjBkYjRmOTQxZGRiY2ZiNTAiLCAiY3NyZiI6ICJmcm96ZW4tY3NyZi10b2tlbiIsICJ0IjogMTc5MDAwMDAwMH0=.arE7gA.WwX4SBlnWXwj1FOn11MiUMJ2p1g",
+  "cookie_name": "controllerd_session",
+  "cookie_path": "/",
+  "samesite": "strict",
+  "httponly": true,
+  "default_max_age": 604800,
+  "default_secure": true
+}

@@ -1,0 +1,113 @@
+{
+  "config_snapshot": "4f0780a96722a3b55dca41df9ac1408f9f633e9d060386c4c83dd5949a63f4dc",
+  "environment": {
+    "DOCKER_DEFAULT_PLATFORM": "linux/amd64",
+    "FLAVOR": "from-env",
+    "MULTI": "line one\nline two"
+  },
+  "services": {
+    "app": {
+      "build": {
+        "config_hash": "17ff7e300ef757e0",
+        "context": "/fixture/stack/app",
+        "dockerfile": "Dockerfile",
+        "extra_contexts": [
+          "/fixture/stack/assets"
+        ],
+        "remote_contexts": [
+          "https://example.com/r.git"
+        ],
+        "secret_envs": [
+          "API_KEY"
+        ],
+        "secret_files": [
+          "/fixture/stack/secret.txt"
+        ],
+        "service_contexts": [
+          "base"
+        ]
+      },
+      "config_hash": "17ff7e300ef757e0",
+      "depends_on": [
+        "db"
+      ],
+      "image": "",
+      "pull_policy": "",
+      "remote_build": false,
+      "shares": [],
+      "source": "https://github.com/example/app"
+    },
+    "base": {
+      "build": {
+        "config_hash": "7719f65642288a76",
+        "context": "/fixture/stack/base",
+        "dockerfile": "",
+        "extra_contexts": [],
+        "remote_contexts": [],
+        "secret_envs": [],
+        "secret_files": [],
+        "service_contexts": []
+      },
+      "config_hash": "7719f65642288a76",
+      "depends_on": [],
+      "image": "",
+      "pull_policy": "",
+      "remote_build": false,
+      "shares": [],
+      "source": ""
+    },
+    "db": {
+      "build": null,
+      "config_hash": "",
+      "depends_on": [],
+      "image": "postgres:16",
+      "pull_policy": "always",
+      "remote_build": false,
+      "shares": [
+        "app",
+        "base",
+        "container:other"
+      ],
+      "source": ""
+    },
+    "dollar": {
+      "build": null,
+      "config_hash": "",
+      "depends_on": [],
+      "image": "registry.example.com/x:$1",
+      "pull_policy": "",
+      "remote_build": false,
+      "shares": [],
+      "source": ""
+    },
+    "plain": {
+      "build": {
+        "config_hash": "458b7f41f9da1648",
+        "context": "/fixture/stack/plain",
+        "dockerfile": "Dockerfile",
+        "extra_contexts": [],
+        "remote_contexts": [],
+        "secret_envs": [],
+        "secret_files": [],
+        "service_contexts": []
+      },
+      "config_hash": "458b7f41f9da1648",
+      "depends_on": [],
+      "image": "",
+      "pull_policy": "",
+      "remote_build": false,
+      "shares": [],
+      "source": ""
+    },
+    "remote": {
+      "build": null,
+      "config_hash": "5037e3ed9797cdf1",
+      "depends_on": [],
+      "image": "",
+      "pull_policy": "",
+      "remote_build": true,
+      "shares": [],
+      "source": ""
+    }
+  }
+}
