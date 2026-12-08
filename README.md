@@ -222,7 +222,9 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   in `data/settings.json` (mode 600). The API key is write-only: the page
   says whether one is set and where, never what it is. A save that sends
   requests to another server (a new provider or base URL host) has to enter
-  the key again, so a key never goes anywhere it wasn't entered for. Saves
+  the key again, so a key never goes anywhere it wasn't entered for (if
+  `.env` later points elsewhere, summaries stop and say so until the key is
+  entered again). Saves
   are logged (who, and which settings, never the values). An older image
   ignores `data/settings.json` (after a rollback, `.env` applies again).
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat

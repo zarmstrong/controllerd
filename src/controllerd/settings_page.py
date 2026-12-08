@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import copy
 import re
+import threading
 import time
 import urllib.parse
 from typing import Dict, List, Tuple
 
 from . import summary
 from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, saved_key_endpoint
+from .config import endpoint as config_endpoint
 
 MAX_PER_CHECK = 1000
 MAX_TEXT = 500  # characters of a model name or base URL
@@ -43,18 +45,8 @@ class Invalid(ValueError):
 
 
 def endpoint(settings: Settings) -> str:
-    """Where requests go: scheme, host and port of the base URL (or the
-    provider's own API)."""
-    try:
-        parts = urllib.parse.urlsplit(summary.base_url(settings))
-        port = parts.port
-    except ValueError:
-        return summary.base_url(settings)
-    if not parts.hostname:
-        return summary.base_url(settings)
-    default = {"http": 80, "https": 443}.get(parts.scheme)
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
+    """Where requests go (scheme://host[:port]): what an API key is bound to."""
+    return config_endpoint(settings.ai_provider, settings.ai_base_url)
 
 
 def view(settings: Settings, store) -> dict:
@@ -139,56 +131,69 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
     }
     if wanted["ai_provider"] not in summary.PROVIDERS:
         raise Invalid(f"The provider must be one of {', '.join(summary.PROVIDERS)}")
+    # The key: the one entered now, the one saved here (with the server it
+    # was entered for), "none", or the .env one (bound to the .env server).
     action = form.get("ai_api_key_action")
+    env_endpoint = endpoint(env_settings)
+    store_key = False
     if action == "set":
         key = _text(form, "ai_api_key", MAX_KEY)
         if not key:
             raise Invalid("Enter the API key, or choose to keep the current one")
         if re.search(r"\s", key):
             raise Invalid("The API key has spaces in it")
-        wanted["ai_api_key"] = key
+        wanted["ai_api_key"], store_key, key_for = key, True, ""
     elif action == "none":
-        wanted["ai_api_key"] = ""
-    elif action == "env":
-        wanted["ai_api_key"] = env.get("ai_api_key", "")
-    elif action == "keep":
-        wanted["ai_api_key"] = settings.ai_api_key
+        wanted["ai_api_key"], store_key, key_for = "", bool(env.get("ai_api_key")), ""
+    elif action == "keep" and "ai_api_key" in saved:
+        wanted["ai_api_key"], store_key = saved["ai_api_key"], True
+        key_for = saved_key_endpoint(settings.data_dir)
+    elif action in ("keep", "env"):
+        wanted["ai_api_key"], key_for = env.get("ai_api_key", ""), env_endpoint
     else:
         raise Invalid("Unknown choice for the API key")
 
     candidate = copy.copy(settings)
     candidate.__dict__.update(wanted)
+    candidate.ai_key_problem = ""
     if wanted["ai_base_url"]:
         bad = summary.problem(candidate)
         if bad:
             raise Invalid(bad.replace("CONTROLLERD_AI_BASE_URL", "The base URL")
                           .replace("CONTROLLERD_AI_API_KEY", "the API key field"))
-    # A key goes only where it was entered for: the .env key to the .env
-    # endpoint, a key saved here to the endpoint it was saved with. Anywhere
-    # else needs it entered again (in steps too: no key and a new URL, then
-    # "use the .env key", is refused as well).
+    # A key goes only where it was entered for. Anywhere else needs it
+    # entered again (in steps too: no key and a new URL, then "use the .env
+    # key", is refused as well).
     new = endpoint(candidate)
     if action == "set":
         key_for = new
-    elif wanted["ai_api_key"] and wanted["ai_api_key"] == saved.get("ai_api_key") and action == "keep":
-        key_for = saved_key_endpoint(settings.data_dir)
-    else:
-        key_for = endpoint(env_settings)  # the .env key (or none)
     if wanted["ai_api_key"] and key_for != new:
         raise Invalid(f"Requests would go to {new}, but the API key is for {key_for or 'another server'}: "
                       "enter the API key for it again (a key isn't sent to a server it wasn't entered for), "
                       "or choose no key")
 
-    # Saved: what differs from .env (the key's "none" too). The rest follows .env.
-    values = {name: value for name, value in wanted.items() if value != env.get(name)}
-    if action == "set" and key_for != endpoint(env_settings):
-        values["ai_api_key"] = wanted["ai_api_key"]  # the .env key, entered for another server: saved with it
+    # Saved: what differs from .env; the key (and the server it's for)
+    # whenever it was entered here, even if it's the .env one. The rest
+    # follows .env.
+    values = {name: value for name, value in wanted.items() if name != "ai_api_key" and value != env.get(name)}
+    if store_key:
+        values["ai_api_key"] = wanted["ai_api_key"]
     return values, (key_for if values.get("ai_api_key") else "")
 
 
 def save(settings: Settings, store, form: dict, user: str) -> List[str]:
     """Validate and save the page's form, then apply it to settings (the
     console's live ones). Returns the labels of what changed. Raises Invalid."""
+    with _SAVING:  # the file and the live settings change together
+        return _save(settings, store, form, user)
+
+
+# One save at a time in this process: a save that wrote first can't apply
+# its (older) file after a later save applied the newer one.
+_SAVING = threading.Lock()
+
+
+def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
     before = {name: getattr(settings, name) for name in EDITABLE}
 
     def fn(_data):

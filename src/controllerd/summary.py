@@ -26,7 +26,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import engine, images
-from .config import Settings
+from .config import PROVIDERS, Settings  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
 from .procs import Cancelled, CancelToken
 from .store import Busy
 from . import registry
@@ -35,7 +35,6 @@ from .registry import RegistryError, github_repo
 FILE = "summaries.json"
 SENT_FILE = "summaries-sent.json"  # row path -> cache key of the summary a notice carried
 PROMPT_VERSION = "4"  # part of the cache key: a new prompt summarizes again
-PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
 MAX_TOKENS = 800  # of the answer
@@ -77,6 +76,8 @@ class SummaryError(Exception):
 # -- settings -------------------------------------------------------------------
 def problem(settings: Settings) -> str:
     """Why the configured settings can't work, or ""."""
+    if getattr(settings, "ai_key_problem", ""):
+        return settings.ai_key_problem
     if settings.ai_provider not in PROVIDERS:
         return f"CONTROLLERD_AI_PROVIDER must be one of {', '.join(PROVIDERS)}"
     if settings.ai_base_url:
@@ -333,6 +334,8 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
     # The key, endpoint and model of one moment: a save on the Settings page
     # meanwhile can't pair the new key with the old endpoint.
     settings = copy.copy(settings)
+    if problem(settings):  # never a request the settings rule out (a key for another server)
+        raise SummaryError(problem(settings))
     give_up = time.monotonic() + deadline
 
     def post(reasoning: bool):
@@ -413,6 +416,12 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
     so) and raised as SummaryError. retry_failed False (automatic runs):
     a failure younger than RETRY_AFTER is raised again without asking."""
     settings = copy.copy(settings)  # the Settings page may change them meanwhile
+    # The text was compiled with the settings of a moment ago: sent only if
+    # these would send the same (source repos may have been turned off).
+    if source_text(settings, row, which) != text:
+        raise SummaryError("the settings changed meanwhile; ask again")
+    if not configured(settings) or problem(settings):
+        raise SummaryError(problem(settings) or "AI summaries are off")
     key = cache_key(settings, text)
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):

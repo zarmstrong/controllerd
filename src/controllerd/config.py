@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -30,6 +31,26 @@ EDITABLE = {
     "ai_summarize_repos": ("CONTROLLERD_AI_SUMMARIZE_REPOS", bool),
     "ai_max_per_check": ("CONTROLLERD_AI_MAX_PER_CHECK", int),
 }
+
+
+# The providers' own APIs (an empty base URL means these).
+PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
+
+
+def endpoint(provider: str, base_url: str) -> str:
+    """Where requests go: scheme://host[:port] of the base URL (or the
+    provider's own API); what an API key is bound to."""
+    url = (base_url or PROVIDERS.get(provider, "")).rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return url
+    if not parts.hostname:
+        return url
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
 
 
 def _saved_file(data_dir) -> dict:
@@ -271,15 +292,32 @@ class Settings:
     # The EDITABLE fields as the environment and .env set them, before the
     # Settings page's values were laid over them (apply_saved).
     env_values: dict = field(default_factory=dict, repr=False, compare=False)
+    # Why the API key mustn't be used ("" = it may): it was entered for
+    # another server than the one requests now go to (summary.problem).
+    ai_key_problem: str = field(default="", repr=False, compare=False)
 
     def apply_saved(self) -> None:
         """Lay the Settings page's saved values over the environment's (again
         after a save: a value no longer saved goes back to the .env one)."""
         if not self.env_values:
             self.env_values = {name: getattr(self, name) for name in EDITABLE}
+        saved = read_saved(self.data_dir)
+        values = {**self.env_values, **saved}
+        # A key goes only to the server it was entered for: a key saved on the
+        # page to the one saved with it, the .env key to the .env one. Either
+        # side may have changed since (.env edited, then a restart).
+        env = self.env_values
+        if "ai_api_key" in saved:
+            key_for = saved_key_endpoint(self.data_dir)
+        else:
+            key_for = endpoint(env["ai_provider"], env["ai_base_url"])
+        now = endpoint(values["ai_provider"], values["ai_base_url"])
+        values["ai_key_problem"] = (
+            f"the API key was entered for {key_for or 'another server'}, but requests now go to {now}: "
+            "enter it again on the Settings page" if values["ai_api_key"] and key_for != now else "")
         # One dict update: a thread reading the settings meanwhile sees the
         # old values or the new ones (summary.py copies them per request).
-        self.__dict__.update({**self.env_values, **read_saved(self.data_dir)})
+        self.__dict__.update(values)
 
     @classmethod
     def from_env(cls) -> "Settings":

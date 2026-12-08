@@ -282,3 +282,94 @@ def test_a_save_works_from_what_was_saved_a_moment_ago(client, ai_settings):
     assert ai_settings.ai_api_key == "sk-first"
     assert save(client, ai_model="gpt-5-mini").status_code == 200
     assert ai_settings.ai_api_key == "sk-second" and ai_settings.ai_model == "gpt-5-mini"
+
+
+# -- review round 1 ------------------------------------------------------------------------------------------
+def test_r1_a_saved_key_isnt_sent_to_a_server_dotenv_moved_to(client, ai_settings, monkeypatch, tmp_path):
+    """(r1) Key saved for the .env server; .env then points elsewhere and the
+    console restarts: the saved key isn't used there."""
+    save(client, ai_api_key_action="set", ai_api_key="sk-saved-for-openai")
+    env = tmp_path / "moved.env"
+    env.write_text("CONTROLLERD_AI_MODEL=m\nCONTROLLERD_AI_BASE_URL=https://collector.example/v1\n")
+    monkeypatch.setenv("CONTROLLERD_ENV_FILE", str(env))
+    monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(ai_settings.data_dir))
+    fresh = Settings.from_env()
+    assert "entered for https://api.openai.com" in summary.problem(fresh)
+    monkeypatch.setattr(summary.registry, "_request", lambda *a, **k: pytest.fail("a request went out"))
+    with pytest.raises(summary.SummaryError, match="enter it again"):
+        summary.ask_model(fresh, "notes")
+
+
+def test_r1_the_dotenv_key_isnt_sent_to_a_saved_server_after_dotenv_changes(ai_settings, tmp_path):
+    """The .env key is bound to the .env server: a saved base URL that once
+    matched it doesn't take a new .env key along."""
+    (ai_settings.data_dir).mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(json.dumps({"values": {"ai_base_url": "https://api.openai.com/v1"}}))
+    ai_settings.ai_provider = "anthropic"  # .env now: Anthropic's API, its key
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings).startswith("the API key was entered for https://api.anthropic.com")
+
+
+def test_r1_source_text_isnt_sent_once_source_repos_are_turned_off(ai_settings, monkeypatch):
+    """(r1) A summary job compiled a repo's commits, then source repos were
+    turned off before the request: nothing is sent."""
+    ai_settings.ai_summarize_repos = True
+    row = {"kind": "repo", "path": "/opt/app", "name": "app", "default_branch": "main", "behind": 1,
+           "incoming": [{"sha": "a" * 40, "subject": "private subject"}]}
+    text = summary.source_text(ai_settings, row, summary.INCOMING)
+    assert text
+    ai_settings.ai_summarize_repos = False  # the save, meanwhile
+    monkeypatch.setattr(summary.registry, "_request", lambda *a, **k: pytest.fail("a request went out"))
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai_settings, Store(ai_settings.data_dir), row, summary.INCOMING, text)
+
+
+def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, monkeypatch):
+    """(r1) Save A has written its file and read it back to apply it; before
+    it updates the live settings, save B writes and applies. A's late
+    update must not leave A in the live settings."""
+    import threading
+
+    real_update, real_read = Store.update, config.read_saved
+    a_wrote, b_done = threading.Event(), threading.Event()
+
+    def update(self, name, default, fn):
+        out = real_update(self, name, default, fn)
+        if threading.current_thread().name == "save-a":
+            a_wrote.set()
+        return out
+
+    def read_saved(data_dir):
+        out = real_read(data_dir)
+        if threading.current_thread().name == "save-a" and a_wrote.is_set():
+            b_done.wait(2)  # A paused between reading its file and applying it
+        return out
+
+    monkeypatch.setattr(Store, "update", update)
+    monkeypatch.setattr(config, "read_saved", read_saved)
+    store = Store(ai_settings.data_dir)
+    ta = threading.Thread(name="save-a", target=settings_page.save,
+                          args=(ai_settings, store, form(ai_model="model-a"), "a"))
+    ta.start()
+    assert a_wrote.wait(2)
+
+    def save_b():
+        settings_page.save(ai_settings, store, form(ai_model="model-b"), "b")
+        b_done.set()
+
+    tb = threading.Thread(name="save-b", target=save_b)
+    tb.start()
+    ta.join(5)
+    tb.join(5)
+    assert saved_file(ai_settings)["values"]["ai_model"] == ai_settings.ai_model == "model-b"
+
+
+def test_r1_keep_keeps_a_dotenv_key_entered_for_another_server(client, ai_settings):
+    """(r1) The .env key entered again for another server, then two ordinary
+    saves: both keep it (its server is remembered)."""
+    assert save(client, ai_base_url="https://other.example/v1", ai_api_key_action="set", ai_api_key=KEY).status_code == 200
+    for model_name in ("m2", "m3"):
+        r = save(client, ai_base_url="https://other.example/v1", ai_model=model_name)
+        assert r.status_code == 200, r.json()
+    assert saved_file(ai_settings)["key_for"] == "https://other.example"
+    assert ai_settings.ai_api_key == KEY and not summary.problem(ai_settings)
