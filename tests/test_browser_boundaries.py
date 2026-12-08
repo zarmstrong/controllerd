@@ -1039,5 +1039,22 @@ def test_report_log_does_not_keep_the_process_alive_on_a_stuck_stderr(tmp_path):
         proc.stderr.close()
 
 
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+def test_a_listed_origin_may_act_on_any_allowed_host(settings, counters, mode):
+    """As the README states (Codex r5 found the old wording promised more):
+    the allowed origins are trusted whichever allowed Host a request names;
+    an unlisted origin for another host is refused in both modes."""
+    app = make_app(settings, allowed_hosts=[PUBLIC, "alias.example"], allowed_origins=None, host_check_mode=mode)
+    with client_for(app, "alias.example") as c:
+        assert login(c).status_code == 303
+        token = page_token(c)
+        cookie = session_cookie(c)
+    for origin, expected in ((f"https://{PUBLIC}", 202), ("https://third.example", 403)):
+        status, _, _ = run(call(app, "POST", "/api/check",
+                                headers_of(("Host", "alias.example"), ("Cookie", f"controllerd_session={cookie}"),
+                                           ("X-CSRF-Token", token), ("Origin", origin))))
+        assert status == expected, origin
+
+
 def test_body_limits_are_the_documented_ones():
     assert (boundary.BODY_LIMIT, boundary.BODY_TIMEOUT, boundary.BODY_READERS) == (16384, 5.0, 8)

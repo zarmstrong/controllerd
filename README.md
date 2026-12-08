@@ -293,13 +293,16 @@ Before a request reaches the session or any page, the console checks:
   host of `CONTROLLERD_PUBLIC_URL` (with its port if the URL names a
   non-default one). `serve` refuses to start with neither set.
 - **Origin** of state-changing requests (sign-in, sign-out and every action):
-  `Origin: null`, a repeated, malformed or non-http(s) `Origin`, or one for
-  another host gets `403` in both modes. In `enforce` mode it must also be
-  one of `CONTROLLERD_ALLOWED_ORIGINS` (unset: the origin of
-  `CONTROLLERD_PUBLIC_URL`; with neither, the connection's own scheme and the
-  request's `Host`, which never comes from forwarded headers: behind a TLS
-  proxy, set one of them). A request without `Origin` still needs its CSRF
-  token, as every action and sign-out does.
+  `Origin: null` or a repeated, malformed or non-http(s) `Origin` gets `403`
+  in both modes. Otherwise it must be one of `CONTROLLERD_ALLOWED_ORIGINS`
+  (unset: the origin of `CONTROLLERD_PUBLIC_URL`; with neither, the
+  connection's own scheme and the request's `Host`, which never comes from
+  forwarded headers: behind a TLS proxy, set one of them), whichever allowed
+  host the request names: the listed origins are all trusted to act on the
+  console. In `report` mode an unlisted origin naming the request's own host
+  is also let through (and logged); any other gets `403` in both modes. A
+  request without `Origin` still needs its CSRF token, as every action and
+  sign-out does.
 - **`CONTROLLERD_HOST_CHECK_MODE=report`** lets an unlisted `Host`, and an
   `Origin` naming the request's own host, through and logs each one to
   stderr instead (`controllerd: report mode: would refuse host '...'`; only
