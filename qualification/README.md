@@ -158,7 +158,7 @@ The workflow uploads `qualification-<run id>-<attempt>` with
 
 - `verdict` (`pass` only if every step passed), `outcome`
   (`completed`/`deadline`/`interrupted`/`aborted`: a console command timed
-  out and the console could not be killed, so the rest was skipped), `exit_code`;
+  out and the console was not confirmed stopped, so the rest was skipped), `exit_code`;
 - `revision.sha`, `run_id`, `project`;
 - `host`: Docker engine/CLI, compose, buildx, git, python, kernel, OS;
   `image_versions`: the same inside the console image, and `controllerd

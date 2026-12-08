@@ -117,19 +117,42 @@ KILL_WAIT = 10.0  # seconds for a killed console to show as stopped
 
 def kill_console(ctx: Context) -> None:
     """SIGKILL this run's console container (and with it every exec'd
-    command). If it is still running afterwards, the command may be too:
-    abort the run (the teardown kills it again first) rather than let the
-    next scenarios run beside it."""
-    res = ctx.docker("kill", CONSOLE_CONTAINER, timeout=60)
+    command). Unless Docker then confirms it is stopped (or gone), the
+    command may still run: abort the run (the teardown kills it again first)
+    rather than let the next scenarios run beside it."""
+    try:
+        res = ctx.docker("kill", CONSOLE_CONTAINER, timeout=60)
+        how = f"docker kill exit {res.code}"
+    except CommandTimeout:
+        how = "docker kill timed out"
     end = time.monotonic() + KILL_WAIT  # SIGKILL from docker kill marks it manually stopped: no restart
     while True:
-        info = ctx.inspect(CONSOLE_CONTAINER)
-        if info is None or not (info.get("State") or {}).get("Running") or time.monotonic() >= end:
+        running = _console_running(ctx)
+        if running is False or time.monotonic() >= end:
             break
         time.sleep(0.5)
-    if info is not None and (info.get("State") or {}).get("Running"):
-        raise RunAborted(f"a command in the console timed out and the console could not be killed "
-                         f"(docker kill exit {res.code}); not running further scenarios beside it")
+    if running is not False:
+        state = "still running" if running else "its state could not be read"
+        raise RunAborted(f"a command in the console timed out and the console was not confirmed stopped "
+                         f"({how}; {state}); not running further scenarios beside it")
+
+
+def _console_running(ctx: Context):
+    """True/False from a successful inspect (False also when it no longer
+    exists); None when Docker can't tell (inspect failed or timed out)."""
+    try:
+        res = ctx.docker("container", "inspect", "--", CONSOLE_CONTAINER, timeout=30, quiet=True)
+    except CommandTimeout:
+        return None
+    if not res.ok:
+        return False if "no such container" in (res.err + res.out).lower() else None
+    try:
+        items = json.loads(res.out or "[]")
+    except ValueError:
+        return None
+    if not items:
+        return None
+    return bool((items[0].get("State") or {}).get("Running"))
 
 
 def package_digests(ctx: Context) -> Tuple[str, str]:
@@ -475,7 +498,8 @@ def self_update_helper(ctx: Context) -> str:
     built from that commit (its README and package match the checkout), with
     users.json and session.key byte-identical with the same modes, the same
     run.lock inode, the session cookie from bootstrap_login still accepted
-    through the proxy (which re-resolves the console's new address), its
+    through the proxy (the detail says whether the console's address
+    changed, i.e. whether the proxy's DNS re-resolution was exercised), its
     build record naming the commit, and the other services (qjob, qtfd,
     qproxy, and qapp once update_service passed) untouched. A
     tar of data/ from before the update is kept as the rollback archive."""
@@ -487,6 +511,7 @@ def self_update_helper(ctx: Context) -> str:
     lock_inode = lock.stat().st_ino
     old = ctx.inspect(CONSOLE_CONTAINER) or {}
     old_id, old_image = old.get("Id", ""), old.get("Image", "")
+    old_ip = ctx.container_ip(old, ctx.default_network())
     watched = self_update_bystanders(ctx)
     before = bystanders(ctx, watched)
 
@@ -551,9 +576,15 @@ def self_update_helper(ctx: Context) -> str:
     ip = ctx.container_ip(ctx.inspect(CONSOLE_CONTAINER) or {}, ctx.default_network())
     expect_health(ip, 8080, "console")
     retry(lambda: expect_health("127.0.0.1", ctx.proxy_port, "proxy"), 60, ctx)
+    # Docker may give the new container the old address; then the proxy's
+    # DNS re-resolution was not exercised, and the result must say so.
+    moved = ip != old_ip
+    ctx.facts["console_address_changed"] = moved
+    address = ("console address changed, the proxy reached the new one" if moved else
+               "console kept its address (proxy DNS re-resolution not exercised)")
     check_bystanders(ctx, before, "the self-update")
     return (f"helper {', '.join(sorted(names))} rebuilt the console at {new[:12]}: image {old_image[:19]} -> "
-            f"{new_image[:19]}, healthy; data files, modes and run.lock inode unchanged; {page}; "
+            f"{new_image[:19]}, healthy; data files, modes and run.lock inode unchanged; {page}; {address}; "
             f"{', '.join(watched)} untouched" + ("" if "qapp" in watched else " (qapp not checked: update_service did not pass)"))
 
 

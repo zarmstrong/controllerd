@@ -181,8 +181,17 @@ def execute(
     except RunAborted:
         outcome = "aborted"  # exits EXIT_FAIL: the verdict is fail
     finally:
-        if signals is not None:
-            signals.disarm()
+        # A signal (or the alarm) landing as the run enters this block must
+        # not skip the teardown: the handlers raise once, so retry the disarm.
+        while True:
+            try:
+                if signals is not None:
+                    signals.disarm()
+                break
+            except Interrupted:
+                outcome = "interrupted"
+            except DeadlineExceeded:
+                outcome = "deadline"
         # The teardown gets its own budget: the run's deadline may be spent.
         budget = Deadline(teardown_seconds)
         ctx.deadline = budget

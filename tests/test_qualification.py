@@ -1008,10 +1008,75 @@ def test_a_console_that_survives_the_kill_aborts_the_run(tmp_path, monkeypatch):
     code, doc = execute(tmp_path, d, ctx, reg)
     st = steps(doc)
     assert ran == ["stuck"], "a scenario ran beside a command that could not be stopped"
-    assert st["stuck"]["status"] == FAIL and "could not be killed" in st["stuck"]["detail"]
+    assert st["stuck"]["status"] == FAIL and "not confirmed stopped" in st["stuck"]["detail"]  # wording: r6
     assert st["after"]["status"] == SKIP
     assert code == errors.EXIT_FAIL and doc["verdict"] == FAIL and doc["outcome"] == "aborted"
     assert "teardown" in st
+
+
+def test_kill_console_needs_docker_to_confirm_the_stop(tmp_path, monkeypatch):
+    """Codex r6: a failed inspect is not a confirmation that the console
+    stopped, and a docker kill that times out must not escape as a plain
+    timeout (which lets the next scenarios run)."""
+    monkeypatch.setattr(scenarios, "KILL_WAIT", 0.0, raising=False)
+
+    def ctx_with(kill, inspect):
+        d = FakeDaemon()
+        populate_run(d)
+        d.handlers.append((lambda a: a[1:2] == ["kill"], kill))
+        d.handlers.append((lambda a: a[1:3] == ["container", "inspect"], inspect))
+        return make_ctx(tmp_path, d)
+
+    def kill_fails(a, _i):
+        return Result(a, 1, "", "Error response from daemon: cannot kill")
+
+    def kill_hangs(a, _i):
+        raise errors.CommandTimeout("docker kill controllerd ... timed out after 60s")
+
+    def inspect_fails(a, _i):
+        return Result(a, 1, "", "Cannot connect to the Docker daemon")
+
+    def inspect_stopped(a, _i):
+        return Result(a, 0, json.dumps([{"Id": "c-console", "State": {"Running": False, "Status": "exited"}}]), "")
+
+    def inspect_gone(a, _i):
+        return Result(a, 1, "", "Error response from daemon: No such container: controllerd")
+
+    with pytest.raises(errors.RunAborted, match="could not be read"):
+        scenarios.kill_console(ctx_with(kill_fails, inspect_fails))
+    with pytest.raises(errors.RunAborted, match="docker kill timed out"):
+        scenarios.kill_console(ctx_with(kill_hangs, inspect_fails))
+    scenarios.kill_console(ctx_with(kill_hangs, inspect_stopped))  # confirmed stopped: fine
+    scenarios.kill_console(ctx_with(kill_fails, inspect_gone))  # gone: fine
+
+
+def test_a_signal_entering_the_teardown_does_not_skip_it(tmp_path):
+    """Codex r6: SIGTERM landing as execute() enters its finally (before the
+    disarm) must not skip the teardown."""
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+
+    class LateSignal(qmain.Signals):
+        fired = False
+
+        def disarm(self):
+            if not self.fired:
+                self.fired = True
+                self.handler(signal.SIGTERM, None)  # as if delivered right here
+            super().disarm()
+
+    removed = []
+
+    def remove(c):
+        removed.append(True)
+        return teardown.teardown(c)
+
+    reg = local_registry(("fine", lambda c: "ok", ()))
+    code, doc = execute(tmp_path, d, ctx, reg, signals=LateSignal(), remove=remove)
+    assert removed, "the teardown was skipped"
+    assert doc["outcome"] == "interrupted" and code == errors.EXIT_INTERRUPTED
+    assert steps(doc)["teardown_scope"]["status"] == PASS
 
 
 def test_verify_scope_catches_a_recorded_image_that_could_not_be_removed(tmp_path):
