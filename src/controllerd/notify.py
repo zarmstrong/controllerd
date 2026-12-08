@@ -8,7 +8,7 @@ import time
 import urllib.request
 from typing import Optional, List, Tuple
 
-from . import engine, images
+from . import engine, images, summary
 from .config import Settings
 from .procs import CancelToken, LogFn
 from .store import Store
@@ -121,12 +121,22 @@ def forget_resolved(store: Store, snapshot: dict, paths, cancel: Optional[Cancel
         store.update("notified.json", {}, prune)
 
 
-def _line(repo: dict) -> str:
+def _line(repo: dict, ai: Optional[dict] = None) -> str:
     line = _state_line(repo)
     error = repo.get("error") or ""
     if error and error not in line:
         line += f" (check failed: {error})"
+    if ai:
+        # The AI summary as sub-bullets under the row's own line.
+        line += "".join(f"\n  - {_plain(text)}" for text in summary.lines(ai))
     return line
+
+
+def _plain(text: str) -> str:
+    """Model-written text for a notice: one line, no code spans or mentions
+    (allowed_mentions blocks pings; this keeps the text readable too)."""
+    text = " ".join(str(text).split()).replace("`", "'")
+    return text.replace("@", "@\u200b")
 
 
 def _state_line(repo: dict) -> str:
@@ -159,8 +169,9 @@ def _state_line(repo: dict) -> str:
 MAX_MESSAGE = 1900  # Discord allows 2000 characters
 
 
-def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[dict]]]:
-    """Messages of at most MAX_MESSAGE characters, each with the repos it covers."""
+def format_messages(items: List[dict], public_url: str, summaries: Optional[dict] = None) -> List[Tuple[str, List[dict]]]:
+    """Messages of at most MAX_MESSAGE characters, each with the repos it
+    covers. summaries: path -> AI summary, shown under the row's line."""
     header = "**controllerd: updates available**"
     footer = f"Build from the console: <{public_url}>" if public_url else ""
     room = MAX_MESSAGE - len(header) - len(footer) - 2
@@ -176,7 +187,7 @@ def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[
             repos.clear()
 
     for repo in items:
-        line = _line(repo)
+        line = _line(repo, (summaries or {}).get(repo["path"]))
         if len(line) > room:
             line = line[: room - 3] + "..."
         if size + len(line) + 1 > room:
@@ -189,8 +200,8 @@ def format_messages(items: List[dict], public_url: str) -> List[Tuple[str, List[
     return messages
 
 
-def format_message(items: List[dict], public_url: str) -> str:
-    return "\n\n".join(text for text, _ in format_messages(items, public_url))
+def format_message(items: List[dict], public_url: str, summaries: Optional[dict] = None) -> str:
+    return "\n\n".join(text for text, _ in format_messages(items, public_url, summaries))
 
 
 def send_discord(url: str, content: str) -> None:
@@ -256,7 +267,13 @@ def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender
             log(f"{len(items)} repo(s) with new updates; Discord notifications are not configured")
             return 0
         sent: List[dict] = []
-        for text, repos in format_messages(items, settings.public_url):
+        try:
+            # Only with automatic summaries on (those made at this check).
+            ai = summary.for_rows(settings, store, items)
+        except Exception as exc:  # noqa: BLE001 - a notice goes out without them
+            log(f"AI summaries left out of the notice: {type(exc).__name__}")
+            ai = {}
+        for text, repos in format_messages(items, settings.public_url, ai):
             if cancel.cancelled:
                 log("Cancelled: the remaining notices go out with the next check")
                 break

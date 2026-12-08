@@ -23,12 +23,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, images, notify
+from . import __version__, engine, images, notify, summary
 from .auth import MAX_USERNAME, RateLimiter, Users
 from .config import Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
-from .procs import CancelToken
+from .procs import Cancelled, CancelToken
 from .store import Busy, Store
 
 HERE = Path(__file__).resolve().parent
@@ -136,12 +136,43 @@ class Console:
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
         snap = ops.check(fetch=True)
+        self._auto_summarize(ctx, snap)
         notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
         summary = f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
         new_images = sum(1 for r in snap.get("images") or [] if r["state"] in (images.UPDATE, images.RESTART))
         if new_images:
             summary += f", {new_images} new image(s)"
         return summary
+
+    def _auto_summarize(self, ctx: JobContext, snap: dict) -> None:
+        """AI summaries at check time (CONTROLLERD_AI_AUTO_SUMMARIZE=1),
+        before the notice that shows them. Never fails the check."""
+        try:
+            summary.auto_summarize(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the check's own outcome stands
+            ctx.log(f"AI summaries skipped: {type(exc).__name__}")
+
+    def job_summarize(self, target: str):
+        def fn(ctx: JobContext):
+            snap = self.store.snapshot() or {}
+            found = summary.find(self.settings, snap, target)
+            if found is None:
+                return JobResult(False, "nothing to summarize for it in the last check")
+            row, which, text = found
+            ctx.log(f"Asking {self.settings.ai_model} for a summary of {row.get('name') or row['path']} "
+                    f"({len(text)} characters of changelog) ...")
+            try:
+                entry = summary.summarize(self.settings, self.store, row, which, text, cancel=ctx.cancel)
+            except summary.SummaryError as exc:
+                ctx.log(f"Failed: {exc}")
+                return JobResult(False, str(exc))
+            for line in summary.lines(entry["summary"]):
+                ctx.log("  " + line)
+            return "summarized"
+
+        return fn
 
     def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
@@ -443,6 +474,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "csrf": request.session.get("csrf", ""),
             "self_service": settings.self_service,
             "check_interval": settings.check_interval,
+            "ai": summary.view(settings, console.store, snap),
         }
 
     @app.get("/", response_class=HTMLResponse)
@@ -515,6 +547,29 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             if row is None:
                 return JSONResponse({"error": "Unknown image; run a check first"}, status_code=404)
             return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"])
+
+        return await asyncio.to_thread(act)
+
+    @app.post("/api/summarize")
+    async def api_summarize(request: Request):
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, ValueError):
+            body = {}
+
+        def act():
+            require_user(request)
+            if not summary.configured(settings):
+                return JSONResponse({"error": "AI summaries aren't set up (CONTROLLERD_AI_MODEL)"}, status_code=409)
+            if summary.problem(settings):
+                return JSONResponse({"error": summary.problem(settings)}, status_code=409)
+            target = str(body.get("target", "")) if isinstance(body, dict) else ""
+            found = summary.find(settings, console.store.snapshot(), target)
+            if found is None:
+                return JSONResponse({"error": "Nothing to summarize there; run a check first"}, status_code=404)
+            row = found[0]
+            return start(request, "summarize", f"AI summary: {row.get('name') or row['path']}",
+                         console.job_summarize(target), repo=row["path"])
 
         return await asyncio.to_thread(act)
 

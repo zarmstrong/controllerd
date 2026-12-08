@@ -205,6 +205,39 @@ are only shown in the console.
 The console's tabs split the list: **All**, **Built from source** and
 **Images**.
 
+## AI summaries
+
+Optionally, a model summarizes a changelog into a few bullets above the raw
+notes: notable changes, breaking changes or migrations, security fixes and a
+one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
+**AI summary**, and the raw notes stay one click below it.
+
+- **Off** unless `CONTROLLERD_AI_MODEL` is set, plus `CONTROLLERD_AI_API_KEY`
+  or `CONTROLLERD_AI_BASE_URL` (a local model may need no key). Without them
+  the console, the CLI and the notices work as before.
+- **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
+  Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
+  Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
+  `anthropic` speaks Anthropic's Messages API.
+- **What's sent:** only the compiled changelog (release notes, commit
+  subjects, the two versions and the source repo's name), cut to about 24,000
+  characters. Never the compose file, `.env` or anything else from the host.
+  Source repos' incoming commit subjects are sent only with
+  `CONTROLLERD_AI_SUMMARIZE_REPOS=1`, since some repos are private.
+- **When:** by default only on demand, with a **Summarize** button on each
+  changelog (new images, newer version tags, and repos when enabled). With
+  `CONTROLLERD_AI_AUTO_SUMMARIZE=1`, every check also summarizes the rows a
+  notice is about (new images, and repos with new commits when enabled), at
+  most `CONTROLLERD_AI_MAX_PER_CHECK` (10) new ones per check, and the Discord
+  notice shows each row's summary as bullets. With it off, notices are
+  unchanged.
+- **Cache:** summaries are kept in `data/summaries.json` by a hash of exactly
+  what was sent and the model, so an unchanged changelog is never sent again.
+  A failed summary leaves the raw notes and says why; a check tries it again
+  after an hour, or click **Try again**.
+- Requests go out directly (no proxy), are bounded to 120 seconds each and
+  stop when the job is cancelled. A failure never fails the check.
+
 ## CLI
 
 Runs on the host's `python3` with only the standard library:
@@ -263,9 +296,16 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_SESSION_MAX_AGE` | `604800` | session lifetime in seconds |
 | `CONTROLLERD_CHECK_IMAGES` | `1` | also check services that run registry images |
 | `CONTROLLERD_GITHUB_TOKEN` | empty | GitHub token for image changelogs (raises the 60/hour API limit) |
+| `CONTROLLERD_AI_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API) or `anthropic`; see "AI summaries" |
+| `CONTROLLERD_AI_BASE_URL` | empty | API base URL; empty = the provider's own (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`) |
+| `CONTROLLERD_AI_API_KEY` | empty | API key (optional for a local endpoint) |
+| `CONTROLLERD_AI_MODEL` | empty | model name, e.g. `gpt-4o-mini`; empty turns AI summaries off |
+| `CONTROLLERD_AI_AUTO_SUMMARIZE` | `0` | summarize at every check and show the summaries in Discord notices |
+| `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit subjects to the model |
+| `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
 
 `data/` (git-ignored) holds users, the session key, build records, the last
-snapshot and job logs. It must be the same path on the host and in the
+snapshot, AI summaries and job logs. It must be the same path on the host and in the
 container (`/opt/controllerd/data`).
 
 ## Development

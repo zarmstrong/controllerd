@@ -328,6 +328,7 @@
       // Read the action before asking: a refresh may replace the button meanwhile.
       let url = btn.dataset.endpoint || "/api/repo/" + btn.dataset.action;
       let body = btn.dataset.repo ? { repo: btn.dataset.repo } : {};
+      if (btn.dataset.target) body = { target: btn.dataset.target };
       if (btn.dataset.image) { url = "/api/image/pull"; body = { ref: btn.dataset.image }; }
       // Not disabled while asking (ask() already allows one dialog at a time):
       // a disabled button can't take the focus back when the dialog closes.

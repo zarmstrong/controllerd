@@ -1,4 +1,5 @@
 {% from "_icons.html" import icon %}
+{% from "_ai.html" import ai_summary %}
 {% macro releases_list(cl, key) %}
   {% if cl.releases %}
   <div class="releases">
@@ -59,6 +60,7 @@
       </ul>
       {% endif %}
       {% if cl %}
+      {{ ai_summary(ai, i.path ~ "#changelog") }}
       <details class="incoming changelog" data-key="cl:{{ i.ref }}">
         <summary class="disclosure">{{ icon("chevron", "chev") }}{{ icon("notes") }}<span>
           What changed{% if cl.from or cl.to %}: {{ cl.from or '?' }} → {{ cl.to or '?' }}{% endif %}
@@ -96,6 +98,7 @@
           {% if tc and tc.releases %} · {{ tc.releases|length }} version{{ 's' if tc.releases|length != 1 }} up to {{ i.newer_tags[0] }}{% endif %}</span>
         </summary>
         <p class="muted pad">Moving to another tag means changing <code>image:</code> in the compose file; controllerd only pulls the tag it is given.</p>
+        {{ ai_summary(ai, i.path ~ "#tag_changelog") }}
         {% if tc %}
           {% if tc.notes or tc.error %}
           <ul class="repo-notes">

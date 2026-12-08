@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -213,6 +213,19 @@ class Settings:
     check_images: bool = True
     # Optional GitHub token for image changelogs (raises the API's 60/hour limit).
     github_token: str = ""
+    # AI summaries of changelogs (summary.py): off unless a model is set,
+    # plus an API key or a base URL (a local endpoint may need no key).
+    ai_provider: str = "openai"  # openai (any OpenAI-compatible API) or anthropic
+    ai_base_url: str = ""  # empty: the provider's own API
+    ai_api_key: str = field(default="", repr=False)
+    ai_model: str = ""
+    # Summarize at check time (and put the summaries in Discord notices);
+    # otherwise only when asked from the console.
+    ai_auto: bool = False
+    # Also send source repos' incoming commit subjects (private repos included).
+    ai_summarize_repos: bool = False
+    # New summaries one check may ask for (the rest wait for the next check).
+    ai_max_per_check: int = 10
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -235,4 +248,11 @@ class Settings:
             remote=_get("CONTROLLERD_REMOTE", "origin"),
             check_images=_env_bool("CONTROLLERD_CHECK_IMAGES", True),
             github_token=_get("CONTROLLERD_GITHUB_TOKEN", "").strip(),
+            ai_provider=_get("CONTROLLERD_AI_PROVIDER", "").strip().lower() or "openai",
+            ai_base_url=_get("CONTROLLERD_AI_BASE_URL", "").strip().rstrip("/"),
+            ai_api_key=_get("CONTROLLERD_AI_API_KEY", "").strip(),
+            ai_model=_get("CONTROLLERD_AI_MODEL", "").strip(),
+            ai_auto=_env_bool("CONTROLLERD_AI_AUTO_SUMMARIZE", False),
+            ai_summarize_repos=_env_bool("CONTROLLERD_AI_SUMMARIZE_REPOS", False),
+            ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10),
         )

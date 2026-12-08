@@ -1,0 +1,33 @@
+{% from "_icons.html" import icon %}
+{# The AI summary of one changelog (summary.py), or a button that asks for one. #}
+{% macro ai_summary(ai, target) %}
+  {% if ai and ai.on and target in ai.rows %}
+  {% set e = ai.rows[target] %}
+  {% set s = e.summary %}
+  {% if s %}
+  <section class="ai-summary ai-{{ s.safe }}" aria-label="AI summary">
+    <p class="ai-head">
+      <span class="pill ai-pill" title="Written by {{ e.model }} from the changelog below; check the notes before relying on it">AI summary</span>
+      <span class="ai-safe">Safe to update: {{ s.safe }}</span>
+      {% if s.hint %}<span class="ai-hint">{{ s.hint }}</span>{% endif %}
+    </p>
+    {% if s.breaking or s.security or s.notable %}
+    <ul class="ai-list">
+      {% for t in s.breaking %}<li class="ai-breaking"><strong>Breaking:</strong> {{ t }}</li>{% endfor %}
+      {% for t in s.security %}<li class="ai-security"><strong>Security:</strong> {{ t }}</li>{% endfor %}
+      {% for t in s.notable %}<li>{{ t }}</li>{% endfor %}
+    </ul>
+    {% endif %}
+    <p class="muted ai-foot">{{ e.model }}{% if e.at %} · <time data-ts="{{ e.at|int }}" title="{{ e.at|clocktime }}">{{ e.at|reltime }}</time>{% endif %} · the raw notes are below</p>
+  </section>
+  {% elif ai.problem %}
+  <p class="muted ai-off">AI summaries are off: {{ ai.problem }}</p>
+  {% else %}
+  <div class="ai-ask">
+    {% if e.error %}<span class="ai-failed">AI summary failed: {{ e.error }}</span>{% endif %}
+    <button class="btn btn-secondary btn-sm" data-endpoint="/api/summarize" data-target="{{ target }}"
+            title="Send this changelog (and nothing else) to {{ ai.model }} for a short summary">{{ icon("notes") }}<span>{{ 'Try again' if e.error else 'Summarize' }}</span></button>
+  </div>
+  {% endif %}
+  {% endif %}
+{% endmacro %}
