@@ -76,8 +76,8 @@ class SummaryError(Exception):
 # -- settings -------------------------------------------------------------------
 def problem(settings: Settings) -> str:
     """Why the configured settings can't work, or ""."""
-    if getattr(settings, "ai_key_problem", ""):
-        return settings.ai_key_problem
+    if getattr(settings, "ai_settings_problem", ""):
+        return settings.ai_settings_problem
     if settings.ai_provider not in PROVIDERS:
         return f"CONTROLLERD_AI_PROVIDER must be one of {', '.join(PROVIDERS)}"
     if settings.ai_base_url:

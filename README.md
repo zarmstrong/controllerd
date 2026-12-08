@@ -225,7 +225,10 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   the key again, so a key never goes anywhere it wasn't entered for (if
   `.env` later points elsewhere, summaries stop and say so until the key is
   entered again). Saves
-  are logged (who, and which settings, never the values). An older image
+  are logged (who, and which settings, never the values). If
+  `data/settings.json` is there but can't be read, AI summaries pause (the
+  page says why) rather than falling back to `.env`, which could turn back on
+  something the page turned off; saving the page again repairs it. An older image
   ignores `data/settings.json` (after a rollback, `.env` applies again).
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local

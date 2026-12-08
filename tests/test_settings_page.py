@@ -189,6 +189,7 @@ def test_an_unreadable_file_falls_back_to_env(ai_settings):
         ai_settings.apply_saved()
         assert ai_settings.ai_model == "gpt-4o-mini" and ai_settings.ai_auto is False
         assert ai_settings.ai_max_per_check == 10
+        assert summary.problem(ai_settings) == config.BROKEN  # paused: the saved choices are unknown
 
 
 def test_the_page_shows_where_values_come_from(client, ai_settings):
@@ -338,7 +339,7 @@ def test_r1_a_late_apply_cant_roll_the_live_settings_back(client, ai_settings, m
         if threading.current_thread().name == "save-a":
             a_wrote.set()
 
-    def saved_state(data_dir):
+    def saved_state(data_dir):  # noqa: F811
         out = real_read(data_dir)
         if threading.current_thread().name == "save-a" and a_wrote.is_set():
             b_done.wait(2)  # A paused between reading its file and applying it
@@ -381,7 +382,7 @@ def test_r2_the_key_and_its_server_come_from_one_read(ai_settings, monkeypatch):
     ai_settings.ai_base_url = "https://b.example/v1"  # .env, after an edit
     docs = iter([{"values": {"ai_api_key": "key-A"}, "key_for": "https://a.example"},
                  {"values": {"ai_api_key": "key-B"}, "key_for": "https://b.example"}])
-    monkeypatch.setattr(config, "_saved_file", lambda _d: next(docs))
+    monkeypatch.setattr(config, "_saved_file", lambda _d: (next(docs), False))
     ai_settings.apply_saved()
     assert ai_settings.ai_api_key == "key-A" and "entered for https://a.example" in summary.problem(ai_settings)
 
@@ -452,8 +453,8 @@ def test_r10_a_malformed_url_never_lands_in_a_message(ai_settings, url):
         {"values": {"ai_api_key": "k"}, "key_for": "https://api.openai.com"}))
     ai_settings.ai_base_url = url
     ai_settings.apply_saved()
-    assert ai_settings.ai_key_problem and "SECRET" not in ai_settings.ai_key_problem
-    assert "private" not in ai_settings.ai_key_problem and "invalid URL" in ai_settings.ai_key_problem
+    assert ai_settings.ai_settings_problem and "SECRET" not in ai_settings.ai_settings_problem
+    assert "private" not in ai_settings.ai_settings_problem and "invalid URL" in ai_settings.ai_settings_problem
     assert config.endpoint("openai", url) != config.endpoint("openai", url + "x")
 
 
@@ -473,6 +474,7 @@ def test_r11_a_read_error_falls_back_to_env(ai_settings, monkeypatch):
     monkeypatch.setattr(config, "read_text", boom)
     ai_settings.apply_saved()
     assert ai_settings.ai_model == "gpt-4o-mini" and config.read_saved(ai_settings.data_dir) == {}
+    assert summary.problem(ai_settings) == config.BROKEN
 
 
 # -- review round 12 -----------------------------------------------------------------------------------------
@@ -500,3 +502,39 @@ def test_r13_a_save_reloads_even_without_session_storage():
     ok = js[js.index("if (!res.ok)"):js.index("} catch (err) {")]
     assert re.search(r"try \{\s*sessionStorage\.setItem", ok) and "location.reload();" in ok
     assert ok.index("sessionStorage.setItem") < ok.index("} catch (_)") < ok.index("location.reload();")
+
+
+# -- review round 14 -----------------------------------------------------------------------------------------
+def test_r14_an_unreadable_file_pauses_summaries_instead_of_reverting_to_env(ai_settings, monkeypatch):
+    """(r14) Source repos on in .env, turned off here; the file then can't be
+    read: .env's "on" must not come back into force. Summaries pause."""
+    ai_settings.ai_summarize_repos = ai_settings.ai_auto = True  # .env
+    ai_settings.apply_saved()
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(json.dumps(
+        {"values": {"ai_summarize_repos": False, "ai_auto": False}}))
+    ai_settings.apply_saved()
+    assert not ai_settings.ai_summarize_repos
+
+    def boom(_path):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(config, "read_text", boom)
+    now = summary.current(ai_settings)  # what a scheduled check works with
+    # Never "repos on" with summaries enabled: .env's value is back, but paused.
+    assert not (now.ai_summarize_repos and now.ai_auto and summary.enabled(now))
+    assert summary.problem(now) == config.BROKEN
+
+
+def test_r14_a_save_isnt_reported_as_failed_when_the_log_cant_be_written(client, ai_settings, monkeypatch):
+    class Closed:
+        def write(self, _s):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    import sys
+    monkeypatch.setattr(sys, "stderr", Closed())
+    r = save(client, ai_model="gpt-5-mini")
+    assert r.status_code == 200 and ai_settings.ai_model == "gpt-5-mini"

@@ -59,32 +59,50 @@ def endpoint(provider: str, base_url: str) -> str:
 
 def read_saved_file(data_dir) -> dict:
     """The whole Settings-page file ({} if missing, unreadable or not JSON)."""
-    return _saved_file(data_dir)
+    return _saved_file(data_dir)[0]
 
 
-def _saved_file(data_dir) -> dict:
+BROKEN = ("data/settings.json can't be read, so the Settings page's choices aren't known: "
+          "AI summaries are paused until it's saved again (or removed)")
+
+
+def _saved_file(data_dir) -> tuple:
+    """(the file's data, broken): broken when it's there but can't be read
+    or isn't what this writes. Then the saved choices are unknown, and
+    falling back to .env could turn back on what the page turned off
+    (source repos, automatic summaries): summaries pause instead."""
+    path = Path(data_dir) / SETTINGS_FILE
     try:
-        text = read_text(str(Path(data_dir) / SETTINGS_FILE))
-    except OSError:  # a read error after opening (EIO): as if there were none
-        return {}
+        text = read_text(str(path))
+    except OSError:  # a read error after opening (EIO)
+        return {}, True
+    if text is None:
+        return {}, os.path.lexists(path)  # missing: nothing saved; there but unreadable: broken
     try:
-        data = json.loads(text) if text else {}
+        data = json.loads(text)
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return {}, True
+    if not isinstance(data, dict) or not isinstance(data.get("values", {}), dict):
+        return {}, True
+    values = data.get("values", {})
+    for name, value in values.items():
+        kind = EDITABLE.get(name, (None, None))[1]
+        if kind is not None and type(value) is not kind:  # noqa: E721 - bool isn't an int here
+            return {}, True
+    return data, False
 
 
 def read_saved(data_dir) -> dict:
-    """The Settings page's saved values (field -> value). Anything unreadable
-    or of the wrong type is left out: that field keeps its .env value."""
-    return _values(_saved_file(data_dir))
+    """The Settings page's saved values (field -> value); {} if the file is
+    missing or broken (see saved_state)."""
+    return _values(_saved_file(data_dir)[0])
 
 
 def saved_state(data_dir) -> tuple:
-    """(values, the endpoint the saved key is for), from one read."""
-    data = _saved_file(data_dir)
+    """(values, the endpoint the saved key is for, broken), from one read."""
+    data, broken = _saved_file(data_dir)
     key_for = data.get("key_for")
-    return _values(data), key_for if isinstance(key_for, str) else ""
+    return _values(data), key_for if isinstance(key_for, str) else "", broken
 
 
 def _values(data: dict) -> dict:
@@ -311,7 +329,7 @@ class Settings:
     env_values: dict = field(default_factory=dict, repr=False, compare=False)
     # Why the API key mustn't be used ("" = it may): it was entered for
     # another server than the one requests now go to (summary.problem).
-    ai_key_problem: str = field(default="", repr=False, compare=False)
+    ai_settings_problem: str = field(default="", repr=False, compare=False)
 
     def apply_saved(self) -> None:
         """Lay the Settings page's saved values over the environment's (again
@@ -319,7 +337,7 @@ class Settings:
         if not self.env_values:
             self.env_values = {name: getattr(self, name) for name in EDITABLE}
         # One read of the file: its values and the key's server belong together.
-        saved, saved_key_for = saved_state(self.data_dir)
+        saved, saved_key_for, broken = saved_state(self.data_dir)
         values = {**self.env_values, **saved}
         # A key goes only to the server it was entered for: a key saved on the
         # page to the one saved with it, the .env key to the .env one. Either
@@ -330,9 +348,11 @@ class Settings:
         else:
             key_for = endpoint(env["ai_provider"], env["ai_base_url"])
         now = endpoint(values["ai_provider"], values["ai_base_url"])
-        values["ai_key_problem"] = (
+        values["ai_settings_problem"] = (
             f"the API key was entered for {key_for or 'another server'}, but requests now go to {now}: "
             "enter it again on the Settings page" if values["ai_api_key"] and key_for != now else "")
+        if broken:
+            values["ai_settings_problem"] = BROKEN
         # One dict update: a thread reading the settings meanwhile sees the
         # old values or the new ones (summary.py copies them per request).
         self.__dict__.update(values)

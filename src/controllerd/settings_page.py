@@ -119,7 +119,7 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
     env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
     env_settings = copy.copy(settings)
     env_settings.__dict__.update(env)
-    saved, saved_key_for = saved_state(settings.data_dir)
+    saved, saved_key_for, _broken = saved_state(settings.data_dir)  # broken: replaced by this save
     wanted = {
         "ai_provider": _text(form, "ai_provider").lower(),
         "ai_base_url": _text(form, "ai_base_url").rstrip("/"),
@@ -154,7 +154,7 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
 
     candidate = copy.copy(settings)
     candidate.__dict__.update(wanted)
-    candidate.ai_key_problem = ""
+    candidate.ai_settings_problem = ""
     if wanted["ai_base_url"]:
         bad = summary.problem(candidate)
         if bad:
@@ -195,8 +195,8 @@ _SAVING = threading.Lock()
 def _key_state(settings: Settings) -> tuple:
     """What decides whether (and where) the key may be used, besides the
     fields themselves: where it's saved, the server it's for, a block."""
-    values, key_for = saved_state(settings.data_dir)
-    return ("ai_api_key" in values, values.get("ai_api_key"), key_for, settings.ai_key_problem)
+    values, key_for, _broken = saved_state(settings.data_dir)
+    return ("ai_api_key" in values, values.get("ai_api_key"), key_for, settings.ai_settings_problem)
 
 
 KEY_NOTES = {"set": "entered again", "env": "the .env one", "none": "none", "keep": "kept"}

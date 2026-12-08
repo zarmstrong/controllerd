@@ -512,7 +512,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": f"Couldn't save the settings: {type(exc).__name__}"}, status_code=500)
             if changed:
                 # Which settings, never their values (the key is one of them).
-                print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)
+                try:
+                    print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass  # a log that can't be written mustn't turn a done save into an error
             return JSONResponse({"ok": True, "changed": changed})
 
         return await asyncio.to_thread(act)
