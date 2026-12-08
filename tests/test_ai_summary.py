@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from controllerd import cli, engine, images, notify, summary
+from controllerd import cli, engine, images, notify, registry, summary
 from controllerd.config import Settings
 from controllerd.procs import Cancelled, CancelToken
 from controllerd.store import Store
@@ -66,8 +66,14 @@ class FakeModel:
         self.server.server_close()
 
 
+# The real request function, bound before conftest's guard replaces it: these
+# tests talk to loopback fake APIs only (conftest's socket guard still applies).
+REAL_REQUEST = registry._request
+
+
 @pytest.fixture
-def model():
+def model(monkeypatch):
+    monkeypatch.setattr(registry, "_request", REAL_REQUEST)
     fake = FakeModel()
     yield fake
     fake.close()
@@ -204,6 +210,41 @@ def test_anthropic_messages_request_and_answer(ai, model):
     assert "authorization" not in req["headers"]
     assert req["body"]["system"] == summary.SYSTEM and req["body"]["max_tokens"] == summary.MAX_TOKENS
     assert req["body"]["messages"] == [{"role": "user", "content": req["body"]["messages"][0]["content"]}]
+
+
+def test_requests_go_through_the_guarded_request_function(ai, monkeypatch):
+    """(self-check) Looked up at call time: conftest's no-network guard covers it."""
+    seen = []
+
+    def guard(url, *a, **kw):
+        seen.append(url)
+        raise AssertionError("blocked")
+
+    monkeypatch.setattr(registry, "_request", guard)
+    with pytest.raises(AssertionError):
+        summary.ask_model(ai, "x")
+    assert seen and seen[0].endswith("/chat/completions")
+
+
+def test_auto_stays_within_its_time_budget(ai, model, monkeypatch):
+    """(self-check) The whole run, the last request included, ends by AUTO_BUDGET."""
+    ai.ai_auto = True
+    clock = [1000.0]
+    monkeypatch.setattr(summary.time, "monotonic", lambda: clock[0])
+    deadlines = []
+
+    def slow(settings, text, cancel=None, deadline=summary.DEADLINE):
+        deadlines.append(deadline)
+        clock[0] += deadline  # each request takes all the time it is given
+        raise summary.SummaryError("timed out")
+
+    monkeypatch.setattr(summary, "ask_model", slow)
+    rows = [image_row(path=f"image:{i}", name=f"img{i}", changelog=changelog(to=f"1.{i}")) for i in range(9)]
+    logs = []
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), logs.append)
+    assert sum(deadlines) <= summary.AUTO_BUDGET
+    assert deadlines[:2] == [summary.DEADLINE, summary.DEADLINE] and deadlines[2] == summary.AUTO_BUDGET - 2 * summary.DEADLINE
+    assert any("out of time" in line for line in logs)
 
 
 def test_a_local_endpoint_gets_no_key(ai, model):

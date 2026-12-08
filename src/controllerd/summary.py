@@ -25,7 +25,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from . import engine, images
 from .config import Settings
 from .procs import Cancelled, CancelToken
-from .registry import RegistryError, _request, github_repo
+from . import registry
+from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
 PROMPT_VERSION = "1"  # part of the cache key: a new prompt summarizes again
@@ -34,7 +35,8 @@ ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
 MAX_TOKENS = 800  # of the answer
 DEADLINE = 120.0  # seconds for one request, the answer included
-AUTO_BUDGET = 300.0  # seconds a check spends on summaries before leaving the rest for the next
+AUTO_BUDGET = 300.0  # seconds a check spends on summaries in all; the rest wait for the next
+MIN_REQUEST = 15.0  # a request with less time left than this isn't started
 RETRY_AFTER = 3600  # a failed summary is asked for again (automatically) after this
 MAX_ENTRIES = 300  # summaries kept; the oldest go first
 MAX_ITEMS = 5  # bullets per list
@@ -262,14 +264,17 @@ def parse_answer(text: str) -> dict:
     return out
 
 
-def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = None, request=_request) -> dict:
+def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = None,
+              deadline: float = DEADLINE) -> dict:
     """One summary from the configured model. Raises SummaryError (with a
     message that never holds the key or the URL's path), or Cancelled."""
     url, headers, body = _request_for(settings, text)
     host = urllib.parse.urlsplit(url).hostname or "?"
     try:
-        resp = request(url, method="POST", headers=headers, cancel=cancel, max_body=MAX_ANSWER, body=body,
-                       deadline=DEADLINE)
+        # Looked up at call time (not bound at import), so the tests' network
+        # guard on registry._request covers it.
+        resp = registry._request(url, method="POST", headers=headers, cancel=cancel, max_body=MAX_ANSWER,
+                                 body=body, deadline=deadline)
     except RegistryError as exc:
         raise SummaryError(_scrub(str(exc), settings)) from None  # "host: what went wrong"
     if resp.status != 200:
@@ -324,7 +329,7 @@ def _save(store, key: str, entry: dict) -> None:
 
 
 def summarize(settings: Settings, store, row: dict, which: str, text: str,
-              cancel: Optional[CancelToken] = None, request=_request) -> dict:
+              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE) -> dict:
     """The summary of one row's changelog: the cached one, or a new one
     (which is then cached). A failure is cached too (so the console can say
     so) and raised as SummaryError."""
@@ -334,7 +339,7 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
         return cached
     entry = {"target": target_id(row, which), "model": settings.ai_model, "at": int(time.time())}
     try:
-        entry["summary"] = ask_model(settings, text, cancel=cancel, request=request)
+        entry["summary"] = ask_model(settings, text, cancel=cancel, deadline=deadline)
     except SummaryError as exc:
         entry["error"] = str(exc)
         _save(store, key, entry)
@@ -344,11 +349,13 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
 
 
 def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Callable[[str], None],
-                   cancel: Optional[CancelToken] = None, request=_request) -> int:
+                   cancel: Optional[CancelToken] = None) -> int:
     """At check time, with CONTROLLERD_AI_AUTO_SUMMARIZE=1: summarize the
     rows a notice would be about that have no summary yet, at most
-    ai_max_per_check of them. Never raises (except Cancelled): a failure
-    leaves the raw notes. Returns how many new summaries were made."""
+    ai_max_per_check of them, within AUTO_BUDGET seconds in all (the
+    console's check holds the run lock meanwhile). Never raises (except
+    Cancelled): a failure leaves the raw notes. Returns how many new
+    summaries were made."""
     if not settings.ai_auto or not configured(settings):
         return 0
     if problem(settings):
@@ -375,12 +382,14 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     made = 0
     started = time.monotonic()
     for row, which, text in todo[:limit]:
-        if time.monotonic() - started > AUTO_BUDGET:
+        left = AUTO_BUDGET - (time.monotonic() - started)
+        if left < MIN_REQUEST:
             log("AI summaries: out of time for this check; the rest follow with the next one")
             break
         cancel.check()
         try:
-            summarize(settings, store, row, which, text, cancel=cancel, request=request)
+            # The last request gets only what's left of the budget.
+            summarize(settings, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left))
             made += 1
             log(f"AI summary of {row.get('name') or row['path']}: done")
         except Cancelled:
