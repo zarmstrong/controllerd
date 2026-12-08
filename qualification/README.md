@@ -137,8 +137,8 @@ docstrings.
    the earlier session survive. `data/` is archived first (the rollback
    archive, kept on the VM).
 7. `teardown_scope` (always, last): after the teardown nothing with the run's
-   labels (or a helper) remains and every resource that predates the run
-   still exists.
+   labels (or a helper, or an image the run recorded) remains as of the
+   check, and every resource that predates the run still exists.
 
 **Teardown** (after everything, also after a failure, the deadline or
 SIGTERM/SIGINT/SIGHUP): it kills the console and any running self-update
@@ -147,9 +147,15 @@ their anonymous volumes, runs `docker compose -p <project> down
 --remove-orphans` (no `-v`, which would also delete a pre-existing named
 volume that compose reused by name), then removes only the networks,
 volumes and images carrying the project or run label and the images the
-run recorded, never anything from the pre-run snapshot. No prune of any
-kind. (When GitHub cancels a job it kills the step within seconds, so the
-teardown may not finish; the VM is discarded anyway.)
+run recorded (every `controllerd:local` it saw), never anything from the
+pre-run snapshot. No prune of any kind. It then waits 5 s and sweeps again
+if anything of the run appeared: killing a client doesn't cancel a create
+request Docker already accepted, and no API says when those have finished,
+so one still pending after that could land after the scope check. (When
+GitHub cancels a job it kills the step within seconds, so the teardown may
+not finish; the VM is discarded anyway.) The guard also refuses a host that
+already has a `controllerd:local` image: `build.sh` would move the tag and
+the teardown remove the build, leaving the older image untagged.
 
 ## Reading the results
 

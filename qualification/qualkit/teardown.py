@@ -12,7 +12,13 @@ existed before the run, in this order:
    controllerd:local if the run created it (it carries no run label).
 
 There is no prune of any kind here, and there must never be: the daemon may
-hold resources this run knows nothing about."""
+hold resources this run knows nothing about.
+
+Residual window: killing a client does not cancel a create request Docker
+already accepted, and no API tells when such requests have finished. The
+teardown waits SETTLE_SECONDS and sweeps again if anything of the run
+appeared; a request still pending after that could land after the scope
+check. On a GitHub-hosted runner the VM is discarded after the job."""
 
 from __future__ import annotations
 
@@ -220,4 +226,6 @@ def verify_scope(ctx: Context) -> Tuple[bool, str]:
             ([f"left behind: {', '.join(left)}"] if left else [])
             + ([f"removed although they predate the run: {', '.join(missing)}"] if missing else [])
         )
-    return True, "no container, network, volume or image of the run remains; every pre-existing resource is still there"
+    return True, ("no container, network, volume or image of the run remains as of this check (after a "
+                  f"{SETTLE_SECONDS:g}s settle and a second sweep; a create request Docker accepted before its "
+                  "client was killed could still land later); every pre-existing resource is still there")

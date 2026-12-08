@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from .errors import CommandTimeout, Refusal
-from .layout import CONSOLE_CONTAINER, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL, Layout
+from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL, Layout
 
 # The local daemon's socket, as DOCKER_HOST or a context endpoint may name it.
 LOCAL_SOCKETS = ("unix:///var/run/docker.sock", "unix:///run/docker.sock")
@@ -52,8 +52,8 @@ def check_host(
 
 def check_docker(runner, project: str) -> None:
     """Read-only Docker checks: the CLI talks to the local socket, the daemon
-    answers, and nothing of the fixture (or any qualification run, or a
-    console) exists yet. A fresh VM has none of it."""
+    answers, and nothing of the fixture (or any qualification run, a console
+    or a controllerd:local image) exists yet. A fresh VM has none of it."""
 
     def query(argv, refusal="docker-unavailable"):
         try:
@@ -91,6 +91,14 @@ def check_docker(runner, project: str) -> None:
         found.append(f"containers named {HELPER_PREFIX}*")
     if query(["docker", "container", "inspect", "--format", "{{.Id}}", CONSOLE_CONTAINER]).ok:
         found.append(f"a container named {CONSOLE_CONTAINER}")
+    # build.sh moves the controllerd:local tag to the run's build and the
+    # teardown removes that image: an older image under the tag would be left
+    # untagged. A fresh VM has none.
+    res = query(["docker", "image", "inspect", "--format", "{{.Id}}", "--", CONSOLE_IMAGE])
+    if res.ok:
+        found.append(f"an image tagged {CONSOLE_IMAGE}")
+    elif "no such image" not in (res.err + res.out).lower():
+        raise Refusal("docker-unavailable", f"cannot inspect {CONSOLE_IMAGE}: " + res.tail(runner.redact, 1))
     if found:
         raise Refusal("existing-resources", "already present: " + "; ".join(found) + " (not a fresh disposable host)")
 

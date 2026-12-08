@@ -509,7 +509,8 @@ def test_refusal_codes_are_distinct():
                              errors.EXIT_INTERRUPTED}
 
 
-READ_ONLY = (("context", "inspect"), ("version",), ("ps",), ("network", "ls"), ("volume", "ls"), ("container", "inspect"))
+READ_ONLY = (("context", "inspect"), ("version",), ("ps",), ("network", "ls"), ("volume", "ls"), ("container", "inspect"),
+             ("image", "inspect"))
 
 
 def test_guard_docker_happy_path_is_read_only():
@@ -532,6 +533,12 @@ def test_guard_docker_happy_path_is_read_only():
     (lambda d: d.add("volume", "x", {RUN_LABEL: "another-run"}, "x"), "existing-resources"),
     (lambda d: d.add("container", "x", {}, "controllerd"), "existing-resources"),
     (lambda d: d.add("container", "x", {}, "controllerd-self-update-1-2"), "existing-resources"),
+    # Codex r12: build.sh would move the tag and the teardown remove the build,
+    # leaving the older image untagged.
+    (lambda d: d.add("image", "sha256:older", {}, "controllerd:local"), "existing-resources"),
+    (lambda d: d.handlers.append((lambda a: a[1:3] == ["image", "inspect"],
+                                  lambda a, i: Result(a, 1, "", "Cannot connect to the Docker daemon"))),
+     "docker-unavailable"),
 ])
 def test_guard_docker_refusals(setup, name):
     d = FakeDaemon()
@@ -645,6 +652,9 @@ def test_teardown_removes_only_the_runs_resources(tmp_path):
         "only kills and container removals precede compose down"
     ok, detail = teardown.verify_scope(ctx)
     assert ok, detail
+    # Codex r12: the pass message names its limit (no API proves every create
+    # request Docker accepted has finished).
+    assert "as of this check" in detail and "could still land later" in detail
 
 
 def test_teardown_still_cleans_by_label_when_compose_down_fails(tmp_path):
