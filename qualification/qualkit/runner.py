@@ -51,33 +51,42 @@ def shielded():
             raise exc
 
 
-class _BackgroundStderr:
-    """The default log: lines go to stderr from a daemon thread through a
-    bounded queue, so a stderr pipe nobody drains (a stalled reader) can
-    never block the run or its teardown; when the queue is full, lines are
-    dropped rather than waited on."""
+class _BackgroundWriter:
+    """Lines to a file descriptor (stderr for the log, stdout for the
+    summary) from a daemon thread through a bounded queue, so a pipe nobody
+    drains (a stalled reader) never blocks the run, its teardown or its exit:
+    when the queue is full, lines are dropped. The thread writes with
+    os.write on the raw descriptor, never through sys.stderr/sys.stdout: a
+    thread stuck inside a buffered stream's write holds its lock, and the
+    interpreter aborts at exit when it finds that lock taken."""
 
-    def __init__(self, maxsize: int = 10000) -> None:
-        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=maxsize)
+    def __init__(self, fd: int, maxsize: int = 10000, write: Callable[[int, bytes], int] = os.write) -> None:
+        self._fd = fd
+        self._write = write
+        self._queue: "queue.Queue[bytes]" = queue.Queue(maxsize=maxsize)
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
 
     def __call__(self, line: str) -> None:
         with self._lock:
             if self._thread is None:
-                self._thread = threading.Thread(target=self._drain, name="qualify-log", daemon=True)
+                self._thread = threading.Thread(target=self._drain, name=f"qualify-out-{self._fd}", daemon=True)
                 self._thread.start()
         try:
-            self._queue.put_nowait(line)
+            self._queue.put_nowait((line + "\n").encode("utf-8", "replace"))
         except queue.Full:
             pass
 
     def _drain(self) -> None:
         while True:
-            line = self._queue.get()
+            data = self._queue.get()
             try:
-                sys.stderr.write(line + "\n")
-                sys.stderr.flush()
+                view = memoryview(data)
+                while view:
+                    n = self._write(self._fd, view)
+                    if n <= 0:
+                        break
+                    view = view[n:]
             except (OSError, ValueError):
                 pass
             finally:
@@ -90,7 +99,8 @@ class _BackgroundStderr:
             time.sleep(0.05)
 
 
-STDERR_LOG = _BackgroundStderr()
+STDERR_LOG = _BackgroundWriter(2)
+STDOUT_OUT = _BackgroundWriter(1)
 
 
 def _never_raises(log: Callable[[str], None]) -> Callable[[str], None]:

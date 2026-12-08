@@ -49,11 +49,22 @@ RUN_ID = "4242-1-abcdef"
 PROJECT = project_name(RUN_ID)
 
 
+class _PrintOut:
+    """The summary to sys.stdout (capsys) instead of the raw fd 1 writer."""
+
+    def __call__(self, line):
+        print(line)
+
+    def flush(self, timeout=0):
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _no_teardown_settle(monkeypatch):
     """The real teardown waits SETTLE_SECONDS for requests Docker accepted
     before their client was killed; the fake daemon has none."""
     monkeypatch.setattr(teardown, "SETTLE_SECONDS", 0, raising=False)
+    monkeypatch.setattr(qmain, "STDOUT_OUT", _PrintOut(), raising=False)
 
 
 # -- a fake daemon -----------------------------------------------------------------------------
@@ -1276,10 +1287,14 @@ def test_a_stalled_stderr_never_blocks_commands_or_the_teardown(monkeypatch):
         def flush(self):
             pass
 
+    def stalled_write(_fd, _data):
+        release.wait(30)
+        return 0
+
     monkeypatch.setattr(sys, "stderr", Stalled())
-    background = getattr(qrunner, "_BackgroundStderr", None)
-    if background is not None:  # a fresh one, whose thread writes to the stalled stderr
-        monkeypatch.setattr(qrunner, "STDERR_LOG", background(maxsize=4))
+    writer = getattr(qrunner, "_BackgroundWriter", None)
+    if writer is not None:  # a fresh one, whose thread writes to a stalled fd
+        monkeypatch.setattr(qrunner, "STDERR_LOG", writer(2, maxsize=4, write=stalled_write))
     done = threading.Event()
 
     def go():
@@ -1293,6 +1308,74 @@ def test_a_stalled_stderr_never_blocks_commands_or_the_teardown(monkeypatch):
     t.start()
     try:
         assert done.wait(10), "logging blocked the run on a stalled stderr"
+    finally:
+        release.set()
+
+
+QUALIFICATION_DIR = str(Path(__file__).resolve().parent.parent / "qualification")
+
+
+def test_a_stalled_stderr_does_not_abort_the_interpreter_at_exit():
+    """Codex r14: a log thread stuck in a buffered sys.stderr write holds its
+    lock, and the interpreter aborts (SIGABRT) at exit. The writer uses the
+    raw descriptor, so the exit is clean even with nobody reading stderr."""
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "from qualkit.runner import Runner, Deadline, Redactor\n"
+        "import qualkit.runner as qr\n"
+        "r = Runner(Deadline(60), Redactor(), {})\n"
+        "for i in range(4000): r.log('x' * 200)\n"
+        "qr.STDERR_LOG.flush(0.5)\n"
+        "print('done', flush=True)\n"
+    )
+    p = subprocess.Popen([sys.executable, "-c", code, QUALIFICATION_DIR],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)  # stderr never read: it fills
+    try:
+        rc = p.wait(timeout=30)
+        assert rc == 0, f"exit status {rc} (SIGABRT is -6)"
+        assert p.stdout.read().strip() == b"done"
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+        p.stderr.close()
+
+
+def test_a_stalled_stdout_never_blocks_the_summary(tmp_path, monkeypatch):
+    """Codex r14: the final summary on a stdout nobody drains must not hang
+    the run after its teardown."""
+    from qualkit import runner as qrunner
+    release = threading.Event()
+
+    class Stalled:
+        def write(self, _s):
+            release.wait(30)
+
+        def flush(self):
+            pass
+
+    def stalled_write(_fd, _data):
+        release.wait(30)
+        return 0
+
+    writer = getattr(qrunner, "_BackgroundWriter", None)
+    if writer is not None:
+        monkeypatch.setattr(qmain, "STDOUT_OUT", writer(1, maxsize=4, write=stalled_write), raising=False)
+    d = FakeDaemon()
+    populate_unrelated(d)
+    ctx = make_ctx(tmp_path, d)
+    done = threading.Event()
+
+    def go():
+        execute(tmp_path, d, ctx, local_registry(("fine", lambda c: "ok", ())))
+        done.set()
+
+    monkeypatch.setattr(sys, "stdout", Stalled())
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    try:
+        assert done.wait(10), "the summary blocked the run on a stalled stdout"
     finally:
         release.set()
 

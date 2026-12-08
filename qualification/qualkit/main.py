@@ -29,7 +29,7 @@ from .errors import (
 )
 from .layout import Layout, free_loopback_port, make_run_id, project_name
 from .results import FAIL, PASS, SKIP, Results, now
-from .runner import STDERR_LOG, Deadline, Redactor, Runner, clean_env, defer
+from .runner import STDERR_LOG, STDOUT_OUT, Deadline, Redactor, Runner, clean_env, defer
 from .scenarios import REGISTRY, Scenario
 
 TEARDOWN_DOC = ("Runs last, always (after failures, the deadline or a signal): kills the console and "
@@ -225,10 +225,7 @@ def execute(
             results.doc.update(verdict=FAIL, exit_code=code)  # for the summary below
             ctx.runner.log(f"qualify: could not write the results file: {results.write_error}")
         results.write_error = results.write_error or written_before
-        try:
-            print(results.summary(), flush=True)
-        except (OSError, ValueError):
-            pass
+        STDOUT_OUT(results.summary())  # never blocks: a stalled stdout drops it
         finished = True
         return code
 
@@ -366,4 +363,5 @@ def _main(argv: Optional[List[str]] = None) -> int:
     finally:
         signals.restore()
         results.close()
-        STDERR_LOG.flush()  # bounded: lines a stalled stderr can't take are dropped
+        STDERR_LOG.flush()  # bounded: lines a stalled reader can't take are dropped
+        STDOUT_OUT.flush()
