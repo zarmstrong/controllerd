@@ -684,3 +684,40 @@ def test_r3_failed_image_check_spends_nothing_on_old_rows(ai, model):
     ai.ai_auto = True
     snap = {**snap_of(image_row()), "images_error": "images not checked: docker is down"}
     assert summary.auto_summarize(ai, Store(ai.data_dir), snap, print) == 0 and model.requests == []
+
+
+# -- review round 4 ------------------------------------------------------------------------------------------
+def test_r4_a_new_update_with_the_same_changelog_still_gets_its_summary(ai, model):
+    """(r4) D1 announced with summary A; auto off while D2 (same changelog) is
+    announced bare; auto back on: D2's summary follows."""
+    ai.ai_auto = True
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    sent = []
+    d1 = image_row()
+    summary.auto_summarize(ai, store, snap_of(d1), print)
+    notify.notify(ai, store, {**snap_of(d1), "started_at": 1}, print, sender=lambda u, t: sent.append(t))
+    ai.ai_auto = False
+    d2 = image_row(remote={"digest": "sha256:" + "d" * 64})
+    notify.notify(ai, store, {**snap_of(d2), "started_at": 2}, print, sender=lambda u, t: sent.append(t))
+    assert "AI summary" not in sent[1]
+    ai.ai_auto = True
+    notify.notify(ai, store, {**snap_of(d2), "started_at": 3}, print, sender=lambda u, t: sent.append(t))
+    assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)
+
+
+def test_r4_capped_commit_lists_say_so(ai):
+    ai.ai_summarize_repos = True
+    commits = [{"sha": "c" * 40, "subject": f"fix {i}"} for i in range(300)]
+    text = summary.source_text(ai, repo_row(incoming=commits, behind=301), summary.INCOMING)
+    assert "301 total" in text and "only the newest 300 are listed" in text
+    cl = changelog(commits=[{"sha": "a" * 40, "subject": "x"}] * 30, total_commits=95)
+    assert "only the newest 30 are listed" in summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    assert "only the newest" not in summary.source_text(ai, image_row(), summary.CHANGELOG)
+
+
+def test_r4_no_host_path_goes_to_the_model(ai):
+    ai.ai_summarize_repos = True
+    row = repo_row(name="/srv/private-user/services/app", path="/srv/private-user/services/app")
+    text = summary.source_text(ai, row, summary.INCOMING)
+    assert "Project: app" in text and "/srv" not in text and "private-user" not in text

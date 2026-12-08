@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import re
 import time
 import urllib.parse
@@ -32,7 +33,7 @@ from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
 SENT_FILE = "summaries-sent.json"  # row path -> cache key of the summary a notice carried
-PROMPT_VERSION = "3"  # part of the cache key: a new prompt summarizes again
+PROMPT_VERSION = "4"  # part of the cache key: a new prompt summarizes again
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
@@ -143,7 +144,7 @@ def _changelog_text(cl: dict) -> str:
         parts.append(f"## {title}\n{body or '(no release notes)'}")
     if cl.get("commits"):
         total = cl.get("total_commits") or len(cl["commits"])
-        lines = [f"## Commits in the source ({total} total, newest first)"]
+        lines = [f"## Commits in the source ({total} total, newest first){_shown(len(cl['commits']), total)}"]
         lines += [f"- {c.get('subject', '')}" for c in cl["commits"] if c.get("subject")]
         parts.append("\n".join(lines))
     return _cut("\n\n".join(parts))
@@ -158,13 +159,20 @@ def _cut(text: str) -> str:
     return text[: MAX_INPUT - len(mark)] + mark
 
 
+def _shown(listed: int, total: int) -> str:
+    return f"; only the newest {listed} are listed, the older ones weren't read" if total > listed else ""
+
+
 def _incoming_text(row: dict) -> str:
     commits = row.get("incoming") or []
     if not commits:
         return ""
-    lines = [f"Project: {row.get('name', '?')}",
+    total = row.get("behind") or len(commits)
+    # The checkout's directory name only: the row's name is the whole path
+    # for a checkout outside /opt, and the host's paths aren't sent.
+    lines = [f"Project: {os.path.basename(str(row.get('path') or '').rstrip('/')) or '?'}",
              f"## New commits on {row.get('default_branch') or 'the default branch'} "
-             f"({row.get('behind') or len(commits)} total, newest first)"]
+             f"({total} total, newest first){_shown(len(commits), total)}"]
     lines += [f"- {c.get('subject', '')}" for c in commits if c.get("subject")]
     return _cut("\n".join(lines))
 
@@ -500,9 +508,10 @@ def sent(store) -> Dict[str, str]:
 
 
 def mark_sent(store, carried: Dict[str, str], live: Iterable[str]) -> None:
-    """Remember which summary each row's notice carried (path -> cache key),
-    so one made after the row was announced follows once; forget rows the
-    check no longer lists."""
+    """Remember which summary each row's notice carried (path -> the
+    announced update's notice key and the summary's cache key), so one made
+    after the row was announced follows once; forget rows the check no
+    longer lists."""
     live = set(live)
 
     def fn(data):

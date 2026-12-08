@@ -323,8 +323,14 @@ def _summaries(settings: Settings, store: Store, rows: List[dict], log: LogFn) -
         return {}
 
 
+def _sent_key(row: dict, ai: dict) -> str:
+    """Which summary of which announced update a notice carried: a new
+    update with the same changelog is a new announcement."""
+    return f"{_key(row)}|{ai[row['path']][0]}"
+
+
 def _mark_sent(store: Store, ai: dict, sent: List[dict], snapshot: dict, log: LogFn) -> None:
-    carried = {r["path"]: ai[r["path"]][0] for r in sent if r["path"] in ai}
+    carried = {r["path"]: _sent_key(r, ai) for r in sent if r["path"] in ai}
     try:
         summary.mark_sent(store, carried, [r["path"] for r in _rows(snapshot)])
     except Exception as exc:  # noqa: BLE001 - at worst a summary is posted twice
@@ -347,7 +353,7 @@ def _late_summaries(settings: Settings, store: Store, snapshot: dict, pending_pa
         done = summary.sent(store)
     except Exception:  # noqa: BLE001 - treated as nothing sent yet
         done = {}
-    late = [r for r in rows if r["path"] in ai and done.get(r["path"]) != ai[r["path"]][0]]
+    late = [r for r in rows if r["path"] in ai and done.get(r["path"]) != _sent_key(r, ai)]
     if not late:
         return
     sent: List[dict] = []
