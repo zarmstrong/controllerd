@@ -826,3 +826,28 @@ def test_r6_a_refused_registry_check_doesnt_repeat_the_summary(ai, model):
     send({**snap_of(image_row(images.NOT_PUBLIC)), "started_at": 2})
     send({**snap_of(d), "started_at": 3})
     assert len(sent) == 1
+
+
+# -- review round 7 ------------------------------------------------------------------------------------------
+def test_r7_anthropic_requests_carry_no_temperature(ai, model):
+    """(r7) Claude 4.7+ answer 400 to any non-default temperature."""
+    ai.ai_provider, ai.ai_model = "anthropic", "claude-opus-4-7"
+    summary.ask_model(ai, "x")
+    assert "temperature" not in model.requests[0]["body"]
+
+
+def test_r7_a_failed_check_doesnt_repeat_the_summary(ai, model):
+    """(r7) UPDATE (with summary) -> ERROR (announced digest kept, error
+    notice) -> the same UPDATE: no second summary notice."""
+    ai.ai_auto = True
+    ai.discord_webhook_url = "https://discord.example/hook"
+    store = Store(ai.data_dir)
+    sent = []
+    d = image_row()
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    send = lambda snap: notify.notify(ai, store, snap, print, sender=lambda u, t: sent.append(t))  # noqa: E731
+    send({**snap_of(d), "started_at": 1})
+    send({**snap_of(image_row(engine.ERROR, error="registry: HTTP 503")), "started_at": 2})
+    assert len(sent) == 2 and "HTTP 503" in sent[1]
+    send({**snap_of(d), "started_at": 3})
+    assert len(sent) == 2

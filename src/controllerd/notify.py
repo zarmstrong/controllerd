@@ -342,7 +342,19 @@ def _mark_sent(store: Store, ai: dict, sent: List[dict], record: dict, log: LogF
     clears an older record, so the summary follows later). A row's record
     lives as long as the notice record keeps its announced key (through a
     failed or refused check too): once that goes, a relapse is news again."""
-    carried = {r["path"]: _sent_key(r, ai) if r["path"] in ai else "" for r in sent}
+    try:
+        done = summary.sent(store)
+    except Exception:  # noqa: BLE001 - treated as nothing sent yet
+        done = {}
+    carried = {}
+    for r in sent:
+        if r["path"] in ai:
+            carried[r["path"]] = _sent_key(r, ai)
+        elif not done.get(r["path"], "").startswith(f"{record.get(r['path'])}|"):
+            # Announced without a summary: what it announced has none sent.
+            # (A failed check's notice keeps the announced update, and with
+            # it the summary already sent for that.)
+            carried[r["path"]] = ""
     live = [p for p in record if p != SEEN_AT and not p.endswith(ERROR_SUFFIX)]
     try:
         summary.mark_sent(store, carried, live)

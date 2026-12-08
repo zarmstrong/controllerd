@@ -239,7 +239,9 @@ def _request_for(settings: Settings, text: str, reasoning: bool = False) -> Tupl
         if settings.ai_api_key:
             headers["x-api-key"] = settings.ai_api_key
         headers["anthropic-version"] = ANTHROPIC_VERSION
-        body = {"model": settings.ai_model, "max_tokens": MAX_TOKENS, "temperature": 0, "system": SYSTEM,
+        # No temperature: Claude 4.7 and later refuse any non-default one
+        # (400), and API version 2026-10-21 removes it for every model.
+        body = {"model": settings.ai_model, "max_tokens": MAX_TOKENS, "system": SYSTEM,
                 "messages": [{"role": "user", "content": user}]}
         return base + "/messages", headers, json.dumps(body).encode()
     if settings.ai_api_key:
