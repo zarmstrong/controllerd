@@ -19,7 +19,7 @@ import re
 import threading
 import time
 import urllib.parse
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import summary
 from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, read_saved_file, saved_state
@@ -78,8 +78,16 @@ def view(settings: Settings, store) -> dict:
         "endpoint": endpoint(settings),
         "model": settings.ai_model,
         "updated_by": str(meta.get("updated_by") or "")[:64],
-        "updated_at": meta.get("updated_at") if isinstance(meta.get("updated_at"), (int, float)) else None,
+        "updated_at": _timestamp(meta.get("updated_at")),
     }
+
+
+def _timestamp(value) -> Optional[float]:
+    """A shown time, or None for anything a damaged file may hold (NaN,
+    infinity, out of range): the page that repairs it must render."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 < value < 32503680000 else None  # before the year 3000
 
 
 def _text(form: dict, name: str, limit: int = MAX_TEXT) -> str:

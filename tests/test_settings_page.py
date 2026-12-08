@@ -618,3 +618,32 @@ def test_r17_repairing_while_nothing_is_configured_doesnt_claim_resumed(client, 
     ai_settings.apply_saved()
     r = save(client, ai_model="")
     assert "AI summaries resumed" not in r.json()["changed"]
+
+
+# -- review round 18 -----------------------------------------------------------------------------------------
+def test_r18_a_copy_taken_before_a_save_isnt_taken_for_current(ai_settings, monkeypatch):
+    """(r18) current() copies the live settings; a save then updates them
+    before current() checks the file: the stale copy mustn't pass."""
+    ai_settings.ai_summarize_repos = True
+    ai_settings.apply_saved()
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    real_state = summary.saved_state
+    saved = []
+
+    def state_with_a_save_first(data_dir):
+        if not saved:  # the save lands right after current() took its copy
+            saved.append(1)
+            (ai_settings.data_dir / SETTINGS_FILE).write_text(json.dumps({"values": {"ai_summarize_repos": False}}))
+            ai_settings.apply_saved()
+        return real_state(data_dir)
+
+    monkeypatch.setattr(summary, "saved_state", state_with_a_save_first)
+    assert summary.current(ai_settings).ai_summarize_repos is False
+
+
+@pytest.mark.parametrize("stamp", ["1e999", "NaN", "10" * 30, "-5", "true"])
+def test_r18_a_damaged_timestamp_doesnt_break_the_page(client, ai_settings, stamp):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text(
+        '{"values": {}, "updated_by": "zach", "updated_at": %s}' % stamp)
+    r = client.get("/settings")
+    assert r.status_code == 200 and "Last saved by zach" in r.text

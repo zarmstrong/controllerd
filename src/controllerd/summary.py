@@ -417,7 +417,9 @@ def current(live: Settings) -> Settings:
     again, so a save in the console reaches a CLI run already under way
     (and the other way round). live itself isn't changed."""
     settings = copy.copy(live)
-    if saved_state(live.data_dir) != live.saved_seen:  # changed since live last applied it
+    # Against the copy's own marker: a save updating live meanwhile can't
+    # make an older copy look current.
+    if saved_state(settings.data_dir) != settings.saved_seen:
         settings.apply_saved()
     return settings
 
