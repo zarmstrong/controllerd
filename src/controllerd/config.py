@@ -76,7 +76,13 @@ def _saved_file(data_dir) -> tuple:
     try:
         text = _read_settings_text(path)
     except FileNotFoundError:
-        return {}, False  # nothing saved
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return {}, False  # nothing saved
+        except OSError:
+            return {}, True
+        return {}, True  # a link to a file that's gone: there, but not readable
     except (OSError, UnicodeDecodeError, ValueError):
         return {}, True  # there, but not readable as this writes it
     try:
@@ -85,9 +91,10 @@ def _saved_file(data_dir) -> tuple:
         return {}, True
     if not isinstance(data, dict) or not isinstance(data.get("values"), dict):
         return {}, True  # this always writes "values": anything else isn't its file
-    for meta in ("key_for", "updated_by"):  # shown on the page, compared with servers
-        if meta in data and not (isinstance(data[meta], str) and clean_text(data[meta])):
-            return {}, True
+    # The key's server decides where the key may go: damaged, it's broken.
+    # (updated_by is only shown; the page cleans it for that.)
+    if "key_for" in data and not (isinstance(data["key_for"], str) and clean_text(data["key_for"])):
+        return {}, True
     values = data["values"]
     for name, value in values.items():
         kind = EDITABLE.get(name, (None, None))[1]

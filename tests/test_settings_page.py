@@ -684,7 +684,10 @@ def test_r20_the_page_refuses_text_its_reader_would_call_broken(client, ai_setti
 def test_r21_damaged_metadata_is_broken_and_the_page_still_renders(client, ai_settings, meta):
     (ai_settings.data_dir / SETTINGS_FILE).write_text('{"values": {}, %s}' % meta)
     ai_settings.apply_saved()
-    assert summary.problem(ai_settings) == config.BROKEN
+    if "key_for" in meta:  # decides where a key may go: broken
+        assert summary.problem(ai_settings) == config.BROKEN
+    else:  # only shown: left out of the page
+        assert not summary.problem(ai_settings)
     assert client.get("/settings").status_code == 200
 
 
@@ -697,3 +700,19 @@ def test_r21_no_key_is_kept_as_a_choice_without_an_env_key(client, ai_settings):
     ai_settings.env_values["ai_api_key"] = "sk-added-to-env-later"  # .env edited, restart
     ai_settings.apply_saved()
     assert ai_settings.ai_api_key == ""
+
+
+# -- review round 22 -----------------------------------------------------------------------------------------
+def test_r22_a_user_name_with_a_tab_doesnt_break_the_save(ai_settings):
+    store = Store(ai_settings.data_dir)
+    ai_settings.apply_saved()
+    settings_page.save(ai_settings, store, form(ai_model="gpt-5-mini"), "owner\tadmin")
+    assert not summary.problem(ai_settings) and ai_settings.ai_model == "gpt-5-mini"
+    assert saved_file(ai_settings)["updated_by"] == "owner admin"
+
+
+def test_r22_a_dangling_link_is_broken_not_missing(ai_settings, tmp_path):
+    ai_settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai_settings.data_dir / SETTINGS_FILE).symlink_to(tmp_path / "gone.json")
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN

@@ -78,9 +78,17 @@ def view(settings: Settings, store) -> dict:
         "problem": summary.problem(settings) if summary.configured(settings) else settings.ai_settings_problem,
         "endpoint": endpoint(settings),
         "model": settings.ai_model,
-        "updated_by": str(meta.get("updated_by") or "")[:64],
+        "updated_by": _shown_name(meta.get("updated_by")),
         "updated_at": _timestamp(meta.get("updated_at")),
     }
+
+
+def _shown_name(value) -> str:
+    """Who saved last, as the page can show it (a damaged name is left out)."""
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"[\x00-\x1f\x7f]", " ", value)[:64]
+    return value if clean_text(value) else ""
 
 
 def _timestamp(value) -> Optional[float]:
@@ -235,7 +243,7 @@ def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
         # ago). The whole set is replaced: the form sends every field.
         settings.apply_saved()
         values, key_for = parse(settings, form)
-        data = {"version": 1, "values": values, "updated_by": user, "updated_at": time.time()}
+        data = {"version": 1, "values": values, "updated_by": _shown_name(user), "updated_at": time.time()}
         if key_for:
             data["key_for"] = key_for
         store.write(SETTINGS_FILE, data)
