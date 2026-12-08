@@ -561,3 +561,21 @@ def test_r15_the_page_explains_a_broken_file_when_env_configures_nothing(client,
     ai_settings.apply_saved()
     page = client.get("/settings").text
     assert "Paused: data/settings.json can&#39;t be read" in page and "Off: set a model" not in page
+
+
+# -- review round 16 -----------------------------------------------------------------------------------------
+def test_r16_removing_a_broken_file_unblocks_the_console(client, ai_settings):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text("not json")
+    ai_settings.apply_saved()  # the console started with it broken
+    assert summary.problem(ai_settings) == config.BROKEN
+    (ai_settings.data_dir / SETTINGS_FILE).unlink()  # as the message advises
+    r = client.post("/api/summarize", json={"target": "image:x#changelog"}, headers={"X-CSRF-Token": client.csrf})
+    assert "can't be read" not in r.json().get("error", "")
+    assert "Paused" not in client.get("/settings").text
+
+
+def test_r16_repairing_with_the_same_values_is_reported(client, ai_settings, capsys):
+    (ai_settings.data_dir / SETTINGS_FILE).write_text("not json")  # broken after start
+    r = save(client)  # the shown values, unchanged
+    assert r.json()["changed"] == ["AI summaries resumed"]
+    assert "settings changed by zach: AI summaries resumed" in capsys.readouterr().err

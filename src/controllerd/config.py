@@ -330,6 +330,8 @@ class Settings:
     # Why the API key mustn't be used ("" = it may): it was entered for
     # another server than the one requests now go to (summary.problem).
     ai_settings_problem: str = field(default="", repr=False, compare=False)
+    # What apply_saved last read from the file (saved_state's result).
+    saved_seen: Optional[tuple] = field(default=None, repr=False, compare=False)
 
     def apply_saved(self) -> None:
         """Lay the Settings page's saved values over the environment's (again
@@ -337,7 +339,8 @@ class Settings:
         if not self.env_values:
             self.env_values = {name: getattr(self, name) for name in EDITABLE}
         # One read of the file: its values and the key's server belong together.
-        saved, saved_key_for, broken = saved_state(self.data_dir)
+        seen = saved_state(self.data_dir)
+        saved, saved_key_for, broken = seen
         values = {**self.env_values, **saved}
         # A key goes only to the server it was entered for: a key saved on the
         # page to the one saved with it, the .env key to the .env one. Either
@@ -353,6 +356,7 @@ class Settings:
             "enter it again on the Settings page" if values["ai_api_key"] and key_for != now else "")
         if broken:
             values["ai_settings_problem"] = BROKEN
+        values["saved_seen"] = seen
         # One dict update: a thread reading the settings meanwhile sees the
         # old values or the new ones (summary.py copies them per request).
         self.__dict__.update(values)

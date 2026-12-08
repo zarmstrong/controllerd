@@ -26,7 +26,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import engine, images
-from .config import PROVIDERS, Settings  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
+from .config import PROVIDERS, Settings, saved_state  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
 from .procs import Cancelled, CancelToken
 from .store import Busy
 from . import registry
@@ -417,7 +417,8 @@ def current(live: Settings) -> Settings:
     again, so a save in the console reaches a CLI run already under way
     (and the other way round). live itself isn't changed."""
     settings = copy.copy(live)
-    settings.apply_saved()
+    if saved_state(live.data_dir) != live.saved_seen:  # changed since live last applied it
+        settings.apply_saved()
     return settings
 
 

@@ -201,16 +201,19 @@ def _key_state(settings: Settings) -> tuple:
     """What decides whether (and where) the key may be used, besides the
     fields themselves: where it's saved, the server it's for, a block."""
     values, key_for, _broken = saved_state(settings.data_dir)
-    return ("ai_api_key" in values, values.get("ai_api_key"), key_for, settings.ai_settings_problem)
+    return ("ai_api_key" in values, values.get("ai_api_key"), key_for)
 
 
 KEY_NOTES = {"set": "entered again", "env": "the .env one", "none": "none", "keep": "kept"}
 
 
 def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
-    before = {name: getattr(settings, name) for name in EDITABLE}
+    # Before, as the file says now (not the console's settings as last
+    # applied: the file may have broken, or been repaired, since).
+    was = summary.current(settings)
+    before = {name: getattr(was, name) for name in EDITABLE}
     saved_before = read_saved(settings.data_dir)
-    key_before = _key_state(settings)
+    key_before = _key_state(was)
     # The file's lock (as Store.update takes it), but the old file isn't
     # parsed: an unreadable one is replaced, not an error (this page is how
     # it gets repaired).
@@ -235,4 +238,8 @@ def _save(settings: Settings, store, form: dict, user: str) -> List[str]:
         # entered again for the server .env now names): nothing reads
         # differently, but requests may now be allowed, or not.
         changed.append(f"{LABELS['ai_api_key']} ({KEY_NOTES.get(form.get('ai_api_key_action'), 'source')})")
+    if was.ai_settings_problem != settings.ai_settings_problem and not changed:
+        # Nothing reads differently, but summaries pause or resume (a broken
+        # file repaired, a key bound to this server again).
+        changed.append("AI summaries " + ("paused" if settings.ai_settings_problem else "resumed"))
     return changed

@@ -157,11 +157,12 @@ class Console:
     def job_summarize(self, target: str):
         def fn(ctx: JobContext):
             snap = self.store.snapshot() or {}
-            found = summary.find(self.settings, snap, target)
+            now = summary.current(self.settings)  # summarize() checks again right before sending
+            found = summary.find(now, snap, target)
             if found is None:
                 return JobResult(False, "nothing to summarize for it in the last check")
             row, which, text = found
-            ctx.log(f"Asking {self.settings.ai_model} for a summary of {row.get('name') or row['path']} "
+            ctx.log(f"Asking {now.ai_model} for a summary of {row.get('name') or row['path']} "
                     f"({len(text)} characters of changelog) ...")
             try:
                 entry = summary.summarize(self.settings, self.store, row, which, text, cancel=ctx.cancel)
@@ -475,7 +476,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "csrf": request.session.get("csrf", ""),
             "self_service": settings.self_service,
             "check_interval": settings.check_interval,
-            "ai": summary.view(settings, console.store, snap),
+            # As saved now: the file may have changed (repaired, removed) since
+            # the console last applied it.
+            "ai": summary.view(summary.current(settings), console.store, snap),
         }
 
     @app.get("/", response_class=HTMLResponse)
@@ -595,12 +598,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         def act():
             require_user(request)
-            if not summary.configured(settings):
+            now = summary.current(settings)  # as saved now (a repaired or removed file counts)
+            if not summary.configured(now):
                 return JSONResponse({"error": "AI summaries aren't set up (Settings, or CONTROLLERD_AI_MODEL)"}, status_code=409)
-            if summary.problem(settings):
-                return JSONResponse({"error": summary.problem(settings)}, status_code=409)
+            if summary.problem(now):
+                return JSONResponse({"error": summary.problem(now)}, status_code=409)
             target = str(body.get("target", "")) if isinstance(body, dict) else ""
-            found = summary.find(settings, console.store.snapshot(), target)
+            found = summary.find(now, console.store.snapshot(), target)
             if found is None:
                 return JSONResponse({"error": "Nothing to summarize there; run a check first"}, status_code=404)
             row = found[0]
