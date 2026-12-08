@@ -214,6 +214,13 @@ def bystanders(ctx: Context, services: Tuple[str, ...] = BYSTANDERS,
     return out
 
 
+def self_update_bystanders(ctx: Context) -> Tuple[str, ...]:
+    """What the console's self-update must leave alone: the bystanders, and
+    qapp once update_service brought it up to date (if that failed, this
+    update may rightly rebuild it)."""
+    return BYSTANDERS + (("qapp",) if ctx.state.get("qapp_settled") else ())
+
+
 def check_bystanders(ctx: Context, before: Dict[str, Tuple[str, dict, dict]], when: str) -> None:
     after = bystanders(ctx, tuple(n for n in before if n != "console"), console="console" in before)
     for svc, (cid, labels, run) in before.items():
@@ -434,6 +441,7 @@ def update_service(ctx: Context) -> str:
     ip = ctx.container_ip(after, ctx.default_network())
     served = retry(lambda: _expect_qapp(ip, "2"), 30, ctx)
     check_bystanders(ctx, before, "the update")
+    ctx.state["qapp_settled"] = True  # up to date: later updates must leave it alone
     return f"qapp fast-forwarded to {new[:12]}, rebuilt and recreated ({served}); qjob, qtfd, qproxy, console untouched"
 
 
@@ -455,7 +463,8 @@ def self_update_helper(ctx: Context) -> str:
     users.json and session.key byte-identical with the same modes, the same
     run.lock inode, the session cookie from bootstrap_login still accepted
     through the proxy (which re-resolves the console's new address), its
-    build record naming the commit, and the bystander services untouched. A
+    build record naming the commit, and the other services (qjob, qtfd,
+    qproxy, and qapp once update_service passed) untouched. A
     tar of data/ from before the update is kept as the rollback archive."""
     data = ctx.layout.data
     kept = {name: file_state(data / name) for name in ("users.json", "session.key")}
@@ -465,7 +474,8 @@ def self_update_helper(ctx: Context) -> str:
     lock_inode = lock.stat().st_ino
     old = ctx.inspect(CONSOLE_CONTAINER) or {}
     old_id, old_image = old.get("Id", ""), old.get("Image", "")
-    before = bystanders(ctx)
+    watched = self_update_bystanders(ctx)
+    before = bystanders(ctx, watched)
 
     archive = ctx.layout.work / "rollback" / "data-before-self-update.tar"
     archive.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -530,7 +540,8 @@ def self_update_helper(ctx: Context) -> str:
     retry(lambda: expect_health("127.0.0.1", ctx.proxy_port, "proxy"), 60, ctx)
     check_bystanders(ctx, before, "the self-update")
     return (f"helper {', '.join(sorted(names))} rebuilt the console at {new[:12]}: image {old_image[:19]} -> "
-            f"{new_image[:19]}, healthy; data files, modes and run.lock inode unchanged; {page}")
+            f"{new_image[:19]}, healthy; data files, modes and run.lock inode unchanged; {page}; "
+            f"{', '.join(watched)} untouched" + ("" if "qapp" in watched else " (qapp not checked: update_service did not pass)"))
 
 
 def _expect_dashboard(ctx: Context) -> str:

@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import quote, quote_plus
@@ -17,6 +18,35 @@ from urllib.parse import quote, quote_plus
 from .errors import CommandTimeout, DeadlineExceeded
 
 REDACTED = "[redacted]"
+
+
+class _Shield:
+    depth = 0
+    pending: Optional[BaseException] = None
+
+
+def defer(exc: BaseException) -> bool:
+    """Called by the signal handlers: inside shielded(), keep exc (the first
+    one) to raise when the section ends and return True; else False."""
+    if _Shield.depth:
+        if _Shield.pending is None:
+            _Shield.pending = exc
+        return True
+    return False
+
+
+@contextmanager
+def shielded():
+    """A section the signal handlers must not interrupt (starting a child
+    process): what they raise is deferred to its end."""
+    _Shield.depth += 1
+    try:
+        yield
+    finally:
+        _Shield.depth -= 1
+        if _Shield.depth == 0 and _Shield.pending is not None:
+            exc, _Shield.pending = _Shield.pending, None
+            raise exc
 
 
 class Deadline:
@@ -186,23 +216,29 @@ class Runner:
         if not quiet:
             self.log("$ " + self.redact(shlex.join(argv)) + (f"  (in {cwd})" if cwd else ""))
         started = time.monotonic()
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=cwd,
-            env=self.env,
-            start_new_session=True,  # its own group: stopped as a whole
-        )
+        proc: Optional[subprocess.Popen] = None
         try:
+            # A signal (or the deadline alarm) landing while Popen starts the
+            # child would raise before `proc` is bound, and the child would
+            # escape _stop(): the handlers defer it until `proc` is set.
+            with shielded():
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=cwd,
+                    env=self.env,
+                    start_new_session=True,  # its own group: stopped as a whole
+                )
             out, err = proc.communicate(input=input.encode() if input is not None else None, timeout=budget)
         except subprocess.TimeoutExpired:
             self._stop(proc)
             self.deadline.check(f"while running {argv[0]}")
             raise CommandTimeout(f"{self.redact(shlex.join(argv[:4]))} ... timed out after {int(budget)}s") from None
         except BaseException:
-            self._stop(proc)
+            if proc is not None:
+                self._stop(proc)
             raise
         res = Result(argv, proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"),
                      time.monotonic() - started)

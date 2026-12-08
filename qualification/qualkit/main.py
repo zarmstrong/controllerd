@@ -28,7 +28,7 @@ from .errors import (
 )
 from .layout import Layout, free_loopback_port, make_run_id, project_name
 from .results import FAIL, PASS, SKIP, Results, now
-from .runner import Deadline, Redactor, Runner, clean_env
+from .runner import Deadline, Redactor, Runner, clean_env, defer
 from .scenarios import REGISTRY, Scenario
 
 TEARDOWN_DOC = ("Runs last, always (after failures, the deadline or a signal): compose down -v "
@@ -76,12 +76,16 @@ class Signals:
             self.received = signum
         if self.armed:
             self.armed = False
-            raise Interrupted(signum)
+            exc = Interrupted(signum)
+            if not defer(exc):  # starting a child: raised once it is tracked
+                raise exc
 
     def alarm(self, _signum, _frame) -> None:
         if self.armed:
             self.armed = False
-            raise DeadlineExceeded("deadline exceeded (alarm)")
+            exc = DeadlineExceeded("deadline exceeded (alarm)")
+            if not defer(exc):
+                raise exc
 
     def install(self, deadline_seconds: float) -> None:
         for s in self.NAMES:

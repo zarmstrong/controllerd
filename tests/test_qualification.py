@@ -873,6 +873,46 @@ def test_runner_kills_the_group_when_a_signal_lands_during_the_grace_wait(tmp_pa
             os.kill(pid, signal.SIGKILL)
 
 
+def test_a_signal_while_the_child_starts_still_stops_it(monkeypatch):
+    """Codex r3: SIGTERM (or the alarm) landing inside Popen, after the child
+    exists but before the runner holds it, must not let the child escape."""
+    signals = qmain.Signals()
+    real = subprocess.Popen
+    started = []
+
+    def popen_then_signal(*a, **k):
+        p = real(*a, **k)
+        started.append(p)
+        signals.handler(signal.SIGTERM, None)  # as if delivered right now
+        return p
+
+    monkeypatch.setattr(subprocess, "Popen", popen_then_signal)
+    r = Runner(Deadline(120), Redactor(), dict(os.environ), log=lambda _l: None)
+    r.GRACE = 2.0
+    try:
+        with pytest.raises(errors.Interrupted):
+            r.run([sys.executable, "-c", "import time; time.sleep(60)"], timeout=60)
+        assert started, "the child was never started"
+        assert _gone_or_zombie(started[0].pid), "the child escaped the runner"
+    finally:
+        for p in started:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+    # Outside a child start the handler raises at once, as before.
+    with pytest.raises(errors.Interrupted):
+        qmain.Signals().handler(signal.SIGTERM, None)
+
+
+def test_self_update_watches_qapp_once_update_service_passed(tmp_path):
+    """Codex r3: the self-update must not recreate or restart qapp either,
+    once qapp's own update has settled it."""
+    ctx = make_ctx(tmp_path, FakeDaemon())
+    assert "qapp" not in scenarios.self_update_bystanders(ctx)
+    ctx.state["qapp_settled"] = True
+    assert set(scenarios.self_update_bystanders(ctx)) >= {"qjob", "qtfd", "qproxy", "qapp"}
+
+
 def test_console_exec_timeout_kills_the_console(tmp_path):
     """Codex r2: killing the local docker exec client leaves the command
     running inside the container; a timeout must kill the console."""
