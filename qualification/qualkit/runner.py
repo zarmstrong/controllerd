@@ -4,11 +4,13 @@ timeout bounded by the run's deadline, captured output, redacted logging."""
 from __future__ import annotations
 
 import os
+import queue
 import re
 import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -47,6 +49,48 @@ def shielded():
         if _Shield.depth == 0 and _Shield.pending is not None:
             exc, _Shield.pending = _Shield.pending, None
             raise exc
+
+
+class _BackgroundStderr:
+    """The default log: lines go to stderr from a daemon thread through a
+    bounded queue, so a stderr pipe nobody drains (a stalled reader) can
+    never block the run or its teardown; when the queue is full, lines are
+    dropped rather than waited on."""
+
+    def __init__(self, maxsize: int = 10000) -> None:
+        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=maxsize)
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+
+    def __call__(self, line: str) -> None:
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._drain, name="qualify-log", daemon=True)
+                self._thread.start()
+        try:
+            self._queue.put_nowait(line)
+        except queue.Full:
+            pass
+
+    def _drain(self) -> None:
+        while True:
+            line = self._queue.get()
+            try:
+                sys.stderr.write(line + "\n")
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                self._queue.task_done()
+
+    def flush(self, timeout: float = 5.0) -> None:
+        """Wait (bounded) for queued lines to be written, e.g. before exit."""
+        end = time.monotonic() + timeout
+        while self._queue.unfinished_tasks and time.monotonic() < end:
+            time.sleep(0.05)
+
+
+STDERR_LOG = _BackgroundStderr()
 
 
 def _never_raises(log: Callable[[str], None]) -> Callable[[str], None]:
@@ -210,7 +254,7 @@ class Runner:
         self.deadline = deadline
         self.redact = redact
         self.env = clean_env() if env is None else env
-        self.log = _never_raises(log or (lambda line: print(line, file=sys.stderr, flush=True)))
+        self.log = _never_raises(log or STDERR_LOG)
 
     def with_deadline(self, deadline: Deadline) -> "Runner":
         return Runner(deadline, self.redact, self.env, self.log)

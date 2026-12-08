@@ -1263,6 +1263,40 @@ def test_a_broken_log_never_stops_a_command_or_the_teardown():
     assert r.with_deadline(Deadline(5)).run([sys.executable, "-c", "pass"], timeout=30).ok
 
 
+def test_a_stalled_stderr_never_blocks_commands_or_the_teardown(monkeypatch):
+    """Codex r13: a stderr pipe nobody drains made the default log block
+    before the teardown's first command; it must not."""
+    from qualkit import runner as qrunner
+    release = threading.Event()
+
+    class Stalled:
+        def write(self, _s):
+            release.wait(30)  # a full pipe: write() doesn't return
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(sys, "stderr", Stalled())
+    background = getattr(qrunner, "_BackgroundStderr", None)
+    if background is not None:  # a fresh one, whose thread writes to the stalled stderr
+        monkeypatch.setattr(qrunner, "STDERR_LOG", background(maxsize=4))
+    done = threading.Event()
+
+    def go():
+        r = Runner(Deadline(60), Redactor(), dict(os.environ))  # the default log
+        for _ in range(20):
+            r.log("== teardown")
+        r.run([sys.executable, "-c", "pass"], timeout=30)
+        done.set()
+
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    try:
+        assert done.wait(10), "logging blocked the run on a stalled stderr"
+    finally:
+        release.set()
+
+
 def test_a_failed_results_write_keeps_the_previous_document(tmp_path, monkeypatch):
     """Codex r9: a write that fails part-way (disk full) must leave the last
     complete document, not truncated JSON, and must not stop the run."""

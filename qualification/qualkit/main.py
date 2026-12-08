@@ -29,7 +29,7 @@ from .errors import (
 )
 from .layout import Layout, free_loopback_port, make_run_id, project_name
 from .results import FAIL, PASS, SKIP, Results, now
-from .runner import Deadline, Redactor, Runner, clean_env, defer
+from .runner import STDERR_LOG, Deadline, Redactor, Runner, clean_env, defer
 from .scenarios import REGISTRY, Scenario
 
 TEARDOWN_DOC = ("Runs last, always (after failures, the deadline or a signal): kills the console and "
@@ -366,3 +366,4 @@ def _main(argv: Optional[List[str]] = None) -> int:
     finally:
         signals.restore()
         results.close()
+        STDERR_LOG.flush()  # bounded: lines a stalled stderr can't take are dropped
