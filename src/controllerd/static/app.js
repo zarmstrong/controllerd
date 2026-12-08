@@ -40,6 +40,63 @@
     });
   }
 
+  // Asks before an action runs, in an in-page modal: browsers let a user turn
+  // off a page's window.confirm() dialogs, which then return false and the
+  // button silently does nothing. Resolves true only for the confirm button;
+  // Escape, the backdrop and the dismiss button all resolve false.
+  //   opts: {title, message, yes: {label, icon, danger}, no}
+  let asking = false;  // from showModal() until the dialog's close event has run
+
+  function ask(opts) {
+    const dlg = document.getElementById("confirm-dialog");
+    if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(window.confirm(opts.message));
+    // close() clears dlg.open at once but fires its close event later: a click
+    // in between must not take over the dialog (and its handlers) from the
+    // question still being answered.
+    if (asking || dlg.open) return Promise.resolve(false);
+    asking = true;
+    const yes = document.getElementById("confirm-yes");
+    const no = document.getElementById("confirm-no");
+    const label = (text) => { const s = document.createElement("span"); s.textContent = text; return s; };
+    document.getElementById("confirm-title").textContent = opts.title || "Are you sure?";
+    document.getElementById("confirm-message").textContent = opts.message || "";
+    const yesIcon = (opts.yes && opts.yes.icon) || yes.querySelector("svg");
+    yes.replaceChildren(...[yesIcon && yesIcon.cloneNode(true), label((opts.yes && opts.yes.label) || "Continue")].filter(Boolean));
+    yes.className = "btn " + (opts.yes && opts.yes.danger ? "btn-danger" : "btn-primary");
+    const noIcon = no.querySelector("svg");
+    no.replaceChildren(...[noIcon, label(opts.no || no.dataset.default || "Cancel")].filter(Boolean));
+    const back = document.activeElement;  // where the keyboard user was
+    return new Promise((resolve) => {
+      let downOnBackdrop = false;
+      dlg.returnValue = "";
+      yes.onclick = () => dlg.close("yes");
+      no.onclick = () => dlg.close("no");
+      // A click on the dimmed backdrop lands on the <dialog> itself (it has no
+      // padding); a drag that starts inside the box and ends outside doesn't count.
+      dlg.onpointerdown = (ev) => { downOnBackdrop = ev.target === dlg; };
+      dlg.onclick = (ev) => { if (ev.target === dlg && downOnBackdrop) dlg.close("no"); };
+      dlg.onclose = () => {
+        asking = false;
+        yes.onclick = no.onclick = dlg.onpointerdown = dlg.onclick = dlg.onclose = null;
+        // Browsers mostly do this themselves; not all do, and not after a refresh
+        // replaced the element (then there's nothing to go back to).
+        if (back && back.isConnected && typeof back.focus === "function") back.focus();
+        resolve(dlg.returnValue === "yes");
+      };
+      dlg.showModal();
+      // Stopping something is the risky side, so that dialog starts on "keep it".
+      ((opts.yes && opts.yes.danger) ? no : yes).focus();
+    });
+  }
+
+  // The confirm dialog for an action button: its own verb label and icon on
+  // the confirm button, its data-confirm text as the question.
+  function askFor(btn) {
+    const name = btn.querySelector(".btn-text > span") || btn.querySelector(":scope > span");
+    const text = (name ? name.textContent : btn.textContent).trim();
+    return ask({ title: text + "?", message: btn.dataset.confirm, yes: { label: text, icon: btn.querySelector("svg") } });
+  }
+
   async function post(url, body) {
     const res = await fetch(url, {
       method: "POST",
@@ -268,10 +325,13 @@
   document.addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-endpoint], button[data-action], button[data-image]");
     if (btn && !btn.disabled) {
-      if (btn.dataset.confirm && !window.confirm(btn.dataset.confirm)) return;
+      // Read the action before asking: a refresh may replace the button meanwhile.
       let url = btn.dataset.endpoint || "/api/repo/" + btn.dataset.action;
       let body = btn.dataset.repo ? { repo: btn.dataset.repo } : {};
       if (btn.dataset.image) { url = "/api/image/pull"; body = { ref: btn.dataset.image }; }
+      // Not disabled while asking (ask() already allows one dialog at a time):
+      // a disabled button can't take the focus back when the dialog closes.
+      if (btn.dataset.confirm && !(await askFor(btn))) return;
       btn.disabled = true;
       try {
         const data = await post(url, body);
@@ -306,8 +366,18 @@
   });
 
   cancelBtn.addEventListener("click", async () => {
-    if (!shownJob || !window.confirm("Cancel this job? A build that is half-way through stops where it is.")) return;
-    try { await post("/api/jobs/" + encodeURIComponent(shownJob) + "/cancel"); }
+    const job = shownJob;
+    if (!job) return;
+    const ok = await ask({
+      title: "Cancel this job?",
+      message: "A build that is half-way through stops where it is.",
+      yes: { label: "Cancel job", icon: cancelBtn.querySelector("svg"), danger: true },
+      no: "Keep running",
+    });
+    // Cancel the job the question was about. If it finished meanwhile the
+    // server says so ("not running"); the page's view of it may be stale.
+    if (!ok) return;
+    try { await post("/api/jobs/" + encodeURIComponent(job) + "/cancel"); }
     catch (err) { toast(err.message, true); }
   });
 
