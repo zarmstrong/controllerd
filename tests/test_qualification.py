@@ -415,7 +415,12 @@ def test_workflow_steps(workflow):
     assert checkout["with"]["persist-credentials"] == "false"
     assert checkout["with"]["fetch-depth"] == "0"
     run = next(s["run"] for s in steps if "run" in s)
-    assert run.startswith("sudo -E env CONTROLLERD_QUALIFICATION=disposable python3 qualification/qualify.py")
+    # The runner's sudo ignores -E: the guarded variables must be passed explicitly.
+    assert run.startswith("sudo env CONTROLLERD_QUALIFICATION=disposable "), run
+    assert " -E " not in f" {run} "
+    for name in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"):
+        assert f'{name}="${name}"' in run, name
+    assert " python3 qualification/qualify.py " in run
     assert '--source "$GITHUB_WORKSPACE"' in run and '--results "$RUNNER_TEMP/qualification.json"' in run
     upload = next(s for s in steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
     assert upload["if"] == "always()"

@@ -8,7 +8,8 @@
 # Trust: manual runs, and pull requests from branches of THIS repository
 # only (fork PRs are skipped by the job's `if:`; no privileged PR trigger).
 # Read-only token, no secrets, actions pinned to full commit SHAs, and the
-# `qualification` environment (deployment branches: main, autopilot/*).
+# `qualification` environment (deployment refs: main, autopilot/*,
+# refs/pull/*/merge).
 name: Qualification
 
 on:
@@ -49,10 +50,14 @@ jobs:
           fetch-depth: 0
 
       - name: Qualify (disposable runner, real Docker)
-        # -E keeps GITHUB_ACTIONS and RUNNER_ENVIRONMENT, which the harness
-        # checks along with CONTROLLERD_QUALIFICATION.
+        # The runner's sudo ignores -E (it resets the environment), so the
+        # variables the harness checks and its run id are passed explicitly.
         run: >-
-          sudo -E env CONTROLLERD_QUALIFICATION=disposable
+          sudo env CONTROLLERD_QUALIFICATION=disposable
+          GITHUB_ACTIONS="$GITHUB_ACTIONS"
+          RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT"
+          GITHUB_RUN_ID="$GITHUB_RUN_ID"
+          GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT"
           python3 qualification/qualify.py
           --source "$GITHUB_WORKSPACE"
           --results "$RUNNER_TEMP/qualification.json"

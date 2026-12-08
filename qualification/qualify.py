@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Qualify a controllerd revision on a DISPOSABLE host (stdlib only, Python >= 3.11).
 
-    sudo -E env CONTROLLERD_QUALIFICATION=disposable \\
+    sudo env CONTROLLERD_QUALIFICATION=disposable GITHUB_ACTIONS="$GITHUB_ACTIONS" \\
+        RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" \\
         python3 qualification/qualify.py --source "$GITHUB_WORKSPACE" --results "$RUNNER_TEMP/qualification.json"
 
 It builds a synthetic owner stack with real Docker at the owner's paths

@@ -56,12 +56,18 @@ repository to be this one, and the workflow never uses the privileged
 runs on a fresh `ubuntu-latest` VM, which GitHub discards afterwards.
 
 **Environment.** The job runs in the `qualification` environment, which has
-a deployment-branch policy only (`main`, `autopilot/*`): the repository's
+a deployment-branch policy only (`main`, `autopilot/*`, and
+`refs/pull/*/merge`, the ref `pull_request` runs use): the repository's
 plan has no required reviewers for private repositories. If the plan allows
 it, add a required reviewer to that environment so every run needs an
-approval. A pull request from a branch the policy doesn't allow is rejected
-by the environment; run it by hand from an allowed branch, or widen the
-policy.
+approval. The policy does not tell same-repo and fork pull requests apart
+(both run on `refs/pull/<n>/merge`); the job's `if:` is what keeps forks
+out. A manual run from a branch the policy doesn't allow is rejected by the
+environment.
+
+The workflow passes `CONTROLLERD_QUALIFICATION`, `GITHUB_ACTIONS`,
+`RUNNER_ENVIRONMENT`, `GITHUB_RUN_ID` and `GITHUB_RUN_ATTEMPT` to `sudo env`
+explicitly: the runner's sudo resets the environment and ignores `-E`.
 
 On an owner-made throwaway VM (never the production host):
 
