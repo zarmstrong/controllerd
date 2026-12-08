@@ -238,7 +238,7 @@ def test_one_read_per_repo_and_tag_in_a_check():
 # -- round 1 of the review -------------------------------------------------------
 
 def test_huge_hostile_sections_are_cut_before_they_are_made_plain_text():
-    hostile = "<!--" * 200000 + "\n" + "[a](" * 100000 + "\n" + "**a " * 100000
+    hostile = "x " + "<!--" * 200000 + "\n" + "[a](" * 100000 + "\n" + "**a " * 100000
     text = "".join(f"## [1.{i}.0] - 2026-01-01\n{hostile}\n" for i in range(3, -1, -1))
     gh = gh_with({("o/r", "v1.3.0", "CHANGELOG.md"): text})
     start = time.monotonic()
@@ -280,6 +280,33 @@ def test_reference_like_lines_in_fenced_code_are_kept():
     secs = images.changelog_sections(text)
     assert '[type]:not([type="checkbox"]) { color: red; }' in secs[0]["body"]
     assert "compare/" not in secs[1]["body"]
+
+
+# -- round 2 of the review -------------------------------------------------------
+
+def test_headings_in_html_comment_blocks_do_not_count():
+    text = ("## [1.3.0] - 2026-03-01\n- three\n\n<!--\n## [1.2.0] - template\n- copy me\n-->\n- more three\n\n"
+            "## [1.2.0] - 2026-02-01\n- real two\n\n## [1.1.0] - 2026-01-15\n- one\n")
+    secs = images.changelog_sections(text)
+    assert [s["version"] for s in secs] == ["1.3.0", "1.2.0", "1.1.0"]
+    assert "more three" in secs[0]["body"] and secs[1]["body"] == "- real two"
+    gh = gh_with({("o/r", "v1.3.0", "CHANGELOG.md"): text})
+    cl = compile_(gh, "1.1.0", "1.3.0")
+    assert [r["tag"] for r in cl["releases"]] == ["1.3.0", "1.2.0"]
+    assert cl["releases"][1]["body"] == "- real two" and "copy me" not in cl["releases"][0]["body"]
+
+
+def test_an_inline_comment_does_not_hide_later_headings():
+    secs = images.changelog_sections("## 1.1.0\n- see <!-- inline\n\n## 1.0.0\n- one\n")
+    assert [s["version"] for s in secs] == ["1.1.0", "1.0.0"]
+
+
+def test_a_nested_unreleased_heading_ends_a_patch_section():
+    text = ("## [1.3.0] - 2026-03-01\n### Features\n- three\n\n### [1.2.1] - 2026-02-15\n### Bug Fixes\n- patch\n\n"
+            "### Unreleased\n- not out\n\n## [1.2.0] - 2026-02-01\n- two\n")
+    secs = images.changelog_sections(text)
+    assert [s["version"] for s in secs] == ["1.3.0", "1.2.1", "1.2.0"]
+    assert "### Bug Fixes" in secs[1]["body"] and "patch" in secs[1]["body"] and "not out" not in secs[1]["body"]
 
 
 # -- checks and the cache --------------------------------------------------------

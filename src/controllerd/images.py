@@ -735,7 +735,9 @@ _VERSION_TITLE = re.compile(
     r"(\[)?[ \t]*(v?\d+(?:\.\d+)+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z.-]+)?)[ \t]*(?(1)\])"
     r"(?:\(https?://[^()\s]*\))?(?P<rest>(?:[ \t:(\u2013\u2014-].*)?)")
 _NOT_RELEASED = re.compile(r"\b(?:unreleased|not released|tba|tbd|upcoming)\b", re.I)
+_UNRELEASED_TITLE = re.compile(r"\[?[ \t]*(?:unreleased|not released|tba|tbd|upcoming)\b", re.I)  # `[Unreleased]`
 _DATE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_COMMENT_START = re.compile(r" {0,3}<!--")  # an HTML comment block: up to the line with -->, as markdown reads it
 
 
 def changelog_sections(text: str) -> List[dict]:
@@ -744,25 +746,34 @@ def changelog_sections(text: str) -> List[dict]:
     heading to the next version heading, or to another heading above its
     level (or at it, for the file's top version level: `## [Unreleased]`
     ends a `## [1.2.0]` section, `### Bug Fixes` doesn't end release-please's
-    `### [1.2.1]` patch section). Headings in fenced code don't count. A
+    `### [1.2.1]` patch section; an `Unreleased` heading ends one at any
+    level). Headings in fenced code or HTML comment blocks don't count. A
     version whose heading says it isn't out (`Unreleased`, `TBA`) has
     released False. [] for a file without version headings (a stub)."""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    heads: List[Tuple[int, int, Optional[re.Match]]] = []  # (line, level, version match)
+    # (line, level, version match, a heading that ends any section: `### Unreleased`)
+    heads: List[Tuple[int, int, Optional[re.Match], bool]] = []
     fenced = [False] * len(lines)  # in fenced code (the fence lines too)
     fence = ""
+    comment = False  # in an HTML comment: commented-out headings don't count
     for i, line in enumerate(lines):
+        if fence:
+            fenced[i] = True
+            f = _FENCE.match(line)
+            if f and f.group(1)[0] == fence[0] and len(f.group(1)) >= len(fence) and not line.strip().strip(fence[0]):
+                fence = ""
+            continue
+        if comment:
+            comment = "-->" not in line
+            continue
+        c = _COMMENT_START.match(line)
+        if c:
+            comment = "-->" not in line[c.end():]
+            continue
         f = _FENCE.match(line)
         if f:
             fenced[i] = True
-            mark = f.group(1)
-            if not fence:
-                fence = mark
-            elif mark[0] == fence[0] and len(mark) >= len(fence) and not line.strip().strip(mark[0]):
-                fence = ""
-            continue
-        if fence:
-            fenced[i] = True
+            fence = f.group(1)
             continue
         h = _HEADING.match(line) if len(line) <= 1000 else None  # (a heading that long is no version's)
         if h:
@@ -770,18 +781,20 @@ def changelog_sections(text: str) -> List[dict]:
             title = (h.group(2) or "").rstrip(" \t")
             if title.endswith("#") and title.rstrip("#")[-1:] in ("", " ", "\t"):
                 title = title.rstrip("#").rstrip(" \t")  # an optional closing sequence (## 1.2.0 ##)
-            heads.append((i, level, _VERSION_TITLE.fullmatch(title) if level <= 4 else None))
-    levels = [level for _, level, v in heads if v]
+            heads.append((i, level, _VERSION_TITLE.fullmatch(title) if level <= 4 else None,
+                          bool(_UNRELEASED_TITLE.match(title))))
+    levels = [level for _, level, v, _ in heads if v]
     if not levels:
         return []
     base = min(levels)
     out: List[dict] = []
-    for k, (i, level, v) in enumerate(heads):
+    for k, (i, level, v, _) in enumerate(heads):
         if not v:
             continue
         end = len(lines)
-        for j, lv, other in (heads[x] for x in range(k + 1, len(heads))):  # (stops at the next version heading: linear)
-            if other or lv < level or lv == level == base:
+        for x in range(k + 1, len(heads)):  # (stops at the next version heading: linear overall)
+            j, lv, other, ends = heads[x]
+            if other or ends or lv < level or lv == level == base:
                 end = j
                 break
         rest = v.group("rest")
