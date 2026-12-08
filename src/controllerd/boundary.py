@@ -172,7 +172,10 @@ def _stderr(line: str) -> None:
     """Write straight to file descriptor 2 when there is one. A write through
     sys.stderr that blocks on a full pipe holds the stream's buffer lock, and
     the interpreter's own flush of sys.stderr at exit then waits for it
-    forever; os.write holds no Python lock, so the process still exits."""
+    forever; os.write holds no Python lock, so a stuck write here doesn't
+    hold up the exit. (A consumer that stops reading stderr altogether still
+    blocks Uvicorn's own log writes, e.g. "Shutting down"; this log, at most
+    30 lines per 10 minutes, can't fill a pipe that is being read.)"""
     data = (line + "\n").encode("utf-8", "backslashreplace")
     try:
         fd = sys.stderr.fileno()
@@ -367,11 +370,20 @@ class BrowserBoundary:
 
         reader = _BodyReader(self.gate, receive, declared)
         started = False
+        has_body = bool(_headers(scope, b"transfer-encoding")) or (declared or 0) > 0
 
         async def tracked_send(message) -> None:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
+                if has_body and not reader.done:
+                    # Answered without reading the whole body (an action that
+                    # takes none, or a refusal): close the connection after
+                    # the answer, so the rest of the body (a chunked stream of
+                    # any size or pace) isn't read and dropped by the server
+                    # without the limits above.
+                    headers = MutableHeaders(scope=message)
+                    headers["connection"] = "close"
             await send(message)
 
         try:

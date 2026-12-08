@@ -132,9 +132,10 @@ def send_head(host: str, port: int, raw: bytes, timeout: float = 10.0) -> Respon
 
 
 def _headonly(head: bytes) -> Response:
-    """Parse a head whose body was not read (any Content-Length set to 0)."""
+    """Parse a head whose body was not read: its framing headers
+    (Content-Length, Transfer-Encoding) are replaced by an empty body."""
     lines = head.split(b"\r\n")
-    kept = [ln for ln in lines if not ln.lower().startswith(b"content-length:")]
+    kept = [ln for ln in lines if not ln.lower().startswith((b"content-length:", b"transfer-encoding:"))]
     return parse(b"\r\n".join(kept) + b"\r\nContent-Length: 0\r\n\r\n")
 
 

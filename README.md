@@ -315,10 +315,14 @@ Before a request reaches the session or any page, the console checks:
   checked.
 - **Request bodies** of state-changing requests: at most 16 KiB (`413`; a
   larger `Content-Length` is refused before any of the body is read, a
-  repeated or non-numeric one gets `400`), received in full within 5
-  seconds (`408`), and at most 8 requests reading a body at once (`429`).
-  Actions check the session and CSRF token before reading the body, and
-  sign-in refuses a client that is already locked out before reading it.
+  non-numeric one or conflicting repeats get `400`; identical repeats are
+  merged into one by the HTTP server, as RFC 9110 allows), received in full
+  within 5 seconds (`408`), and at most 8 requests reading a body at once
+  (`429`). Actions check the session and CSRF token before reading the
+  body, and sign-in refuses a client that is already locked out before
+  reading it. Actions that take no body (check, update all, cancel) don't
+  read it; any answer given before the whole body was read closes the
+  connection.
 - **Links** built from data (release notes, commits, source repositories)
   are only links when they are absolute `http(s)` URLs without credentials;
   anything else is shown as plain text.

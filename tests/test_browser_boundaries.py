@@ -328,6 +328,60 @@ def test_real_server_refuses_a_declared_oversized_body_without_reading_it(real_s
     assert resp.startswith(b"HTTP/1.1 413 ")
 
 
+def test_real_server_closes_after_answering_without_reading_a_chunked_body(real_server):
+    """Codex r3: actions that take no body (and refusals) answered without
+    reading it, and the server then kept reading (and dropping) a chunked
+    stream of any size or pace. The answer now closes the connection."""
+    with socket.create_connection(("127.0.0.1", real_server), timeout=10) as sock:
+        sock.sendall(b"POST /api/check HTTP/1.1\r\nHost: controllerd.example\r\nContent-Type: application/json\r\n"
+                     b"Transfer-Encoding: chunked\r\n\r\n4000\r\n" + b" " * 0x4000 + b"\r\n")
+        t0 = time.monotonic()
+        data = b""
+        sock.settimeout(4)
+        try:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except socket.timeout:
+            pytest.fail(f"the connection stayed open after the answer ({data[:40]!r})")
+        assert data.startswith(b"HTTP/1.1 401 ") and time.monotonic() - t0 < 4
+
+
+def test_real_server_repeated_content_length(real_server):
+    """Conflicting repeats are refused; identical repeats are merged into one
+    by the HTTP server (h11, as RFC 9110 allows), so the body is framed
+    once: the sign-out then fails on its token (403), not on framing."""
+    conflicting = _raw(real_server, b"POST /logout HTTP/1.1\r\nHost: controllerd.example\r\nConnection: close\r\n"
+                                    b"Content-Type: application/x-www-form-urlencoded\r\n"
+                                    b"Content-Length: 3\r\nContent-Length: 4\r\n\r\na=bc", timeout=5)
+    assert conflicting.startswith(b"HTTP/1.1 400 ")
+    identical = _raw(real_server, b"POST /logout HTTP/1.1\r\nHost: controllerd.example\r\nConnection: close\r\n"
+                                  b"Content-Type: application/x-www-form-urlencoded\r\n"
+                                  b"Content-Length: 3\r\nContent-Length: 3\r\n\r\na=b", timeout=5)
+    assert identical.startswith(b"HTTP/1.1 403 ")
+
+
+def test_unread_body_closes_the_connection_and_a_read_one_does_not(signed_in, counters):
+    app, cookie, token = signed_in
+    chunked = Receive([b" " * 9000, b" " * 9000, b"{}"])
+    status, hdrs, _ = run(call(app, "POST", "/api/check",
+                               action_headers(cookie, token, ("Transfer-Encoding", "chunked")), chunked))
+    assert status == 202 and chunked.calls == 0 and hdrs.get("connection") == "close"
+    declared = Receive([b"{}"])
+    status, hdrs, _ = run(call(app, "POST", "/api/update-all", action_headers(cookie, token, ("Content-Length", "2")),
+                               declared))
+    assert status == 202 and hdrs.get("connection") == "close"
+    read = Receive([b'{"repo": "/nope"}'])
+    status, hdrs, _ = run(call(app, "POST", "/api/repo/build", action_headers(cookie, token, ("Content-Length", "17")),
+                               read))
+    assert status == 404 and "connection" not in hdrs
+    empty = Receive()
+    status, hdrs, _ = run(call(app, "POST", "/api/check", action_headers(cookie, token), empty))
+    assert status == 202 and "connection" not in hdrs  # no body at all: the connection may be reused
+
+
 # -- Origin ----------------------------------------------------------------------------------------
 
 def test_alias_works_in_report_mode_and_is_logged(report_app, counters):

@@ -2143,6 +2143,14 @@ def test_raw_http_send_head_returns_while_the_peer_keeps_the_connection_open():
         srv.close()
 
 
+def test_raw_http_head_only_parse_ignores_body_framing():
+    """Codex r3: a chunked 413 head made parse() try to dechunk the unread body."""
+    resp = rawhttp._headonly(b"HTTP/1.1 413 Content Too Large\r\nTransfer-Encoding: chunked\r\nConnection: close")
+    assert resp.status == 413 and resp.header("connection") == "close" and resp.text == ""
+    resp = rawhttp._headonly(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 22")
+    assert resp.status == 413 and resp.text == ""
+
+
 def test_browser_boundaries_reads_only_the_head_of_the_declared_body_probe():
     src = (REPO / "qualification" / "qualkit" / "scenarios.py").read_text()
     body = src[src.index("def browser_boundaries"):]
