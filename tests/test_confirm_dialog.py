@@ -39,6 +39,8 @@ def test_dashboard_renders_the_confirm_dialog(client):  # noqa: F811
         assert part in dialog
     assert 'aria-labelledby="confirm-title"' in dialog and "<svg" in dialog
     assert "style=" not in dialog and "<script" not in dialog and "onclick" not in dialog  # CSP
+    # A browser without <dialog> support must not show the closed dialog in the page.
+    assert ".modal:not([open]) { display: none; }" in (STATIC / "app.css").read_text()
 
 
 SETUP = r"""
@@ -64,7 +66,8 @@ function el(id) {
     querySelectorAll() { return []; }, querySelector(s) { return s === "svg" ? svg : null; }, appendChild() {}, set innerHTML(v) {}});
 }
 // The button that asks: "Update all on main" with its data-confirm question.
-const btn = {disabled: false, dataset: {endpoint: "/api/update-all", confirm: "Pull and rebuild everything?"},
+const btn = {disabled: false, isConnected: true, focus() { out.focused = "trigger"; },
+  dataset: {endpoint: "/api/update-all", confirm: "Pull and rebuild everything?"},
   closest(sel) { return sel.startsWith("button[data-endpoint]") ? this : null; },
   querySelector(s) { return s === ".btn-text > span" ? {textContent: "Update all on main"} : s === "svg" ? svg : null; }};
 const out = {posts: [], nativeConfirms: 0};
@@ -78,6 +81,7 @@ global.document = {
   querySelector: (s) => s.startsWith("meta") ? {content: "csrf"} : el(s), querySelectorAll: () => [],
   addEventListener: (type, fn) => { if (type === "click") click = fn; },
   getElementById: (id) => byId[id] || el("#" + id), createElement: () => ({textContent: ""}),
+  activeElement: btn,                     // the keyboard user is on the action button
 };
 global.setInterval = () => {};
 global.fetch = async (url, opts) => {
@@ -111,11 +115,12 @@ def test_an_action_runs_only_after_its_dialog_is_confirmed(tmp_path):
     out = run(tmp_path, """
       click({target: btn}); await tick();
       out.asked = {open: dlg.open, title: byId["confirm-title"].textContent, message: byId["confirm-message"].textContent,
-                   yes: yes.kids.map((k) => k.textContent || "svg"), yesClass: yes.className, disabled: btn.disabled};
+                   yes: yes.kids.map((k) => k.textContent || "svg"), yesClass: yes.className, disabled: btn.disabled,
+                   focused: out.focused};
       click({target: btn}); await tick();               // a second click while it's up asks nothing more
       out.shown = dlg.shown;
       no.onclick(); await tick();                       // dismissed
-      out.afterNo = {open: dlg.open, posts: out.posts.slice(), disabled: btn.disabled};
+      out.afterNo = {open: dlg.open, posts: out.posts.slice(), disabled: btn.disabled, focused: out.focused};
       click({target: btn}); await tick();
       dlg.close(); await tick();                        // Escape / backdrop: closes with no value
       out.afterEsc = out.posts.slice();
@@ -124,10 +129,11 @@ def test_an_action_runs_only_after_its_dialog_is_confirmed(tmp_path):
       out.afterYes = out.posts.slice();
     """)
     assert out["asked"] == {"open": True, "title": "Update all on main?", "message": "Pull and rebuild everything?",
-                            "yes": ["svg", "Update all on main"], "yesClass": "btn btn-primary", "disabled": True}
-    assert out["focused"] == "confirm-yes"
+                            "yes": ["svg", "Update all on main"], "yesClass": "btn btn-primary",
+                            "disabled": False,  # r2: a disabled button can't take the focus back
+                            "focused": "confirm-yes"}
     assert out["shown"] == 1
-    assert out["afterNo"] == {"open": False, "posts": [], "disabled": False}
+    assert out["afterNo"] == {"open": False, "posts": [], "disabled": False, "focused": "trigger"}
     assert out["afterEsc"] == []
     assert out["afterYes"] == ["/api/update-all"]
     assert out["nativeConfirms"] == 0

@@ -65,6 +65,7 @@
     yes.className = "btn " + (opts.yes && opts.yes.danger ? "btn-danger" : "btn-primary");
     const noIcon = no.querySelector("svg");
     no.replaceChildren(...[noIcon, label(opts.no || no.dataset.default || "Cancel")].filter(Boolean));
+    const back = document.activeElement;  // where the keyboard user was
     return new Promise((resolve) => {
       let downOnBackdrop = false;
       dlg.returnValue = "";
@@ -77,6 +78,9 @@
       dlg.onclose = () => {
         asking = false;
         yes.onclick = no.onclick = dlg.onpointerdown = dlg.onclick = dlg.onclose = null;
+        // Browsers mostly do this themselves; not all do, and not after a refresh
+        // replaced the element (then there's nothing to go back to).
+        if (back && back.isConnected && typeof back.focus === "function") back.focus();
         resolve(dlg.returnValue === "yes");
       };
       dlg.showModal();
@@ -325,12 +329,9 @@
       let url = btn.dataset.endpoint || "/api/repo/" + btn.dataset.action;
       let body = btn.dataset.repo ? { repo: btn.dataset.repo } : {};
       if (btn.dataset.image) { url = "/api/image/pull"; body = { ref: btn.dataset.image }; }
-      if (btn.dataset.confirm) {
-        btn.disabled = true;  // one dialog per click, however fast the second one comes
-        let ok = false;
-        try { ok = await askFor(btn); } finally { btn.disabled = false; }
-        if (!ok) return;
-      }
+      // Not disabled while asking (ask() already allows one dialog at a time):
+      // a disabled button can't take the focus back when the dialog closes.
+      if (btn.dataset.confirm && !(await askFor(btn))) return;
       btn.disabled = true;
       try {
         const data = await post(url, body);

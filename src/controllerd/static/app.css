@@ -451,6 +451,8 @@ a.pill { color: var(--accent); }
   border: 1px solid var(--border-2); border-radius: var(--radius);
   box-shadow: var(--shadow), inset 0 1px 0 rgba(255, 255, 255, .04);
 }
+/* Browsers without <dialog> would show the closed one as part of the page. */
+.modal:not([open]) { display: none; }
 .modal::backdrop { background: rgba(5, 8, 14, .62); backdrop-filter: blur(2px); }
 .modal-body { padding: 20px 22px 18px; }
 .modal-title { margin: 0 0 8px; font-size: 17px; line-height: 1.3; overflow-wrap: anywhere; }
