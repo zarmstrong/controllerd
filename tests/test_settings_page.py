@@ -647,3 +647,20 @@ def test_r18_a_damaged_timestamp_doesnt_break_the_page(client, ai_settings, stam
         '{"values": {}, "updated_by": "zach", "updated_at": %s}' % stamp)
     r = client.get("/settings")
     assert r.status_code == 200 and "Last saved by zach" in r.text
+
+
+# -- review round 19 -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("value", ['"https://\\ud800.example/v1"', '"gpt\\u0000x"'])
+def test_r19_a_saved_string_nothing_could_save_is_broken(client, ai_settings, value):
+    """(r19) A lone surrogate (or a control character) in a saved string:
+    the file is broken (summaries pause), startup and the page still work."""
+    name = "ai_base_url" if "ud800" in value else "ai_model"
+    (ai_settings.data_dir / SETTINGS_FILE).write_text('{"values": {"%s": %s}}' % (name, value))
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN
+    assert client.get("/settings").status_code == 200
+    assert save(client).status_code == 200
+
+
+def test_r19_endpoint_of_a_surrogate_url_doesnt_raise():
+    assert "invalid URL" in config.endpoint("openai", "https://\ud800.example:x/v1")

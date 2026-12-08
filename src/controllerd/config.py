@@ -45,7 +45,7 @@ def endpoint(provider: str, base_url: str) -> str:
     url = (base_url or PROVIDERS.get(provider, "")).rstrip("/")
     # Not a URL with a host: named by a hash, never the text (its path or
     # query may hold a token, and this ends up in messages and logs).
-    invalid = f"an invalid URL (#{hashlib.sha256(url.encode()).hexdigest()[:8]})"
+    invalid = f"an invalid URL (#{hashlib.sha256(url.encode('utf-8', 'surrogatepass')).hexdigest()[:8]})"
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
@@ -92,7 +92,17 @@ def _saved_file(data_dir) -> tuple:
         # lost: broken too, not ignored.
         if kind is None or type(value) is not kind:  # noqa: E721 - bool isn't an int here
             return {}, True
+        if kind is str and not _clean_text(value):
+            return {}, True  # nothing the page saves (a lone surrogate, a control character)
     return data, False
+
+
+def _clean_text(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not re.search(r"[\x00-\x1f\x7f]", value)
 
 
 def _read_settings_text(path: Path) -> str:
