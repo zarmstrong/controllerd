@@ -418,14 +418,16 @@ def current(live: Settings) -> Settings:
     return settings
 
 
-def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str], auto: bool) -> Settings:
+def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str], auto: Optional[int]) -> Settings:
     """A copy of the live settings, if they still allow sending text for
     this row (to the same model and server, when key is given); else
     SummaryError. The Settings page may have changed them since the text
     was compiled (source repos turned off, summaries off, another model)."""
     settings = current(live)
-    if not configured(settings) or problem(settings) or (auto and not settings.ai_auto):
+    if not configured(settings) or problem(settings) or (auto is not None and not settings.ai_auto):
         raise SummaryError((problem(settings) if configured(settings) else "") or "AI summaries are off")
+    if auto is not None and auto >= settings.ai_max_per_check:
+        raise SummaryError("the per-check limit was lowered meanwhile")
     if source_text(settings, row, which) != text or (key is not None and cache_key(settings, text) != key):
         raise SummaryError("the settings changed meanwhile; ask again")
     return settings
@@ -433,12 +435,14 @@ def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str
 
 def summarize(settings: Settings, store, row: dict, which: str, text: str,
               cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True,
-              auto: bool = False) -> dict:
+              auto: Optional[int] = None) -> dict:
     """The summary of one row's changelog: the cached one, or a new one
     (which is then cached). A failure is cached too (so the console can say
     so) and raised as SummaryError. retry_failed False (automatic runs):
     a failure younger than RETRY_AFTER is raised again without asking.
-    auto: an automatic run, which stops when automatic summaries are off.
+    auto: in an automatic run, how many requests it made before this one:
+    it stops when automatic summaries are off or the per-check limit is
+    reached (both as saved at the moment of the request).
     settings: the live ones; they're checked again right before the request
     (after waiting for the request lock), which is made with that copy."""
     live = settings
@@ -540,7 +544,7 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         try:
             # The last request gets only what's left of the budget.
             summarize(live, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
-                      retry_failed=False, auto=True)
+                      retry_failed=False, auto=tried)
             made += 1
             log(f"AI summary of {row.get('name') or row['path']}: done")
         except Cancelled:

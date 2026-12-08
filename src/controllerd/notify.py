@@ -272,7 +272,9 @@ def notify(
     """
     cancel = cancel or CancelToken()
     with store.lock("notify", cancel=cancel):
-        return _notify(settings, store, snapshot, log, sender, cancel)
+        # The AI settings as saved now (the Settings page may have changed
+        # them since this process started, say during a long CLI check).
+        return _notify(summary.current(settings), store, snapshot, log, sender, cancel)
 
 
 def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender, cancel: CancelToken) -> int:

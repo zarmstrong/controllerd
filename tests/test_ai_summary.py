@@ -949,3 +949,36 @@ def test_s3_a_lowered_limit_stops_a_running_automatic_check(ai, model, monkeypat
     monkeypatch.setattr(summary, "ask_model", ask)
     summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
     assert len(asked) == 1
+
+
+def test_s4_a_cli_checks_notice_uses_the_settings_saved_meanwhile(ai, model):
+    """(settings r4) Automatic summaries turned off (in the console) while a CLI
+    check runs: its notice carries no AI summary."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": True})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    d = image_row()
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    _save_file(ai, {})  # the console's save
+    sent = []
+    notify.notify(ai, store, {**snap_of(d), "started_at": 1}, print, sender=lambda u, t: sent.append(t))
+    assert len(sent) == 1 and "AI summary" not in sent[0]
+
+
+def test_s4_a_cap_lowered_while_waiting_for_the_request_lock(ai, model, monkeypatch):
+    ai.ai_auto = True
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("ab", 1)]
+    real_lock = Store.lock
+    calls = []
+
+    def lock(self, name, *a, **k):
+        if name == "summaries-request":
+            calls.append(name)
+            if len(calls) == 2:
+                _save_file(ai, {"ai_max_per_check": 1})  # saved while the second request waited
+        return real_lock(self, name, *a, **k)
+
+    monkeypatch.setattr(Store, "lock", lock)
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
+    assert len(model.requests) == 1
