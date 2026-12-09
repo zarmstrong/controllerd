@@ -273,7 +273,7 @@ def _rejects_sampling_params(status: int, body: bytes) -> bool:
         return False
     try:
         err = (json.loads(body.decode("utf-8", "replace")) or {}).get("error") or {}
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, RecursionError):
         return False
     if not isinstance(err, dict):
         return False
@@ -318,7 +318,7 @@ def parse_answer(text: str) -> dict:
     start, end = text.find("{"), text.rfind("}")
     try:
         data = json.loads(text[start:end + 1]) if start >= 0 and end > start else None
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if not isinstance(data, dict):
         raise SummaryError("the model's answer wasn't the JSON asked for")
@@ -370,7 +370,7 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
         raise SummaryError(f"{host}: HTTP {resp.status}{_api_error(resp.body, settings)}")
     try:
         data = json.loads(resp.body.decode("utf-8", "replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise SummaryError(f"{host}: the answer isn't JSON") from None
     if not isinstance(data, dict):
         raise SummaryError(f"{host}: unexpected answer")
@@ -393,11 +393,19 @@ def _model_entries(data) -> list:
     return items if isinstance(items, list) else []
 
 
-def _model_name(value) -> str:
-    """A model id or display name as the page may show it, or ""."""
+def _model_name(value, settings: Settings) -> str:
+    """A model id or display name as the page may show it, or "": never one
+    holding the key or the base URL's path (a server may echo them back),
+    nor one that isn't valid UTF-8 (a lone surrogate)."""
     if not isinstance(value, str):
         return ""
     value = value.strip()
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    if _scrub(value, settings) != value:
+        return ""
     if not value or len(value) > MAX_TEXT or re.search(r"[\x00-\x1f\x7f]", value) or not clean_text(value):
         return ""  # what the Settings page couldn't save as the model anyway
     return value
@@ -443,7 +451,7 @@ def list_models(settings: Settings, cancel: Optional[CancelToken] = None,
             raise SummaryError(f"{host}: HTTP {resp.status}{_api_error(resp.body, settings)}")
         try:
             data = json.loads(resp.body.decode("utf-8", "replace"))
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: nested too deep
             raise SummaryError(f"{host}: the answer isn't JSON") from None
         if not isinstance(data, (dict, list)):
             raise SummaryError(f"{host}: unexpected answer")
@@ -453,19 +461,21 @@ def list_models(settings: Settings, cancel: Optional[CancelToken] = None,
                 item = {"id": item}
             if not isinstance(item, dict):
                 continue
-            model_id = _model_name(item.get("id"))
+            model_id = _model_name(item.get("id"), settings)
             if not model_id or model_id in found:
                 continue
             if len(found) >= MAX_MODELS:
                 more = True
                 break
-            name = _model_name(item.get("display_name") or item.get("name"))
+            name = _model_name(item.get("display_name") or item.get("name"), settings)
             found[model_id] = name if name and name != model_id else ""
         after = data.get("last_id") if isinstance(data, dict) else None
         if more or not anthropic or not (isinstance(data, dict) and data.get("has_more")):
             break
         if not isinstance(after, str) or not after:
             break
+        if not _model_name(after, settings):  # a cursor the next URL can't carry
+            raise SummaryError(f"{host}: unexpected answer (a bad page cursor)")
         if page == MAX_MODEL_PAGES - 1:
             more = True
     models = [{"id": k, "name": v} for k, v in sorted(found.items(), key=lambda kv: kv[0].lower())]
@@ -490,7 +500,7 @@ def _api_error(body: bytes, settings: Settings) -> str:
     """The API's own short error message, if it gave one (never the key)."""
     try:
         data = json.loads(body.decode("utf-8", "replace"))
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nested too deep
         return ""
     err = data.get("error") if isinstance(data, dict) else None
     message = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")

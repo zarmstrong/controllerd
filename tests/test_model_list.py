@@ -298,3 +298,40 @@ def test_for_listing_ignores_the_fields_a_list_doesnt_need(ai):
     assert candidate.ai_api_key == SECRET and not dropped
     with pytest.raises(settings_page.Invalid):
         settings_page.for_listing(ai, ["not", "a", "dict"])
+
+
+def test_models_echoing_the_key_or_the_path_are_left_out(ai, api):
+    ai.ai_base_url = api.url + "/tok-77aa"
+    api.pages[""] = {"data": [{"id": "ok-model", "name": f"leak {SECRET}"}, {"id": f"m-{SECRET}"},
+                              {"id": "path-/v1/tok-77aa"}, {"id": "fine", "name": "Fine"}]}
+    out = summary.list_models(ai)
+    assert out["models"] == [{"id": "fine", "name": "Fine"}, {"id": "ok-model", "name": ""}]
+
+
+def test_deeply_nested_answers_are_errors_not_crashes(ai, api):
+    deep = b"[" * 100000 + b"]" * 100000
+    api.pages[""] = deep
+    with pytest.raises(summary.SummaryError, match="isn't JSON"):
+        summary.list_models(ai)
+    api.status = 500
+    with pytest.raises(summary.SummaryError, match="HTTP 500$"):
+        summary.list_models(ai)
+
+
+def test_lone_surrogates_are_left_out_and_a_bad_cursor_is_an_error(ai, api):
+    api.pages[""] = b'{"data": [{"id": "bad\\ud800"}, {"id": "good", "name": "x\\udfff"}]}'
+    assert summary.list_models(ai)["models"] == [{"id": "good", "name": ""}]
+    ai.ai_provider = "anthropic"
+    api.pages[""] = b'{"data": [{"id": "a"}], "has_more": true, "last_id": "\\ud800"}'
+    with pytest.raises(summary.SummaryError, match="bad page cursor"):
+        summary.list_models(ai)
+    assert len(api.requests) == 2  # the bad cursor was never sent
+
+
+def test_console_answers_json_for_odd_lists(client, api):
+    api.pages[""] = b'{"data": [{"id": "bad\\ud800"}, {"id": "good"}]}'
+    r = load(client)
+    assert r.status_code == 200 and [m["id"] for m in r.json()["models"]] == ["good"]
+    api.pages[""] = b"[" * 100000 + b"]" * 100000
+    r = load(client)
+    assert r.status_code == 502 and "isn't JSON" in r.json()["error"]
