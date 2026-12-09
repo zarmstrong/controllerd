@@ -114,10 +114,17 @@ Limitations:
   reused. The command is reaped only after its group is stopped: when it
   exits and something it started is still in its group, that is stopped
   first (SIGTERM, SIGKILL after the kill grace), and nothing signals the
-  group once the command is reaped. The command itself is signalled
-  through a pidfd (by pid without pidfd support, or when a policy refuses
-  pidfd signals; it is unreaped then too). Detached processes (the ones
-  holding the output above) are pinned by pidfds.
+  group once the command is reaped. The command itself gets each signal
+  once, through its group. Detached processes (the ones holding the output
+  above) are pinned by pidfds.
+- These guarantees are for Linux, which is what controllerd supports (the
+  container, or a Linux host). Elsewhere, stopping what a command started
+  is best effort: without `os.waitid` (macOS before Python 3.13) a
+  command's exit can't be seen without reaping it, so leftovers in its
+  group get one SIGKILL right after the reap, in a brief window where its
+  pid could in principle be reused; without `/proc` (macOS, FreeBSD) a
+  command's group can't be checked for leftovers, so they get one SIGKILL
+  before the reap, with no SIGTERM and grace first.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
