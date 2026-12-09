@@ -7,7 +7,8 @@
     <details class="release" data-key="{{ key }}:{{ rel.tag }}">
       <summary>
         {{ icon("chevron", "chev") }}
-        {% if rel.url %}<a href="{{ rel.url }}" target="_blank" rel="noopener noreferrer">{{ rel.name or rel.tag }}</a>{% else %}{{ rel.name or rel.tag }}{% endif %}
+        {% set rel_href = rel.url|safe_href %}
+        {% if rel_href %}<a href="{{ rel_href }}" target="_blank" rel="noopener noreferrer">{{ rel.name or rel.tag }}</a>{% else %}{{ rel.name or rel.tag }}{% endif %}
         {% if rel.prerelease %}<span class="pill">pre-release</span>{% endif %}
         {% if rel.tag_only %}<span class="pill">tag only</span>{% endif %}
         {% if rel.published %}<span class="muted">· <time data-ts="{{ rel.published|int }}" title="{{ rel.published|clocktime }}">{{ rel.published|reltime }}</time></span>{% endif %}
@@ -34,9 +35,11 @@
   <article class="repo image state-{{ i.state }}{{ ' repo-quiet' if not attention else '' }}" data-kind="image" data-group="{{ group }}">
     <div class="repo-main">
       <div class="repo-title">
-        {% if i.web_url %}<a href="{{ i.web_url }}" target="_blank" rel="noopener noreferrer">{{ i.ref }}</a>{% else %}{{ i.ref }}{% endif %}
+        {% set web_href = i.web_url|safe_href %}
+        {% set source_href = i.source_url|safe_href %}
+        {% if web_href %}<a href="{{ web_href }}" target="_blank" rel="noopener noreferrer">{{ i.ref }}</a>{% else %}{{ i.ref }}{% endif %}
         <span class="badge badge-{{ i.state }}">{{ i.label }}</span>
-        {% if i.source_url %}<a class="pill pill-link" href="{{ i.source_url }}" target="_blank" rel="noopener noreferrer" title="source repository">source {{ icon("external") }}</a>{% endif %}
+        {% if source_href %}<a class="pill pill-link" href="{{ source_href }}" target="_blank" rel="noopener noreferrer" title="source repository">source {{ icon("external") }}</a>{% endif %}
       </div>
       <div class="repo-meta">
         <span class="ver" title="installed{% if inst.digest %}: {{ inst.digest }}{% endif %}">
@@ -75,11 +78,13 @@
         {% endif %}
         {{ releases_list(cl, "rel:" ~ i.ref) }}
         {% if cl.commits %}
-        <p class="sub-head">Commits in the image's source{% if cl.compare_url %} · <a href="{{ cl.compare_url }}" target="_blank" rel="noopener noreferrer">compare on GitHub</a>{% endif %}</p>
+        {% set compare_href = cl.compare_url|safe_href %}
+        <p class="sub-head">Commits in the image's source{% if compare_href %} · <a href="{{ compare_href }}" target="_blank" rel="noopener noreferrer">compare on GitHub</a>{% endif %}</p>
         <ol>
           {% for cmt in cl.commits %}
           <li>
-            {% if cmt.url %}<a href="{{ cmt.url }}" target="_blank" rel="noopener noreferrer"><code>{{ cmt.sha[:8] }}</code></a>{% else %}<code>{{ cmt.sha[:8] }}</code>{% endif %}
+            {% set cmt_href = cmt.url|safe_href %}
+            {% if cmt_href %}<a href="{{ cmt_href }}" target="_blank" rel="noopener noreferrer"><code>{{ cmt.sha[:8] }}</code></a>{% else %}<code>{{ cmt.sha[:8] }}</code>{% endif %}
             <span class="subject">{{ cmt.subject }}</span>
             {% if cmt.author %}<span class="muted">{{ cmt.author }}</span>{% endif %}
           </li>

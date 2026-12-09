@@ -1076,8 +1076,28 @@ def test_protected_git_dirs_reads_the_filesystem_only(deploy, monkeypatch):
 PLAIN_TOKEN = "plain-Tok3n-" + "q8Zx41LmNa"  # no known token prefix: only learned values redact it
 
 
+def leaky_int_settings(deploy) -> None:
+    """Give both revisions the baseline's int settings (`int(raw)`, whose
+    traceback shows the value). This revision's ConfigError never repeats a
+    value, but the incumbent under audit may be an older revision that does,
+    and that is what the audit's redaction is for."""
+    for rev in (deploy.inc, deploy.cand):
+        path = rev / "src" / "controllerd" / "config.py"
+        text = path.read_text()
+        marker = "    text = raw.strip()\n    if not re.fullmatch(r\"[0-9]{1,12}\", text)"
+        assert marker in text, "config._env_int changed: update leaky_int_settings"
+        path.write_text(text.replace(marker, "    return int(raw)\n" + marker, 1))
+
+
+@pytest.fixture
+def leaky_deploy(deploy):
+    leaky_int_settings(deploy)
+    return deploy
+
+
 @pytest.mark.parametrize("where", ["env", "dotenv", "both"])
-def test_settings_failure_redacts_the_value(deploy, where):
+def test_settings_failure_redacts_the_value(leaky_deploy, where):
+    deploy = leaky_deploy
     env_file = deploy.tmp / "ctl.env"
     env_file.write_text(f'export CONTROLLERD_CHECK_INTERVAL="{PLAIN_TOKEN}"  # oops\n'
                         if where in ("dotenv", "both") else "# nothing\n")
@@ -1216,7 +1236,8 @@ def test_env_file_values_reads_like_config_table(tmp_path):
     # Interpolated: only the revision's own loader knows the final value.
     'BASE=interp-base\nCONTROLLERD_CHECK_INTERVAL="${BASE}-q8Zx41LmNa"\n',
 ])
-def test_escaped_and_multiline_settings_are_redacted(deploy, written):
+def test_escaped_and_multiline_settings_are_redacted(leaky_deploy, written):
+    deploy = leaky_deploy
     env_file = deploy.tmp / "ctl.env"
     env_file.write_text(written)
     before = deploy.state()
@@ -1234,7 +1255,8 @@ LONG_TOKEN = "long-Tok3n-" + "q8Zx41LmNa" * 31  # 321 chars: int() shows only th
 
 
 @pytest.mark.parametrize("where", ["env", "dotenv"])
-def test_truncated_long_setting_is_redacted(deploy, where):
+def test_truncated_long_setting_is_redacted(leaky_deploy, where):
+    deploy = leaky_deploy
     env_file = deploy.tmp / "ctl.env"
     env_file.write_text(f"CONTROLLERD_CHECK_INTERVAL={LONG_TOKEN}\n" if where == "dotenv" else "# nothing\n")
     env = owner_env(CONTROLLERD_ENV_FILE=str(env_file))
@@ -1282,7 +1304,8 @@ def test_shared_prefix_values_both_redact(load):
         == "<<redacted:A>>"
 
 
-def test_interpolated_long_setting_is_redacted_end_to_end(deploy):
+def test_interpolated_long_setting_is_redacted_end_to_end(leaky_deploy):
+    deploy = leaky_deploy
     env_file = deploy.tmp / "ctl.env"
     env_file.write_text("BASE=abc\nCONTROLLERD_CHECK_INTERVAL=\"long-setting-prefix-${BASE}-" + TAIL + "\"\n")
     before = deploy.state()

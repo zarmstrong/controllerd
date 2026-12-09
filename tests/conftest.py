@@ -282,6 +282,8 @@ def settings(tmp_path):
         cookie_secure=False,
         session_max_age=3600,
         repo_root=tmp_path,
+        # TestClient's Host (base_url http://testserver) besides the public URL's.
+        allowed_hosts=["controllerd.example", "testserver"],
     )
 
 

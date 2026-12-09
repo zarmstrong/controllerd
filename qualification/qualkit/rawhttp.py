@@ -99,6 +99,46 @@ def send(host: str, port: int, raw: bytes, timeout: float = 10.0) -> Response:
     return parse(b"".join(chunks))
 
 
+def send_head(host: str, port: int, raw: bytes, timeout: float = 10.0) -> Response:
+    """Like send(), but returns once the response head (status line and
+    headers) has arrived, without waiting for the connection to close. For a
+    request whose declared body is never sent: the console answers at once,
+    but a proxy in front keeps the client side open waiting for that body,
+    so reading to EOF would time out although the answer came back."""
+    end = time.monotonic() + timeout
+
+    def left() -> float:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout(f"no response head within {timeout:g}s")
+        return remaining
+
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(left())
+        sock.sendall(raw)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            sock.settimeout(left())
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > MAX_RESPONSE:
+                raise ValueError("response too large")
+    head, sep, _ = data.partition(b"\r\n\r\n")
+    if not sep:
+        raise ValueError("incomplete HTTP response head")
+    return _headonly(head)
+
+
+def _headonly(head: bytes) -> Response:
+    """Parse a head whose body was not read: its framing headers
+    (Content-Length, Transfer-Encoding) are replaced by an empty body."""
+    lines = head.split(b"\r\n")
+    kept = [ln for ln in lines if not ln.lower().startswith((b"content-length:", b"transfer-encoding:"))]
+    return parse(b"\r\n".join(kept) + b"\r\nContent-Length: 0\r\n\r\n")
+
+
 def parse(data: bytes) -> Response:
     head, sep, body = data.partition(b"\r\n\r\n")
     if not sep:

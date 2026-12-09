@@ -7,14 +7,14 @@
   <section class="login-card">
     <div class="brand brand-lg brand-wordmark">
       <h1><img src="/static/logo-wordmark.png" alt="controllerd" width="248" height="69"></h1>
-      <p>Build control for the zachs_stack containers</p>
+      <p>Pull and rebuild Docker Compose services</p>
     </div>
 
     {% if not configured %}
     <div class="notice">
       <strong>No users yet.</strong>
-      Create one on the host, then sign in:
-      <code>docker exec -it controllerd controllerd set-password</code>
+      Create one with <code>controllerd set-password</code> in the console's container,
+      e.g. <code>docker compose exec &lt;service&gt; controllerd set-password</code>, then sign in.
     </div>
     {% endif %}
 
@@ -34,7 +34,7 @@
       </label>
       <button type="submit" class="btn btn-primary btn-block">Sign in</button>
     </form>
-    <p class="login-foot">LAN only · <a href="{{ release_url }}" target="_blank" rel="noopener noreferrer" title="Release notes for controllerd {{ version }} on GitHub">v{{ version }}</a></p>
+    <p class="login-foot">{% if release_url|safe_href %}<a href="{{ release_url|safe_href }}" target="_blank" rel="noopener noreferrer" title="Release notes for controllerd {{ version }} on GitHub">v{{ version }}</a>{% else %}v{{ version }}{% endif %}</p>
   </section>
 </main>
 {% endblock %}

@@ -130,19 +130,25 @@ docstrings.
    a raw HTTP/1.0 request with no Host header.
 3. `bootstrap_login`: `set-password` via `docker compose exec` (stdin), then
    login through the proxy (form, CSRF, cookie) and an authenticated page.
-4. `status`: `status --json` and `check` inside the console list `qapp`,
+4. `browser_boundaries`: through the proxy, an unlisted Host gets 400; with
+   the session cookie, a POST from another site's `Origin` or `Origin: null`
+   gets 403 and one declaring a 20000-byte body (none sent) gets 413 at once;
+   `POST /logout` with a wrong token gets 403 and the session still works; a
+   same-origin POST with the CSRF token passes (409 for a job that isn't
+   running); `/healthz` without Host stays 200.
+5. `status`: `status --json` and `check` inside the console list `qapp`,
    `qproxy`, `controllerd`, up to date, no errors.
-5. `update_service`: a commit pushed to qapp's origin, `controllerd update
+6. `update_service`: a commit pushed to qapp's origin, `controllerd update
    --no-prompt`: fast-forward, qapp recreated on a new image, state.json
    record, and the exited and tfd.yml services (IDs, labels), the proxy and
    the console untouched.
-6. `self_update_helper`: a README-only commit to the console's origin,
+7. `self_update_helper`: a README-only commit to the console's origin,
    `controllerd update --no-prompt`: the detached `controllerd-self-update-*`
    helper rebuilds the console; it comes back healthy on a new image from
    that commit; users.json, session.key (bytes, modes), the run.lock inode and
    the earlier session survive. `data/` is archived first (the rollback
    archive, kept on the VM).
-7. `teardown_scope` (always, last): after the teardown nothing with the run's
+8. `teardown_scope` (always, last): after the teardown nothing with the run's
    labels (or a helper, or an image the run recorded) remains as of the
    check, and every resource that predates the run still exists.
 
