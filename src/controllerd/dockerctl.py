@@ -99,6 +99,35 @@ def _env_args(args) -> List[str]:
     return []
 
 
+def launch_env(args: Sequence[str], policy_env: Dict[str, str], target: Optional[ComposeTarget]) -> Dict[str, str]:
+    """Docker.launch_env, for the policy environment policy_env and target."""
+    args = list(args)
+    names = [args[i + 1] for i in range(len(args) - 1) if args[i] == "-e" and "=" not in args[i + 1]]
+    env = {n: os.environ[n] for n in names if n in os.environ}
+    env.update(policy_env)
+    if target is not None:
+        env.update({n: v for n, v in target.helper_env().items() if n in names})
+    return env
+
+
+def container_env(args: Sequence[str], client_env: Dict[str, str]) -> Dict[str, str]:
+    """The variables the `-e` options of `docker run` args give the
+    container: `-e NAME=value` as written; `-e NAME` the value in the docker
+    CLI's environment (client_env), none when unset there (the image's own,
+    if any, stays)."""
+    args = list(args)
+    env: Dict[str, str] = {}
+    for i in range(len(args) - 1):
+        if args[i] != "-e":
+            continue
+        name, sep, value = args[i + 1].partition("=")
+        if sep:
+            env[name] = value
+        elif name in client_env:
+            env[name] = client_env[name]
+    return env
+
+
 def _unescape(value):
     """Undo compose config's "$$" escaping of a literal "$"."""
     return value.replace("$$", "$") if isinstance(value, str) else value
@@ -216,7 +245,7 @@ class Docker:
 
     def env(self) -> dict:
         """The environment of every docker/compose command (values never logged)."""
-        return procs.base_env() if self.target is None else self.target.environment()
+        return procs.base_env() if self.target is None else self.target.environment(self.compose_dir)
 
     def compose_argv(self) -> List[str]:
         """`docker compose`, the selection's -p/-f, every profile: the start
@@ -652,13 +681,7 @@ class Docker:
         settings (composeenv.HELPER_SETTING_NAMES) get the values this
         Docker's target was built from, wherever they were read (environment
         or .env file)."""
-        args = list(args)
-        names = [args[i + 1] for i in range(len(args) - 1) if args[i] == "-e" and "=" not in args[i + 1]]
-        env = {n: os.environ[n] for n in names if n in os.environ}
-        env.update(self.env())
-        if self.target is not None:
-            env.update({n: v for n, v in self.target.helper_env().items() if n in names})
-        return env
+        return launch_env(args, self.env(), self.target)
 
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:
         cmd = ["docker", "run", "-d", "--rm", *args]

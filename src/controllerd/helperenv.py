@@ -7,15 +7,17 @@ ones controllerd sets for the helper itself (different values there), and
 the ones the helper's `sh -c` sets or resets before it execs (SHELL_SET). Shared
 by ops.py (the helper's launch) and config.py, which refuses them in
 CONTROLLERD_COMPOSE_ENV_PASSTHROUGH: a console build and a self-update build
-would interpolate different values. HOME and PATH are among them, and
-compose gets them in both modes anyway: the console checks that the helper's
-(from its image, helper_value) equal its own before launching it. The
+would interpolate different values. And the helper's whole process
+environment (helper_process_env: the image's, what `-e` gives it, Docker's
+defaults, what its shell sets), which the console compares, after the
+compose policy, with its own before launching it (parity_differences). The
 helper's own script and the names of controllerd's compose settings (and
 the private names the helper gets them under) are here too.
 """
 
+import os
 import re
-from typing import Dict, Set, Tuple
+from typing import Dict, List, Set, Tuple
 
 # The console container's own variables, not the environment it was given.
 CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
@@ -107,14 +109,42 @@ HELPER_SETTING_NAMES: Dict[str, str] = {
     name: "CONTROLLERD_HELPER_" + name[len("CONTROLLERD_"):] for name in SETTING_NAMES
 }
 
-# Of CONTAINER_ENV, the ones compose gets (composeenv: both modes hand them
-# on) and interpolates: the helper's come from its image, else from Docker's
-# defaults (helper_value), and must equal the console's
-# (ops.Ops._verify_helper_env).
+# Docker sets these in a container whose environment (image ENV, then
+# `docker run -e`) has none (helper_value). The helper never gets the
+# console's (CONTAINER_ENV).
 HELPER_DEFAULTED = ("HOME", "PATH")
 # What Docker gives a Linux container whose image sets no PATH
 # (moby oci.DefaultPathEnv).
 DOCKER_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+class _Unknowable:
+    """A value only the helper's container or shell knows (its HOSTNAME, a
+    variable its shell sets): equal to no value the console has."""
+
+    def __init__(self, what: str):
+        self.what = what
+
+    def __eq__(self, other):
+        return False
+
+    __hash__ = object.__hash__
+
+    def __repr__(self):
+        return f"<{self.what}>"
+
+
+CONTAINER_OWN = _Unknowable("the helper container's own")
+SHELL_OWN = _Unknowable("set by the helper's shell")
+
+# Left out of the console's check that its Compose environment and the
+# helper's match (parity_differences): different by design, and nothing
+# Compose can usefully interpolate. HOSTNAME is the container's own;
+# controllerd's own settings (CONTROLLERD_*: HELPER_SET has the helper's
+# values; the compose settings reach the helper under private names Compose
+# never sees, HELPER_SETTING_NAMES) describe controllerd, not the stack.
+PARITY_IGNORED = frozenset({"HOSTNAME"})
+PARITY_IGNORED_PREFIX = "CONTROLLERD_"
 
 
 def _image_env(config: dict) -> dict:
@@ -163,3 +193,61 @@ def helper_value(name: str, config: dict) -> str:
             raise ValueError("the image's Config.User isn't a string")
         return _user_home(user)
     raise ValueError(f"no Docker default for {name}")
+
+
+def _dash_pwd(imported: object, workdir: str) -> str:
+    """The PWD dash exports at startup (var.c init, cd.c setpwd): the one
+    it was given when that is absolute and names the working directory,
+    else the physical working directory. Read on the console's filesystem:
+    the helper runs the console's image, with the same /opt mount."""
+    if isinstance(imported, str) and imported.startswith("/"):
+        try:
+            a, b = os.stat(imported), os.stat(workdir)
+            if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                return imported
+        except OSError:
+            pass
+    return os.path.realpath(workdir)
+
+
+def helper_process_env(config: dict, given: Dict[str, str]) -> Dict[str, object]:
+    """The process environment controllerd starts with in the self-update
+    helper: a `docker run` of the image whose `docker image inspect` Config
+    is config, with the variables its `-e` options give it (given).
+
+    The image's Config.Env, overlaid with given; then what Docker adds:
+    HOSTNAME (the container's own, CONTAINER_OWN) and HELPER_DEFAULTED when
+    still unset (helper_value); then what its `sh -c` (HELPER_SCRIPT; dash
+    in the image) does before it execs controllerd: it exports PWD, the
+    working directory (Config.WorkingDir, else "/"; _dash_pwd), and the
+    variables it sets or resets (SHELL_SET) or its script assigns
+    (SCRIPT_SET) get the shell's values (SHELL_OWN) when it was given them.
+    ValueError: config isn't what docker reports; LookupError: its user
+    isn't in /etc/passwd."""
+    if not isinstance(config, dict):
+        raise ValueError("the image's Config isn't an object")
+    workdir = config.get("WorkingDir") or "/"
+    if not isinstance(workdir, str):
+        raise ValueError("the image's Config.WorkingDir isn't a string")
+    env: Dict[str, object] = dict(_image_env(config))
+    env.update(given)
+    env["HOSTNAME"] = CONTAINER_OWN
+    for name in HELPER_DEFAULTED:
+        if name not in env:
+            env[name] = helper_value(name, config)
+    for name in (SHELL_SET | SCRIPT_SET) - {"PWD"}:
+        if name in env:
+            env[name] = SHELL_OWN
+    env["PWD"] = _dash_pwd(env.get("PWD"), workdir)
+    return env
+
+
+def parity_differences(console: Dict[str, object], helper: Dict[str, object]) -> List[str]:
+    """The names (sorted) whose value differs between two Compose
+    environments, or that only one of them has; PARITY_IGNORED and the
+    PARITY_IGNORED_PREFIX names left out."""
+    return sorted(
+        n for n in set(console) | set(helper)
+        if n not in PARITY_IGNORED and not n.startswith(PARITY_IGNORED_PREFIX)
+        and ((n in console) != (n in helper) or console.get(n) != helper.get(n))
+    )

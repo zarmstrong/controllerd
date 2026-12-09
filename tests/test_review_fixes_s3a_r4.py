@@ -150,13 +150,19 @@ def test_dotenv_compose_file_expands_without_pwd(tmp_path, monkeypatch):
     (compose / ".env").write_text("COMPOSE_FILE=${PWD:-%s}/compose.yaml\n" % live)
     monkeypatch.delenv("PWD", raising=False)
     monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    d = Docker(compose, ComposeTarget("inherit"))
-    assert "PWD" not in d.env()
-    Daemon(containers=[container("stack-app-1", "app", working_dir=live)]).install(monkeypatch)
-    assert composeenv.expected_working_dir(d.target, str(compose), d.env()) == str(live.resolve())
-    assert refusal(d, ["app"]) == ""
-    # The compose directory itself (what the synthesized PWD gives) is not it.
+    # A Compose process with no PWD (the port, as compose-go reads it).
+    no_pwd = {k: v for k, v in procs.base_env().items() if k != "PWD"}
+    target = ComposeTarget("inherit")
+    assert composeenv.expected_working_dir(target, str(compose), no_pwd) == str(live.resolve())
+    # controllerd always gives Compose a PWD (the compose directory,
+    # composeenv.compose_pwd), so there the .env's ${PWD} is the compose
+    # directory, whatever controllerd's own process has.
+    d = Docker(compose, target)
+    assert d.env()["PWD"] == str(compose.resolve())
+    assert composeenv.expected_working_dir(target, str(compose), d.env()) == str(compose.resolve())
     Daemon(containers=[container("stack-app-1", "app", working_dir=compose)]).install(monkeypatch)
+    assert refusal(d, ["app"]) == ""
+    Daemon(containers=[container("stack-app-1", "app", working_dir=live)]).install(monkeypatch)
     assert "label com.docker.compose.project.working_dir" in refusal(d, ["app"])
 
 

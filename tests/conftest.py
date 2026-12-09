@@ -132,6 +132,18 @@ def git_env(tmp_path_factory, monkeypatch, request):
     # (test_compose_target_env.py). The sanitizer above removed every other
     # CONTROLLERD_COMPOSE_* variable.
     monkeypatch.setenv("CONTROLLERD_COMPOSE_ENV_MODE", "inherit")
+    # The console as its container runs it: controllerd is the image's
+    # entrypoint, with no shell's variables (SHLVL, _, OLDPWD, ...) and none
+    # of the container's own beyond HOME/PATH, which its image sets
+    # (FakeDocker.image_config), and no PWD (no shell exported one; the
+    # compose policy sets the one Compose gets, composeenv.compose_pwd). In
+    # inherit mode Compose gets all of them, so the console's self-update
+    # check (Ops._verify_helper_env) compares them with the helper's; its
+    # refusals: tests/test_review_fixes_s3a_r5.py and _r11.py.
+    from controllerd import helperenv
+
+    for name in (helperenv.CONTAINER_ENV | helperenv.SHELL_SET | helperenv.SCRIPT_SET) - {"HOME", "PATH", "HOSTNAME"}:
+        monkeypatch.delenv(name, raising=False)
     # Never a Docker daemon or its credentials.
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/controllerd-tests.sock")
     (home / "docker-config").mkdir()

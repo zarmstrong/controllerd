@@ -115,8 +115,11 @@ class CancelToken:
         threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True).start()
 
 
-def base_env() -> dict:
-    env = dict(os.environ)
+def base_env(source: Optional[Mapping[str, str]] = None) -> dict:
+    """The environment of git (and of docker/compose in inherit mode): the
+    process environment (source: another process's, say the self-update
+    helper's, ops.Ops._verify_helper_env), a C locale, git/ssh never prompt."""
+    env = dict(os.environ if source is None else source)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     env["LC_ALL"] = "C"

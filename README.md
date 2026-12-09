@@ -399,7 +399,9 @@ its overrides in `/opt/docker`, `COMPOSE_FILE` in `/opt/docker/.env`) sets
 `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and leaves the project and files
 unset: every docker/compose command then keeps the arguments, directory and
 environment it had (so config hashes and build records stay valid), except
-that every `docker compose up` now passes `--remove-orphans=false` (below).
+that every `docker compose up` now passes `--remove-orphans=false` (below),
+and that `PWD` is set to the compose directory (the value Compose used
+itself when `PWD` was unset, as it is in the console).
 An install that set `COMPOSE_REMOVE_ORPHANS` (in its environment or in
 `/opt/docker/.env`) to have controllerd's updates clean up orphan containers
 loses that: run `docker compose up -d --remove-orphans` (or `docker compose
@@ -411,7 +413,9 @@ run`, its clean-up) gets one environment; git keeps its own (the whole
 process environment). Values are never logged or stored.
 
 - `inherit`: controllerd's whole process environment, with `LC_ALL=C` and
-  the non-interactive git/ssh defaults (as before).
+  the non-interactive git/ssh defaults (what git gets), with `PWD` set to
+  the compose directory, the value Compose would use itself when `PWD` is
+  unset.
 - `isolated`: only these, when set in controllerd's process environment:
   `PATH`, `HOME`, `SSH_AUTH_SOCK`; Docker's connection, configuration and
   platform: `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`,
@@ -424,7 +428,7 @@ process environment). Values are never logged or stored.
   `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_BAKE`, `COMPOSE_ANSI`,
   `COMPOSE_PROGRESS`, `COMPOSE_STATUS_STDOUT`. Then the
   policy's own `LC_ALL` (`C`), `GIT_TERMINAL_PROMPT` and `GIT_SSH_COMMAND`
-  (as git gets them), then the names in
+  (as git gets them) and `PWD` (the compose directory), then the names in
   `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` that are set. Nothing else: not
   `TZ`, `HOSTNAME`, `LANG`/`LC_*`, `PYTHON*`, `CONTROLLERD_*`, tokens or
   any unrelated variable, unless passed through by name. Compose still
@@ -445,14 +449,25 @@ in either mode, so the helper's Compose interpolates what the console's did
 process environment, like any other variable). It doesn't get the console's `HOME` and
 `PATH`: Docker gives it the image's (`ENV`), else its defaults (`PATH`
 `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME` the
-home of the image's user, `/root` for root). Compose gets both in either
-mode and interpolates them (`${HOME}`), so before launching the helper the
-console compares its own with those of its image (`docker image inspect`):
-if one differs, or the image can't be read, the self-update is refused
-before anything is launched or written, naming the variable (never its
-value). Don't override `HOME`/`PATH` in the console's environment (its
-compose `environment:` or `docker run -e`), or set them in the image, so
-both match.
+home of the image's user, `/root` for root). And `docker run -e NAME` can't
+unset a variable: a name the console doesn't have keeps the image's value
+(say `PYTHON_VERSION`). Its `sh -c` (dash) exports `PWD` (the image's
+working directory) and owns the shell variables listed above. So before
+launching the helper the console works out the environment the helper's
+Compose would get (the image's `Config.Env` from `docker image inspect`,
+what it passes on, Docker's `HOME`/`PATH`, what the shell sets, then the
+same policy) and compares it with what its own Compose gets: if any name
+differs or is set on one side only (`HOSTNAME` and controllerd's own
+`CONTROLLERD_*` settings left out), or the image can't be read, the
+self-update is refused before anything is launched or written, naming the
+variables (never their values). Make both match: don't override a variable
+in the console's environment (its compose `environment:` or `docker run
+-e`) that the image sets otherwise, set it in the image (`ENV`), or leave
+it out of what Compose gets. `PWD` never differs: a console started
+without a shell has none and the helper's shell exports its own (the
+image's working directory), but in both modes Compose gets the compose
+directory as `PWD` (every docker/compose command runs there; plain
+`docker` commands get it too and ignore it), on both sides.
 
 **Project and files.** With `CONTROLLERD_COMPOSE_PROJECT` set, every compose
 command gets `-p <project>`; with `CONTROLLERD_COMPOSE_FILES`, one `-f <file>`
@@ -532,10 +547,10 @@ changed"):
     entries against the compose directory). Compose reads that `.env` twice,
     as controllerd does: first, before anything else, it copies the
     `COMPOSE_*` names the environment doesn't set into its own environment,
-    expanding `${...}` against that environment as it is, without the `PWD`
-    it adds later (so `COMPOSE_FILE=${PWD:-/srv/live}/compose.yaml` means
-    `/srv/live/compose.yaml` when controllerd's environment has no `PWD`,
-    as in isolated mode); only then does it read the files again to choose
+    expanding `${...}` against that environment as it is (controllerd
+    always gives it `PWD`, the compose directory, so
+    `COMPOSE_FILE=${PWD:-/srv/live}/compose.yaml` means `compose.yaml` in
+    the compose directory); only then does it read the files again to choose
     them. controllerd reads these files with a port of compose-go's own
     env-file parser (quotes, escapes such as `"\0163"` for `s`, inline
     comments, `export`, multi-line values, `${VAR:-default}` and the other
@@ -547,7 +562,11 @@ changed"):
     instead, the project's containers of the checked services must all carry
     one and the same `working_dir` label (different ones refuse), and the
     wrong-project rule below looks for the compose directory and that
-    label. Otherwise the first directory,
+    label; when the project has no container Compose manages at all, a
+    Compose container of another project with one of the checked services
+    refuses, naming that project (set `CONTROLLERD_COMPOSE_PROJECT` to it if
+    that is the stack), while a fresh stack whose services no other project
+    has passes. Otherwise the first directory,
     from the compose directory up to `/`, holding `compose.yaml`,
     `compose.yml`, `docker-compose.yml` or `docker-compose.yaml` (none
     anywhere: the compose directory). A `COMPOSE_FILE` in the `.env` of a

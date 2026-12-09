@@ -355,10 +355,11 @@ OUTSIDERS = {
     "LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de", "PYTHONPATH": "/x", "PYTHONHOME": "/y", "PYTHONUNBUFFERED": "1",
     "CONTROLLERD_GITHUB_TOKEN": "ghp_secret", "CONTROLLERD_DISCORD_WEBHOOK_URL": "https://hook.invalid/x",
     "GITHUB_TOKEN": "t0ken", "AWS_SECRET_ACCESS_KEY": "aws", "APP_DB_PASSWORD": "pw", "UNRELATED": "u",
+    "PWD": "/somewhere/else",  # the process's own: Compose gets the compose directory's
 }
 
 
-def test_isolated_environment_is_exactly_the_allowlist_forced_values_and_passthrough(monkeypatch):
+def test_isolated_environment_is_exactly_the_allowlist_forced_values_and_passthrough(tmp_path, monkeypatch):
     for name in ALLOWLIST:
         monkeypatch.setenv(name, f"value of {name}")
     for name, value in OUTSIDERS.items():
@@ -366,36 +367,53 @@ def test_isolated_environment_is_exactly_the_allowlist_forced_values_and_passthr
     monkeypatch.setenv("PASSED_THROUGH", "yes")
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     monkeypatch.delenv("GIT_TERMINAL_PROMPT", raising=False)
-    env = composeenv.environment("isolated", ("PASSED_THROUGH", "NOT_SET_ANYWHERE"))
+    env = composeenv.environment("isolated", ("PASSED_THROUGH", "NOT_SET_ANYWHERE"), compose_dir=str(tmp_path))
     expected = {name: f"value of {name}" for name in ALLOWLIST}
-    expected.update(LC_ALL="C", GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes", PASSED_THROUGH="yes")
+    expected.update(LC_ALL="C", GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes", PASSED_THROUGH="yes",
+                    PWD=os.path.realpath(tmp_path))
     assert env == expected
     for name in OUTSIDERS:
-        assert name not in env or name == "LC_ALL"
+        assert name not in env or name in ("LC_ALL", "PWD")
     # Forced exactly as base_env() sets them (it keeps a process GIT_SSH_COMMAND).
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i /root/.ssh/deploy -o BatchMode=yes")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
-    env = composeenv.environment("isolated")
+    env = composeenv.environment("isolated", compose_dir=str(tmp_path))
     base = procs.base_env()
     assert {n: env[n] for n in composeenv.FORCED} == {n: base[n] for n in composeenv.FORCED}
     assert "PASSED_THROUGH" not in env  # only when named
 
 
-def test_isolated_environment_with_little_set(monkeypatch):
+def test_isolated_environment_with_little_set(tmp_path, monkeypatch):
     for name in ALLOWLIST:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PATH", "/usr/bin")
-    env = composeenv.environment("isolated")
-    assert set(env) == {"PATH", *composeenv.FORCED}
+    env = composeenv.environment("isolated", compose_dir=str(tmp_path))
+    assert set(env) == {"PATH", "PWD", *composeenv.FORCED}
 
 
-def test_inherit_is_base_env(settings, monkeypatch):
+@pytest.mark.parametrize("process_pwd", [None, "/", "/app"])
+def test_inherit_is_base_env_with_pwd_the_compose_directory(process_pwd, settings, monkeypatch):
+    """inherit: base_env() with PWD set to the compose directory, the value
+    Compose would use itself when PWD is unset, whatever controllerd's own
+    process has (none in the console; the helper's shell exports /app)."""
     monkeypatch.setenv("TZ", "Europe/Paris")
     monkeypatch.setenv("CONTROLLERD_SOMETHING", "x")
-    assert composeenv.environment("inherit") == procs.base_env()
-    assert Docker.from_settings(settings).env() == procs.base_env()
+    if process_pwd is None:
+        monkeypatch.delenv("PWD", raising=False)
+    else:
+        monkeypatch.setenv("PWD", process_pwd)
+    settings.compose_dir.mkdir(parents=True, exist_ok=True)
+    expected = {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir)}
+    assert composeenv.environment("inherit", compose_dir=str(settings.compose_dir)) == expected
+    assert Docker.from_settings(settings).env() == expected
     assert Docker(settings.compose_dir).env() == procs.base_env()  # tests' bare Docker: as before
-    assert Docker.from_settings(isolated(settings)).env() == composeenv.environment("isolated")
+    assert Docker.from_settings(isolated(settings)).env() == composeenv.environment(
+        "isolated", compose_dir=str(settings.compose_dir))
+    # A symlinked compose directory: the physical path, as os.Getwd() gives
+    # it to a Compose that has no PWD.
+    link = settings.compose_dir.parent / "compose-link"
+    link.symlink_to(settings.compose_dir)
+    assert composeenv.environment("inherit", compose_dir=str(link))["PWD"] == os.path.realpath(settings.compose_dir)
 
 
 def test_git_keeps_base_env(settings, checkout, monkeypatch):
@@ -447,7 +465,8 @@ def test_every_docker_command_gets_the_policy_environment(tmp_path, monkeypatch)
     daemon.interrupt_run = True  # interrupted: removed with rm -f
     with pytest.raises(KeyboardInterrupt):
         d.run_detached(["--name", "helper-2", "img"], lines.append)
-    expected = composeenv.environment("isolated", ("PASSED",))
+    expected = composeenv.environment("isolated", ("PASSED",), compose_dir=str(compose))
+    assert expected["PWD"] == os.path.realpath(compose)
     assert "TZ" not in expected and expected["PASSED"] == "1"
     seen = set()
     for kind, argv, cwd, env in daemon.calls:
@@ -472,7 +491,7 @@ def test_launch_env_matches_inherit_mode_for_named_variables(settings, monkeypat
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
     args = ["--name", "h", "-e", "CONTROLLERD_X", "-e", "LC_ALL", "-e", "A=literal", "img"]
     inherit = Docker.from_settings(settings).launch_env(args)
-    assert inherit == procs.base_env()
+    assert inherit == {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir)}
     env = Docker.from_settings(isolated(settings, compose_files=["/s/c.yml"])).launch_env(args)
     for name in ("CONTROLLERD_X", "LC_ALL"):
         assert env[name] == inherit[name]  # what the helper container gets either way
@@ -524,15 +543,24 @@ def test_project_and_files_on_every_compose_command(tmp_path, monkeypatch):
 
 def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeypatch):
     """The owner's configuration (inherit, no project or files): byte for
-    byte what a bare Docker (the code before this change) runs."""
+    byte what a bare Docker (the code before this change) runs, except that
+    the environment has PWD set to the compose directory: the value Compose
+    used itself when PWD was unset (toProjectOptions' PWD=os.Getwd(), in
+    the compose directory), as the console, started without a shell, has
+    none."""
     monkeypatch.setenv("TZ", "Europe/Paris")
+    monkeypatch.delenv("PWD", raising=False)
     compose = settings.compose_dir
+    compose.mkdir(parents=True, exist_ok=True)
     daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files=compose / "x.yml")])
     daemon.install(monkeypatch)
     ours, our_lines = _compose_calls(Docker.from_settings(settings), daemon, monkeypatch)
     verify = ours[5:6]
     daemon.calls.clear()
-    before, before_lines = _compose_calls(Docker(compose), daemon, monkeypatch, verify=False)
+    bare, before_lines = _compose_calls(Docker(compose), daemon, monkeypatch, verify=False)
+    assert all("PWD" not in env for _argv, _cwd, env in bare)
+    with_pwd = {"PWD": os.path.realpath(compose)}
+    before = [(argv, cwd, {**env, **with_pwd}) for argv, cwd, env in bare]
     # Reads, then the target check's compose read, then the actions, each
     # right after a fresh check of the labels (the same read). The working
     # directory comes from the env files compose reads before choosing its
@@ -547,7 +575,7 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     assert our_lines == before_lines
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
-        assert env == procs.base_env()
+        assert env == {**procs.base_env(), **with_pwd}
     # The actions, exactly. The one deliberate change from the argv before
     # this stage: every `up` passes --remove-orphans=false (review round 3:
     # controllerd never lets Compose remove orphans, whatever
@@ -993,7 +1021,7 @@ def test_the_helpers_own_build_applies_the_same_policy(monkeypatch, capsys):
     ops = Ops(s, Store(s.data_dir), lambda _l: None)
     assert isinstance(ops.docker, Docker)
     assert ops.docker.target == ComposeTarget("isolated", ("APP_ARG",), "stack", tuple(files))
-    assert ops.docker.env() == composeenv.environment("isolated", ("APP_ARG",))
+    assert ops.docker.env() == composeenv.environment("isolated", ("APP_ARG",), compose_dir=str(s.compose_dir))
     assert ops.docker.env()["APP_ARG"] == "v" and "TZ" not in ops.docker.env()
     assert ops.docker.compose_argv() == ["docker", "compose", "-p", "stack", "-f", files[0], "--profile", "*"]
     # A helper without FILES (isolated by default) refuses before any docker command.

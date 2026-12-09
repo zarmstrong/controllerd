@@ -108,16 +108,18 @@ def test_passthrough_refuses_controllerds_compose_settings(name, settings):
 
 
 @pytest.mark.parametrize("mode", ["inherit", "isolated"])
-def test_compose_environment_never_has_the_private_names(mode, monkeypatch):
+def test_compose_environment_never_has_the_private_names(mode, tmp_path, monkeypatch):
     for private in PRIVATE.values():
         monkeypatch.setenv(private, "x")
-    env = composeenv.environment(mode, ["TZ"])
+    env = composeenv.environment(mode, ["TZ"], compose_dir=str(tmp_path))
     assert not set(PRIVATE.values()) & set(env)
     if mode == "inherit":
-        assert env == {k: v for k, v in procs.base_env().items() if k not in PRIVATE.values()}
+        pwd = os.path.realpath(tmp_path)
+        assert env == {**{k: v for k, v in procs.base_env().items() if k not in PRIVATE.values()}, "PWD": pwd}
         for private in PRIVATE.values():
             monkeypatch.delenv(private)
-        assert composeenv.environment(mode) == procs.base_env()  # the console's: exactly base_env()
+        # The console's: base_env() with PWD set to the compose directory.
+        assert composeenv.environment(mode, compose_dir=str(tmp_path)) == {**procs.base_env(), "PWD": pwd}
 
 
 INTERPOLATED = "services:\n  app:\n    image: x/app:${CONTROLLERD_COMPOSE_PROJECT:-fallback}\n"
@@ -162,7 +164,7 @@ def test_the_helpers_compose_interpolates_what_the_consoles_did(mode, settings, 
     console = Settings.from_env()
     target = ComposeTarget.from_settings(console)
     assert (target.mode, target.project) == (mode, s.compose_project)
-    console_compose = target.environment()
+    console_compose = target.environment(console.compose_dir)
     assert _interpolate(console_compose) == "services:\n  app:\n    image: x/app:fallback\n"
 
     ops = Ops(console, Store(console.data_dir), lambda _l: None)
@@ -176,9 +178,10 @@ def test_the_helpers_compose_interpolates_what_the_consoles_did(mode, settings, 
     with mock.patch.dict(os.environ, helper_env, clear=True):
         helper = Settings.from_env()
         helper_target = ComposeTarget.from_settings(helper)
-        helper_compose = helper_target.environment()
+        helper_compose = helper_target.environment(helper.compose_dir)
     assert helper_target == target  # the helper's settings are still the console's
     assert _interpolate(helper_compose) == _interpolate(console_compose)
+    assert helper_compose["PWD"] == console_compose["PWD"] == os.path.realpath(console.compose_dir)
     assert not set(PRIVATE.values()) & set(helper_compose)
     for name in SETTINGS:  # not in the console's process environment: not the helper's either
         assert name not in helper_env

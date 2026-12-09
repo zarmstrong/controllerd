@@ -7,14 +7,13 @@ import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
-from . import engine, procs
+from . import dockerctl, engine, helperenv, procs
 from .config import Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
-from .helperenv import HELPER_DEFAULTED, helper_value
 from .helperenv import HELPER_SCRIPT as _HELPER_SCRIPT
 from .helperenv import HELPER_SET as _HELPER_SET
 from .helperenv import HELPER_SETTING_NAMES as _HELPER_SETTING_NAMES
@@ -1115,9 +1114,10 @@ class Ops:
         # below) and checks again before its compose up; refused here,
         # nothing is launched or written.
         self._verify_target(self._closure([self.settings.self_service]))
-        # Compose interpolates ${HOME}/${PATH} from its environment: the
-        # helper's must be the console's, or a self-update builds otherwise.
-        self._verify_helper_env(image)
+        # Compose interpolates ${NAME} from its environment: the helper's
+        # Compose must get what the console's does, or a self-update builds otherwise.
+        env_args = self._helper_env_args()
+        self._verify_helper_env(image, env_args)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         logs = self.settings.data_dir / "logs"
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
@@ -1141,17 +1141,7 @@ class Ops:
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-v", "/opt:/opt",
             "-v", "/root/.ssh:/root/.ssh:ro",
-            "-e", f"CONTROLLERD_DATA_DIR={self.settings.data_dir}",
-            "-e", f"CONTROLLERD_COMPOSE_DIR={self.settings.compose_dir}",
-            "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
-            "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
-            "-e", "CONTROLLERD_IN_CONTAINER=0",
-            # Compose resolves build args, env-backed secrets and the default
-            # platform from its own environment: pass the console's on, and
-            # the compose settings the console used. "-e NAME" takes the
-            # value from the launch's environment (Docker.launch_env), so
-            # none is on a command line.
-            *[a for name in _helper_env_names() for a in ("-e", name)],
+            *env_args,
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
@@ -1183,33 +1173,66 @@ class Ops:
         self.log(f"The console rebuilds itself in a helper container once this job ends; it will restart in a minute or two. Log: {logfile}")
         return True
 
-    def _verify_helper_env(self, image: str) -> None:
-        """The self-update helper (a `docker run` of image that passes no
-        HOME/PATH, helperenv.CONTAINER_ENV) gets the image's HOME and PATH,
-        else Docker's defaults (helperenv.helper_value). Compose gets them in
-        both modes, so they must equal the console's; refused (names only,
-        never values) before anything is launched or written, and when the
-        image can't be read."""
+    def _helper_env_args(self) -> List[str]:
+        """The self-update helper's `-e` options: the values controllerd sets
+        for it (helperenv.HELPER_SET), and by name the console's variables
+        and the compose settings the console used. Compose resolves build
+        args, env-backed secrets and the default platform from its own
+        environment. "-e NAME" takes the value from the launch's environment
+        (Docker.launch_env), so none is on a command line."""
+        return [
+            "-e", f"CONTROLLERD_DATA_DIR={self.settings.data_dir}",
+            "-e", f"CONTROLLERD_COMPOSE_DIR={self.settings.compose_dir}",
+            "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
+            "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
+            "-e", "CONTROLLERD_IN_CONTAINER=0",
+            *[a for name in _helper_env_names() for a in ("-e", name)],
+        ]
+
+    def _verify_helper_env(self, image: str, env_args: Sequence[str]) -> None:
+        """The environment the self-update helper's Compose gets must be the
+        one the console's gets. The helper's process environment
+        (helperenv.helper_process_env) is image's Config.Env, overlaid with
+        what env_args give it (dockerctl.container_env of the launch's
+        environment), Docker's HOSTNAME/HOME/PATH, and what its shell sets;
+        `docker run` can't unset a variable, so a name the console lacks
+        keeps the image's value there. The compose policy applied to both
+        (for the compose directory, so PWD is the same on both sides
+        whatever the helper's shell exports: composeenv.compose_pwd)
+        must give the same names and values (helperenv.parity_differences:
+        HOSTNAME and controllerd's own CONTROLLERD_* settings left out).
+        Refused (names only, never values) before anything is launched or
+        written, and when the image can't be read."""
         target = ComposeTarget.from_settings(self.settings)
-        names = [n for n in HELPER_DEFAULTED if target.hands(n)]
-        if not names:
-            return
+        where = str(self.settings.compose_dir)
         self.cancel.check()
         try:
             config = self.docker.image_config(image)
-            differ = [n for n in names if os.environ.get(n) != helper_value(n, config)]
+            given = dockerctl.container_env(env_args, dockerctl.launch_env(env_args, target.environment(where), target))
+            helper = helperenv.helper_process_env(config, given)
         except (DockerError, LookupError, ValueError) as exc:
             raise self._refusal(
-                f"can't verify the self-update helper's {' and '.join(names)} (they must equal the console's, which "
-                f"Compose interpolates): {exc}; not launching the self-update") from None
+                "can't verify the self-update helper's HOME and PATH, or the rest of the environment its Compose "
+                f"gets (it must equal the console's, which Compose interpolates): {exc}; not launching the "
+                "self-update") from None
+        # Both Composes run in the compose directory (the helper gets the
+        # console's, CONTROLLERD_COMPOSE_DIR), so both get the same PWD.
+        console = target.environment(where)
+        differ = helperenv.parity_differences(console, target.environment(where, helper))
         if differ:
             which = " and ".join(differ)
+            unset = [n for n in differ if n not in console]
+            note = (f" (the console has no {' and no '.join(unset)}, which its helper gets from the image or "
+                    "its shell: `docker run` can't unset a variable)") if unset else ""
             raise self._refusal(
                 f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
-                f"would get (the image's own, else Docker's default), so a self-update build would interpolate "
-                f"another ${{{differ[0]}}} than a console build; not launching the self-update. Don't override "
-                f"{which} in the console's environment (its compose `environment:` or `docker run -e`), or set "
-                f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match")
+                f"would get{note} (the image's own, else Docker's default, then what the console passes on and "
+                f"what the helper's shell sets), so a self-update build would interpolate another "
+                f"${{{differ[0]}}} than a console build; not launching the self-update. Don't override {which} "
+                f"in the console's environment (its compose `environment:` or `docker run -e`), or set "
+                f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match"
+                + (", or leave the name out of what Compose gets (CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, or isolated "
+                   "mode)" if unset else ""))
 
     # -- actions ----------------------------------------------------------------
     def _remote_ref(self, branch: str) -> str:

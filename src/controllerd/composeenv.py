@@ -2,14 +2,18 @@
 
 Settings (config.py) choose:
 
-- the environment: `inherit` hands docker/compose exactly what git gets
+- the environment: `inherit` hands docker/compose what git gets
   (procs.base_env(): controllerd's whole process environment, LC_ALL=C and
-  the non-interactive git/ssh defaults); `isolated` hands it only the names
-  in ISOLATED_NAMES, the values the policy forces (FORCED) and the names
-  listed in CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, all taken from the process
-  environment (os.environ). controllerd's own .env file is never exported.
-  Neither mode hands on PRIVATE_NAMES (a self-update helper's copy of the
-  console's settings).
+  the non-interactive git/ssh defaults) with PWD set to the compose
+  directory; `isolated` hands it only the names in ISOLATED_NAMES, the
+  values the policy forces (FORCED, and PWD) and the names listed in
+  CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, all taken from the process
+  environment (os.environ). PWD is the directory every compose command runs
+  in (compose_pwd), the value Compose would use itself when PWD is unset,
+  whatever PWD controllerd's own process has (none in the console, the
+  helper shell's in a self-update helper). controllerd's own .env file is
+  never exported. Neither mode hands on PRIVATE_NAMES (a self-update
+  helper's copy of the console's settings).
 - the project and files: `-p <project>` and one `-f <file>` per file, in
   order, on every compose command (none when unset: compose's own
   discovery in compose_dir, as before).
@@ -25,7 +29,7 @@ import json
 import os
 import stat
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import composedotenv, gitref, helperenv, procs
 
@@ -76,13 +80,28 @@ ONEOFF_LABEL = "com.docker.compose.oneoff"
 CONFIG_HASH_LABEL = "com.docker.compose.config-hash"
 
 
-def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
-    """The environment docker/compose commands run with (see the module doc)."""
-    base = procs.base_env()
+def compose_pwd(compose_dir: str) -> str:
+    """The PWD every docker/compose command gets: compose_dir, the
+    directory those commands run in (their cwd), as os.Getwd() names it in
+    a process that has no $PWD (the physical path). That is the PWD
+    docker/compose's toProjectOptions synthesizes when it has none
+    (cli.WithEnv(PWD=os.Getwd())), so Compose interpolates ${PWD} as it
+    always did for a console started without a shell, and the same in
+    the console and its self-update helper (whose shell exports its own)."""
+    return os.path.realpath(compose_dir)
+
+
+def environment(mode: str, passthrough: Iterable[str] = (),
+                source: Optional[Mapping[str, str]] = None, *, compose_dir: str) -> Dict[str, str]:
+    """The environment docker/compose commands run with (see the module doc),
+    commands that run in compose_dir. source: the process environment it is
+    taken from (default os.environ; the self-update helper's, for the
+    console's check that both match)."""
+    source = os.environ if source is None else source
+    base = procs.base_env(source)
     if mode == INHERIT:
         env = base
     elif mode == ISOLATED:
-        source = os.environ
         env = {name: source[name] for name in ISOLATED_NAMES if name in source}
         for name in FORCED:
             env[name] = base[name]
@@ -91,6 +110,7 @@ def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
                 env[name] = source[name]
     else:
         raise ValueError(f"unknown compose environment mode: {mode!r}")
+    env["PWD"] = compose_pwd(compose_dir)
     for name in PRIVATE_NAMES:  # a helper's own (see PRIVATE_NAMES)
         env.pop(name, None)
     return env
@@ -105,7 +125,7 @@ HELPER_SETTING_NAMES: Dict[str, str] = dict(helperenv.HELPER_SETTING_NAMES)
 # a helper's process (from its launch) and describe controllerd's
 # selection, not the stack, so the helper's Compose interpolates what the
 # console's did. The console never has them: its inherit environment is
-# exactly procs.base_env().
+# procs.base_env() with PWD set to the compose directory.
 PRIVATE_NAMES = frozenset(HELPER_SETTING_NAMES.values())
 
 
@@ -136,8 +156,9 @@ class ComposeTarget:
             files=tuple(settings.compose_files),
         )
 
-    def environment(self) -> Dict[str, str]:
-        return environment(self.mode, self.passthrough)
+    def environment(self, compose_dir: str, source: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+        """The environment of docker/compose commands that run in compose_dir."""
+        return environment(self.mode, self.passthrough, source, compose_dir=str(compose_dir))
 
     def helper_env(self) -> Dict[str, str]:
         """The values that select this target, under the private names a
@@ -150,13 +171,6 @@ class ComposeTarget:
             "CONTROLLERD_COMPOSE_FILES": json.dumps(list(self.files)),
         }
         return {HELPER_SETTING_NAMES[name]: value for name, value in values.items()}
-
-    def hands(self, name: str) -> bool:
-        """Whether the policy hands name, when set in the process
-        environment, on to docker/compose (inherit: every name)."""
-        if name in PRIVATE_NAMES:
-            return False
-        return self.mode == INHERIT or name in ISOLATED_NAMES or name in FORCED or name in self.passthrough
 
     def selection_args(self) -> List[str]:
         """-p/-f for every compose command (before --profile)."""
@@ -484,20 +498,48 @@ def same_files(found: str, files: Sequence[str]) -> bool:
     return len(parts) == len(files) and all(p and _real(p) == _real(f) for p, f in zip(parts, files))
 
 
-def _checked(containers: Sequence[dict], wanted: set):
-    """(name, service, labels) of the containers of the wanted services
-    that Compose manages (CONFIG_HASH_LABEL, as getDefaultFilters selects
-    them), `docker compose run` one-offs left out."""
+def _managed(containers: Sequence[dict]):
+    """(name, service, labels) of the containers Compose manages
+    (CONFIG_HASH_LABEL, as getDefaultFilters selects them), of any service,
+    `docker compose run` one-offs left out."""
     for item in containers:
         labels = (item.get("Config") or {}).get("Labels") or {}
-        service = labels.get(SERVICE_LABEL)
-        if service not in wanted:
-            continue
         if CONFIG_HASH_LABEL not in labels:
             continue  # not Compose's (say, a `docker run` of an image it built): it never acts on it
         if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
             continue  # `docker compose run`, of any project: up leaves it alone
-        yield str(item.get("Name") or item.get("Id") or "?").lstrip("/"), service, labels
+        yield str(item.get("Name") or item.get("Id") or "?").lstrip("/"), labels.get(SERVICE_LABEL), labels
+
+
+def _checked(containers: Sequence[dict], wanted: set):
+    """_managed's containers of the wanted services."""
+    for name, service, labels in _managed(containers):
+        if service in wanted:
+            yield name, service, labels
+
+
+def _unclaimed_services(project: str, wanted: set, containers: Sequence[dict], problems: List[str]) -> set:
+    """With COMPOSE_FILE's first file remote, the real stack's containers
+    carry the download cache's directory as their working_dir, which
+    controllerd can't predict. When the effective project has no container
+    Compose manages at all, Compose containers of another project with one
+    of the wanted services mean the selection points at the wrong project:
+    appended to problems, one per such project; returns those projects. A
+    fresh stack whose services no other project has passes."""
+    if any(labels.get(PROJECT_LABEL, "") == project for _n, _s, labels in _managed(containers)):
+        return set()
+    others: Dict[str, List[str]] = {}
+    for name, service, labels in _checked(containers, wanted):
+        others.setdefault(labels.get(PROJECT_LABEL, ""), []).append(f"{name} (service {service})")
+    for other, found in sorted(others.items()):
+        problems.append(
+            f"project {project!r} has no containers Compose manages, but {', '.join(sorted(found))} "
+            f"belong{'s' if len(found) == 1 else ''} to Compose project {other!r} (label {PROJECT_LABEL}): "
+            "COMPOSE_FILE's first file is remote, so Compose works in the directory of its downloaded copy, which "
+            "doesn't tell the projects apart: the selection points at the wrong project. Set "
+            f"CONTROLLERD_COMPOSE_PROJECT={other} if that is the stack controllerd manages"
+        )
+    return set(others)
 
 
 def target_problems(
@@ -530,7 +572,10 @@ def target_problems(
     working directory is the downloaded copy's, see compose_file_dir):
     instead of an expected directory, every container of the project for
     these services must carry the same working_dir label, and the
-    wrong-project rule looks for compose_dir and that label."""
+    wrong-project rule looks for compose_dir and that label; and when the
+    project has no container Compose manages at all, any Compose container
+    of another project with one of these services refuses
+    (_unclaimed_services)."""
     full = set(services)
     wanted = full | set(also)
     problems: List[str] = []
@@ -552,13 +597,17 @@ def target_problems(
             )
         look_for = set(shared) | ({_real(compose_dir)} if compose_dir else set())
         expected = "one directory shared by the project's containers (COMPOSE_FILE's first file is remote)"
+        reported = _unclaimed_services(project, wanted, containers, problems)
     else:
         look_for = {working_dir}
         expected = working_dir
+        reported = set()
     for name, service, labels in _checked(containers, wanted):
         their_project = labels.get(PROJECT_LABEL, "")
         their_dir = labels.get(WORKING_DIR_LABEL, "")
         if their_project != project:
+            if their_project in reported:
+                continue  # named by _unclaimed_services
             if their_dir and _real(their_dir) in look_for:
                 problems.append(
                     f"container {name} (service {service}) belongs to Compose project {their_project!r} "
