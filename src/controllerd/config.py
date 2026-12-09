@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import stat
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -17,6 +20,168 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 _FILE_ENV: dict = {}
+
+# Values saved on the console's Settings page, in data_dir. They win over the
+# environment and .env, and apply without a rebuild.
+SETTINGS_FILE = "settings.json"
+# What the Settings page may change: field -> (environment variable, type).
+EDITABLE = {
+    "ai_provider": ("CONTROLLERD_AI_PROVIDER", str),
+    "ai_base_url": ("CONTROLLERD_AI_BASE_URL", str),
+    "ai_api_key": ("CONTROLLERD_AI_API_KEY", str),
+    "ai_model": ("CONTROLLERD_AI_MODEL", str),
+    "ai_auto": ("CONTROLLERD_AI_AUTO_SUMMARIZE", bool),
+    "ai_summarize_repos": ("CONTROLLERD_AI_SUMMARIZE_REPOS", bool),
+    "ai_max_per_check": ("CONTROLLERD_AI_MAX_PER_CHECK", int),
+}
+
+
+# The providers' own APIs (an empty base URL means these).
+PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
+
+
+def endpoint(provider: str, base_url: str) -> str:
+    """Where requests go: scheme://host[:port] of the base URL (or the
+    provider's own API); what an API key is bound to."""
+    url = (base_url or PROVIDERS.get(provider, "")).rstrip("/")
+    # Not a URL with a host: named by a hash, never the text (its path or
+    # query may hold a token, and this ends up in messages and logs).
+    invalid = f"an invalid URL (#{hashlib.sha256(url.encode('utf-8', 'surrogatepass')).hexdigest()[:8]})"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return invalid
+    if not parts.hostname:
+        return invalid
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
+
+
+def read_saved_file(data_dir) -> dict:
+    """The whole Settings-page file ({} if missing, unreadable or not JSON)."""
+    return _saved_file(data_dir)[0]
+
+
+BROKEN = ("data/settings.json can't be read, so the Settings page's choices aren't known: "
+          "AI summaries are paused until it's saved again (or removed)")
+
+
+def _saved_file(data_dir) -> tuple:
+    """(the file's data, broken): broken when it's there but can't be read
+    or isn't what this writes. Then the saved choices are unknown, and
+    falling back to .env could turn back on what the page turned off
+    (source repos, automatic summaries): summaries pause instead."""
+    path = Path(data_dir) / SETTINGS_FILE
+    try:
+        text = _read_settings_text(path)
+    except FileNotFoundError:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return {}, False  # nothing saved
+        except OSError:
+            return {}, True
+        return {}, True  # a link to a file that's gone: there, but not readable
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}, True  # there, but not readable as this writes it
+    if len(text) > MAX_FILE:
+        return {}, True  # far more than the page writes
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):  # RecursionError: nesting no save writes
+        return {}, True
+    if not isinstance(data, dict) or not isinstance(data.get("values"), dict):
+        return {}, True  # this always writes "values": anything else isn't its file
+    # The key's server decides where the key may go: damaged, it's broken.
+    # (updated_by is only shown; the page cleans it for that.)
+    if "key_for" in data and not (isinstance(data["key_for"], str) and clean_text(data["key_for"])):
+        return {}, True
+    values = data["values"]
+    for name, value in values.items():
+        kind = EDITABLE.get(name, (None, None))[1]
+        # An unknown name (a damaged one, say) could be a choice that is now
+        # lost: broken too, not ignored.
+        if kind is None or type(value) is not kind:  # noqa: E721 - bool isn't an int here
+            return {}, True
+        if kind is str and not clean_text(value):
+            return {}, True  # nothing the page saves (a lone surrogate, a control character)
+        if not _in_range(name, value):
+            return {}, True  # a value the page refuses: not its doing
+    return data, False
+
+
+# What the Settings page accepts (and so what its file may hold).
+MAX_FILE = 64 * 1024
+MAX_PER_CHECK = 1000
+MAX_TEXT = 500  # a model name or base URL
+MAX_KEY = 4096
+
+
+def _in_range(name: str, value) -> bool:
+    if name == "ai_provider":
+        return value in PROVIDERS
+    if name == "ai_max_per_check":
+        return 0 <= value <= MAX_PER_CHECK
+    if name == "ai_api_key":
+        return len(value) <= MAX_KEY
+    if isinstance(value, str):
+        return len(value) <= MAX_TEXT
+    return True
+
+
+def clean_text(value: str) -> bool:
+    """Text the Settings page may save (and read back): valid Unicode with
+    no control characters. The page's validation and the reader share it."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not re.search(r"[\x00-\x1f\x7f]", value)
+
+
+def _read_settings_text(path: Path) -> str:
+    """The file's text, strictly: FileNotFoundError if there is none; any
+    other OSError, a special file (never blocked on) or bytes that aren't
+    UTF-8 raise too, so a damaged file is never half-read."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("not a regular file")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_FILE + 1)  # bounded: a huge (or sparse) file is never read whole
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > MAX_FILE:
+        raise ValueError("far larger than the Settings page writes")
+    return raw.decode("utf-8").removeprefix("\ufeff")
+
+
+def read_saved(data_dir) -> dict:
+    """The Settings page's saved values (field -> value); {} if the file is
+    missing or broken (see saved_state)."""
+    return _values(_saved_file(data_dir)[0])
+
+
+def saved_state(data_dir) -> tuple:
+    """(values, the endpoint the saved key is for, broken), from one read."""
+    data, broken = _saved_file(data_dir)
+    key_for = data.get("key_for")
+    return _values(data), key_for if isinstance(key_for, str) else "", broken
+
+
+def _values(data: dict) -> dict:
+    values = data.get("values")
+    out = {}
+    for name, value in (values.items() if isinstance(values, dict) else ()):
+        kind = EDITABLE.get(name, (None, None))[1]
+        if kind is not None and type(value) is kind:  # noqa: E721 - bool isn't an int here
+            out[name] = value
+    return out
 
 
 def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
@@ -324,6 +489,43 @@ class Settings:
     ai_summarize_repos: bool = False
     # New summaries one check may ask for (the rest wait for the next check).
     ai_max_per_check: int = 10
+    # The EDITABLE fields as the environment and .env set them, before the
+    # Settings page's values were laid over them (apply_saved).
+    env_values: dict = field(default_factory=dict, repr=False, compare=False)
+    # Why the API key mustn't be used ("" = it may): it was entered for
+    # another server than the one requests now go to (summary.problem).
+    ai_settings_problem: str = field(default="", repr=False, compare=False)
+    # What apply_saved last read from the file (saved_state's result).
+    saved_seen: Optional[tuple] = field(default=None, repr=False, compare=False)
+
+    def apply_saved(self) -> None:
+        """Lay the Settings page's saved values over the environment's (again
+        after a save: a value no longer saved goes back to the .env one)."""
+        if not self.env_values:
+            self.env_values = {name: getattr(self, name) for name in EDITABLE}
+        # One read of the file: its values and the key's server belong together.
+        seen = saved_state(self.data_dir)
+        saved, saved_key_for, broken = seen
+        values = {**self.env_values, **saved}
+        # A key goes only to the server it was entered for: a key saved on the
+        # page to the one saved with it, the .env key to the .env one. Either
+        # side may have changed since (.env edited, then a restart).
+        env = self.env_values
+        if "ai_api_key" in saved:
+            key_for = saved_key_for
+        else:
+            key_for = endpoint(env["ai_provider"], env["ai_base_url"])
+        now = endpoint(values["ai_provider"], values["ai_base_url"])
+        values["ai_settings_problem"] = (
+            f"the API key was entered for {key_for or 'another server'}, but requests now go to {now}: "
+            "enter it again on the Settings page" if values["ai_api_key"] and key_for != now else "")
+        if broken:
+            values["ai_settings_problem"] = BROKEN
+        values["saved_seen"] = seen
+        # One dict update: a thread reading the settings meanwhile sees the
+        # old values or the new ones (summary.py copies them per request).
+        self.__dict__.update(values)
+
     # Host headers the console answers (host[:port] entries, normalized).
     # None: derived from public_url; () (explicitly empty): serve refuses.
     allowed_hosts: Optional[Tuple[Authority, ...]] = None
@@ -433,4 +635,5 @@ class Settings:
         problem = settings._origin_problem()
         if problem:
             raise ConfigError(problem)
+        settings.apply_saved()
         return settings

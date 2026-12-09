@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from controllerd import cli, engine, images, notify, registry, summary
+from controllerd import cli, config, engine, images, notify, registry, summary
 from controllerd.config import Settings
 from controllerd.procs import Cancelled, CancelToken
 from controllerd.store import Store
@@ -874,3 +874,205 @@ def test_r8_resolved_by_an_action_then_back_gets_its_summary_again(ai, model):
     ai.ai_auto = True
     send({**snap_of(d), "started_at": later + 1})
     assert len(sent) == 3 and sent[2].startswith(notify.LATE_HEADER)
+
+
+# -- settings page, review round 2 --------------------------------------------------------------------------
+def test_s2_source_repos_turned_off_while_waiting_for_the_request_lock(ai, model, monkeypatch):
+    """(settings r2) The text was compiled and checked; source repos are
+    turned off while the request waits for the lock: nothing is sent."""
+    ai.ai_summarize_repos = True
+    row = repo_row(incoming=[{"sha": "c" * 40, "subject": "private subject"}])
+    text = summary.source_text(ai, row, summary.INCOMING)
+    store = Store(ai.data_dir)
+    real_lock = Store.lock
+
+    def lock(self, name, *a, **k):
+        if name == "summaries-request":
+            ai.ai_summarize_repos = False  # the save, while this one waited
+        return real_lock(self, name, *a, **k)
+
+    monkeypatch.setattr(Store, "lock", lock)
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai, store, row, summary.INCOMING, text)
+    assert model.requests == []
+
+
+def test_s2_automatic_summaries_turned_off_mid_run_stop_it(ai, model, monkeypatch):
+    """(settings r2) Turned off after the first request of an automatic run:
+    no further requests."""
+    ai.ai_auto = True
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("abc", 1)]
+    real = summary.ask_model
+    asked = []
+
+    def ask(settings, text, **kw):
+        asked.append(text)
+        ai.ai_auto = False  # the save, during the first request
+        return real(settings, text, **kw)
+
+    monkeypatch.setattr(summary, "ask_model", ask)
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    assert len(asked) == 1
+
+
+def _save_file(settings, values):
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    (settings.data_dir / config.SETTINGS_FILE).write_text(json.dumps({"values": values}))
+
+
+def test_s3_a_cli_run_sees_the_consoles_save(ai, model):
+    """(settings r3) Another process (the console) turns source repos off while
+    this one (a host CLI check) has the text ready: nothing is sent."""
+    _save_file(ai, {"ai_summarize_repos": True})
+    ai.apply_saved()
+    row = repo_row(incoming=[{"sha": "c" * 40, "subject": "private subject"}])
+    text = summary.source_text(ai, row, summary.INCOMING)
+    assert text
+    _save_file(ai, {})  # the console's save, in its own process
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai, Store(ai.data_dir), row, summary.INCOMING, text)
+    assert model.requests == []
+
+
+def test_s3_a_lowered_limit_stops_a_running_automatic_check(ai, model, monkeypatch):
+    ai.ai_auto = True
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("abc", 1)]
+    real = summary.ask_model
+    asked = []
+
+    def ask(settings, text, **kw):
+        asked.append(text)
+        _save_file(ai, {"ai_max_per_check": 1})  # saved during the first request
+        return real(settings, text, **kw)
+
+    monkeypatch.setattr(summary, "ask_model", ask)
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
+    assert len(asked) == 1
+
+
+def test_s4_a_cli_checks_notice_uses_the_settings_saved_meanwhile(ai, model):
+    """(settings r4) Automatic summaries turned off (in the console) while a CLI
+    check runs: its notice carries no AI summary."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": True})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    d = image_row()
+    summary.auto_summarize(ai, store, snap_of(d), print)
+    _save_file(ai, {})  # the console's save
+    sent = []
+    notify.notify(ai, store, {**snap_of(d), "started_at": 1}, print, sender=lambda u, t: sent.append(t))
+    assert len(sent) == 1 and "AI summary" not in sent[0]
+
+
+def test_s4_a_cap_lowered_while_waiting_for_the_request_lock(ai, model, monkeypatch):
+    ai.ai_auto = True
+    rows = [image_row(path=f"image:{n}", name=n, changelog=changelog(to=f"1.{i}.0")) for i, n in enumerate("ab", 1)]
+    real_lock = Store.lock
+    calls = []
+
+    def lock(self, name, *a, **k):
+        if name == "summaries-request":
+            calls.append(name)
+            if len(calls) == 2:
+                _save_file(ai, {"ai_max_per_check": 1})  # saved while the second request waited
+        return real_lock(self, name, *a, **k)
+
+    monkeypatch.setattr(Store, "lock", lock)
+    summary.auto_summarize(ai, Store(ai.data_dir), snap_of(*rows), print)
+    assert len(model.requests) == 1
+
+
+def test_s6_turned_off_during_the_notice_no_late_summaries_follow(ai, model):
+    """(settings r6) Automatic summaries turned off while the main notice was
+    being sent: the "announced earlier" follow-up isn't sent."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": False})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    d1 = image_row()
+    notify.notify(ai, store, {**snap_of(d1), "started_at": 1}, print, sender=lambda u, t: None)  # announced bare
+    _save_file(ai, {"ai_auto": True})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(d1), print)  # its summary, made later
+    d2 = image_row(path="image:other", name="other", changelog=changelog(to="2.0.0"))
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False})  # saved while the first notice went out
+
+    notify.notify(ai, store, {**snap_of(d1, d2), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and not sent[0].startswith(notify.LATE_HEADER)
+
+
+def test_s7_turned_off_during_the_first_message_the_rest_carry_none(ai, model):
+    """(settings r7) A notice in several messages: automatic summaries turned
+    off while the first is sent; the later messages carry no AI summary."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": True, "ai_max_per_check": 50})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{i}", name=f"service-with-a-long-name-{i:02d}",
+                      changelog=changelog(to=f"1.{i}.0")) for i in range(1, 13)]
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=sender)
+    assert len(sent) > 1 and "AI summary" in sent[0]
+    assert all("AI summary" not in t for t in sent[1:])
+    # The record says which rows' notices carried one: only the first message's.
+    carried = sent[0].count("AI summary (safe to update")
+    assert carried > 0 and len(summary.sent(store)) == carried
+
+
+def test_s8_turned_off_during_the_first_follow_up_the_rest_stay(ai, model):
+    """(settings r8) Several follow-up messages: automatic summaries turned off
+    while the first is sent; no more follow-ups."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    _save_file(ai, {"ai_auto": False, "ai_max_per_check": 50})
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [image_row(path=f"image:{i}", name=f"service-with-a-long-name-{i:02d}",
+                      changelog=changelog(to=f"1.{i}.0")) for i in range(1, 13)]
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=lambda u, t: None)  # bare
+    _save_file(ai, {"ai_auto": True, "ai_max_per_check": 50})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {"ai_auto": False, "ai_max_per_check": 50})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)
+
+
+def test_s9_source_repos_turned_off_during_the_first_follow_up(ai, model):
+    """(settings r9) Follow-ups for source repos: source repos turned off while
+    the first message is sent; the rest carry no repo summaries."""
+    ai.discord_webhook_url = "https://discord.example/hook"
+    base = {"ai_auto": False, "ai_max_per_check": 50, "ai_summarize_repos": True}
+    _save_file(ai, base)
+    ai.apply_saved()
+    store = Store(ai.data_dir)
+    rows = [repo_row(path=f"/opt/repo-with-a-long-name-{i:02d}", name=f"repo-with-a-long-name-{i:02d}",
+                     incoming=[{"sha": f"{i:02d}" * 20, "subject": f"change {i}"}]) for i in range(1, 13)]
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 1}, print, sender=lambda u, t: None)  # bare
+    _save_file(ai, {**base, "ai_auto": True})
+    ai.apply_saved()
+    summary.auto_summarize(ai, store, snap_of(*rows), print)
+    sent = []
+
+    def sender(url, text):
+        sent.append(text)
+        _save_file(ai, {**base, "ai_auto": True, "ai_summarize_repos": False})
+
+    notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
+    assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)

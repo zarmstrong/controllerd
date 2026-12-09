@@ -1,0 +1,104 @@
+(() => {
+  "use strict";
+
+  // The Settings page: saves the form as JSON (with the CSRF header) and
+  // reloads, so the page shows what's saved and where each value comes from.
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const form = document.getElementById("settings-form");
+  const errorEl = document.getElementById("settings-error");
+  const keyInput = document.getElementById("ai_api_key");
+  const provider = document.getElementById("ai_provider");
+  const baseUrl = document.getElementById("ai_base_url");
+  const FLASH = "controllerd-settings-saved";
+  const saveButton = form.querySelector('button[type="submit"]');
+  // Firefox may restore a button's disabled state across a reload (the
+  // reload after a save): start enabled.
+  saveButton.disabled = false;
+
+  function toast(message) {
+    const el = document.getElementById("toast");
+    el.textContent = message;
+    el.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(() => { el.hidden = true; }, 4500);
+  }
+
+  function keyAction() {
+    const picked = form.querySelector('input[name="ai_api_key_action"]:checked');
+    return picked ? picked.value : "keep";
+  }
+
+  function syncKey() {
+    const entering = keyAction() === "set";
+    keyInput.hidden = !entering;
+    if (entering) keyInput.focus();
+    else keyInput.value = "";
+  }
+
+  form.querySelectorAll('input[name="ai_api_key_action"]').forEach((r) => r.addEventListener("change", syncKey));
+
+  // The base URL's placeholder follows the provider (empty = its own API).
+  const urls = JSON.parse(provider.dataset.urls || "{}");
+  provider.addEventListener("change", () => { baseUrl.placeholder = urls[provider.value] || ""; });
+
+  // "Use .env value": puts the .env value in the field; saving drops the override.
+  form.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button.set-reset");
+    if (!btn) return;
+    const el = document.getElementById(btn.dataset.field);
+    if (el.type === "checkbox") el.checked = btn.dataset.env === "1";
+    else el.value = btn.dataset.env;
+    el.dispatchEvent(new Event("change"));
+    el.focus();
+  });
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    errorEl.hidden = true;
+    const body = {
+      ai_provider: provider.value,
+      ai_base_url: baseUrl.value,
+      ai_model: document.getElementById("ai_model").value,
+      ai_auto: document.getElementById("ai_auto").checked,
+      ai_summarize_repos: document.getElementById("ai_summarize_repos").checked,
+      ai_max_per_check: document.getElementById("ai_max_per_check").value,
+      ai_api_key_action: keyAction(),
+    };
+    if (body.ai_api_key_action === "set") body.ai_api_key = keyInput.value;
+    const button = saveButton;
+    button.disabled = true;
+    try {
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) { location.href = "/login"; return; }
+      let data = {};
+      try { data = await res.json(); } catch (_) { /* empty body */ }
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      keyInput.value = "";
+      const changed = data.changed || [];
+      // Saved: the page reloads to show it, even if the message can't be
+      // kept for after the reload (storage off or full).
+      try {
+        sessionStorage.setItem(FLASH, changed.length ? "Saved: " + changed.join(", ") : "Nothing changed");
+      } catch (_) { /* the reloaded page shows the new settings anyway */ }
+      button.disabled = false;
+      location.reload();
+      return;
+    } catch (err) {
+      errorEl.textContent = err.message;
+      errorEl.hidden = false;
+      button.disabled = false;
+    }
+  });
+
+  let flash = null;
+  try {
+    flash = sessionStorage.getItem(FLASH);
+    if (flash) sessionStorage.removeItem(FLASH);
+  } catch (_) { /* storage off: no message */ }
+  if (flash) toast(flash);
+})();

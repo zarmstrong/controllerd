@@ -27,6 +27,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   host/origin/link parsing they share with the console (stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
+- `src/controllerd/settings_page.py`: the console's Settings page (AI settings
+  saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
   (`tests/compat/`: golden compatibility tests; `tests/bare/`: stdlib-only CLI tests)
 - `tools/`: owner tools, stdlib only: `capture-compose.py` (regenerates the

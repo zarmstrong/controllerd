@@ -21,7 +21,7 @@
     <p class="muted ai-foot">{{ e.model }}{% if e.at %} · <time data-ts="{{ e.at|int }}" title="{{ e.at|clocktime }}">{{ e.at|reltime }}</time>{% endif %} · the raw notes are below</p>
   </section>
   {% elif ai.problem %}
-  <p class="muted ai-off">AI summaries are off: {{ ai.problem }}</p>
+  <p class="muted ai-off">AI summaries are off: {{ ai.problem }} (<a href="/settings">Settings</a>)</p>
   {% else %}
   <div class="ai-ask">
     {% if e.error %}<span class="ai-failed">AI summary failed: {{ e.error }}</span>{% endif %}

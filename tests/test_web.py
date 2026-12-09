@@ -251,7 +251,7 @@ def test_static_assets_are_versioned_by_their_content(client, monkeypatch):
     from controllerd import web
 
     static = Path(web.__file__).parent / "static"
-    expected = hashlib.sha256((static / "app.css").read_bytes() + (static / "app.js").read_bytes()).hexdigest()[:12]
+    expected = hashlib.sha256(b"".join((static / n).read_bytes() for n in ("app.css", "app.js", "settings.js"))).hexdigest()[:12]
     page = client.get("/login").text
     # Not the package version: it stays the same across deploys, and a browser
     # holding an older app.css renders new markup unstyled.

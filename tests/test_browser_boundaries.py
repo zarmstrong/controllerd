@@ -488,15 +488,15 @@ def test_mutating_routes_are_post_only(enforce_app):
     posts = {path for methods, path in routes if methods == ("POST",)}
     gets = {path for methods, path in routes if methods == ("GET",)}
     assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
-                     "/api/summarize", "/api/jobs/{job_id}/cancel"}
-    assert gets == {"/healthz", "/favicon.ico", "/login", "/", "/partials/{name}", "/api/jobs/{job_id}",
+                     "/api/summarize", "/api/settings", "/api/jobs/{job_id}/cancel"}
+    assert gets == {"/healthz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}", "/api/jobs/{job_id}",
                     "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
     assert {path for methods, path in routes} == posts | gets  # no other methods anywhere
 
 
 # -- request bodies --------------------------------------------------------------------------------
 
-API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize"]
+API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings"]
 ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel"]
 
 
@@ -955,6 +955,25 @@ def test_password_change_while_the_body_arrives_revokes_the_action(signed_in, se
     assert receive.calls >= 1
     assert status == 401 and "Sign in again" in text
     assert counters["jobs"] == 0
+
+
+def test_password_change_while_the_body_arrives_revokes_a_settings_save(signed_in, settings):
+    """The Settings page's save re-checks the session after its body, as
+    start() does: nothing is saved for a session revoked meanwhile."""
+    from controllerd.config import SETTINGS_FILE
+    app, cookie, token = signed_in
+
+    class Revoking(Receive):
+        async def __call__(self):
+            if self.calls == 0:
+                Users(Store(settings.data_dir)).set_password("zach", "another long enough password")
+            return await super().__call__()
+
+    receive = Revoking([b'{"ai_model": "m"}'])
+    status, _, text = run(call(app, "POST", "/api/settings", action_headers(cookie, token), receive))
+    assert receive.calls >= 1
+    assert status == 401 and "Sign in again" in text
+    assert not (settings.data_dir / SETTINGS_FILE).exists()
 
 
 @pytest.mark.parametrize("path, body", [("/api/repo/build", b'{"repo": "/srv/x"}'),

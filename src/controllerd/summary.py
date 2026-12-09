@@ -1,7 +1,7 @@
 """AI summaries of changelogs: a few bullets per image (or repo) update.
 
 Opt-in: off unless CONTROLLERD_AI_MODEL is set, plus an API key or a base
-URL. The model only ever sees a compiled changelog (release notes, commit
+URL (in .env, or on the console's Settings page: settings_page.py). The model only ever sees a compiled changelog (release notes, commit
 subjects, the versions and the source repo's name), never the compose file,
 .env or anything else from the host. Source repos' commit subjects are sent
 only with CONTROLLERD_AI_SUMMARIZE_REPOS=1 (they may be private).
@@ -16,6 +16,7 @@ Stdlib only: the CLI's check runs this on the host's system python3.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import engine, images
-from .config import Settings
+from .config import PROVIDERS, Settings, saved_state  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
 from .procs import Cancelled, CancelToken
 from .store import Busy
 from . import registry
@@ -34,7 +35,6 @@ from .registry import RegistryError, github_repo
 FILE = "summaries.json"
 SENT_FILE = "summaries-sent.json"  # row path -> cache key of the summary a notice carried
 PROMPT_VERSION = "4"  # part of the cache key: a new prompt summarizes again
-PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
 MAX_TOKENS = 800  # of the answer
@@ -76,6 +76,8 @@ class SummaryError(Exception):
 # -- settings -------------------------------------------------------------------
 def problem(settings: Settings) -> str:
     """Why the configured settings can't work, or ""."""
+    if getattr(settings, "ai_settings_problem", ""):
+        return settings.ai_settings_problem
     if settings.ai_provider not in PROVIDERS:
         return f"CONTROLLERD_AI_PROVIDER must be one of {', '.join(PROVIDERS)}"
     if settings.ai_base_url:
@@ -88,6 +90,9 @@ def problem(settings: Settings) -> str:
             return "CONTROLLERD_AI_BASE_URL must be an http(s) URL"
         if parts.username or parts.password:
             return "CONTROLLERD_AI_BASE_URL must not hold credentials (use CONTROLLERD_AI_API_KEY)"
+        if parts.query or parts.fragment or "?" in settings.ai_base_url or "#" in settings.ai_base_url:
+            # The API's path is appended to it: a query or fragment would swallow it.
+            return "CONTROLLERD_AI_BASE_URL must not have a query (?) or fragment (#)"
     return ""
 
 
@@ -329,6 +334,11 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
     # answering in one piece sends nothing until it has finished thinking.
     """One summary from the configured model. Raises SummaryError (with a
     message that never holds the key or the URL's path), or Cancelled."""
+    # The key, endpoint and model of one moment: a save on the Settings page
+    # meanwhile can't pair the new key with the old endpoint.
+    settings = copy.copy(settings)
+    if problem(settings):  # never a request the settings rule out (a key for another server)
+        raise SummaryError(problem(settings))
     give_up = time.monotonic() + deadline
 
     def post(reasoning: bool):
@@ -402,12 +412,49 @@ def _save(store, key: str, entry: dict) -> None:
     store.update(FILE, {}, fn)
 
 
+def current(live: Settings) -> Settings:
+    """A copy of the settings as they are now: the Settings page's file read
+    again, so a save in the console reaches a CLI run already under way
+    (and the other way round). live itself isn't changed."""
+    settings = copy.copy(live)
+    # Against the copy's own marker: a save updating live meanwhile can't
+    # make an older copy look current.
+    if saved_state(settings.data_dir) != settings.saved_seen:
+        settings.apply_saved()
+    return settings
+
+
+def _allowed(live: Settings, row: dict, which: str, text: str, key: Optional[str], auto: Optional[int]) -> Settings:
+    """A copy of the live settings, if they still allow sending text for
+    this row (to the same model and server, when key is given); else
+    SummaryError. The Settings page may have changed them since the text
+    was compiled (source repos turned off, summaries off, another model)."""
+    settings = current(live)
+    if not configured(settings) or problem(settings) or (auto is not None and not settings.ai_auto):
+        raise SummaryError((problem(settings) if configured(settings) else "") or "AI summaries are off")
+    if auto is not None and auto >= settings.ai_max_per_check:
+        raise SummaryError("the per-check limit was lowered meanwhile")
+    if source_text(settings, row, which) != text or (key is not None and cache_key(settings, text) != key):
+        raise SummaryError("the settings changed meanwhile; ask again")
+    return settings
+
+
 def summarize(settings: Settings, store, row: dict, which: str, text: str,
-              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True) -> dict:
+              cancel: Optional[CancelToken] = None, deadline: float = DEADLINE, retry_failed: bool = True,
+              auto: Optional[int] = None) -> dict:
     """The summary of one row's changelog: the cached one, or a new one
     (which is then cached). A failure is cached too (so the console can say
     so) and raised as SummaryError. retry_failed False (automatic runs):
-    a failure younger than RETRY_AFTER is raised again without asking."""
+    a failure younger than RETRY_AFTER is raised again without asking.
+    auto: in an automatic run, how many requests it made before this one:
+    it stops when automatic summaries are off or the per-check limit is
+    reached (both as saved at the moment of the request).
+    settings: the live ones; they're checked again right before the request
+    (after waiting for the request lock), which is made with that copy."""
+    live = settings
+    # The text was compiled with the settings of a moment ago: sent only if
+    # these would send the same (source repos may have been turned off).
+    settings = _allowed(live, row, which, text, None, auto)
     key = cache_key(settings, text)
     cached = _entries(store).get(key)
     if cached and cached.get("summary"):
@@ -432,6 +479,9 @@ def summarize(settings: Settings, store, row: dict, which: str, text: str,
         left = give_up - time.monotonic()
         if left < 1:
             raise busy
+        # Checked again now, after the wait: what's sent is what the settings
+        # of this moment allow, and the request uses them.
+        settings = _allowed(live, row, which, text, key, auto)
         entry = {"target": target_id(row, which), "model": settings.ai_model, "at": int(time.time())}
         try:
             entry["summary"] = ask_model(settings, text, cancel=cancel, deadline=left)
@@ -455,6 +505,8 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
     console's check holds the run lock meanwhile). Never raises (except
     Cancelled): a failure leaves the raw notes. Returns how many new
     summaries were made."""
+    live = settings
+    settings = current(live)  # for planning the run; each request checks the settings again
     if not settings.ai_auto or not configured(settings):
         return 0
     if problem(settings):
@@ -486,7 +538,10 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         log(f"AI summaries: {len(todo)} wanted, {limit} per check; the rest follow with the next checks")
     made = 0
     started = time.monotonic()
-    for row, which, text, _entry in todo[:limit]:
+    for tried, (row, which, text, _entry) in enumerate(todo[:limit]):
+        if tried >= current(live).ai_max_per_check:
+            log("AI summaries: the per-check limit was lowered meanwhile; the rest follow with the next checks")
+            break
         left = AUTO_BUDGET - (time.monotonic() - started)
         if left < MIN_REQUEST:
             log("AI summaries: out of time for this check; the rest follow with the next one")
@@ -494,14 +549,18 @@ def auto_summarize(settings: Settings, store, snapshot: Optional[dict], log: Cal
         cancel.check()
         try:
             # The last request gets only what's left of the budget.
-            summarize(settings, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
-                      retry_failed=False)
+            summarize(live, store, row, which, text, cancel=cancel, deadline=min(DEADLINE, left),
+                      retry_failed=False, auto=tried)
             made += 1
             log(f"AI summary of {row.get('name') or row['path']}: done")
         except Cancelled:
             raise
         except SummaryError as exc:
             log(f"AI summary of {row.get('name') or row['path']} failed: {exc}")
+            now_settings = current(live)
+            if not now_settings.ai_auto or not enabled(now_settings):
+                log("AI summaries: turned off meanwhile; stopping")
+                break
         except Exception as exc:  # noqa: BLE001 - a summary must never fail the check
             log(f"AI summary of {row.get('name') or row['path']} failed: {type(exc).__name__}")
     return made

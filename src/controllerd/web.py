@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, images, notify, summary
+from . import __version__, engine, images, notify, settings_page, summary
 from .auth import MAX_USERNAME, RateLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
@@ -198,11 +198,12 @@ class Console:
     def job_summarize(self, target: str):
         def fn(ctx: JobContext):
             snap = self.store.snapshot() or {}
-            found = summary.find(self.settings, snap, target)
+            now = summary.current(self.settings)  # summarize() checks again right before sending
+            found = summary.find(now, snap, target)
             if found is None:
                 return JobResult(False, "nothing to summarize for it in the last check")
             row, which, text = found
-            ctx.log(f"Asking {self.settings.ai_model} for a summary of {row.get('name') or row['path']} "
+            ctx.log(f"Asking {now.ai_model} for a summary of {row.get('name') or row['path']} "
                     f"({len(text)} characters of changelog) ...")
             try:
                 entry = summary.summarize(self.settings, self.store, row, which, text, cancel=ctx.cancel)
@@ -327,9 +328,9 @@ RELEASE_URL = "https://github.com/zarmstrong/controllerd/releases/tag/v{version}
 
 
 def asset_version() -> str:
-    """A short hash of the console's stylesheet and script."""
+    """A short hash of the console's stylesheet and scripts."""
     digest = hashlib.sha256()
-    for name in ("app.css", "app.js"):
+    for name in ("app.css", "app.js", "settings.js"):
         digest.update((HERE / "static" / name).read_bytes())
     return digest.hexdigest()[:12]
 
@@ -355,6 +356,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # old app.css would render the new markup unstyled.
     templates.env.globals["asset_version"] = asset_version()
     templates.env.globals["labels"] = engine.STATE_LABELS
+    settings.apply_saved()  # the Settings page's values (from_env applied them already)
 
     report = report_log or ReportLog()
     gate = BodyGate()
@@ -544,7 +546,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "csrf": request.session.get("csrf", ""),
             "self_service": settings.self_service,
             "check_interval": settings.check_interval,
-            "ai": summary.view(settings, console.store, snap),
+            # As saved now: the file may have changed (repaired, removed) since
+            # the console last applied it.
+            "ai": summary.view(summary.current(settings), console.store, snap),
         }
 
     @app.get("/", response_class=HTMLResponse)
@@ -553,6 +557,42 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         if not user:
             return RedirectResponse("/login", status_code=303)
         return templates.TemplateResponse(request, "dashboard.html", page_context(request, user))
+
+    @app.get("/settings", response_class=HTMLResponse)
+    def settings_view(request: Request):
+        user = current_user(request)
+        if not user:
+            return RedirectResponse("/login", status_code=303)
+        return templates.TemplateResponse(request, "settings.html", {
+            "user": user, "csrf": request.session.get("csrf", ""), "page": "settings",
+            "s": settings_page.view(settings, console.store)})
+
+    @app.post("/api/settings")
+    async def api_settings(request: Request):
+        # Sign-in and CSRF before the body is read.
+        user = await require_action(request)
+        body = await json_body(request)
+
+        def act():
+            # Again after the body: a password change meanwhile revokes the session.
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
+            require_csrf(request)
+            try:
+                changed = settings_page.save(settings, console.store, body, user)
+            except settings_page.Invalid as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            except OSError as exc:  # the data directory: never the values
+                return JSONResponse({"error": f"Couldn't save the settings: {type(exc).__name__}"}, status_code=500)
+            if changed:
+                # Which settings, never their values (the key is one of them).
+                try:
+                    print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass  # a log that can't be written mustn't turn a done save into an error
+            return JSONResponse({"ok": True, "changed": changed})
+
+        return await asyncio.to_thread(act)
 
     @app.get("/partials/{name}", response_class=HTMLResponse)
     def partial(request: Request, name: str):
@@ -626,12 +666,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         body = await json_body(request)
 
         def act():
-            if not summary.configured(settings):
-                return JSONResponse({"error": "AI summaries aren't set up (CONTROLLERD_AI_MODEL)"}, status_code=409)
-            if summary.problem(settings):
-                return JSONResponse({"error": summary.problem(settings)}, status_code=409)
+            now = summary.current(settings)  # as saved now (a repaired or removed file counts)
+            if not summary.configured(now):
+                return JSONResponse({"error": "AI summaries aren't set up (Settings, or CONTROLLERD_AI_MODEL)"}, status_code=409)
+            if summary.problem(now):
+                return JSONResponse({"error": summary.problem(now)}, status_code=409)
             target = str(body.get("target", ""))
-            found = summary.find(settings, console.store.snapshot(), target)
+            found = summary.find(now, console.store.snapshot(), target)
             if found is None:
                 return JSONResponse({"error": "Nothing to summarize there; run a check first"}, status_code=404)
             row = found[0]

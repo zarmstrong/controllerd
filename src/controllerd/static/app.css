@@ -480,3 +480,38 @@ a.pill { color: var(--accent); }
 .ai-ask { margin: 10px 0 0; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ai-failed { font-size: 12.5px; color: #fca5a5; }
 .ai-off { margin: 10px 0 0; font-size: 12.5px; }
+
+/* ---------- top bar: home link and Settings ---------- */
+.brand-home { display: inline-flex; align-items: center; gap: 10px; color: inherit; }
+.brand-home:hover, .brand-home:focus-visible { text-decoration: none; color: var(--text); }
+.topbar-settings { flex: none; }
+.topbar-settings.active { color: var(--accent); }
+/* Phones: the Settings link is its icon (its title says what it is). */
+@media (max-width: 700px) { .topbar-settings span { display: none; } }
+
+/* ---------- Settings page ---------- */
+.settings-shell { max-width: 760px; margin: 0 auto; padding: 20px 24px 48px; }
+.settings-shell h1 { margin: 4px 0 6px; }
+.settings-back { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+.settings-intro { margin: 0 0 18px; }
+.settings-panel { overflow: visible; }
+.settings-status { margin: 4px 0 0; font-size: 13px; }
+.settings-body { display: grid; gap: 18px; padding: 16px 14px; }
+.settings-body > p { margin: 0; }
+.set-field { display: grid; gap: 6px; }
+.set-field > label { font-size: 12.5px; color: var(--muted); font-weight: 560; }
+.set-check > label { color: var(--text); font-size: 14px; font-weight: 500; display: flex; gap: 8px; align-items: flex-start; }
+.set-check > label input { margin-top: 3px; }
+.set-field input:not([type=checkbox]):not([type=radio]), .set-field select {
+  width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px solid var(--border-2);
+  background: var(--bg-2); color: var(--text); font: inherit;
+}
+.set-field input:focus, .set-field select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(56, 189, 248, .18); outline: none; }
+.set-field .hint, .set-key-state { margin: 0; font-size: 12.5px; color: var(--muted); }
+.set-key-state { color: var(--text); }
+.set-key-choices { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13.5px; }
+.set-key-choices label { display: inline-flex; align-items: center; gap: 6px; }
+.set-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
+.settings-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--border); }
+.settings-foot .alert { margin: 0; flex: 1 1 240px; }
+@media (max-width: 700px) { .settings-shell { padding: 14px 14px 40px; } }
