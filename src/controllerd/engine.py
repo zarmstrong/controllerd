@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 from .config import Settings
 from .dockerctl import Docker
@@ -311,6 +311,10 @@ class RepoStatus:
     notes: List[str] = field(default_factory=list)
     error: str = ""
     web_url: str = ""
+    # Set on the instance by inspect_repo once `git fetch` succeeded (the
+    # remote-tracking refs may have moved). Not a field: never in to_dict,
+    # so the snapshot's format is unchanged.
+    fetched: ClassVar[bool] = False
 
     @property
     def on_default(self) -> bool:
@@ -429,6 +433,7 @@ def inspect_repo(
             try:
                 with repo.fetch_lock or contextlib.nullcontext():
                     git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
+                    st.fetched = True
                     reported = git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
                     if reported is None:
                         # Upstream has neither main nor master now: refs cached
@@ -504,9 +509,13 @@ def inspect_repo(
 
 
 def check_all(
-    settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None
+    settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
+    fetched: Optional[set] = None,
 ) -> dict:
     """Inspect every repo and return a JSON-able snapshot (also saved to the store).
+
+    fetched: given a set, the paths of the repos whose `git fetch` succeeded
+    are added to it (a failed one moved no remote-tracking ref).
 
     A cancelled check raises Cancelled and saves nothing.
     """
@@ -536,6 +545,8 @@ def check_all(
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     pool.shutdown(wait=True)
+    if fetched is not None:
+        fetched.update(st.path for st, _ in results if st.fetched)
     cancel.check()
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():

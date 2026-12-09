@@ -522,7 +522,11 @@ changed"):
     it adds later (so `COMPOSE_FILE=${PWD:-/srv/live}/compose.yaml` means
     `/srv/live/compose.yaml` when controllerd's environment has no `PWD`,
     as in isolated mode); only then does it read the files again to choose
-    them. When that first entry is remote (`oci://...`, or a git address
+    them. controllerd reads these files with a port of compose-go's own
+    env-file parser (quotes, escapes such as `"\0163"` for `s`, inline
+    comments, `export`, multi-line values, `${VAR:-default}` and the other
+    `${...}` forms), so they mean what they mean to Compose. When that
+    first entry is remote (`oci://...`, or a git address
     Compose's git loader takes: `github.com/...`, `ssh://`, `git://`,
     `user@host:path`, or `http(s)://` ending in `.git`), Compose works in
     the directory of its downloaded copy, which controllerd can't predict:

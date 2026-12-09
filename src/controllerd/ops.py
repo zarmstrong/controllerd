@@ -299,9 +299,10 @@ class Ops:
             self._remote_defaults[repo.path] = st.default_branch
         if fetch:
             self._note_fetch(repo.path, st.error)
-            if repo.path not in self._fetched:
+            if getattr(st, "fetched", False) and repo.path not in self._fetched:
                 # Remote-tracking refs may have moved: a later refusal says so,
-                # and callers refresh the dashboard after it.
+                # and callers refresh the dashboard after it. A failed fetch
+                # moved none: not recorded.
                 self._fetched.add(repo.path)
                 self._note_change(CHECK, f"{repo.name}: fetched from {self.settings.remote}")
         self.cancel.check()
@@ -321,9 +322,13 @@ class Ops:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         built_before = self.store.built()
-        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel)
+        fetched: set = set()  # repos whose fetch succeeded
+        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
+                                fetched=fetched)
         # What the check wrote, for a later refusal's message (and so callers
-        # refresh after it): fetches, the snapshot, assumed build records.
+        # refresh after it): fetches that succeeded (a failed one moved no
+        # remote-tracking ref), the snapshot (check_all returned: saved),
+        # assumed build records.
         assumed = sorted(s for s, rec in self.store.built().items()
                          if rec.get("assumed") and rec != built_before.get(s))
         if fetch:
@@ -331,9 +336,9 @@ class Ops:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
                 self._note_fetch(r["path"], r.get("error"))
-                self._fetched.add(r["path"])
-        what = (f"fetched {len(snap['repos'])} repo(s) from {self.settings.remote} and saved the status snapshot"
-                if fetch else "saved the status snapshot")
+        self._fetched |= fetched
+        what = (f"fetched {len(fetched)} repo(s) from {self.settings.remote} and saved the status snapshot"
+                if fetched else "saved the status snapshot")
         self._note_change(CHECK, what)
         if assumed:
             self._note_change(CHECK, "recorded assumed builds for " + ", ".join(assumed))
@@ -847,29 +852,30 @@ class Ops:
             self._prior_records = {n: self.store.built().get(n) for n in marked}
             incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
-            self.store.set_builds({n: dict(incomplete) for n in marked})
-            # Everything compose reads: the selected services, and every
-            # dependency at the inputs found for this build (not discovery's).
-            selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
-            selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
-            if (require_clean or expect_head) and (git.rev("HEAD") or "") != head:
-                # Re-checked last, with the edits below: a clean switch since
-                # HEAD was read would otherwise build another commit.
-                self.store.set_builds(self._prior_records)  # nothing was built
-                raise ActionError(
-                    f"{repo.name}: the checkout moved off {head[:10]} while the build was prepared; "
-                    "not building automatically"
-                )
-            if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
-                # Re-checked last, right before docker reads the files:
-                # edits made since the update's check were never vetted.
-                self.store.set_builds(self._prior_records)  # nothing was built
-                raise ActionError(
-                    f"{repo.name}: tracked files changed since the check; not building automatically. "
-                    "Review them, then rebuild by hand"
-                )
             ups_before = sum(1 for kind, _ in self._done if kind == UP)
+            # From the marker write on, every exception (a refusal below, a
+            # cancel or interrupt in the last git checks or before compose's
+            # process exists) puts the records back unless `up` started.
             try:
+                self.store.set_builds({n: dict(incomplete) for n in marked})
+                # Everything compose reads: the selected services, and every
+                # dependency at the inputs found for this build (not discovery's).
+                selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
+                selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
+                if (require_clean or expect_head) and (git.rev("HEAD") or "") != head:
+                    # Re-checked last, with the edits below: a clean switch since
+                    # HEAD was read would otherwise build another commit.
+                    raise ActionError(
+                        f"{repo.name}: the checkout moved off {head[:10]} while the build was prepared; "
+                        "not building automatically"
+                    )
+                if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
+                    # Re-checked last, right before docker reads the files:
+                    # edits made since the update's check were never vetted.
+                    raise ActionError(
+                        f"{repo.name}: tracked files changed since the check; not building automatically. "
+                        "Review them, then rebuild by hand"
+                    )
                 if with_secrets:
                     code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
                         with_secrets, self.log, cancel=self.cancel))
@@ -877,10 +883,12 @@ class Ops:
                     code = self._compose_action(
                         UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
             except BaseException:
-                # `up` never started: Docker's last-line refusal (a mismatch,
-                # or a read its check couldn't make), or a cancel before or
-                # during the check, after it but before compose's process
-                # started, or during the no-cache build. No container was
+                # `up` never started: a refusal of the last git checks above,
+                # a cancel or interrupt there (git.rev, git.changes), Docker's
+                # last-line refusal (a mismatch, or a read its check couldn't
+                # make), or a cancel before or during the check, after it but
+                # before compose's process started, or during the no-cache
+                # build. No container was
                 # recreated (`build` alone recreates none): the records stand
                 # as they were. Once `up` started, the markers stay: its UP
                 # entry is in _done from the moment its process exists

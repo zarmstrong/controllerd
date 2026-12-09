@@ -26,7 +26,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import procs
+from . import composedotenv, procs
 
 ISOLATED = "isolated"
 INHERIT = "inherit"
@@ -300,27 +300,16 @@ def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Seque
 
 
 def _read_env_files(paths: Sequence[str], environ: Dict[str, str]) -> Dict[str, str]:
-    """dotenv.GetEnvFromFile(environ, paths): later files win among
-    themselves; interpolation looks in environ first, then in what was read
-    so far. A file that is missing, a directory or unreadable makes compose
-    fail (EnvUnreadable). Values are read with config._load_env_file,
-    controllerd's reader of compose's .env syntax (what it reads of these
-    files is a few COMPOSE_* names)."""
-    from .config import _load_env_file  # (config imports this module)
-    from .fsutil import read_text
-
-    loaded: Dict[str, str] = {}
-    for path in paths:
-        try:
-            st = os.stat(path)
-        except OSError:
-            raise EnvUnreadable(f"compose can't find its env file {path}") from None
-        if stat.S_ISDIR(st.st_mode):
-            raise EnvUnreadable(f"compose's env file {path} is a directory")
-        if read_text(path) is None:
-            raise EnvUnreadable(f"compose's env file {path} can't be read")
-        loaded = _load_env_file(path, loaded, environ=environ)
-    return loaded
+    """dotenv.GetEnvFromFile(environ, paths), ported with compose-go's
+    dotenv parser and variable substitution (composedotenv): later files win
+    among themselves; interpolation looks in environ first, then in what was
+    read so far. paths are absolute (env_files). A file that is missing, a
+    directory or unreadable, or one compose can't parse (or whose ${VAR:?}
+    fails), makes compose fail: EnvUnreadable."""
+    try:
+        return composedotenv.get_env_from_file(environ, paths)
+    except composedotenv.DotenvError as exc:
+        raise EnvUnreadable(f"compose can't read its env files: {exc}") from None
 
 
 def dotenv_process_env(compose_dir: str, process_env: Optional[Dict[str, str]],
