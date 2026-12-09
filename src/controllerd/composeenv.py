@@ -20,7 +20,9 @@ environment". Environment values are never logged or stored.
 from __future__ import annotations
 
 import os
+import re
 import stat
+import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -148,10 +150,48 @@ def _getwd(cwd: str, process_env: Optional[Dict[str, str]]) -> str:
     return os.path.realpath(cwd)
 
 
+# buildkit util/gitutil (what docker/compose's git loader parses with):
+# ParseURL's protoRegexp and supportedProtos, and the scp-style address
+# (user@host:path[#fragment]) of util/sshutil's ParseSCPStyleURL.
+_GIT_PROTO = re.compile(r"^[a-zA-Z0-9]+://")
+_GIT_PROTOCOLS = ("http", "https", "ssh", "git")
+_GIT_SCP = re.compile(r"^[A-Za-z0-9_-]+@[A-Za-z0-9.-]+:.*$", re.S)
+# docker/compose pkg/remote/oci.go: the prefix ociRemoteLoader.Accept takes.
+OCI_PREFIX = "oci://"
+
+
+def _git_remote(entry: str) -> bool:
+    """docker/compose's gitRemoteLoader.Accept: buildkit's
+    gitutil.ParseGitRef(entry) succeeds. "./" and "../" are local;
+    "github.com/..." is a GitHub repository; a URL needs a git protocol
+    (ParseURL: http, https, ssh, git; scheme case-insensitive), and over
+    http(s) a path ending in ".git"; otherwise an scp-style user@host:path."""
+    if entry.startswith(("./", "../")):
+        return False
+    if entry.startswith("github.com/"):
+        return True
+    proto = _GIT_PROTO.match(entry)
+    if proto:
+        scheme = proto.group(0)[:-3].lower()
+        if scheme not in _GIT_PROTOCOLS:
+            return False  # ErrInvalidProtocol
+        try:
+            path = urllib.parse.urlsplit(entry).path  # url.Parse
+        except ValueError:
+            return False
+        return scheme not in ("http", "https") or path.endswith(".git")
+    return bool(_GIT_SCP.match(entry))
+
+
 def _remote(entry: str) -> bool:
-    """A file compose's remote resource loaders (git, oci) would take: a URL
-    or an scp-style git address (an approximation of their Accept())."""
-    return "://" in entry or entry.startswith("git@")
+    """Whether one of compose's remote resource loaders takes this compose
+    file (docker/compose ProjectOptions.remoteLoaders: git then oci, never
+    --offline for controllerd), as acceptComposeFile and GetWorkingDir ask
+    them: ociRemoteLoader.Accept (the "oci://" prefix) or
+    gitRemoteLoader.Accept (_git_remote). Whether the loader is enabled
+    (COMPOSE_EXPERIMENTAL_*_REMOTE) only matters when it loads: a disabled
+    one makes compose fail, and the check with it."""
+    return entry.startswith(OCI_PREFIX) or _git_remote(entry)
 
 
 def _found(path: str) -> bool:
@@ -203,28 +243,39 @@ def _first_config_dir(config_paths: Sequence[str], cwd: str) -> str:
     return cwd
 
 
-def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Sequence[str] = ()) -> List[str]:
-    """The env files compose loads before it has chosen its compose files:
-    the first cli.WithEnvFiles of docker/compose's toProjectOptions (and the
-    one setEnvWithDotEnv applies), as `docker compose` runs in compose_dir
-    with process_env and -f config_paths (none: CONTROLLERD_COMPOSE_FILES
-    unset).
+def _explicit_env_files(process_env: Dict[str, str]) -> List[str]:
+    """--env-file's default: defaultStringArrayVar(COMPOSE_ENV_FILES), read
+    from the process environment when compose registers its flags, before
+    setEnvWithDotEnv (so never a COMPOSE_ENV_FILES from .env): split on ",",
+    empty parts dropped (strings.FieldsFunc)."""
+    return [f for f in (process_env.get("COMPOSE_ENV_FILES") or "").split(",") if f]
 
-    - Explicit files win: --env-file defaults to COMPOSE_ENV_FILES of the
-      process environment (defaultStringArrayVar: split on ",", empty parts
-      dropped), each ExpandUser'd and made absolute against the process's
-      working directory (normalizeProjectOptions).
-    - Otherwise COMPOSE_DISABLE_ENV_FILE (process environment, Go's
-      strconv.ParseBool: anything else makes compose fail) true: none.
+
+def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Sequence[str] = (),
+              explicit: Optional[Sequence[str]] = None, normalized: bool = True) -> List[str]:
+    """The env files of compose-go's cli.WithEnvFiles before compose has
+    chosen its compose files, as `docker compose` runs in compose_dir with
+    process_env (the process environment at that point) and -f config_paths
+    (none: CONTROLLERD_COMPOSE_FILES unset): the first WithEnvFiles of
+    docker/compose's toProjectOptions, or (normalized=False) the one of
+    setEnvWithDotEnv, which runs before normalizeProjectOptions.
+
+    - Explicit files win (explicit; default _explicit_env_files(process_env)),
+      made absolute against the process's working directory (filepath.Abs,
+      dotenv.GetEnvFromFile); normalized: ExpandUser'd first
+      (normalizeProjectOptions).
+    - Otherwise COMPOSE_DISABLE_ENV_FILE (os.LookupEnv: process_env; Go's
+      strconv.ParseBool, anything else makes compose fail) true: none.
     - Otherwise GetWorkingDir()/.env if it exists and is not a directory:
       the first config path's directory, or os.Getwd() (compose_dir) with
       no -f. Not yet the directory COMPOSE_FILE or the parent-directory
       search find: those come after (WithConfigFileEnv, WithDefaultConfigPath).
     Raises EnvUnreadable where compose itself would fail."""
     cwd = _getwd(compose_dir, process_env)
-    explicit = [f for f in (process_env.get("COMPOSE_ENV_FILES") or "").split(",") if f]
+    explicit = _explicit_env_files(process_env) if explicit is None else list(explicit)
     if explicit:
-        return [os.path.normpath(os.path.join(cwd, _expand_user(f, process_env))) for f in explicit]
+        return [os.path.normpath(os.path.join(cwd, _expand_user(f, process_env) if normalized else f))
+                for f in explicit]
     if "COMPOSE_DISABLE_ENV_FILE" in process_env:
         disabled = go_parse_bool(process_env["COMPOSE_DISABLE_ENV_FILE"])
         if disabled is None:
@@ -243,28 +294,18 @@ def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Seque
     return [] if stat.S_ISDIR(st.st_mode) else [path]
 
 
-def first_environment(compose_dir: str, process_env: Optional[Dict[str, str]],
-                      config_paths: Sequence[str] = ()) -> Dict[str, str]:
-    """The project environment of docker/compose's toProjectOptions (cmd/
-    compose/compose.go) right after its first cli.WithEnvFiles /
-    cli.WithDotEnv, before WithConfigFileEnv picks the compose files: what
-    file selection (compose_file_dir) reads. cli.WithOsEnv (the process
-    environment, which always wins), PWD when the process has none
-    (toProjectOptions' cli.WithEnv(PWD=os.Getwd())), then the values of
-    env_files() for names not already set (dotenv.GetEnvFromFile: later
-    files win among themselves, interpolation looks in this environment,
-    PWD included, first; Environment.Merge keeps what is set). Values are
-    read with config._load_env_file, controllerd's reader of compose's .env
-    syntax (what it reads of these files is a few COMPOSE_* names)."""
+def _read_env_files(paths: Sequence[str], environ: Dict[str, str]) -> Dict[str, str]:
+    """dotenv.GetEnvFromFile(environ, paths): later files win among
+    themselves; interpolation looks in environ first, then in what was read
+    so far. A file that is missing, a directory or unreadable makes compose
+    fail (EnvUnreadable). Values are read with config._load_env_file,
+    controllerd's reader of compose's .env syntax (what it reads of these
+    files is a few COMPOSE_* names)."""
     from .config import _load_env_file  # (config imports this module)
     from .fsutil import read_text
 
-    process_env = dict(process_env or {})
-    env = dict(process_env)
-    if "PWD" not in env:
-        env["PWD"] = _getwd(compose_dir, process_env)
     loaded: Dict[str, str] = {}
-    for path in env_files(compose_dir, process_env, config_paths):
+    for path in paths:
         try:
             st = os.stat(path)
         except OSError:
@@ -273,27 +314,88 @@ def first_environment(compose_dir: str, process_env: Optional[Dict[str, str]],
             raise EnvUnreadable(f"compose's env file {path} is a directory")
         if read_text(path) is None:
             raise EnvUnreadable(f"compose's env file {path} can't be read")
-        loaded = _load_env_file(path, loaded, environ=env)
-    for name, value in loaded.items():
+        loaded = _load_env_file(path, loaded, environ=environ)
+    return loaded
+
+
+def dotenv_process_env(compose_dir: str, process_env: Optional[Dict[str, str]],
+                       config_paths: Sequence[str] = ()) -> Dict[str, str]:
+    """compose's process environment once its root command's
+    PersistentPreRunE has run setEnvWithDotEnv (docker/compose cmd/compose/
+    compose.go), before any project is loaded: process_env, plus the
+    COMPOSE_* names of the local .env (or of the explicit env files) that
+    process_env doesn't set (os.Setenv).
+
+    - It returns early, changing nothing, when one of the -f config_paths
+      is remote (a remote loader Accepts it, _remote). Without
+      CONTROLLERD_COMPOSE_FILES there are no -f paths (opts.ConfigPaths is
+      empty: COMPOSE_FILE is read only later, by WithConfigFileEnv), so it
+      always runs then.
+    - Its env files: cli.NewProjectOptions(ConfigPaths, WithWorkingDirectory
+      (--project-directory: never set), WithOsEnv, WithEnvFiles(opts.EnvFiles
+      as given: not yet ExpandUser'd, normalizeProjectOptions runs after),
+      WithDotEnv): env_files(normalized=False).
+    - Their values: dotenv.GetEnvFromFile(os.Environ(), files), expanded
+      against the process environment as it is: no PWD is synthesized here
+      (that is toProjectOptions'), so ${PWD:-default} takes the default when
+      the process has no PWD.
+    Raises EnvUnreadable where compose would fail."""
+    process_env = dict(process_env or {})
+    if any(_remote(p) for p in config_paths):
+        return process_env
+    files = env_files(compose_dir, process_env, config_paths, normalized=False)
+    env = dict(process_env)
+    for name, value in _read_env_files(files, process_env).items():
+        if name.startswith("COMPOSE_") and name not in process_env:
+            env[name] = value
+    return env
+
+
+def first_environment(compose_dir: str, process_env: Optional[Dict[str, str]],
+                      config_paths: Sequence[str] = ()) -> Dict[str, str]:
+    """The project environment of docker/compose's toProjectOptions (cmd/
+    compose/compose.go) right after its first cli.WithEnvFiles /
+    cli.WithDotEnv, before WithConfigFileEnv picks the compose files: what
+    file selection (compose_file_dir) reads. It runs after setEnvWithDotEnv
+    changed the process environment (dotenv_process_env: the .env's COMPOSE_*
+    names, expanded without a synthesized PWD), so: cli.WithOsEnv (that
+    environment, which always wins), PWD when the process has none
+    (toProjectOptions' cli.WithEnv(PWD=os.Getwd())), then the values of
+    env_files() for names not already set (the explicit files of the
+    original process environment's COMPOSE_ENV_FILES, ExpandUser'd;
+    COMPOSE_DISABLE_ENV_FILE as setEnvWithDotEnv may have set it;
+    dotenv.GetEnvFromFile with this environment, PWD included;
+    Environment.Merge keeps what is set)."""
+    process_env = dict(process_env or {})
+    os_env = dotenv_process_env(compose_dir, process_env, config_paths)
+    env = dict(os_env)
+    if "PWD" not in env:
+        env["PWD"] = _getwd(compose_dir, os_env)
+    files = env_files(compose_dir, os_env, config_paths, explicit=_explicit_env_files(process_env))
+    for name, value in _read_env_files(files, env).items():
         env.setdefault(name, value)
     return env
 
 
-def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = None) -> str:
+def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = None) -> Optional[str]:
     """The project working directory compose resolves without -f, ported
     from compose-go (cli/options.go) as docker/compose's toProjectOptions
     runs it in compose_dir with process_env (the environment controllerd
-    hands it):
+    hands it), after setEnvWithDotEnv:
 
     - WithConfigFileEnv: COMPOSE_FILE set in first_environment() (the
-      process environment, else the env files read before any compose file
-      was chosen: compose_dir/.env, COMPOSE_ENV_FILES, or none with
+      process environment and the COMPOSE_* names setEnvWithDotEnv copied
+      into it, else the env files read before any compose file was chosen:
+      compose_dir/.env, COMPOSE_ENV_FILES, or none with
       COMPOSE_DISABLE_ENV_FILE; never a parent directory's .env, read only
       later) means its entries, split on COMPOSE_PATH_SEPARATOR (default
       os.pathsep), are the files; acceptComposeFile makes a local entry
       absolute against the process's working directory (filepath.Abs).
       GetWorkingDir then takes the directory of the first entry that is not
-      "-" (stdin); a remote one first, or none, means the working directory.
+      "-" (stdin); none means the working directory. A remote one there
+      (_remote) answers None: GetWorkingDir stops at it, and the remote
+      loader then makes the downloaded copy's directory (a cache
+      directory) the project's working directory, which can't be predicted.
     - Otherwise WithDefaultConfigPath: from the working directory upwards to
       the root, the first directory where findFiles finds one of
       DEFAULT_FILE_NAMES; GetWorkingDir is that file's directory. Nothing
@@ -305,7 +407,11 @@ def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = N
     first = first_environment(compose_dir, process_env)
     if "COMPOSE_FILE" in first:  # WithConfigFileEnv
         sep = first.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-        return _first_config_dir(first["COMPOSE_FILE"].split(sep), cwd)  # GetWorkingDir
+        entries = first["COMPOSE_FILE"].split(sep)
+        lead = next((e for e in entries if e != "-"), None)
+        if lead is not None and _remote(lead):
+            return None  # the remote loader's download directory
+        return _first_config_dir(entries, cwd)  # GetWorkingDir
     pwd = cwd  # WithDefaultConfigPath
     while True:
         if any(_found(os.path.join(pwd, name)) for name in DEFAULT_FILE_NAMES):  # findFiles
@@ -317,13 +423,16 @@ def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = N
 
 
 def expected_working_dir(target: ComposeTarget, compose_dir: str,
-                         process_env: Optional[Dict[str, str]] = None) -> str:
+                         process_env: Optional[Dict[str, str]] = None) -> Optional[str]:
     """The working_dir label compose gives the containers it creates for this
     selection, canonicalised: the first file's directory with FILES set,
-    otherwise compose_file_dir() (process_env: the environment compose gets)."""
+    otherwise compose_file_dir() (process_env: the environment compose gets).
+    None: COMPOSE_FILE's first file is remote, so it can't be predicted
+    (target_problems then wants one label shared by the project's containers)."""
     if target.files:
         return _real(os.path.dirname(target.files[0]))
-    return _real(compose_file_dir(compose_dir, process_env))
+    found = compose_file_dir(compose_dir, process_env)
+    return None if found is None else _real(found)
 
 
 def same_files(found: str, files: Sequence[str]) -> bool:
@@ -340,9 +449,22 @@ def same_files(found: str, files: Sequence[str]) -> bool:
     return len(parts) == len(files) and all(p and _real(p) == _real(f) for p, f in zip(parts, files))
 
 
+def _checked(containers: Sequence[dict], wanted: set):
+    """(name, service, labels) of the containers of the wanted services,
+    `docker compose run` one-offs left out."""
+    for item in containers:
+        labels = (item.get("Config") or {}).get("Labels") or {}
+        service = labels.get(SERVICE_LABEL)
+        if service not in wanted:
+            continue
+        if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
+            continue  # `docker compose run`, of any project: up leaves it alone
+        yield str(item.get("Name") or item.get("Id") or "?").lstrip("/"), service, labels
+
+
 def target_problems(
-    target: ComposeTarget, project: str, working_dir: str, services: Sequence[str], containers: Sequence[dict],
-    also: Sequence[str] = (),
+    target: ComposeTarget, project: str, working_dir: Optional[str], services: Sequence[str],
+    containers: Sequence[dict], also: Sequence[str] = (), compose_dir: str = "",
 ) -> List[str]:
     """Why the live containers don't match the selection (empty: they do).
 
@@ -360,36 +482,55 @@ def target_problems(
     with every rule but the config_files one. A container of another
     project with one of these services and the same working directory means
     the selection points at the wrong project. A service with no container
-    at all is fine: compose creates it."""
+    at all is fine: compose creates it.
+
+    working_dir None (COMPOSE_FILE's first file is remote, so compose's
+    working directory is the downloaded copy's, see compose_file_dir):
+    instead of an expected directory, every container of the project for
+    these services must carry the same working_dir label, and the
+    wrong-project rule looks for compose_dir and that label."""
     full = set(services)
     wanted = full | set(also)
     problems: List[str] = []
     files_label = ",".join(target.files)
-    for item in containers:
-        labels = (item.get("Config") or {}).get("Labels") or {}
-        service = labels.get(SERVICE_LABEL)
-        if service not in wanted:
-            continue
-        if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
-            continue  # `docker compose run`, of any project: up leaves it alone
-        name = str(item.get("Name") or item.get("Id") or "?").lstrip("/")
+    remote = working_dir is None
+    if remote:
+        shared: Dict[str, List[str]] = {}  # canonical working_dir label -> containers
+        for name, _service, labels in _checked(containers, wanted):
+            their_dir = labels.get(WORKING_DIR_LABEL, "")
+            if labels.get(PROJECT_LABEL, "") == project and their_dir:
+                shared.setdefault(_real(their_dir), []).append(name)
+        if len(shared) > 1:
+            found = "; ".join(f"{d} ({', '.join(sorted(n))})" for d, n in sorted(shared.items()))
+            problems.append(
+                f"the containers of project {project!r} carry different {WORKING_DIR_LABEL} labels ({found}): "
+                "COMPOSE_FILE's first file is remote, so Compose works in the directory of its downloaded copy "
+                "and controllerd can only check that they all share one; recreate them from one selection, or "
+                "name local files (COMPOSE_FILE or CONTROLLERD_COMPOSE_FILES)"
+            )
+        look_for = set(shared) | ({_real(compose_dir)} if compose_dir else set())
+        expected = "one directory shared by the project's containers (COMPOSE_FILE's first file is remote)"
+    else:
+        look_for = {working_dir}
+        expected = working_dir
+    for name, service, labels in _checked(containers, wanted):
         their_project = labels.get(PROJECT_LABEL, "")
         their_dir = labels.get(WORKING_DIR_LABEL, "")
         if their_project != project:
-            if their_dir and _real(their_dir) == working_dir:
+            if their_dir and _real(their_dir) in look_for:
                 problems.append(
                     f"container {name} (service {service}) belongs to Compose project {their_project!r} "
-                    f"(label {PROJECT_LABEL}) and was started from the same directory {working_dir}, but the "
+                    f"(label {PROJECT_LABEL}) and was started from the same directory {_real(their_dir)}, but the "
                     f"selection resolves to project {project!r}: it points at the wrong project. Set "
                     f"CONTROLLERD_COMPOSE_PROJECT={their_project} if that is the stack controllerd manages"
                 )
             continue
         if not their_dir:
             problems.append(
-                f"container {name} (service {service}) has no {WORKING_DIR_LABEL} label (expected {working_dir}): "
+                f"container {name} (service {service}) has no {WORKING_DIR_LABEL} label (expected {expected}): "
                 "it was not created by Compose for this selection; recreate it by hand, or fix the selection"
             )
-        elif _real(their_dir) != working_dir:
+        elif not remote and _real(their_dir) != working_dir:
             fix = ("set CONTROLLERD_COMPOSE_FILES so its first file is in the directory the stack was started from"
                    if target.files else
                    "set CONTROLLERD_COMPOSE_DIR (or CONTROLLERD_COMPOSE_FILES) to how the stack was started")

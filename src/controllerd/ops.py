@@ -203,20 +203,41 @@ class Ops:
     def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int]) -> int:
         """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
         anything its check couldn't read) as a TargetRefusal: the command
-        never started."""
+        never started.
+
+        The change is recorded (_done, one entry) the moment the compose
+        process exists: Docker.on_command_start runs inside procs.stream's
+        deferred-signal window, so a SIGINT/SIGTERM can't fall between the
+        start and the record (build() reads it to keep its incomplete
+        markers). An interrupt or cancel afterwards only rewrites that
+        entry's text to "stopped part-way"."""
         what = {PULL: "pulled images for", BUILD: "built images (no cache) for", UP: "ran up for"}[kind]
+        text = f"docker compose {what} {', '.join(names)}"
+        at: List[int] = []  # index of this command's entry in _done, once recorded
+
+        def started() -> None:
+            if not at:
+                at.append(len(self._done))
+                self._note_change(kind, text)
+
+        self.docker.on_command_start = started
         try:
             code = run()
         except TargetRefused as exc:
             raise self._refusal(str(exc)) from None
         except BaseException:
-            # Cancelled or interrupted: it may have started (counted as a
-            # change), unless Docker says its process never started (stopped
-            # in the check before it, or cancelled before the start).
-            if getattr(self.docker, "command_started", True):
-                self._note_change(kind, f"docker compose {what} {', '.join(names)} (stopped part-way)")
+            # Cancelled or interrupted. A Docker that doesn't report its start
+            # (on_command_start never called) may have started it: counted,
+            # unless it says its process never started (stopped in the check
+            # before it, or cancelled before the start).
+            if not at and getattr(self.docker, "command_started", True):
+                started()
+            if at:
+                self._done[at[0]] = (kind, f"{text} (stopped part-way)")
             raise
-        self._note_change(kind, f"docker compose {what} {', '.join(names)}")
+        finally:
+            self.docker.on_command_start = None
+        started()  # (already done by Docker, which reports its start)
         return code
 
     # -- discovery ------------------------------------------------------------
@@ -838,7 +859,10 @@ class Ops:
                 # during the check, after it but before compose's process
                 # started, or during the no-cache build. No container was
                 # recreated (`build` alone recreates none): the records stand
-                # as they were. Once `up` started, the markers stay.
+                # as they were. Once `up` started, the markers stay: its UP
+                # entry is in _done from the moment its process exists
+                # (_compose_action), even if an interrupt lands right after
+                # compose returned.
                 if sum(1 for kind, _ in self._done if kind == UP) == ups_before:
                     self.store.set_builds(self._prior_records)
                 raise

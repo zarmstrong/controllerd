@@ -11,7 +11,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import composeenv, procs
 from .composeenv import ComposeTarget
@@ -203,6 +203,10 @@ class Docker:
         self._verified: Optional[frozenset] = None
         # Whether the last pull/build/up's process was started (procs.stream's on_start).
         self.command_started = False
+        # Called once a pull/build/up's process exists, inside procs.stream's
+        # deferred-signal window (Ops records the change there: see
+        # Ops._compose_action). None: nothing to call.
+        self.on_command_start: Optional[Callable[[], None]] = None
 
     @classmethod
     def from_settings(cls, settings) -> "Docker":
@@ -301,7 +305,7 @@ class Docker:
         picks its compose files (composeenv), not `config --environment`."""
         working_dir = composeenv.expected_working_dir(target, self.compose_dir, self.env())
         problems = composeenv.target_problems(target, data["name"], working_dir, services,
-                                              self._labelled_containers(), also=also)
+                                              self._labelled_containers(), also=also, compose_dir=self.compose_dir)
         if problems:
             raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
 
@@ -592,14 +596,18 @@ class Docker:
         """A compose pull/build/up: guarded, logged (never its environment),
         streamed. command_started: whether the compose process was actually
         started, set by procs.stream right after Popen (inside its deferred-
-        signal window). A refusal, a cancel during the guard's reads or after
-        them but before the start, or a failed start ran nothing."""
+        signal window), where on_command_start is called too. A refusal, a
+        cancel during the guard's reads or after them but before the start,
+        or a failed start ran nothing."""
         self.command_started = False
         self._guard(services, what, cmd)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        hook = self.on_command_start
 
         def started() -> None:
             self.command_started = True
+            if hook is not None:
+                hook()
 
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env(), on_start=started)
 

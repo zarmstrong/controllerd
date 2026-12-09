@@ -505,7 +505,21 @@ changed"):
     `COMPOSE_ENV_FILES` names instead, or no file with
     `COMPOSE_DISABLE_ENV_FILE` true), the directory of its first entry that
     isn't `-` (split on `COMPOSE_PATH_SEPARATOR`, `:` by default; relative
-    entries against the compose directory); otherwise the first directory,
+    entries against the compose directory). Compose reads that `.env` twice,
+    as controllerd does: first, before anything else, it copies the
+    `COMPOSE_*` names the environment doesn't set into its own environment,
+    expanding `${...}` against that environment as it is, without the `PWD`
+    it adds later (so `COMPOSE_FILE=${PWD:-/srv/live}/compose.yaml` means
+    `/srv/live/compose.yaml` when controllerd's environment has no `PWD`,
+    as in isolated mode); only then does it read the files again to choose
+    them. When that first entry is remote (`oci://...`, or a git address
+    Compose's git loader takes: `github.com/...`, `ssh://`, `git://`,
+    `user@host:path`, or `http(s)://` ending in `.git`), Compose works in
+    the directory of its downloaded copy, which controllerd can't predict:
+    instead, the project's containers of the checked services must all carry
+    one and the same `working_dir` label (different ones refuse), and the
+    wrong-project rule below looks for the compose directory and that
+    label. Otherwise the first directory,
     from the compose directory up to `/`, holding `compose.yaml`,
     `compose.yml`, `docker-compose.yml` or `docker-compose.yaml` (none
     anywhere: the compose directory). A `COMPOSE_FILE` in the `.env` of a
