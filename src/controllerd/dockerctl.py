@@ -695,7 +695,11 @@ class Docker:
         as it is when this is interrupted."""
         args = list(args)
         name = args[args.index("--name") + 1]
-        cmd = ["docker", "run", "--rm", *args]
+        # --log-driver none: the probe prints the environment (credentials
+        # included) to stdout. `docker run` still receives it attached, but
+        # the daemon's logging driver (json-file, journald, a remote one)
+        # never records it, so no copy outlives the container.
+        cmd = ["docker", "run", "--rm", "--log-driver", "none", *args]
         try:
             res = procs.run(cmd, timeout=timeout, cancel=self.cancel, env=self.launch_env(args),
                             cwd=str(self.compose_dir) if self.target is not None else None)

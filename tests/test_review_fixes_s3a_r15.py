@@ -200,8 +200,10 @@ def test_the_probe_starts_as_the_helper_does(mode, settings, tmp_path, monkeypat
     assert helper[start:log] == ["--entrypoint", "sh", OWN_IMAGE, "-c", HELPER_SCRIPT, "sh"]
     env_args = helper[helper.index("--init") + 7:start]  # after the three -v mounts
     assert env_args and all(a == "-e" for a in env_args[::2])
-    assert probe == ["docker", "run", "--rm", "--network", "none", "--name", name + "-envprobe", "--init",
-                     *env_args, *helper[start:log], "/dev/stdout", "python3", "-c", PROBE_CODE]
+    # Round 16: --log-driver none, so the printed environment never reaches
+    # the daemon's logging driver (json-file, journald, a remote one).
+    assert probe == ["docker", "run", "--rm", "--log-driver", "none", "--network", "none", "--name", name + "-envprobe",
+                     "--init", *env_args, *helper[start:log], "/dev/stdout", "python3", "-c", PROBE_CODE]
     assert "-v" not in probe  # no docker socket, deployment or keys for the probe
     # The same launch: environment (so the same `-e NAME` values) and directory.
     assert probe_env == helper_env and probe_cwd == helper_cwd == str(s.compose_dir)

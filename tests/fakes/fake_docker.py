@@ -185,7 +185,7 @@ def _image_inspect(args) -> int:
 # `docker run` options that take a value (the ones the console's helper
 # and its probe use, and a few more).
 RUN_VALUE_OPTIONS = {"--name", "-v", "--volume", "-e", "--env", "--entrypoint", "-l", "--label", "-w", "--workdir",
-                     "-u", "--user", "--network"}
+                     "-u", "--user", "--network", "--log-driver"}
 PROBE_SUFFIX = "-envprobe"  # controllerd.helperenv.PROBE_SUFFIX
 # Docker's PATH for a Linux container whose image sets none (moby oci.DefaultPathEnv).
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
