@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Mapping, Optional, Tuple
 
 from .composeenv import ISOLATED_NAMES
 from .fsutil import read_text
@@ -21,10 +21,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _FILE_ENV: dict = {}
 
 
-def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
+def _load_env_file(path: Path, earlier: Optional[dict] = None, environ: Optional[Mapping[str, str]] = None) -> dict:
     """KEY=VALUE lines of a compose-style .env file (comments, quotes, export).
     earlier: values of env files read before this one; they are kept in the
-    result and visible to this file's interpolation."""
+    result and visible to this file's interpolation. environ: the
+    environment interpolation looks in first (default: os.environ; compose
+    looks in its own process environment)."""
     values = dict(earlier or {})
     text = read_text(str(path))  # None for a FIFO: never block on one
     if text is None:
@@ -55,7 +57,7 @@ def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
                     value = value[:j].rstrip()
                     break
         if quote != "'":  # single quotes are literal; otherwise compose interpolates
-            value = _interpolate(value, values)
+            value = _interpolate(value, values, environ)
         values[key] = value
     return values
 
@@ -100,14 +102,16 @@ def _double_quoted(value: str) -> str:
     return "".join(out)
 
 
-def _interpolate(value: str, earlier: dict) -> str:
+def _interpolate(value: str, earlier: dict, environ: Optional[Mapping[str, str]] = None) -> str:
     """Compose interpolation: ${VAR}, ${VAR:-default}, ${VAR-default},
     ${VAR:+alt}, ${VAR+alt}, ${VAR:?err}, $VAR and $$, with defaults that
     may nest further expressions. Resolved from the environment, then earlier
     lines of the file."""
 
+    source = os.environ if environ is None else environ
+
     def lookup(name: str):
-        return os.environ.get(name, earlier.get(name))
+        return source.get(name, earlier.get(name))
 
     def parse(s: str, i: int, stop: str):
         """Expand s from i until an unmatched stop char; returns (text, end)."""

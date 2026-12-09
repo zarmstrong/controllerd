@@ -201,15 +201,19 @@ class Ops:
         self._verify_target(acted, also=sorted(services))
 
     def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int]) -> int:
-        """A compose pull/build/up; Docker's last-line refusal as a TargetRefusal."""
+        """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
+        anything its check couldn't read) as a TargetRefusal: the command
+        never started."""
         what = {PULL: "pulled images for", BUILD: "built images (no cache) for", UP: "ran up for"}[kind]
         try:
             code = run()
         except TargetRefused as exc:
             raise self._refusal(str(exc)) from None
         except BaseException:
-            # Cancelled or interrupted: it may have started (counted as a change).
-            self._note_change(kind, f"docker compose {what} {', '.join(names)} (stopped part-way)")
+            # Cancelled or interrupted: it may have started (counted as a
+            # change), unless Docker says it stopped in the check before it.
+            if getattr(self.docker, "command_started", True):
+                self._note_change(kind, f"docker compose {what} {', '.join(names)} (stopped part-way)")
             raise
         self._note_change(kind, f"docker compose {what} {', '.join(names)}")
         return code
@@ -819,6 +823,7 @@ class Ops:
                     f"{repo.name}: tracked files changed since the check; not building automatically. "
                     "Review them, then rebuild by hand"
                 )
+            ups_before = sum(1 for kind, _ in self._done if kind == UP)
             try:
                 if with_secrets:
                     code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
@@ -826,11 +831,14 @@ class Ops:
                 if code == 0:
                     code = self._compose_action(
                         UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
-            except TargetRefusal:
-                # Docker's last-line refusal (not reached when the check
-                # above passed): no container was recreated (a refused
-                # `up` never ran; `build` alone recreates none).
-                self.store.set_builds(self._prior_records)
+            except BaseException:
+                # `up` never started: Docker's last-line refusal (a mismatch,
+                # or a read its check couldn't make), or a cancel before or
+                # during the check or the no-cache build. No container was
+                # recreated (`build` alone recreates none): the records stand
+                # as they were. Once `up` started, the markers stay.
+                if sum(1 for kind, _ in self._done if kind == UP) == ups_before:
+                    self.store.set_builds(self._prior_records)
                 raise
             if code == 0:
                 config_moved = self._config_changed(config_before)

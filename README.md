@@ -466,11 +466,17 @@ changed"):
     `switch` or console action whose repo isn't found checks the whole stack
     first, so a wrong project is named as such;
   - again, read fresh, right before every compose pull, build and up, for
-    that command's services and those the action checked with them (another
-    client may have recreated a container meanwhile, say during a long
-    `build --no-cache`; about 1.5s per command on a 70-service stack), and
-    in the console before it launches the self-update helper, which checks
-    again.
+    what that command acts on according to the compose config read at that
+    moment, and the services the action checked before (another client may
+    have recreated a container meanwhile, or the compose file may have
+    gained a `depends_on`, say during a long `build --no-cache`; about 1.5s
+    per command on a 70-service stack). `up` acts on its services and,
+    transitively, their `depends_on` (also `network_mode`/`volumes_from`
+    `service:` and `links`) and `service:` build contexts; `up --no-deps`
+    (image pulls) only on its services and their build contexts; `build` on
+    its services and their `service:` build contexts; `pull` on its
+    services. And in the console before it launches the self-update helper,
+    which checks again.
 
   From `docker inspect` label maps of every container with a compose
   service label, daemon-wide (`docker compose run` one-offs of any project
@@ -480,19 +486,38 @@ changed"):
     `com.docker.compose.project.working_dir` equal to the directory Compose
     works in. With files set: the first file's directory. Without, as
     compose-go resolves it, with the compose directory as its working
-    directory: when `COMPOSE_FILE` is set in Compose's environment (the
-    process's or `/opt/docker/.env`, as `docker compose config
-    --environment` reports it), the directory of its first entry that isn't
-    `-` (split on `COMPOSE_PATH_SEPARATOR`, `:` by default; relative entries
-    against the compose directory); otherwise the first directory, from
-    the compose directory up to `/`, holding `compose.yaml`, `compose.yml`,
-    `docker-compose.yml` or `docker-compose.yaml` (none anywhere: the compose
-    directory). Paths compare canonically (symlinks resolved);
-  - with files set, `com.docker.compose.project.config_files` must be
-    exactly that list as Compose joins it (`a.yml,b.yml`) for the services
-    acted on; without files it isn't compared (a container started straight
-    from an included file, like one started with `docker compose -f
-    /opt/docker/tfd.yml up`, is fine);
+    directory: when `COMPOSE_FILE` is set where Compose looks before it has
+    chosen its files (the environment controllerd gives it, which wins,
+    else the compose directory's own `.env`, or the files
+    `COMPOSE_ENV_FILES` names instead, or no file with
+    `COMPOSE_DISABLE_ENV_FILE` true), the directory of its first entry that
+    isn't `-` (split on `COMPOSE_PATH_SEPARATOR`, `:` by default; relative
+    entries against the compose directory); otherwise the first directory,
+    from the compose directory up to `/`, holding `compose.yaml`,
+    `compose.yml`, `docker-compose.yml` or `docker-compose.yaml` (none
+    anywhere: the compose directory). A `COMPOSE_FILE` in the `.env` of a
+    parent directory found that way doesn't select files (Compose reads that
+    `.env` only afterwards), whatever `docker compose config --environment`
+    reports. Paths compare canonically (symlinks resolved);
+  - with files set, `com.docker.compose.project.config_files` must name
+    exactly those files, in order, as Compose joins them (`a.yml,b.yml`),
+    for the services acted on: compared as written, then canonically on
+    both sides (a stack started through a symlinked directory matches files
+    named by their real path, and the other way round). Compose joins the
+    paths with `,`, so a path containing a comma only matches when spelled
+    the same on both sides. Without files it isn't compared (a container
+    started straight from an included file, like one started with `docker
+    compose -f /opt/docker/tfd.yml up`, is fine);
+  - when `docker compose up` removes orphans (`COMPOSE_REMOVE_ORPHANS`
+    true, as Compose reads it: in the environment controllerd gives it,
+    else in the `.env` Compose reads before choosing its files, the
+    compose directory's or the first `CONTROLLERD_COMPOSE_FILES` file's, or
+    `COMPOSE_ENV_FILES`; `1`, `t` or `true` in any case, as Compose parses
+    it), every container of the project, one-offs aside, counts, also those
+    of services no longer in the compose files, which `up` would remove:
+    each must carry the working directory, and with files set, those of
+    services not in the compose files the `config_files` too. A mismatch
+    refuses, naming the container and that orphan removal is on;
   - a container of another project with the same service and the same
     working directory means the selection points at the wrong project;
   - a service with no container at all is fine (Compose creates it).
@@ -501,8 +526,13 @@ changed"):
   and the setting to fix (`CONTROLLERD_COMPOSE_FILES`,
   `CONTROLLERD_COMPOSE_PROJECT=<the project found>`,
   `CONTROLLERD_COMPOSE_DIR`). Anything that can't be read (`docker compose
-  config` fails, `docker inspect` fails for a reason other than a container
-  that just went away) refuses too.
+  config` or `docker ps` fails or times out, `docker inspect` fails for a
+  reason other than a container that just went away, unparsable output, an
+  env file Compose itself would fail on) refuses too ("can't verify the
+  Compose target"), right before a compose command as well: the command
+  doesn't start, and the build records a build had marked incomplete are
+  put back as they were (likewise when the job is cancelled before `up`
+  started: `build --no-cache` alone recreates no container).
 
   A refusal after the action already changed something (an update's
   fast-forward, a switch, a compose pull or a `build --no-cache` before the

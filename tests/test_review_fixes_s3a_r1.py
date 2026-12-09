@@ -302,9 +302,11 @@ def test_compose_file_entries_resolve_against_compose_dir_and_skip_stdin(tmp_pat
     (stack / "other").mkdir()
     d = Docker(sub, ComposeTarget("inherit"))
     # "-" (stdin) is skipped; the next entry is relative to compose's working directory.
-    env = "COMPOSE_FILE=-:../other/c.yml:/elsewhere/d.yml\n"
-    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=stack / "other", config_files="x")],
-                    environment=env).install(monkeypatch)
+    # (In sub/.env, which compose reads before choosing its files; round 2
+    # stopped taking COMPOSE_FILE from `config --environment`.)
+    (sub / ".env").write_text("COMPOSE_FILE=-:../other/c.yml:/elsewhere/d.yml\n")
+    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=stack / "other", config_files="x")])
+    daemon.install(monkeypatch)
     d.verify_target(["app"])
     daemon.containers = [container("stack-app-1", "app", working_dir=sub, config_files="x")]
     with pytest.raises(TargetRefused, match="expected " + str((stack / "other").resolve())):

@@ -113,6 +113,79 @@ def _json_lines(text: str) -> List[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+class _Unverifiable:
+    """Turns any failure while verifying the target (a docker command that
+    fails or times out, unparsable output, env files compose would fail on)
+    into a TargetRefused, so nothing runs after it. A cancel stays a cancel."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if exc is None or not isinstance(exc, Exception) or isinstance(exc, (TargetRefused, procs.Cancelled)):
+            return False
+        raise TargetRefused(f"can't verify the Compose target: {exc}") from None
+
+
+def _service_names(value) -> List[str]:
+    """Names of a depends_on map or list."""
+    if isinstance(value, dict):
+        return [str(k) for k in value]
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return []
+
+
+def _context_services(build) -> List[str]:
+    """Services a build uses as a context (additional_contexts "service:x")."""
+    if not isinstance(build, dict):
+        return []
+    extra = build.get("additional_contexts") or {}
+    values = extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra]
+    return [str(v)[len("service:"):] for v in values if str(v).startswith("service:")]
+
+
+def command_closure(cmd: Sequence[str], services: Sequence[str], config: dict) -> frozenset:
+    """What a compose pull/build/up of services acts on (cmd: the
+    subcommand and its options, as after `docker compose -p .. -f ..`), from the raw
+    `config --format json` services read now (config), by Ops._closure's
+    rule (depends_on and service: build contexts, transitively; compose-go
+    also fills depends_on from network_mode/volumes_from/links, read here
+    from those keys too), as far as cmd's subcommand goes: `up` starts the
+    dependencies unless cmd really passes --no-deps (and builds what it
+    must, service: contexts included); `build` builds service: contexts
+    (dependencies only with --with-dependencies); `pull` pulls the services
+    named (dependencies only with --include-deps)."""
+    args = list(cmd)  # the subcommand and its options: `docker compose -p .. -f ..` left out
+    if "--" in args:
+        args = args[:args.index("--")]
+    sub, opts = (args[0], args[1:]) if args else ("up", [])
+    if sub == "up":
+        deps, contexts = "--no-deps" not in opts, True
+    elif sub == "build":
+        deps, contexts = "--with-dependencies" in opts, True
+    else:
+        deps, contexts = "--include-deps" in opts, False
+    seen = set(services)
+    stack = list(services)
+    while stack:
+        svc = config.get(stack.pop())
+        if not isinstance(svc, dict):
+            continue
+        found: List[str] = []
+        if deps:
+            found += _service_names(svc.get("depends_on"))
+            found += [s for s in _shared_with(svc) if not s.startswith("container:")]
+            found += [str(link).split(":", 1)[0] for link in svc.get("links") or [] if str(link)]
+        if contexts:
+            found += _context_services(svc.get("build"))
+        for dep in found:
+            if dep and dep not in seen:
+                seen.add(dep)
+                stack.append(dep)
+    return frozenset(seen)
+
+
 class Docker:
     """Every docker and compose command controllerd runs.
 
@@ -128,6 +201,8 @@ class Docker:
         self.target = target
         # Services the last verify_target() found matching (None: not run).
         self._verified: Optional[frozenset] = None
+        # Whether the last pull/build/up got past its guard and started.
+        self.command_started = False
 
     @classmethod
     def from_settings(cls, settings) -> "Docker":
@@ -148,13 +223,17 @@ class Docker:
     def _run(self, cmd: Sequence[str], **kw):
         return procs.run(cmd, env=self.env(), **kw)
 
-    def _guard(self, services: Sequence[str], what: str) -> None:
+    def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = ()) -> None:
         """Right before compose pulls, builds or recreates: the selection may
         act, verify_target() covered these services (callers verify before
-        they change anything), and the live labels still match: read again
-        now, for these services and those the caller verified with them
-        (another client may have recreated a container since, say during a
-        long build). Fails closed: services nobody verified are refused."""
+        they change anything), and the live labels still match, read again
+        now: for what this command acts on according to the compose config
+        read now (command_closure() of cmd) and the services the caller
+        verified with them (another client may have recreated a container
+        since, say during a long build). Fails closed: services nobody
+        verified are refused, and so is anything it can't read (a docker
+        command that fails or times out, unparsable output, env files compose
+        would fail on): a TargetRefused, raised before the command starts."""
         if self.target is None:
             return
         refused = self.target.actions_refused()
@@ -165,15 +244,25 @@ class Docker:
         if missing:
             raise TargetRefused(f"not running docker compose {what}: the live containers of "
                                 f"{', '.join(missing)} were not checked against the Compose selection first")
-        self.verify_target(sorted(verified | set(services)))
+        self._verified = None  # until this check passes, nothing counts as verified
+        with _Unverifiable():
+            data = self._config_data()
+            # What this command acts on per the config read now (a depends_on
+            # added during a long build counts), with what was verified before.
+            sub = list(cmd)[len(self.compose_argv()):] if cmd else ["up"]
+            checked = sorted(verified | command_closure(sub, services, data["services"]))
+            self._check_target(self.target, checked, [], data)
+        self._verified = frozenset(checked)
 
     def verify_target(self, services: Sequence[str], also: Sequence[str] = ()) -> None:
         """Refuse (TargetRefused) unless the live containers of services match
         the selection: composeenv.target_problems against the project compose
         resolves with this argv and environment, from `docker inspect` label
         maps. also: services checked stack-wide, every rule but config_files
-        (they are not acted on, so not counted as verified). Read-only;
-        anything it can't read refuses too."""
+        (they are not acted on, so not counted as verified). Every caller
+        goes on to a `docker compose up`, so when that removes orphans
+        (composeenv.orphan_removal) every container of the project is
+        checked too. Read-only; anything it can't read refuses too."""
         self._verified = None
         services = sorted(set(services))
         also = sorted(set(also) - set(services))
@@ -184,24 +273,42 @@ class Docker:
         if not services and not also:
             self._verified = frozenset()
             return
+        with _Unverifiable():
+            self._check_target(target, services, also, self._config_data())
+        self._verified = frozenset(services)
+
+    def _config_data(self) -> dict:
+        """`config --format json`, checked: {name, services: {...}}."""
         res = self._compose("config", "--format", "json")
         if res.returncode != 0:
             raise TargetRefused("can't verify the Compose target: docker compose config failed: "
                                 + (res.stderr.strip().splitlines() or ["?"])[-1])
         try:
             data = json.loads(res.stdout)
-            project = str(data.get("name") or "") if isinstance(data, dict) else ""
         except (ValueError, RecursionError):
-            project = ""
+            data = None
+        project = str(data.get("name") or "") if isinstance(data, dict) else ""
         if not project:
             raise TargetRefused("can't verify the Compose target: docker compose config reported no project name")
-        compose_env = None if target.files else self.compose_env()
-        working_dir = composeenv.expected_working_dir(target, self.compose_dir, compose_env, self.env())
-        problems = composeenv.target_problems(target, project, working_dir, services, self._labelled_containers(),
-                                              also=also)
+        services = data.get("services") or {}
+        if not isinstance(services, dict):
+            raise TargetRefused("can't verify the Compose target: docker compose config reported no services map")
+        return {"name": project, "services": services}
+
+    def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict) -> None:
+        """target_problems for services/also against the config read (data).
+        The working directory and orphan removal follow the env files compose
+        reads before it picks its compose files (composeenv), not `config
+        --environment`."""
+        process_env = self.env()
+        working_dir = composeenv.expected_working_dir(target, self.compose_dir, process_env)
+        orphans = None
+        if composeenv.orphan_removal(self.compose_dir, process_env, target.files):
+            orphans = sorted(data["services"])
+        problems = composeenv.target_problems(target, data["name"], working_dir, services,
+                                              self._labelled_containers(), also=also, orphans=orphans)
         if problems:
             raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
-        self._verified = frozenset(services)
 
     def _labelled_containers(self) -> List[dict]:
         """`docker inspect` of every container (any state) with a compose
@@ -486,9 +593,13 @@ class Docker:
 
     def _stream(self, cmd: List[str], services: Sequence[str], what: str, log: procs.LogFn,
                 cancel: Optional[procs.CancelToken]) -> int:
-        """A compose pull/build/up: guarded, logged (never its environment), streamed."""
-        self._guard(services, what)
+        """A compose pull/build/up: guarded, logged (never its environment),
+        streamed. command_started: whether it got past the guard (a refusal,
+        or a cancel during the guard's reads, ran nothing)."""
+        self.command_started = False
+        self._guard(services, what, cmd)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        self.command_started = True
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env())
 
     def own_image(self) -> Optional[str]:

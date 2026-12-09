@@ -459,18 +459,20 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files=compose / "x.yml")])
     daemon.install(monkeypatch)
     ours, our_lines = _compose_calls(Docker.from_settings(settings), daemon, monkeypatch)
-    verify = ours[5:7]
+    verify = ours[5:6]
     daemon.calls.clear()
     before, before_lines = _compose_calls(Docker(compose), daemon, monkeypatch, verify=False)
-    # Reads, then the target check's two compose reads, then the actions,
-    # each right after a fresh check of the labels (the same two reads).
-    reads = [["config", "--format", "json"], ["config", "--environment"]]
+    # Reads, then the target check's compose read, then the actions, each
+    # right after a fresh check of the labels (the same read). The working
+    # directory comes from the env files compose reads before choosing its
+    # files, not from `config --environment` (review round 2, finding 4).
+    reads = [["config", "--format", "json"]]
     assert [c[0][4:] for c in verify] == reads
-    assert len(ours) == len(before) + 2 + 2 * 4 == 19
+    assert len(ours) == len(before) + 1 + 1 * 4 == 14
     assert ours[:5] == before[:5]
     for i in range(4):
-        assert [c[0][4:] for c in ours[7 + 3 * i:9 + 3 * i]] == reads
-        assert ours[9 + 3 * i] == before[5 + i]
+        assert [c[0][4:] for c in ours[6 + 2 * i:7 + 2 * i]] == reads
+        assert ours[7 + 2 * i] == before[5 + i]
     assert our_lines == before_lines
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
@@ -642,6 +644,18 @@ def test_files_compare_canonically(tmp_path, monkeypatch):
     _verify(tmp_path, monkeypatch, target, [container("stack-app-1", "app", working_dir=compose, config_files=top)])
     target = ComposeTarget("isolated", (), "", (str(top),))
     _verify(tmp_path, monkeypatch, target, [container("stack-app-1", "app", working_dir=link, config_files=top)])
+    # The other way round for config_files too: started through the link,
+    # FILES names the real path (the label is canonicalised as well).
+    _verify(tmp_path, monkeypatch, target, [
+        container("stack-app-1", "app", working_dir=link, config_files=link / "docker-compose.yml")])
+    extra = compose / "extra.yml"
+    extra.write_text("services: {}\n")
+    target = ComposeTarget("isolated", (), "", (str(top), str(extra)))
+    _verify(tmp_path, monkeypatch, target, [container(
+        "stack-app-1", "app", working_dir=compose, config_files=f"{link / 'docker-compose.yml'},{extra}")])
+    with pytest.raises(TargetRefused, match="config_files"):  # another order is another selection
+        _verify(tmp_path, monkeypatch, target, [container(
+            "stack-app-1", "app", working_dir=compose, config_files=f"{extra},{link / 'docker-compose.yml'}")])
 
 
 def test_direct_include_labels_pass_without_files(tmp_path, monkeypatch):
@@ -685,20 +699,20 @@ def test_a_service_without_a_container_is_fine(tmp_path, monkeypatch):
 
 
 def test_compose_file_in_compose_environment_sets_the_working_dir(tmp_path, monkeypatch):
+    """COMPOSE_FILE from the .env compose reads in its working directory
+    before choosing files (compose_dir/.env), as compose itself takes it."""
     compose, _ = _target_dirs(tmp_path)
     (compose / "sub").mkdir()
-    env = "COMPOSE_FILE=sub/docker-compose.yml:other.yml\nFLAVOR=x\n"
+    (compose / ".env").write_text("COMPOSE_FILE=sub/docker-compose.yml:other.yml\nFLAVOR=x\n")
     _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-            [container("stack-app-1", "app", working_dir=compose / "sub", config_files=compose / "sub" / "x.yml")],
-            environment=env)
+            [container("stack-app-1", "app", working_dir=compose / "sub", config_files=compose / "sub" / "x.yml")])
     with pytest.raises(TargetRefused, match="expected " + os.path.realpath(compose / "sub")):
         _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-                [container("stack-app-1", "app", working_dir=compose, config_files=compose / "x.yml")],
-                environment=env)
+                [container("stack-app-1", "app", working_dir=compose, config_files=compose / "x.yml")])
     # COMPOSE_PATH_SEPARATOR as compose reads it; an absolute first entry.
-    env = f"COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE={tmp_path}/abs/a.yml;b.yml\n"
+    (compose / ".env").write_text(f"COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE={tmp_path}/abs/a.yml;b.yml\n")
     _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-            [container("stack-app-1", "app", working_dir=tmp_path / "abs", config_files="x")], environment=env)
+            [container("stack-app-1", "app", working_dir=tmp_path / "abs", config_files="x")])
 
 
 def test_what_cannot_be_read_refuses(tmp_path, monkeypatch):
