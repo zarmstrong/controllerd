@@ -6,6 +6,7 @@ import time
 from conftest import FakeDocker
 
 from controllerd import engine
+from controllerd import ops as ops_module
 from controllerd.dockerctl import Docker
 from controllerd.ops import Ops
 from controllerd.procs import Cancelled
@@ -67,6 +68,9 @@ def test_update_all_exception_refreshes(settings, checkout, monkeypatch):
             pass
 
     def boom(self):
+        # Part-way: an earlier repo's build had started (stage 3a: the
+        # refresh follows the attempted-steps record, Ops.attempted).
+        self._note_change(ops_module.BUILD, "started `docker compose build --no-cache` for app")
         raise RuntimeError("docker went away")
 
     monkeypatch.setattr(Ops, "update_all", boom)
@@ -75,3 +79,16 @@ def test_update_all_exception_refreshes(settings, checkout, monkeypatch):
     except RuntimeError:
         pass
     assert refreshed
+
+    # Before any step: nothing changed, so no refresh (stage 3a round 12).
+    refreshed.clear()
+
+    def early(self):
+        raise RuntimeError("docker went away")
+
+    monkeypatch.setattr(Ops, "update_all", early)
+    try:
+        console.job_update_all(Ctx())
+    except RuntimeError:
+        pass
+    assert refreshed == []

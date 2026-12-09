@@ -368,7 +368,7 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
-| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, the variables the helper's `sh -c` (dash) sets or resets before it runs controllerd (`IFS`, `OPTIND`, `PPID`, `PS1`, `PS2`, `PS4`, `LINENO`) or its script assigns (`log`), and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper), and `PATH` and `HOME` (allowlisted anyway, so naming them adds nothing; the self-update checks them, see "Compose target and environment"). controllerd's own `CONTROLLERD_COMPOSE_ENV_MODE`, `_ENV_PASSTHROUGH`, `_PROJECT`, `_FILES` and the `CONTROLLERD_HELPER_COMPOSE_*` names the helper gets them under are refused too: they describe controllerd's selection, not the stack |
+| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, the variables the helper's `sh -c` (dash) sets or resets before it runs controllerd (`IFS`, `OPTIND`, `PPID`, `PS1`, `PS2`, `PS4`, `LINENO`) or its script assigns (`log`), and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper), and `PATH` and `HOME` (allowlisted anyway, so naming them adds nothing; the self-update checks them, see "Compose target and environment"). controllerd's own `CONTROLLERD_COMPOSE_ENV_MODE`, `_ENV_PASSTHROUGH`, `_PROJECT`, `_FILES` and the `CONTROLLERD_HELPER_COMPOSE_*` names the helper gets them under are refused too: they describe controllerd's selection, not the stack. So is every other `CONTROLLERD_*` name: that prefix belongs to controllerd's own settings |
 | `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
 | `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode** |
 
@@ -452,18 +452,23 @@ process environment, like any other variable). It doesn't get the console's `HOM
 home of the image's user, `/root` for root). And `docker run -e NAME` can't
 unset a variable: a name the console doesn't have keeps the image's value
 (say `PYTHON_VERSION`). Its `sh -c` (dash) exports `PWD` (the image's
-working directory) and owns the shell variables listed above. So before
+working directory), owns the shell variables listed above, and drops every
+variable whose name isn't a shell variable name (`[A-Za-z_][A-Za-z0-9_]*`:
+`APP.TAG`, `A-B` never reach the helper's controllerd). So before
 launching the helper the console works out the environment the helper's
 Compose would get (the image's `Config.Env` from `docker image inspect`,
 what it passes on, Docker's `HOME`/`PATH`, what the shell sets, then the
 same policy) and compares it with what its own Compose gets: if any name
-differs or is set on one side only (`HOSTNAME` and controllerd's own
-`CONTROLLERD_*` settings left out), or the image can't be read, the
+differs or is set on one side only (`HOSTNAME` and the names controllerd
+defines left out: the settings it reads, the `CONTROLLERD_HELPER_COMPOSE_*`
+names and the ones it sets for the helper; any other `CONTROLLERD_*` name is
+compared like every variable), or the image can't be read, the
 self-update is refused before anything is launched or written, naming the
 variables (never their values). Make both match: don't override a variable
 in the console's environment (its compose `environment:` or `docker run
 -e`) that the image sets otherwise, set it in the image (`ENV`), or leave
-it out of what Compose gets. `PWD` never differs: a console started
+it out of what Compose gets (a name the helper's shell drops can only be
+renamed or left out). `PWD` never differs: a console started
 without a shell has none and the helper's shell exports its own (the
 image's working directory), but in both modes Compose gets the compose
 directory as `PWD` (every docker/compose command runs there; plain
@@ -618,7 +623,10 @@ changed"):
   nothing was pulled, built or recreated", "no container was recreated",
   ...). The CLI and the console show the same text, and the dashboard is
   refreshed. Only a refusal before any such step says "nothing was changed"
-  and skips the refresh.
+  and skips the refresh. The same record decides the refresh whatever ends
+  an action (a refusal, a Docker error during discovery, Ctrl-C, a
+  cancelled job): with no step attempted, the CLI and the console neither
+  refresh the dashboard nor write the notification state.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the

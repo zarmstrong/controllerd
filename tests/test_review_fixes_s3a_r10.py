@@ -83,11 +83,17 @@ def test_every_name_the_helpers_shell_or_script_changes_is_refused(settings, che
     # numeric: dash refuses to start on anything else).
     given = dict(os.environ, **{n: f"r10-{n}" for n in SHELL_NAMES + ["log"]})
     given.update(IFS="x", OPTIND="7")
+    # Not a shell variable name: dash drops it before the exec (round 12;
+    # the helper's model drops it too, helperenv.SHELL_NAME, and the parity
+    # check refuses it: test_review_fixes_s3a_r12b.py).
+    given["APP.TAG"] = "r10-x"
     res = subprocess.run(["/bin/sh", "-c", script, "sh", str(log), sys.executable, "-I", "-c", probe],
                          env=given, capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stderr
     seen = json.loads(log.read_text())
-    changed = {n for n in set(given) | set(seen) if given.get(n) != seen.get(n)}
+    assert "APP.TAG" not in seen
+    assert "APP.TAG" not in helperenv.helper_process_env({"Env": []}, given)
+    changed = {n for n in set(given) | set(seen) if given.get(n) != seen.get(n)} - {"APP.TAG"}
     assert {"log", "IFS", "OPTIND"} <= changed, changed
     # Whatever this /bin/sh changes, the pass-through list refuses.
     assert changed <= set(config.COMPOSE_ENV_HELPER_DIFFERS), changed - set(config.COMPOSE_ENV_HELPER_DIFFERS)

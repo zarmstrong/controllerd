@@ -17,7 +17,7 @@ the private names the helper gets them under) are here too.
 
 import os
 import re
-from typing import Dict, List, Set, Tuple
+from typing import Dict, Iterable, List, Set, Tuple
 
 # The console container's own variables, not the environment it was given.
 CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
@@ -138,13 +138,25 @@ CONTAINER_OWN = _Unknowable("the helper container's own")
 SHELL_OWN = _Unknowable("set by the helper's shell")
 
 # Left out of the console's check that its Compose environment and the
-# helper's match (parity_differences): different by design, and nothing
-# Compose can usefully interpolate. HOSTNAME is the container's own;
-# controllerd's own settings (CONTROLLERD_*: HELPER_SET has the helper's
-# values; the compose settings reach the helper under private names Compose
-# never sees, HELPER_SETTING_NAMES) describe controllerd, not the stack.
-PARITY_IGNORED = frozenset({"HOSTNAME"})
-PARITY_IGNORED_PREFIX = "CONTROLLERD_"
+# helper's match (parity_differences): different by design. HOSTNAME is the
+# container's own; and the names controllerd itself defines, which describe
+# controllerd, not the stack: HELPER_SET (the helper's values), the compose
+# settings (SETTING_NAMES: they reach the helper under private names Compose
+# never sees, HELPER_SETTING_NAMES, which are left out too). The callers add
+# the rest of controllerd's own settings (config.CONTROLLERD_NAMES: what
+# config.Settings.from_env reads). Any other CONTROLLERD_* name is compared
+# like every other variable (CONTROLLERD_COMPOSE_ENV_PASSTHROUGH can't name
+# one, but inherit mode hands Compose all of them).
+PARITY_IGNORED = frozenset({"HOSTNAME"} | HELPER_SET | set(SETTING_NAMES) | set(HELPER_SETTING_NAMES.values()))
+
+# What a shell variable name is (POSIX "Name"). dash, the image's /bin/sh,
+# imports only environment entries whose name is one (var.c's INIT block:
+# setvareq only when endofname(), parser.c, reaches the '='; is_name and
+# is_in_name are `_` and isalpha/isalnum, in the C locale as dash never
+# calls setlocale), and execs with only the variables it holds (exec.c
+# shellexec, var.c environment/listvars). So the helper's controllerd never
+# gets any other name: `APP.TAG`, `A-B`, `9X` or non-ASCII ones are gone.
+SHELL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _image_env(config: dict) -> dict:
@@ -218,7 +230,8 @@ def helper_process_env(config: dict, given: Dict[str, str]) -> Dict[str, object]
     The image's Config.Env, overlaid with given; then what Docker adds:
     HOSTNAME (the container's own, CONTAINER_OWN) and HELPER_DEFAULTED when
     still unset (helper_value); then what its `sh -c` (HELPER_SCRIPT; dash
-    in the image) does before it execs controllerd: it exports PWD, the
+    in the image) does before it execs controllerd: it drops every name
+    that isn't a shell variable name (SHELL_NAME), it exports PWD, the
     working directory (Config.WorkingDir, else "/"; _dash_pwd), and the
     variables it sets or resets (SHELL_SET) or its script assigns
     (SCRIPT_SET) get the shell's values (SHELL_OWN) when it was given them.
@@ -235,6 +248,8 @@ def helper_process_env(config: dict, given: Dict[str, str]) -> Dict[str, object]
     for name in HELPER_DEFAULTED:
         if name not in env:
             env[name] = helper_value(name, config)
+    # The shell's import: only shell variable names survive it.
+    env = {name: value for name, value in env.items() if SHELL_NAME.fullmatch(name)}
     for name in (SHELL_SET | SCRIPT_SET) - {"PWD"}:
         if name in env:
             env[name] = SHELL_OWN
@@ -242,12 +257,14 @@ def helper_process_env(config: dict, given: Dict[str, str]) -> Dict[str, object]
     return env
 
 
-def parity_differences(console: Dict[str, object], helper: Dict[str, object]) -> List[str]:
+def parity_differences(console: Dict[str, object], helper: Dict[str, object],
+                       ignored: Iterable[str] = ()) -> List[str]:
     """The names (sorted) whose value differs between two Compose
-    environments, or that only one of them has; PARITY_IGNORED and the
-    PARITY_IGNORED_PREFIX names left out."""
+    environments, or that only one of them has; PARITY_IGNORED and ignored
+    (controllerd's other own settings: config.CONTROLLERD_NAMES) left out,
+    exactly those names."""
+    skip = PARITY_IGNORED | frozenset(ignored)
     return sorted(
         n for n in set(console) | set(helper)
-        if n not in PARITY_IGNORED and not n.startswith(PARITY_IGNORED_PREFIX)
-        and ((n in console) != (n in helper) or console.get(n) != helper.get(n))
+        if n not in skip and ((n in console) != (n in helper) or console.get(n) != helper.get(n))
     )

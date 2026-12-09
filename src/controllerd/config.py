@@ -306,6 +306,10 @@ COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET | SHELL_SET
 # gets them under (helperenv.py): they describe controllerd's selection, not
 # the stack. Never passed through.
 COMPOSE_ENV_SETTINGS = tuple(SETTING_NAMES) + tuple(HELPER_SETTING_NAMES[n] for n in SETTING_NAMES)
+# controllerd's own settings' prefix (and any it adds later): never passed
+# through, whatever the name (the checks above give the specific reasons
+# for the ones it already has).
+COMPOSE_ENV_OWN_PREFIX = "CONTROLLERD_"
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -337,6 +341,11 @@ def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASS
                 "or resets it before it runs controllerd), so a console build and a "
                 f"self-update build would see different values; these can't be passed through: "
                 f"{', '.join(COMPOSE_ENV_HELPER_DIFFERS)}")
+        if entry.startswith(COMPOSE_ENV_OWN_PREFIX):
+            raise ConfigError(
+                f"{name}[{i}] names {entry}: the {COMPOSE_ENV_OWN_PREFIX} prefix belongs to controllerd's own "
+                f"settings, so no {COMPOSE_ENV_OWN_PREFIX}* name can be passed through; give the variable "
+                "Compose interpolates another name")
         if entry in out:
             raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
         out.append(entry)
@@ -552,3 +561,27 @@ class Settings:
         if problem:
             raise ConfigError(problem)
         return settings
+
+
+def _names_read(code) -> frozenset:
+    """The CONTROLLERD_* names a function's code reads: the string constants
+    it holds (and the functions it defines, comprehensions included) that
+    are such a name. Read from the bytecode, so no list to keep in step."""
+    names = set()
+    for const in code.co_consts:
+        if isinstance(const, str) and _SETTING_NAME.fullmatch(const):
+            names.add(const)
+        elif hasattr(const, "co_consts"):
+            names |= _names_read(const)
+    return frozenset(names)
+
+
+_SETTING_NAME = re.compile(r"CONTROLLERD_[A-Z0-9_]+")
+# Every name controllerd defines for itself: what Settings.from_env reads
+# (CONTROLLERD_ENV_FILE included), the Compose target settings and the
+# private names its self-update helper gets them under, and what the console
+# sets for the helper (helperenv.HELPER_SET). The helper/console Compose
+# environment parity check leaves exactly these out (helperenv.
+# parity_differences); any other CONTROLLERD_* name is compared.
+CONTROLLERD_NAMES = (_names_read(Settings.from_env.__func__.__code__)
+                     | frozenset(SETTING_NAMES) | frozenset(HELPER_SETTING_NAMES.values()) | frozenset(HELPER_SET))

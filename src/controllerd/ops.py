@@ -8,7 +8,7 @@ import time
 from typing import Callable, List, Optional, Sequence
 
 from . import dockerctl, engine, helperenv, procs
-from .config import Settings
+from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
@@ -100,8 +100,9 @@ class TargetRefusal(ActionError):
     changed: whether this run had already attempted a step that may have
     changed something (a fetch, failed or not; a write to the snapshot or the
     build records; a merge or switch; a compose command whose process
-    started) when it was refused. Only when it hadn't was nothing written,
-    and callers then skip their after-action refresh. done: those steps,
+    started) when it was refused. Only when it hadn't was nothing written.
+    Callers decide on their after-action refresh from Ops.attempted, the
+    same record, whatever ended the action (cli._end_action). done: those steps,
     (kind, text) each, with their known outcome; the message names them
     (refusal_message)."""
 
@@ -110,16 +111,6 @@ class TargetRefusal(ActionError):
         self.done = tuple(done)
         self.changed = bool(changed or self.done)
         super().__init__(refusal_message(reason, self.done))
-
-
-def unchanged_refusal(exc: BaseException, ops: Optional["Ops"] = None) -> bool:
-    """Whether exc refused an action before it attempted any step that may
-    have changed something: a TargetRefusal that says so, or any other
-    ActionError raised while ops (the action's Ops) had recorded no step
-    (Ops.attempted). Callers then skip their after-action refresh."""
-    if isinstance(exc, TargetRefusal):
-        return not exc.changed
-    return isinstance(exc, ActionError) and ops is not None and not ops.attempted()
 
 
 def require_actions(settings: Settings, changed: bool = False) -> None:
@@ -176,7 +167,9 @@ class Ops:
 
     def attempted(self) -> bool:
         """Whether this Ops has attempted a step that may have changed
-        something (see TargetRefusal)."""
+        something (see TargetRefusal). An action that ends, however, before
+        any did changed nothing: the CLI and the console skip their
+        after-action refresh and notify write then."""
         return self._changed
 
     def _refusal(self, reason: str) -> TargetRefusal:
@@ -1200,7 +1193,10 @@ class Ops:
         (for the compose directory, so PWD is the same on both sides
         whatever the helper's shell exports: composeenv.compose_pwd)
         must give the same names and values (helperenv.parity_differences:
-        HOSTNAME and controllerd's own CONTROLLERD_* settings left out).
+        HOSTNAME and the names controllerd defines, config.CONTROLLERD_NAMES,
+        left out; any other CONTROLLERD_* name is compared). The helper's
+        shell drops names that aren't shell variable names
+        (helperenv.SHELL_NAME), so the console's Compose may not have one.
         Refused (names only, never values) before anything is launched or
         written, and when the image can't be read."""
         target = ComposeTarget.from_settings(self.settings)
@@ -1218,12 +1214,24 @@ class Ops:
         # Both Composes run in the compose directory (the helper gets the
         # console's, CONTROLLERD_COMPOSE_DIR), so both get the same PWD.
         console = target.environment(where)
-        differ = helperenv.parity_differences(console, target.environment(where, helper))
+        differ = helperenv.parity_differences(console, target.environment(where, helper), CONTROLLERD_NAMES)
         if differ:
             which = " and ".join(differ)
             unset = [n for n in differ if n not in console]
             note = (f" (the console has no {' and no '.join(unset)}, which its helper gets from the image or "
                     "its shell: `docker run` can't unset a variable)") if unset else ""
+            dropped = [n for n in differ if n in console and not helperenv.SHELL_NAME.fullmatch(n)]
+            if dropped:
+                # Nothing in the image or the console can give the helper these.
+                raise self._refusal(
+                    f"the console's Compose gets {' and '.join(dropped)}, which its self-update helper's shell "
+                    "(`sh -c`) drops before it runs controllerd: not a shell variable name ([A-Za-z_][A-Za-z0-9_]*), "
+                    "so a self-update build would interpolate another "
+                    f"${{{dropped[0]}}} than a console build; not launching the self-update. Rename "
+                    f"{'them' if len(dropped) > 1 else 'it'}, or leave {'them' if len(dropped) > 1 else 'it'} "
+                    "out of what Compose gets (isolated mode)"
+                    + (f"; also differing: {' and '.join(n for n in differ if n not in dropped)}"
+                       if len(dropped) < len(differ) else ""))
             raise self._refusal(
                 f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
                 f"would get{note} (the image's own, else Docker's default, then what the console passes on and "

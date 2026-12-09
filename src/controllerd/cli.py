@@ -8,13 +8,13 @@ import json
 import os
 import signal
 import sys
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from . import __version__, engine, images, procs, notify, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
-from .ops import ActionError, Ops, require_actions, unchanged_refusal
+from .ops import ActionError, Ops, require_actions
 from .store import Busy, Store
 
 COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -143,7 +143,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     ops.defer_self_update = True
     failures = 0
-    interrupted = refused = False
+    raised: Optional[BaseException] = None
     if not args.dry_run:
         require_actions(settings)  # before the check's fetch (a dry run only reads)
     with store.run_lock(timeout=args.wait_lock):
@@ -208,22 +208,45 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
-        except (KeyboardInterrupt, SystemExit):
-            interrupted = True
-            raise
-        except ActionError as exc:
-            refused = unchanged_refusal(exc, ops)
+        except BaseException as exc:
+            raised = exc
             raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it. After Ctrl-C or SIGTERM only the
-            # quick part: no new git or compose work once asked to stop.
-            # Refused before it changed anything: nothing to refresh.
-            if interrupted:
-                _outdate_quickly(store)
-            elif not refused:
-                _after_action(ops, store, None)
+            # must not be outdated by it (_end_action).
+            _end_action(ops, store, raised, lambda: _after_action(ops, store, None))
     return 1 if failures else 0
+
+
+def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh: Callable[[], None]) -> None:
+    """The end of a CLI action, still under the run lock. raised: what the
+    action ended with (None: it returned). refresh: its after-action
+    refresh (the dashboard shows what the action did, notice records of
+    what it resolved are dropped, and checks started earlier are outdated).
+
+    Whether it runs is decided by what the action attempted (Ops.attempted,
+    the record refusals name their steps from), not by what it raised: an
+    action that ended before any step (a refusal, a Docker or config error
+    in discovery, Ctrl-C or SIGTERM while it was still looking) changed
+    nothing and resolved nothing, so there is nothing to refresh and no
+    notify write (notified.json stays as it was). Once a step was attempted:
+    after Ctrl-C or SIGTERM only the bounded notify write (_outdate_quickly:
+    no new git or compose work once asked to stop, and a busy notify lock
+    must not hold up the exit), else the full refresh."""
+    if raised is not None and not ops.attempted():
+        return
+    if isinstance(raised, (KeyboardInterrupt, SystemExit)):
+        _outdate_quickly(store)
+        return
+    refresh()
+
+
+def _refresh_images(ops: Ops, store: Store) -> None:
+    """cmd_pull's after-action refresh: the image rows (no registry requests)."""
+    try:
+        ops.refresh_images()
+    except Exception:  # noqa: BLE001 - the pull's own outcome stands
+        notify.outdate(store)
 
 
 def _outdate_quickly(store: Store) -> None:
@@ -264,7 +287,7 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    interrupted = refused = False
+    raised: Optional[BaseException] = None
     with store.run_lock(timeout=args.wait_lock):
         if getattr(args, "helper", "") and store.helper_cancelled(args.helper):
             print("This self-update was called off by the console; not building.")
@@ -277,30 +300,22 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
                 built = ops.build(repo, services, require_clean=args.require_clean,
                                   expect_head=getattr(args, "expect_head", ""))
             except ActionError as exc:
-                refused = unchanged_refusal(exc, ops)
+                raised = exc  # handled here, but the action ended with it (_end_action)
                 print(str(exc))
                 return 1
             return 0 if built else 1
-        except (KeyboardInterrupt, SystemExit):
-            interrupted = True
-            raise
-        except ActionError as exc:
-            refused = unchanged_refusal(exc, ops)
+        except BaseException as exc:
+            raised = exc
             raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it. After Ctrl-C or SIGTERM only the
-            # quick part: no new git or compose work once asked to stop.
-            # Refused before it changed anything: nothing to refresh.
-            if interrupted:
-                _outdate_quickly(store)
-            elif not refused:
-                _after_action(ops, store, [args.repo])
+            # must not be outdated by it (_end_action).
+            _end_action(ops, store, raised, lambda: _after_action(ops, store, [args.repo]))
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    interrupted = refused = False
+    raised: Optional[BaseException] = None
     require_actions(settings)  # before the status's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
@@ -311,21 +326,13 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
                 if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
                     return 1
             return 0 if ops.switch(repo) else 1
-        except (KeyboardInterrupt, SystemExit):
-            interrupted = True
-            raise
-        except ActionError as exc:
-            refused = unchanged_refusal(exc, ops)
+        except BaseException as exc:
+            raised = exc
             raise
         finally:
             # Still under the run lock: a check started after this action
-            # must not be outdated by it. After Ctrl-C or SIGTERM only the
-            # quick part: no new git or compose work once asked to stop.
-            # Refused before it changed anything: nothing to refresh.
-            if interrupted:
-                _outdate_quickly(store)
-            elif not refused:
-                _after_action(ops, store, [args.repo])
+            # must not be outdated by it (_end_action).
+            _end_action(ops, store, raised, lambda: _after_action(ops, store, [args.repo]))
 
 
 def cmd_pull(settings: Settings, store: Store, args) -> int:
@@ -336,7 +343,7 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
         print(f"{row['ref']}: {row['label']}")
         print_changelog(row, _ai_summaries(settings, store, row))
         return 0
-    interrupted = refused = False
+    raised: Optional[BaseException] = None
     require_actions(settings)  # before a first check's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
@@ -356,25 +363,14 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
                 if sys.stdin.isatty() and not ask(f"Pull {row['ref']} and restart {', '.join(row['services'])}?"):
                     return 1
             return 0 if ops.pull_images(row["ref"]) else 1
-        except (KeyboardInterrupt, SystemExit):
-            interrupted = True
-            raise
-        except ActionError as exc:
-            refused = unchanged_refusal(exc, ops)
+        except BaseException as exc:
+            raised = exc
             raise
         finally:
             # As after the other actions: the dashboard shows what runs now,
-            # and checks that started earlier don't announce what this resolved.
-            # Refused before it changed anything: nothing to refresh.
-            if interrupted:
-                _outdate_quickly(store)
-            elif refused:
-                pass
-            else:
-                try:
-                    ops.refresh_images()
-                except Exception:  # noqa: BLE001 - the pull's own outcome stands
-                    notify.outdate(store)
+            # and checks that started earlier don't announce what this
+            # resolved (_end_action).
+            _end_action(ops, store, raised, lambda: _refresh_images(ops, store))
 
 
 def cmd_check(settings: Settings, store: Store, args) -> int:

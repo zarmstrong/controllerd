@@ -28,7 +28,7 @@ from .auth import MAX_USERNAME, RateLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
-from .ops import ActionError, Ops, unchanged_refusal
+from .ops import Ops
 from .procs import Cancelled, CancelToken
 from .store import Busy, Store
 from .urlpolicy import commit_href, safe_href
@@ -220,8 +220,10 @@ class Console:
         refresh = True
         try:
             results = ops.update_all()
-        except ActionError as exc:
-            refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
+        except BaseException:
+            # Whatever ended it (a refusal, a Docker error, cancellation):
+            # no step attempted, nothing changed or resolved, no refresh.
+            refresh = ops.attempted()
             raise
         finally:
             # Also after a failure part-way: earlier repos may be updated.
@@ -249,8 +251,8 @@ class Console:
             refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
-            except ActionError as exc:
-                refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
+            except BaseException:
+                refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
                 if refresh:
@@ -270,8 +272,8 @@ class Console:
                 # instead of finding no service that runs ref.
                 ops.verify_stack()
                 ok = ops.pull_images(ref)
-            except ActionError as exc:
-                refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
+            except BaseException:
+                refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
                 if refresh:
