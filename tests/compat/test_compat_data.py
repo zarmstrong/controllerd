@@ -34,7 +34,10 @@ def data_settings(tmp_path, **kw):
                   check_interval=0, fetch_timeout=30, cookie_secure=True, session_max_age=7 * 24 * 3600,
                   repo_root=tmp_path / "opt",
                   # The Host TestClient sends (base_url https://testserver), besides the public URL's.
-                  allowed_hosts=["controllerd.example", "testserver"])
+                  allowed_hosts=["controllerd.example", "testserver"],
+                  # As the owner runs it: compose with controllerd's environment
+                  # and its own file discovery (the baseline's behaviour).
+                  compose_env_mode="inherit")
     values.update(kw)
     return Settings(**values)
 

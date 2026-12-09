@@ -358,6 +358,8 @@ def test_env_example_values_parse(tmp_path, monkeypatch):
     assert s.hosts() == (Authority("controllerd.example", None), Authority("controllerd.localhost", 8080))
     assert s.origins() == (Origin("https", "controllerd.example", 443), Origin("http", "controllerd.localhost", 8080))
     assert s.host_check_mode == "report" and s.cookie_secure is True and s.serve_problems() == []
+    assert (s.compose_env_mode, s.compose_env_passthrough, s.compose_project, s.compose_files) == (
+        "inherit", ("APP_VERSION",), "zachs_stack", ("/opt/docker/docker-compose.yml",))
 
 
 # -- the CLI ---------------------------------------------------------------------------------------

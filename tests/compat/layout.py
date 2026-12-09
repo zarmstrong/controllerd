@@ -212,6 +212,15 @@ class HelperDocker:
 
     def __init__(self):
         self.detached = []
+        self.verified = []
+
+    def compose_services(self):
+        return {"controllerd": {"build": None, "depends_on": []}}
+
+    def verify_target(self, services):
+        """The console's live container matches the Compose selection (its
+        refusals are covered by tests/test_compose_target_env.py)."""
+        self.verified.append(sorted(services))
 
     def own_image(self):
         return "sha256:" + "9" * 64

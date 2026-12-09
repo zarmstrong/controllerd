@@ -562,7 +562,10 @@ def run(args) -> int:
                    "env_file": os.path.realpath(env_file)}, sys.stdout, sort_keys=True)
         return 0
 
-    docker = Docker(settings.compose_dir)
+    # The revision's own Compose target and environment policy (an older
+    # revision under audit has none: it ran compose with its whole environment).
+    from_settings = getattr(Docker, "from_settings", None)
+    docker = from_settings(settings) if from_settings is not None else Docker(settings.compose_dir)
     environment = docker.compose_env()  # first: its values are what to redact
     learn_secrets(environment)
     services = docker.compose_services()

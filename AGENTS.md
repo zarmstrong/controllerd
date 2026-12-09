@@ -25,6 +25,10 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   the host's system python3 with no third-party packages
 - `src/controllerd/config.py`, `urlpolicy.py`: strict settings and the
   host/origin/link parsing they share with the console (stdlib only)
+- `src/controllerd/composeenv.py`: the Compose target and environment every
+  docker/compose command uses (isolated allowlist or inherit, `-p`/`-f`,
+  the live-label checks before pull/build/up; stdlib only).
+  `dockerctl.Docker.from_settings()` is the only production constructor
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
 - `tests/`: pytest; uses temporary git repos and a fake Docker client

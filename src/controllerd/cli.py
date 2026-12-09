@@ -14,7 +14,7 @@ from . import __version__, engine, images, procs, notify, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
-from .ops import ActionError, Ops
+from .ops import ActionError, Ops, require_actions, unchanged_refusal
 from .store import Busy, Store
 
 COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -144,6 +144,8 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops.defer_self_update = True
     failures = 0
     interrupted = False
+    if not args.dry_run:
+        require_actions(settings)  # before the check's fetch (a dry run only reads)
     with store.run_lock(timeout=args.wait_lock):
         try:
             snap = ops.check(fetch=True)
@@ -254,11 +256,12 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
 
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    interrupted = False
+    interrupted = refused = False
     with store.run_lock(timeout=args.wait_lock):
         if getattr(args, "helper", "") and store.helper_cancelled(args.helper):
             print("This self-update was called off by the console; not building.")
             return 1
+        require_actions(settings)  # before discovery (the self-update helper's build included)
         try:
             repo = ops.find(args.repo)
             services = args.services.split(",") if args.services else None
@@ -266,6 +269,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
                 built = ops.build(repo, services, require_clean=args.require_clean,
                                   expect_head=getattr(args, "expect_head", ""))
             except ActionError as exc:
+                refused = unchanged_refusal(exc)
                 print(str(exc))
                 return 1
             return 0 if built else 1
@@ -276,15 +280,17 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             # Still under the run lock: a check started after this action
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
+            # Refused before it changed anything: nothing to refresh.
             if interrupted:
                 _outdate_quickly(store)
-            else:
+            elif not refused:
                 _after_action(ops, store, [args.repo])
 
 
 def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
-    interrupted = False
+    interrupted = refused = False
+    require_actions(settings)  # before the status's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
             repo = ops.find(args.repo)
@@ -296,13 +302,17 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
             raise
+        except ActionError as exc:
+            refused = unchanged_refusal(exc)
+            raise
         finally:
             # Still under the run lock: a check started after this action
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
+            # Refused before it changed anything: nothing to refresh.
             if interrupted:
                 _outdate_quickly(store)
-            else:
+            elif not refused:
                 _after_action(ops, store, [args.repo])
 
 
@@ -314,7 +324,8 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
         print(f"{row['ref']}: {row['label']}")
         print_changelog(row, _ai_summaries(settings, store, row))
         return 0
-    interrupted = False
+    interrupted = refused = False
+    require_actions(settings)  # before a first check's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
             if not store.snapshot():
@@ -329,11 +340,17 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
             raise
+        except ActionError as exc:
+            refused = unchanged_refusal(exc)
+            raise
         finally:
             # As after the other actions: the dashboard shows what runs now,
             # and checks that started earlier don't announce what this resolved.
+            # Refused before it changed anything: nothing to refresh.
             if interrupted:
                 _outdate_quickly(store)
+            elif refused:
+                pass
             else:
                 try:
                     ops.refresh_images()

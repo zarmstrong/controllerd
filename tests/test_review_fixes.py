@@ -70,7 +70,7 @@ def test_cancel_stops_the_command():
 # 3. service names can't become compose options
 def test_up_build_ends_options_before_services(monkeypatch):
     seen = []
-    monkeypatch.setattr(procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    monkeypatch.setattr(procs, "stream", lambda cmd, log, cwd=None, cancel=None, env=None: seen.append(cmd) or 0)
     Docker("/tmp").up_build(["--remove-orphans"], lambda _l: None)
     assert seen[0][-2:] == ["--", "--remove-orphans"]
 

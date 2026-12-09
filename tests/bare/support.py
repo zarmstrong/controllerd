@@ -64,6 +64,9 @@ class Sandbox:
             "CONTROLLERD_REPO_ROOT": str(self.opt),
             "CONTROLLERD_CHECK_IMAGES": "0",
             "CONTROLLERD_FETCH_TIMEOUT": "30",
+            # As the owner runs it: compose with controllerd's environment
+            # (which carries FAKE_DOCKER_* to the fake) and its own file discovery.
+            "CONTROLLERD_COMPOSE_ENV_MODE": "inherit",
             "DOCKER_HOST": "unix:///nonexistent/controllerd-bare.sock",
             "DOCKER_CONFIG": str(self.home / "docker-config"),
             "FAKE_DOCKER_DIR": str(self.fake),
@@ -124,8 +127,14 @@ class Sandbox:
         (self.fake / "ps.json").write_text("\n".join(json.dumps(
             {"Service": s, "Name": f"stack-{s}-1", "State": "running", "Labels": "com.docker.compose.oneoff=False"})
             for s in ids))
+        # Compose's labels as `docker compose up` in the compose dir gives them
+        # (checked before every pull/build/up; composeenv.target_problems).
+        labels = {"com.docker.compose.project": "stack", "com.docker.compose.oneoff": "False",
+                  "com.docker.compose.project.working_dir": str(self.compose),
+                  "com.docker.compose.project.config_files": str(self.compose / "docker-compose.yml")}
         (self.fake / "inspect.json").write_text(json.dumps(
-            [{"Name": f"/stack-{s}-1", "Id": f"{s}-id", "Image": i, "HostConfig": {}} for s, i in ids.items()]))
+            [{"Name": f"/stack-{s}-1", "Id": f"{s}-id", "Image": i, "HostConfig": {},
+              "Config": {"Labels": {**labels, "com.docker.compose.service": s}}} for s, i in ids.items()]))
         # Created long after any test commit: the images count as current.
         (self.fake / "images.json").write_text(json.dumps(
             [{"Id": i, "Created": "2099-01-01T00:00:00Z", "RepoTags": ["postgres:16"] if s == "db" else []}

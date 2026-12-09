@@ -124,6 +124,102 @@ class CliDispatch(SandboxTest):
         self.assertEqual(self.box.docker_calls(), [])
 
 
+class ComposeTargetEnv(SandboxTest):
+    """CONTROLLERD_COMPOSE_* on a bare interpreter (issue #12 stage 3a)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.co = self.box.upstream()
+        self.top = str(self.box.compose / "docker-compose.yml")
+        # Isolated mode hands compose an allowlist: the fake docker's own
+        # variables have to be passed through by name.
+        self.isolated = {
+            "CONTROLLERD_COMPOSE_ENV_MODE": "isolated",
+            "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH": json.dumps(["FAKE_DOCKER_DIR", "FAKE_DOCKER_LOG",
+                                                               "FAKE_DOCKER_MUTATIONS"]),
+        }
+
+    def test_settings_parse(self):
+        code = ("from controllerd.config import Settings; s = Settings.from_env(); "
+                "print(s.compose_env_mode, s.compose_project, ','.join(s.compose_files), "
+                "','.join(s.compose_env_passthrough))")
+        env = self.box.env(CONTROLLERD_COMPOSE_ENV_MODE="ISOLATED", CONTROLLERD_COMPOSE_PROJECT="stack",
+                           CONTROLLERD_COMPOSE_FILES=json.dumps([self.top, "/srv/b/./x.yml"]),
+                           CONTROLLERD_COMPOSE_ENV_PASSTHROUGH='["A", "B_2"]')
+        res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertOk(res)
+        self.assertEqual(res.stdout.split(), ["isolated", "stack", f"{self.top},/srv/b/x.yml", "A,B_2"])
+        env = self.box.env()
+        del env["CONTROLLERD_COMPOSE_ENV_MODE"]
+        res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+        self.assertOk(res)
+        self.assertEqual(res.stdout.split(), ["isolated"])  # the default; nothing selected
+
+    def test_bad_settings_exit_2_naming_the_setting(self):
+        for name, value, message in (
+            ("CONTROLLERD_COMPOSE_ENV_MODE", "loose", "CONTROLLERD_COMPOSE_ENV_MODE must be one of: isolated, inherit"),
+            ("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH", '["GIT_SSH_COMMAND"]', "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH[0] names GIT_SSH_COMMAND"),
+            ("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH", '["A", "A"]', "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH[1] duplicates an earlier entry"),
+            ("CONTROLLERD_COMPOSE_PROJECT", "Stack", "CONTROLLERD_COMPOSE_PROJECT must be a Compose project name"),
+            ("CONTROLLERD_COMPOSE_FILES", '["compose-secretish.yml"]', "CONTROLLERD_COMPOSE_FILES[0] must be an absolute path"),
+            ("CONTROLLERD_COMPOSE_FILES", '["/a/../b.yml"]', "CONTROLLERD_COMPOSE_FILES[0] must not contain '..'"),
+        ):
+            with self.subTest(name=name, value=value):
+                res = self.box.run("status", "--no-fetch", **{name: value})
+                self.assertOk(res, 2)
+                self.assertIn(f"controllerd: configuration error: {message}", res.stderr)
+                self.assertNotIn("secretish", res.stderr)
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_isolated_without_files_refuses_before_fetching(self):
+        head = self.box.git(self.co, "rev-parse", "HEAD")
+        remote = self.box.git(self.co, "rev-parse", "refs/remotes/origin/main")
+        self.box.push("app/x.txt", "new\n")
+        for args in (["update", "--no-prompt"], ["build", "stack"], ["switch", "stack", "--yes"]):
+            with self.subTest(cmd=args[0]):
+                res = self.box.run(*args, **self.isolated)
+                self.assertOk(res, 1)
+                self.assertIn("CONTROLLERD_COMPOSE_FILES", res.stdout + res.stderr)
+                self.assertIn("CONTROLLERD_COMPOSE_ENV_MODE=inherit", res.stdout + res.stderr)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "refs/remotes/origin/main"), remote)
+        self.assertEqual(self.box.docker_calls(), [])
+        # Reads still work, with the isolated environment.
+        self.assertOk(self.box.run("status", "--no-fetch", **self.isolated))
+
+    def test_isolated_update_with_project_and_files(self):
+        sha = self.box.push("app/x.txt", "new\n")
+        res = self.box.run("update", "--no-prompt", CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]),
+                           CONTROLLERD_COMPOSE_PROJECT="stack", **self.isolated)
+        self.assertOk(res)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), sha)
+        calls = self.box.docker_calls()
+        compose = [c for c in calls if c[:1] == ["compose"]]
+        prefix = ["compose", "-p", "stack", "-f", self.top, "--profile", "*"]
+        self.assertTrue(compose and all(c[:len(prefix)] == prefix for c in compose), compose)
+        self.assertIn(prefix + ["up", "-d", "--build", "--", "app"], compose)
+        # The live labels were read before the build.
+        ps = ["ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.service"]
+        self.assertLess(calls.index(ps), calls.index(prefix + ["up", "-d", "--build", "--", "app"]))
+        self.assertIn("Built and restarted: app", res.stdout)
+
+    def test_labels_that_disagree_refuse(self):
+        head = self.box.git(self.co, "rev-parse", "HEAD")
+        self.box.push("app/x.txt", "new\n")
+        elsewhere = str(self.box.tmp / "elsewhere" / "docker-compose.yml")
+        res = self.box.run("update", "--no-prompt", CONTROLLERD_COMPOSE_FILES=json.dumps([elsewhere]), **self.isolated)
+        self.assertOk(res, 1)
+        self.assertIn("com.docker.compose.project.working_dir", res.stdout)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), head)
+        res = self.box.run("build", "stack", "--services", "app", CONTROLLERD_COMPOSE_PROJECT="other",
+                           CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]), **self.isolated)
+        self.assertOk(res, 1)
+        self.assertIn("belongs to Compose project 'stack'", res.stdout)
+        mutations = [c for c in self.box.docker_calls() if c[:1] == ["compose"] and
+                     any(sub in c for sub in ("up", "build", "pull"))]
+        self.assertEqual(mutations, [])
+
+
 class RunLock(SandboxTest):
     """A second process holding run.lock makes every acting command refuse."""
 

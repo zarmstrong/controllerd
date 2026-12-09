@@ -8,10 +8,13 @@ every call to FAKE_DOCKER_LOG (one JSON line: argv and cwd).
 Read-only commands it answers:
   docker --version | docker version ...      a fixed fake version
   docker compose [--profile *] version        a fixed fake version
+  docker compose [-p P] [-f F]... [--profile *] ...   (the same answers; -p sets config's "name")
   docker compose [--profile *] config --format json   <dir>/config.json
   docker compose [--profile *] config --environment   <dir>/environment.txt
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
-  docker inspect [--type container] [--] NAME...      matching items of <dir>/inspect.json
+  docker ps -a -q --no-trunc --filter label=KEY[=VALUE]
+                                              Ids of the <dir>/inspect.json items carrying that label
+  docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
   docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
   docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
 
@@ -57,9 +60,11 @@ def _refuse(argv) -> int:
 
 
 def _strip_profiles(args):
+    """The compose subcommand and its arguments: the global options before it
+    (--profile, and the -p/-f a configured selection adds) are dropped."""
     out, i = [], 0
     while i < len(args):
-        if args[i] == "--profile" and i + 1 < len(args):
+        if not out and args[i] in ("--profile", "-p", "-f") and i + 1 < len(args):
             i += 2
             continue
         out.append(args[i])
@@ -67,12 +72,18 @@ def _strip_profiles(args):
     return out
 
 
-def _select(items, names, key):
-    wanted = [n for n in names if n != "--"]
-    return [it for it in items if key(it) in wanted]
+def _project(args):
+    """The -p value given before the compose subcommand ('' if none)."""
+    i = 0
+    while i + 1 < len(args) and args[i] in ("--profile", "-p", "-f"):
+        if args[i] == "-p":
+            return args[i + 1]
+        i += 2
+    return ""
 
 
 def _compose(args, argv) -> int:
+    project = _project(args)
     args = _strip_profiles(args)
     if not args:
         return _refuse(argv)
@@ -81,7 +92,10 @@ def _compose(args, argv) -> int:
         print(VERSION if "--short" in rest else f"Docker Compose version v{VERSION}")
         return 0
     if sub == "config" and rest == ["--format", "json"]:
-        sys.stdout.write(_read("config.json", "{}"))
+        text = _read("config.json", "{}")
+        if project:  # -p names the project, as compose reports it
+            text = json.dumps({**json.loads(text), "name": project})
+        sys.stdout.write(text)
         return 0
     if sub == "config" and rest == ["--environment"]:
         sys.stdout.write(_read("environment.txt"))
@@ -112,7 +126,8 @@ def _inspect(args) -> int:
         if a != "--":
             names.append(a)
         i += 1
-    found = _select(items, names, lambda it: str(it.get("Name", "")).lstrip("/"))
+    wanted = [n for n in names if n != "--"]
+    found = [it for it in items if str(it.get("Name", "")).lstrip("/") in wanted or it.get("Id") in wanted]
     if fmt is not None:
         if not found:
             sys.stderr.write("Error: No such object\n")
@@ -128,6 +143,18 @@ def _inspect(args) -> int:
     if len(found) < len(names):
         sys.stderr.write("Error: No such object\n")
         return 1
+    return 0
+
+
+def _ps(args, argv) -> int:
+    """Only `ps -a -q --no-trunc --filter label=KEY[=VALUE]` (container IDs)."""
+    if args[:4] != ["-a", "-q", "--no-trunc", "--filter"] or len(args) != 5 or not args[4].startswith("label="):
+        return _refuse(argv)
+    key, eq, value = args[4][len("label="):].partition("=")
+    for it in json.loads(_read("inspect.json", "[]")):
+        labels = (it.get("Config") or {}).get("Labels") or {}
+        if key in labels and (not eq or labels[key] == value):
+            print(it.get("Id", ""))
     return 0
 
 
@@ -161,6 +188,8 @@ def main(argv) -> int:
         return _compose(argv[1:], argv)
     if argv[:1] == ["inspect"]:
         return _inspect(argv[1:])
+    if argv[:1] == ["ps"]:
+        return _ps(argv[1:], argv)
     if argv[:2] == ["image", "inspect"]:
         return _image_inspect(argv[2:])
     if argv[:1] in (["run"], ["rm"]) and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":

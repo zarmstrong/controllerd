@@ -23,7 +23,10 @@ def test_environment_is_sanitized(tmp_path_factory):
     env = os.environ
     root = os.path.realpath(str(tmp_path_factory.getbasetemp()))
     assert sorted(n for n in env if n.startswith("CONTROLLERD_")) == [
-        "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_DATA_DIR", "CONTROLLERD_ENV_FILE", "CONTROLLERD_REPO_ROOT"]
+        "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_COMPOSE_ENV_MODE", "CONTROLLERD_DATA_DIR", "CONTROLLERD_ENV_FILE",
+        "CONTROLLERD_REPO_ROOT"]
+    # The owner's mode, set by the fixture; no project, files or pass-through.
+    assert env["CONTROLLERD_COMPOSE_ENV_MODE"] == "inherit"
     assert not os.path.exists(env["CONTROLLERD_ENV_FILE"])
     assert sorted(n for n in env if n.startswith("GIT_")) == ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
     assert sorted(n for n in env if n.startswith("DOCKER_")) == ["DOCKER_CONFIG", "DOCKER_HOST"]
@@ -39,7 +42,9 @@ def test_sanitize_env_removes_what_it_must(monkeypatch):
     planted = {"GH_TOKEN": "x", "GITHUB_TOKEN": "x", "GH_ENTERPRISE_TOKEN": "x", "SSH_AUTH_SOCK": "/x",
                "HTTPS_PROXY": "http://p", "http_proxy": "http://p", "No_Proxy": "*", "ALL_PROXY": "x",
                "CONTROLLERD_GITHUB_TOKEN": "x", "COMPOSE_FILE": "x", "DOCKER_CONTEXT": "x", "GIT_DIR": "/x",
-               "UNRELATED": "kept"}
+               "CONTROLLERD_COMPOSE_ENV_MODE": "isolated", "CONTROLLERD_COMPOSE_FILES": "[]",
+               "CONTROLLERD_COMPOSE_PROJECT": "x", "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH": "[]",
+               "COMPOSE_PROJECT_NAME": "x", "UNRELATED": "kept"}
     for k, v in planted.items():
         monkeypatch.setenv(k, v)
     sanitize_env(monkeypatch)

@@ -28,7 +28,7 @@ from .auth import MAX_USERNAME, RateLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
-from .ops import Ops
+from .ops import ActionError, Ops, unchanged_refusal
 from .procs import Cancelled, CancelToken
 from .store import Busy, Store
 from .urlpolicy import commit_href, safe_href
@@ -217,11 +217,16 @@ class Console:
 
     def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
+        refresh = True
         try:
             results = ops.update_all()
+        except ActionError as exc:
+            refresh = not unchanged_refusal(exc)  # refused before anything changed
+            raise
         finally:
             # Also after a failure part-way: earlier repos may be updated.
-            self._refresh_after(ctx, ops, None)
+            if refresh:
+                self._refresh_after(ctx, ops, None)
         if not results:
             return JobResult(True, "nothing to update")
         built = sum(1 for _, r in results if r == "built")
@@ -241,10 +246,15 @@ class Console:
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
             repo = ops.find(path)
+            refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
+            except ActionError as exc:
+                refresh = not unchanged_refusal(exc)  # refused before anything changed
+                raise
             finally:
-                self._refresh_after(ctx, ops, {repo.path})
+                if refresh:
+                    self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
 
         return fn
@@ -252,10 +262,15 @@ class Console:
     def job_image(self, ref: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
+            refresh = True
             try:
                 ok = ops.pull_images(ref)
+            except ActionError as exc:
+                refresh = not unchanged_refusal(exc)  # refused before anything changed
+                raise
             finally:
-                self._refresh_images_after(ctx, ops)
+                if refresh:
+                    self._refresh_images_after(ctx, ops)
             return ok if not ok else None
 
         return fn

@@ -1023,6 +1023,40 @@ def test_console_exec_timeout_kills_the_console(tmp_path):
     assert d.killed == [], "a command that finishes never kills the console"
 
 
+def test_console_exec_sets_variables_for_one_command(tmp_path):
+    """compose_target_env sets the CONTROLLERD_COMPOSE_* settings per command:
+    `docker exec -e NAME=value` before the container name, nothing otherwise."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    seen = []
+    d.handlers.append((lambda a: a[1:2] == ["exec"], lambda a, i: seen.append(a) or Result(a, 0, "", "")))
+    scenarios.console_exec(ctx, "controllerd", "--version")
+    scenarios.console_exec(ctx, "controllerd", "update", env={"CONTROLLERD_COMPOSE_ENV_MODE": "isolated",
+                                                             "CONTROLLERD_COMPOSE_FILES": '["/opt/docker/x.yml"]'})
+    assert seen == [
+        ["docker", "exec", "controllerd", "controllerd", "--version"],
+        ["docker", "exec", "-e", "CONTROLLERD_COMPOSE_ENV_MODE=isolated",
+         "-e", 'CONTROLLERD_COMPOSE_FILES=["/opt/docker/x.yml"]', "controllerd", "controllerd", "update"],
+    ]
+
+
+def test_compose_target_env_refusals_must_name_the_fix(tmp_path):
+    ctx = make_ctx(tmp_path, FakeDaemon())
+    ok = Result([], 0, "", "")
+    with pytest.raises(errors.ScenarioFailed, match="the update succeeded"):
+        scenarios.expect_refusal(ctx, ok, "isolated without files", ("CONTROLLERD_COMPOSE_FILES",))
+    vague = Result([], 1, "", "controllerd: something went wrong")
+    with pytest.raises(errors.ScenarioFailed, match="does not name CONTROLLERD_COMPOSE_FILES"):
+        scenarios.expect_refusal(ctx, vague, "isolated without files", ("CONTROLLERD_COMPOSE_FILES",))
+    crashed = Result([], 2, "", "CONTROLLERD_COMPOSE_FILES")
+    with pytest.raises(errors.ScenarioFailed, match="exit 2"):
+        scenarios.expect_refusal(ctx, crashed, "x", ("CONTROLLERD_COMPOSE_FILES",))
+    good = Result([], 1, "   skipped: ... CONTROLLERD_COMPOSE_FILES ...", "")
+    assert scenarios.expect_refusal(ctx, good, "x", ("CONTROLLERD_COMPOSE_FILES",)) == "x"
+    info = {"Config": {"Env": ["QUAL_PASSED=passed-1", "PATH=/bin", "EMPTY=", "ODD"]}}
+    assert scenarios.container_env(info) == {"QUAL_PASSED": "passed-1", "PATH": "/bin", "EMPTY": ""}
+
+
 def test_a_console_that_survives_the_kill_aborts_the_run(tmp_path, monkeypatch):
     """Codex r5: if docker kill fails after a console command timed out, the
     command may still run: the run stops (later scenarios skipped, verdict
@@ -1946,6 +1980,15 @@ def test_fixture_has_no_owner_private_values(rendered):
     env = dict(line.split("=", 1) for line in rendered["controllerd/env"].splitlines() if "=" in line and not line.startswith("#"))
     assert env["CONTROLLERD_DISCORD_WEBHOOK_URL"] == "" and env["CONTROLLERD_GITHUB_TOKEN"] == ""
     assert env["CONTROLLERD_CHECK_INTERVAL"] == "0"
+    # The console runs as the owner's does: compose with its whole environment
+    # and native file discovery (no project or files), so the existing
+    # scenarios keep passing; compose_target_env sets the rest per command.
+    assert env["CONTROLLERD_COMPOSE_ENV_MODE"] == "inherit"
+    assert not {"CONTROLLERD_COMPOSE_FILES", "CONTROLLERD_COMPOSE_PROJECT", "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH"} & set(env)
+    # A setting's word, not a secret: never redacted (it would mangle every
+    # line naming the setting); the other values still are.
+    values = fixture.env_values(rendered)
+    assert "inherit" not in values and "https://controllerd.qualification.invalid" in values
 
 
 def test_fixture_stack_shape(rendered):
@@ -2027,9 +2070,15 @@ def test_results_file_is_created_exclusively(tmp_path):
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
     assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "status", "update_service",
-                     "self_update_helper"]
+                     "self_update_helper", "compose_target_env"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
+    # Stage 3a: after the scenarios it builds on (qapp up to date, the
+    # console's status clean) and after the self-update, whose qapp
+    # bystander check it would otherwise disturb.
+    target_env = next(s for s in scenarios.REGISTRY if s.name == "compose_target_env")
+    assert target_env.requires == ("status", "update_service")
+    assert names.index("compose_target_env") > names.index("self_update_helper")
     reg = []
 
     def a(c):

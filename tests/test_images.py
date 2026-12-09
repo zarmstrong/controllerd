@@ -558,7 +558,7 @@ def test_pull_forces_the_pull_policy(monkeypatch):
     from controllerd import dockerctl
 
     seen = []
-    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None, env=None: seen.append(cmd) or 0)
     dockerctl.Docker(Path("/tmp")).pull(["db"], print)
     assert seen[0][-5:] == ["pull", "--policy", "always", "--", "db"]
 
@@ -755,7 +755,7 @@ def test_restart_uses_exactly_the_pulled_image(monkeypatch):
     from controllerd import dockerctl
 
     seen = []
-    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None, env=None: seen.append(cmd) or 0)
     dockerctl.Docker(Path("/tmp")).up_no_deps(["db"], print)
     assert seen[0][-7:] == ["up", "-d", "--no-deps", "--pull", "never", "--", "db"]
 
@@ -1015,7 +1015,7 @@ def test_restart_keeps_the_replica_count(settings, monkeypatch):
     assert ops.pull_images("nginx:1") is True
     assert docker.scales == [{"web": 3}]
     seen = []
-    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    monkeypatch.setattr(dockerctl.procs, "stream", lambda cmd, log, cwd=None, cancel=None, env=None: seen.append(cmd) or 0)
     dockerctl.Docker(Path("/tmp")).up_no_deps(["web"], print, scales={"web": 3})
     assert seen[0][-4:] == ["--scale", "web=3", "--", "web"]
 

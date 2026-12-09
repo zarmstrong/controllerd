@@ -8,7 +8,8 @@ from typing import Callable, List, Optional, Sequence
 
 from . import engine, procs
 from .config import Settings
-from .dockerctl import Docker, DockerError
+from .composeenv import ComposeTarget
+from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .procs import CancelToken, LogFn
@@ -50,6 +51,31 @@ class ActionError(Exception):
     pass
 
 
+class TargetRefusal(ActionError):
+    """The Compose selection may not act, or doesn't match the live stack.
+    changed: whether this action had already changed something (a merge or
+    switch, a compose command) when it was refused; if not, nothing was
+    written either, and callers skip their after-action refresh."""
+
+    def __init__(self, message: str, changed: bool = False) -> None:
+        super().__init__(message)
+        self.changed = changed
+
+
+def unchanged_refusal(exc: BaseException) -> bool:
+    """Whether exc refused an action before it changed anything."""
+    return isinstance(exc, TargetRefusal) and not exc.changed
+
+
+def require_actions(settings: Settings, changed: bool = False) -> None:
+    """At the start of every action that may run compose pull/build/up:
+    refuse when the settings' selection may not act at all (isolated
+    environment without CONTROLLERD_COMPOSE_FILES)."""
+    refused = ComposeTarget.from_settings(settings).actions_refused()
+    if refused:
+        raise TargetRefusal(refused, changed=changed)
+
+
 class Ops:
     def __init__(
         self,
@@ -62,7 +88,9 @@ class Ops:
         self.settings = settings
         self.store = store
         self.log = log
-        self.docker = docker or Docker(settings.compose_dir)
+        # Every docker/compose command with the settings' Compose target and
+        # environment (tests may pass a fake).
+        self.docker = docker or Docker.from_settings(settings)
         self.cancel = cancel or CancelToken()
         self.docker.cancel = self.cancel
         self._repos: Optional[List[RepoInfo]] = None
@@ -77,6 +105,49 @@ class Ops:
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
         self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
+        self._changed = False  # a merge/switch or compose command ran (see TargetRefusal)
+
+    # -- the Compose target ------------------------------------------------------
+    def require_actions(self) -> None:
+        """require_actions() for this Ops' settings (see there)."""
+        require_actions(self.settings, changed=self._changed)
+
+    def _closure(self, names: Sequence[str], services: Optional[dict] = None) -> List[str]:
+        """names and everything compose starts or builds along: depends_on
+        and service: build contexts, transitively."""
+        if services is None:
+            services = self._services if self._services is not None else self.docker.compose_services()
+        seen = set(names)
+        stack = list(names)
+        while stack:
+            entry = services.get(stack.pop()) or {}
+            for dep in list(entry.get("depends_on", [])) + list((entry.get("build") or {}).get("service_contexts", [])):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        return sorted(seen)
+
+    def _verify_target(self, names: Sequence[str]) -> None:
+        """Before compose pulls, builds or recreates names: the live containers
+        must match the Compose selection (Docker.verify_target). Read-only;
+        a refusal names the container, the label and the fix."""
+        self.require_actions()
+        self.cancel.check()
+        try:
+            self.docker.verify_target(sorted(set(names)))
+        except TargetRefused as exc:
+            raise TargetRefusal(str(exc), changed=self._changed) from None
+        except DockerError as exc:
+            raise TargetRefusal(f"can't verify the Compose target: {exc}", changed=self._changed) from None
+
+    def _compose_action(self, run: Callable[[], int]) -> int:
+        """A compose pull/build/up; Docker's last-line refusal as a TargetRefusal."""
+        try:
+            code = run()
+        except TargetRefused as exc:
+            raise TargetRefusal(str(exc), changed=self._changed) from None
+        self._changed = True
+        return code
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
@@ -191,6 +262,7 @@ class Ops:
         (only those: --no-deps), so they start on the image the tag points at now."""
         from . import images
 
+        self.require_actions()
         self.cancel.check()
         services = self.docker.compose_services()
         self._services = services
@@ -210,10 +282,12 @@ class Ops:
         self._refuse_joined(ref, names, services, self.docker.active(oneoff=True))
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
+        # The containers compose recreates after the pull must be this selection's.
+        self._verify_target(names)
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
-        code = self.docker.pull(names, self.log, cancel=self.cancel)
+        code = self._compose_action(lambda: self.docker.pull(names, self.log, cancel=self.cancel))
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
@@ -242,7 +316,10 @@ class Ops:
         active = self.docker.active()
         scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
                   for n in names}
-        code = self.docker.up_no_deps(names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c})
+        # Again right before up: containers may have been recreated meanwhile.
+        self._verify_target(names)
+        code = self._compose_action(lambda: self.docker.up_no_deps(
+            names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}))
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
@@ -555,6 +632,7 @@ class Ops:
         require_clean: part of an automatic update or switch, which only ever
         deploys committed code; a manual rebuild may include local edits.
         """
+        self.require_actions()
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -632,6 +710,10 @@ class Ops:
                 # services' builds, whose own cache keys don't see the change.
                 with_secrets = sorted(set(with_secrets) | set(others))
             code = 0
+            # Last read-only step: the containers compose may build or
+            # recreate (these, and dependencies it starts along) must be the
+            # selection's. Before the markers below, so a refusal writes nothing.
+            self._verify_target([*others, *deps])
             # Until _record replaces them, the services compose may recreate
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
@@ -661,10 +743,18 @@ class Ops:
                     f"{repo.name}: tracked files changed since the check; not building automatically. "
                     "Review them, then rebuild by hand"
                 )
-            if with_secrets:
-                code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
-            if code == 0:
-                code = self.docker.up_build(others, self.log, cancel=self.cancel)
+            try:
+                if with_secrets:
+                    code = self._compose_action(
+                        lambda: self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel))
+                if code == 0:
+                    code = self._compose_action(lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
+            except TargetRefusal:
+                # Docker's last-line refusal (not reached when the check
+                # above passed): no container was recreated (a refused
+                # `up` never ran; `build` alone recreates none).
+                self.store.set_builds(self._prior_records)
+                raise
             if code == 0:
                 config_moved = self._config_changed(config_before)
                 moved = self._record(
@@ -753,11 +843,16 @@ class Ops:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
         which builds later: it refuses edits made in the meantime."""
+        self.require_actions()
         image = self.docker.own_image()
         self.cancel.check()
         if not image:
             self.log("Cannot find this container's image; rebuild the console from the host: /opt/controllerd/build.sh")
             return False
+        # The helper builds under the same settings (passed to it by name
+        # below) and checks again before its compose up; refused here,
+        # nothing is launched or written.
+        self._verify_target(self._closure([self.settings.self_service]))
         stamp = time.strftime("%Y%m%d-%H%M%S")
         logs = self.settings.data_dir / "logs"
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
@@ -833,6 +928,7 @@ class Ops:
         # fetch can move the shared ref to a commit nobody checked.
         target = st.remote_head or self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {target}")
+        self._changed = True  # (a failed merge may have changed files too)
         out = git.mutate("merge", "--ff-only", "--quiet", target)
         if out:
             self.log(out)
@@ -849,7 +945,11 @@ class Ops:
 
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
+        self.require_actions()
         self.cancel.check()
+        # Before the fetch and merge: a selection that doesn't match the live
+        # containers refuses with the checkout untouched (build checks again).
+        self._verify_target(self._closure([s.name for s in repo.services]))
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -893,7 +993,9 @@ class Ops:
 
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
+        self.require_actions()
         self.cancel.check()
+        self._verify_target(self._closure([s.name for s in repo.services]))  # as in update()
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -934,6 +1036,7 @@ class Ops:
             # the switch, a new branch would be left without its upstream
             # (and a retry takes the already-on-default path).
             with procs._Shield():
+                self._changed = True  # (a failed switch may have changed files too)
                 git.mutate(*cmd, timeout=left())
                 if not local:
                     # Part of the switch: done even if a cancel arrived meanwhile.
@@ -977,6 +1080,7 @@ class Ops:
         Repos on other branches are left alone on purpose; repos that couldn't
         be checked (fetch or git errors) count as failures.
         """
+        self.require_actions()  # before the check's fetch
         snap = self.check(fetch=True)
         results = []
         console_repo = self.settings.self_service

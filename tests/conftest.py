@@ -126,6 +126,12 @@ def git_env(tmp_path_factory, monkeypatch, request):
     monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(env_root / "data"))
     monkeypatch.setenv("CONTROLLERD_COMPOSE_DIR", str(env_root / "compose"))
     monkeypatch.setenv("CONTROLLERD_REPO_ROOT", str(env_root / "opt"))
+    # Compose gets controllerd's whole environment and finds its own files,
+    # as in the owner's deployment (CONTROLLERD_COMPOSE_ENV_MODE=inherit,
+    # no project or files set); the default (isolated) is tested on its own
+    # (test_compose_target_env.py). The sanitizer above removed every other
+    # CONTROLLERD_COMPOSE_* variable.
+    monkeypatch.setenv("CONTROLLERD_COMPOSE_ENV_MODE", "inherit")
     # Never a Docker daemon or its credentials.
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/controllerd-tests.sock")
     (home / "docker-config").mkdir()
@@ -212,6 +218,12 @@ class FakeDocker:
         self.detached = []
         self.build_code = 0
         self.compose_dir = "/tmp"
+        self.verified = []  # services of each verify_target call, in order
+
+    def verify_target(self, services):
+        """The live containers match the Compose selection (Docker.verify_target
+        refuses otherwise; test_compose_target_env.py covers that)."""
+        self.__dict__.setdefault("verified", []).append(sorted(services))
 
     def compose_services(self):
         result = {n: {"build": {"extra_contexts": [], **spec}, "depends_on": self.deps.get(n, [])} for n, spec in self.services.items()}
@@ -284,6 +296,10 @@ def settings(tmp_path):
         repo_root=tmp_path,
         # TestClient's Host (base_url http://testserver) besides the public URL's.
         allowed_hosts=["controllerd.example", "testserver"],
+        # The owner's deployment: compose with controllerd's environment and
+        # its own file discovery (the default, isolated, refuses actions
+        # without CONTROLLERD_COMPOSE_FILES; test_compose_target_env.py).
+        compose_env_mode="inherit",
     )
 
 

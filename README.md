@@ -36,6 +36,9 @@ the same command the repos' `build.sh` scripts use.
 - The console never rebuilds its own container in place: it starts a
   short-lived helper container from its own image that does it, so the build
   survives the restart.
+- Compose only pulls, builds or recreates when the live containers carry the
+  project, directory and files controllerd is configured for, with a
+  defined environment ("Compose target and environment" under Deploy).
 
 ### How "needs rebuild" is decided
 
@@ -364,6 +367,10 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
+| `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
+| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them) |
+| `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
+| `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode** |
 
 `CONTROLLERD_PUBLIC_URL` must be a root URL (`https://controllerd.example`,
 optionally with a port and a trailing `/`; no path, query or credentials).
@@ -379,6 +386,98 @@ Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
 `CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
 `CONTROLLERD_AI_MAX_PER_CHECK` 0-1000. The host and origin checks are only
 needed by `serve`: the CLI's other commands run without them.
+
+### Compose target and environment
+
+**Upgrading (breaking change).** The default is now
+`CONTROLLERD_COMPOSE_ENV_MODE=isolated`, which needs
+`CONTROLLERD_COMPOSE_FILES` before it pulls, builds or recreates anything.
+An existing install that relies on Compose reading controllerd's own process
+environment (build args, `${VAR}` interpolation from the console's
+variables) or on Compose's native file discovery (`docker-compose.yml` and
+its overrides in `/opt/docker`, `COMPOSE_FILE` in `/opt/docker/.env`) sets
+`CONTROLLERD_COMPOSE_ENV_MODE=inherit` and leaves the project and files
+unset: every docker/compose command then keeps exactly the arguments,
+directory and environment it had (so config hashes and build records stay
+valid).
+
+**Environment.** Every `docker` and `docker compose` command controllerd
+runs (reads, actions, `docker inspect`, the self-update helper's `docker
+run`, its clean-up) gets one environment; git keeps its own (the whole
+process environment). Values are never logged or stored.
+
+- `inherit`: controllerd's whole process environment, with `LC_ALL=C` and
+  the non-interactive git/ssh defaults (as before).
+- `isolated`: only these, when set in controllerd's process environment:
+  `PATH`, `HOME`, `SSH_AUTH_SOCK`; Docker's connection, configuration and
+  platform: `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`,
+  `DOCKER_CERT_PATH`, `DOCKER_TLS_VERIFY`, `DOCKER_TLS`,
+  `DOCKER_API_VERSION`, `DOCKER_DEFAULT_PLATFORM`, `DOCKER_BUILDKIT`,
+  `BUILDKIT_PROGRESS`, `BUILDX_BUILDER`, `BUILDX_CONFIG`; Compose's file,
+  project, env-file, profile and output controls: `COMPOSE_FILE`,
+  `COMPOSE_PROJECT_NAME`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`,
+  `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PARALLEL_LIMIT`,
+  `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_REMOVE_ORPHANS`, `COMPOSE_BAKE`,
+  `COMPOSE_ANSI`, `COMPOSE_PROGRESS`, `COMPOSE_STATUS_STDOUT`. Then the
+  policy's own `LC_ALL` (`C`), `GIT_TERMINAL_PROMPT` and `GIT_SSH_COMMAND`
+  (as git gets them), then the names in
+  `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` that are set. Nothing else: not
+  `TZ`, `HOSTNAME`, `LANG`/`LC_*`, `PYTHON*`, `CONTROLLERD_*`, tokens or
+  any unrelated variable, unless passed through by name. Compose still
+  reads its own `.env` (and `COMPOSE_ENV_FILES`); controllerd's `.env` is
+  never exported to it (it only configures controllerd), and pass-through
+  values come from the process environment only.
+
+The self-update helper gets the console's variables by name (`docker run -e
+NAME`, no value on the command line), these settings included, and applies
+the same policy to its own build.
+
+**Project and files.** With `CONTROLLERD_COMPOSE_PROJECT` set, every compose
+command gets `-p <project>`; with `CONTROLLERD_COMPOSE_FILES`, one `-f <file>`
+per file in order (which also turns off Compose's automatic override files
+and `COMPOSE_FILE`). Commands still run in `CONTROLLERD_COMPOSE_DIR`. Unset:
+no `-p`/`-f`, as before.
+
+**Refusals.** Reads (status, check, the dashboard's refresh) always run. An
+action (update, update all, build, switch, pull, the self-update) refuses,
+with nothing changed (no fetch, merge or switch, no container, record,
+snapshot or state write):
+
+- in isolated mode without `CONTROLLERD_COMPOSE_FILES`, at its start:
+  "CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but
+  CONTROLLERD_COMPOSE_FILES is not set ...: set CONTROLLERD_COMPOSE_FILES to
+  the stack's top-level compose file(s), in order ..., or set
+  CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file
+  discovery". Docker refuses again right before any compose pull/build/up.
+- when the live containers don't match the selection. Checked before the
+  fetch of an update or switch, and again right before every compose
+  pull, build or up (dependencies compose starts along included, and in the
+  console before it launches the self-update helper, which checks again):
+  from `docker inspect` label maps of every container with a compose service
+  label, for the services acted on (one-offs aside), against the project
+  `docker compose config` reports with the same arguments and environment:
+  - each of the project's containers must have
+    `com.docker.compose.project.working_dir` equal to the directory Compose
+    works in: with files set, the first file's directory; without, the
+    compose directory, or, when `COMPOSE_FILE` is set in Compose's
+    environment (the process's or `/opt/docker/.env`, as `docker compose
+    config --environment` reports it), the directory of its first entry
+    (relative to the compose directory; split on `COMPOSE_PATH_SEPARATOR`,
+    `:` by default). Paths compare canonically (symlinks resolved);
+  - with files set, `com.docker.compose.project.config_files` must be
+    exactly that list as Compose joins it (`a.yml,b.yml`); without files it
+    isn't compared (a container started straight from an included file, like
+    one started with `docker compose -f /opt/docker/tfd.yml up`, is fine);
+  - a container of another project with the same service and the same
+    working directory means the selection points at the wrong project;
+  - a service with no container at all is fine (Compose creates it).
+
+  The refusal names the container, the label, what it expected and found,
+  and the setting to fix (`CONTROLLERD_COMPOSE_FILES`,
+  `CONTROLLERD_COMPOSE_PROJECT=<the project found>`,
+  `CONTROLLERD_COMPOSE_DIR`). Anything that can't be read (`docker compose
+  config` fails, `docker inspect` fails for a reason other than a container
+  that just went away) refuses too.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the

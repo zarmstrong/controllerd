@@ -277,6 +277,66 @@ def parse_public_url(raw: str, name: str = "CONTROLLERD_PUBLIC_URL") -> str:
 
 HOST_CHECK_MODES = ("enforce", "report")
 
+# Compose target and environment (composeenv.py).
+COMPOSE_ENV_MODES = ("isolated", "inherit")
+# Names the isolated policy sets itself (composeenv.FORCED): never passed through.
+COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+def parse_compose_env_mode(raw: str, name: str = "CONTROLLERD_COMPOSE_ENV_MODE") -> str:
+    if raw not in COMPOSE_ENV_MODES:
+        raise ConfigError(f"{name} must be one of: {', '.join(COMPOSE_ENV_MODES)}")
+    return raw
+
+
+def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") -> Tuple[str, ...]:
+    """Environment variable names, no duplicates, none the policy forces."""
+    out: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str) or not _ENV_NAME.fullmatch(entry):
+            raise ConfigError(f"{name}[{i}] must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)")
+        if entry in COMPOSE_ENV_FORCED:
+            raise ConfigError(f"{name}[{i}] names {entry}, which the isolated environment sets itself "
+                              f"({', '.join(COMPOSE_ENV_FORCED)} can't be passed through)")
+        if entry in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(entry)
+    return tuple(out)
+
+
+def parse_compose_project(raw: str, name: str = "CONTROLLERD_COMPOSE_PROJECT") -> str:
+    """'' (unset) or a Compose project name."""
+    text = (raw or "").strip()
+    if text and not _PROJECT_NAME.fullmatch(text):
+        raise ConfigError(f"{name} must be a Compose project name: lowercase letters, digits, '-' and '_', "
+                          "starting with a letter or digit")
+    return text
+
+
+def parse_compose_files(entries, name: str = "CONTROLLERD_COMPOSE_FILES") -> Tuple[str, ...]:
+    """Absolute compose file paths, in order (normalized: no '.' or doubled
+    slashes); no relative paths, '..' segments, control characters or
+    duplicates."""
+    out: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str) or not entry:
+            raise ConfigError(f"{name}[{i}] must be a non-empty string")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry):
+            raise ConfigError(f"{name}[{i}] contains a control character")
+        if not entry.startswith("/"):
+            raise ConfigError(f"{name}[{i}] must be an absolute path")
+        if ".." in entry.split("/"):
+            raise ConfigError(f"{name}[{i}] must not contain '..'")
+        if entry.endswith("/"):
+            raise ConfigError(f"{name}[{i}] must name a file, not a directory")
+        path = "/" + os.path.normpath(entry).lstrip("/")
+        if path in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(path)
+    return tuple(out)
+
 
 @dataclass
 class Settings:
@@ -332,8 +392,22 @@ class Settings:
     allowed_origins: Optional[Tuple[Origin, ...]] = None
     # enforce: refuse unlisted Hosts/Origins; report: allow and log aliases.
     host_check_mode: str = "enforce"
+    # The environment docker/compose commands get (composeenv.py): isolated
+    # (an allowlist) or inherit (controllerd's whole process environment).
+    compose_env_mode: str = "isolated"
+    # Names of process variables also handed to compose in isolated mode.
+    compose_env_passthrough: Tuple[str, ...] = ()
+    # `-p <project>` on every compose command; '' = compose's own choice.
+    compose_project: str = ""
+    # `-f <file>` per file, in order; () = compose's own discovery.
+    compose_files: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        # Strict whichever way they arrive (tests construct Settings directly).
+        self.compose_env_mode = parse_compose_env_mode(self.compose_env_mode)
+        self.compose_env_passthrough = parse_compose_passthrough(self.compose_env_passthrough)
+        self.compose_project = parse_compose_project(self.compose_project)
+        self.compose_files = parse_compose_files(self.compose_files)
         # Entries may be given as strings (tests, from_env): normalize them.
         if self.allowed_hosts is not None:
             self.allowed_hosts = parse_allowed_hosts(self.allowed_hosts)
@@ -403,6 +477,9 @@ class Settings:
         _FILE_ENV = _load_env_file(Path(os.environ.get("CONTROLLERD_ENV_FILE", str(REPO_ROOT / ".env"))))
         hosts = _env_json_list("CONTROLLERD_ALLOWED_HOSTS")
         origins = _env_json_list("CONTROLLERD_ALLOWED_ORIGINS")
+        # Unset, empty or [] all mean none.
+        passthrough = _env_json_list("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") or []
+        files = _env_json_list("CONTROLLERD_COMPOSE_FILES") or []
         settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
@@ -429,6 +506,10 @@ class Settings:
             allowed_hosts=parse_allowed_hosts(hosts) if hosts is not None else None,
             allowed_origins=parse_allowed_origins(origins) if origins is not None else None,
             host_check_mode=_env_choice("CONTROLLERD_HOST_CHECK_MODE", "enforce", HOST_CHECK_MODES),
+            compose_env_mode=_env_choice("CONTROLLERD_COMPOSE_ENV_MODE", "isolated", COMPOSE_ENV_MODES),
+            compose_env_passthrough=parse_compose_passthrough(passthrough),
+            compose_project=parse_compose_project(_get("CONTROLLERD_COMPOSE_PROJECT", "")),
+            compose_files=parse_compose_files(files),
         )
         problem = settings._origin_problem()
         if problem:
