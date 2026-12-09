@@ -59,7 +59,9 @@
       if (!p) return;
       // A key typed for the old provider or base URL isn't for this one:
       // it's cleared, never carried to the new server.
-      const moved = provider.value !== p.provider || baseUrl.value.trim().replace(/\/+$/, "") !== p.base_url;
+      // Compared as where requests go (empty = the provider's own API).
+      const target = (prov, base) => (base.trim() || urls[prov] || "").replace(/\/+$/, "");
+      const moved = provider.value !== p.provider || target(provider.value, baseUrl.value) !== target(p.provider, p.base_url);
       if (moved) keyInput.value = "";
       provider.value = p.provider;
       provider.dispatchEvent(new Event("change"));

@@ -249,8 +249,9 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
   `anthropic` speaks Anthropic's Messages API. A reasoning model that refuses
-  `max_tokens`/`temperature` (OpenAI's o-series, GPT-5) is asked again once
-  in the form it takes.
+  `max_tokens`/`temperature` (OpenAI's o-series, GPT-5 and later) is asked
+  again once in the form it takes, with 25,000 tokens for its thinking and
+  the answer (OpenAI's advice; only the tokens generated are billed).
 - **What's sent:** only the compiled changelog (release notes, commit
   subjects, the two versions and the source repo's name), cut to about 24,000
   characters. Never the compose file, `.env` or anything else from the host.

@@ -249,6 +249,26 @@ def test_r1_the_note_doesnt_promise_a_key_the_form_drops():
     assert "key stays" not in out["none"]["note"] and "Check the API key choice" in out["none"]["note"]
 
 
+def test_r2_a_new_key_for_the_same_api_written_out_is_kept():
+    """(r2) The base URL spells out the provider's own API: Fill in for that
+    provider goes to the same place, so a replacement key typed is kept."""
+    out = run_js("""
+      els.ai_base_url.value = "https://api.openai.com/v1/";
+      check(radios[1]); els.ai_api_key.value = "replacement";
+      els.ai_preset.value = "openai"; els["preset-fill"].dispatchEvent(new Event("click"));
+      snap("same");
+      out.key = els.ai_api_key.value;
+    """)
+    assert out["key"] == "replacement" and out["same"]["action"] == "set"
+
+
+def test_r2_openai_reasoning_models_get_the_room_openai_advises(ai_settings):  # noqa: F811
+    """(r2) A reasoning model's thinking counts against max_completion_tokens;
+    OpenAI advises at least 25,000 so it isn't used up before the answer."""
+    _url, _headers, body = summary._request_for(ai_settings, "notes", reasoning=True)
+    assert json.loads(body)["max_completion_tokens"] >= 25000
+
+
 def test_fill_in_keeps_a_key_typed_already():
     out = run_js("""
       check(radios[1]); els.ai_api_key.value = "typed";
