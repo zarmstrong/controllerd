@@ -397,9 +397,13 @@ environment (build args, `${VAR}` interpolation from the console's
 variables) or on Compose's native file discovery (`docker-compose.yml` and
 its overrides in `/opt/docker`, `COMPOSE_FILE` in `/opt/docker/.env`) sets
 `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and leaves the project and files
-unset: every docker/compose command then keeps exactly the arguments,
-directory and environment it had (so config hashes and build records stay
-valid).
+unset: every docker/compose command then keeps the arguments, directory and
+environment it had (so config hashes and build records stay valid), except
+that every `docker compose up` now passes `--remove-orphans=false` (below).
+An install that set `COMPOSE_REMOVE_ORPHANS` (in its environment or in
+`/opt/docker/.env`) to have controllerd's updates clean up orphan containers
+loses that: run `docker compose up -d --remove-orphans` (or `docker compose
+down`) yourself when you want them gone.
 
 **Environment.** Every `docker` and `docker compose` command controllerd
 runs (reads, actions, `docker inspect`, the self-update helper's `docker
@@ -417,8 +421,8 @@ process environment). Values are never logged or stored.
   project, env-file, profile and output controls: `COMPOSE_FILE`,
   `COMPOSE_PROJECT_NAME`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`,
   `COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PROFILES`, `COMPOSE_PARALLEL_LIMIT`,
-  `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_REMOVE_ORPHANS`, `COMPOSE_BAKE`,
-  `COMPOSE_ANSI`, `COMPOSE_PROGRESS`, `COMPOSE_STATUS_STDOUT`. Then the
+  `COMPOSE_IGNORE_ORPHANS`, `COMPOSE_BAKE`, `COMPOSE_ANSI`,
+  `COMPOSE_PROGRESS`, `COMPOSE_STATUS_STDOUT`. Then the
   policy's own `LC_ALL` (`C`), `GIT_TERMINAL_PROMPT` and `GIT_SSH_COMMAND`
   (as git gets them), then the names in
   `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` that are set. Nothing else: not
@@ -437,6 +441,15 @@ command gets `-p <project>`; with `CONTROLLERD_COMPOSE_FILES`, one `-f <file>`
 per file in order (which also turns off Compose's automatic override files
 and `COMPOSE_FILE`). Commands still run in `CONTROLLERD_COMPOSE_DIR`. Unset:
 no `-p`/`-f`, as before.
+
+**Orphans.** controllerd never removes orphan containers (those of services
+no longer in the compose files, finished `docker compose run` containers):
+every `docker compose up` it runs, the self-update helper's included, passes
+`--remove-orphans=false`, which Compose prefers over `COMPOSE_REMOVE_ORPHANS`.
+So `COMPOSE_REMOVE_ORPHANS`, from the environment or a `.env`, is ignored for
+controllerd's commands, in both modes; `COMPOSE_IGNORE_ORPHANS` still
+silences Compose's orphan warning. To clean up orphans, run `docker compose
+up -d --remove-orphans` (or `docker compose down`) yourself.
 
 **Refusals.** Reads (status, check, the dashboard's refresh, `update
 --dry-run`) always run. An action (update, update all, build, switch, pull,
@@ -508,19 +521,12 @@ changed"):
     the same on both sides. Without files it isn't compared (a container
     started straight from an included file, like one started with `docker
     compose -f /opt/docker/tfd.yml up`, is fine);
-  - when `docker compose up` removes orphans (`COMPOSE_REMOVE_ORPHANS`
-    true, as Compose reads it: in the environment controllerd gives it,
-    else in the `.env` Compose reads before choosing its files, the
-    compose directory's or the first `CONTROLLERD_COMPOSE_FILES` file's, or
-    `COMPOSE_ENV_FILES`; `1`, `t` or `true` in any case, as Compose parses
-    it), every container of the project, one-offs aside, counts, also those
-    of services no longer in the compose files, which `up` would remove:
-    each must carry the working directory, and with files set, those of
-    services not in the compose files the `config_files` too. A mismatch
-    refuses, naming the container and that orphan removal is on;
   - a container of another project with the same service and the same
     working directory means the selection points at the wrong project;
-  - a service with no container at all is fine (Compose creates it).
+  - a service with no container at all is fine (Compose creates it);
+  - containers of other services, those of services no longer in the
+    compose files included, aren't checked: `up` leaves them alone (see
+    "Orphans" above).
 
   The refusal names the container, the label, what it expected and found,
   and the setting to fix (`CONTROLLERD_COMPOSE_FILES`,

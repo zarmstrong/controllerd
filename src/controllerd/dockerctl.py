@@ -201,7 +201,7 @@ class Docker:
         self.target = target
         # Services the last verify_target() found matching (None: not run).
         self._verified: Optional[frozenset] = None
-        # Whether the last pull/build/up got past its guard and started.
+        # Whether the last pull/build/up's process was started (procs.stream's on_start).
         self.command_started = False
 
     @classmethod
@@ -259,10 +259,10 @@ class Docker:
         the selection: composeenv.target_problems against the project compose
         resolves with this argv and environment, from `docker inspect` label
         maps. also: services checked stack-wide, every rule but config_files
-        (they are not acted on, so not counted as verified). Every caller
-        goes on to a `docker compose up`, so when that removes orphans
-        (composeenv.orphan_removal) every container of the project is
-        checked too. Read-only; anything it can't read refuses too."""
+        (they are not acted on, so not counted as verified). Containers of
+        other services are left out: controllerd's `up` never removes
+        orphans (composeenv.NO_ORPHAN_REMOVAL). Read-only; anything it can't
+        read refuses too."""
         self._verified = None
         services = sorted(set(services))
         also = sorted(set(also) - set(services))
@@ -297,16 +297,11 @@ class Docker:
 
     def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict) -> None:
         """target_problems for services/also against the config read (data).
-        The working directory and orphan removal follow the env files compose
-        reads before it picks its compose files (composeenv), not `config
-        --environment`."""
-        process_env = self.env()
-        working_dir = composeenv.expected_working_dir(target, self.compose_dir, process_env)
-        orphans = None
-        if composeenv.orphan_removal(self.compose_dir, process_env, target.files):
-            orphans = sorted(data["services"])
+        The working directory follows the env files compose reads before it
+        picks its compose files (composeenv), not `config --environment`."""
+        working_dir = composeenv.expected_working_dir(target, self.compose_dir, self.env())
         problems = composeenv.target_problems(target, data["name"], working_dir, services,
-                                              self._labelled_containers(), also=also, orphans=orphans)
+                                              self._labelled_containers(), also=also)
         if problems:
             raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
 
@@ -579,12 +574,13 @@ class Docker:
         # Compose resolves the tag when it creates the containers; another
         # client retagging meanwhile is caught by the check afterwards.
         scale_args = [a for s, n in sorted((scales or {}).items()) for a in ("--scale", f"{s}={n}")]
-        cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never", *scale_args, "--", *services]
+        cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never", *scale_args,
+               composeenv.NO_ORPHAN_REMOVAL, "--", *services]
         return self._stream(cmd, services, "up", log, cancel)
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # "--" keeps a service name from ever being read as an option.
-        cmd = [*self.compose_argv(), "up", "-d", "--build", "--", *services]
+        cmd = [*self.compose_argv(), "up", "-d", "--build", composeenv.NO_ORPHAN_REMOVAL, "--", *services]
         return self._stream(cmd, services, "up --build", log, cancel)
 
     def build_no_cache(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
@@ -594,13 +590,18 @@ class Docker:
     def _stream(self, cmd: List[str], services: Sequence[str], what: str, log: procs.LogFn,
                 cancel: Optional[procs.CancelToken]) -> int:
         """A compose pull/build/up: guarded, logged (never its environment),
-        streamed. command_started: whether it got past the guard (a refusal,
-        or a cancel during the guard's reads, ran nothing)."""
+        streamed. command_started: whether the compose process was actually
+        started, set by procs.stream right after Popen (inside its deferred-
+        signal window). A refusal, a cancel during the guard's reads or after
+        them but before the start, or a failed start ran nothing."""
         self.command_started = False
         self._guard(services, what, cmd)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
-        self.command_started = True
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env())
+
+        def started() -> None:
+            self.command_started = True
+
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env(), on_start=started)
 
     def own_image(self) -> Optional[str]:
         """Image ID of the container this process runs in (by its hostname)."""

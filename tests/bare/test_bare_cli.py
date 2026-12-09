@@ -81,14 +81,18 @@ class CliDispatch(SandboxTest):
         res = self.box.run("update", "--no-prompt")
         self.assertOk(res)
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), sha)
-        self.assertEqual(self.mutations(), [["compose", "--profile", "*", "up", "-d", "--build", "--", "app"]])
+        # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
+        self.assertEqual(self.mutations(),
+                         [["compose", "--profile", "*", "up", "-d", "--build", "--remove-orphans=false", "--", "app"]])
         built = json.loads((self.box.data / "state.json").read_text())["built"]
         self.assertEqual(built["app"]["sha"], sha)
 
     def test_build(self):
         res = self.box.run("build", "stack", "--services", "web")
         self.assertOk(res)
-        self.assertEqual(self.mutations(), [["compose", "--profile", "*", "up", "-d", "--build", "--", "web"]])
+        # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
+        self.assertEqual(self.mutations(),
+                         [["compose", "--profile", "*", "up", "-d", "--build", "--remove-orphans=false", "--", "web"]])
 
     def test_switch(self):
         self.box.git(self.co, "switch", "-q", "-c", "feature")
@@ -197,10 +201,12 @@ class ComposeTargetEnv(SandboxTest):
         compose = [c for c in calls if c[:1] == ["compose"]]
         prefix = ["compose", "-p", "stack", "-f", self.top, "--profile", "*"]
         self.assertTrue(compose and all(c[:len(prefix)] == prefix for c in compose), compose)
-        self.assertIn(prefix + ["up", "-d", "--build", "--", "app"], compose)
+        # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
+        up = prefix + ["up", "-d", "--build", "--remove-orphans=false", "--", "app"]
+        self.assertIn(up, compose)
         # The live labels were read before the build.
         ps = ["ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.service"]
-        self.assertLess(calls.index(ps), calls.index(prefix + ["up", "-d", "--build", "--", "app"]))
+        self.assertLess(calls.index(ps), calls.index(up))
         self.assertIn("Built and restarted: app", res.stdout)
 
     def test_labels_that_disagree_refuse(self):

@@ -42,9 +42,18 @@ ISOLATED_NAMES: Tuple[str, ...] = (
     "BUILDX_CONFIG",
     # Compose's own file, project, env-file, profile and output controls.
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES",
+    # No COMPOSE_REMOVE_ORPHANS: every `up` passes --remove-orphans=false
+    # (NO_ORPHAN_REMOVAL), which compose's removeOrphansFromEnv prefers.
     "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_PROFILES", "COMPOSE_PARALLEL_LIMIT", "COMPOSE_IGNORE_ORPHANS",
-    "COMPOSE_REMOVE_ORPHANS", "COMPOSE_BAKE", "COMPOSE_ANSI", "COMPOSE_PROGRESS", "COMPOSE_STATUS_STDOUT",
+    "COMPOSE_BAKE", "COMPOSE_ANSI", "COMPOSE_PROGRESS", "COMPOSE_STATUS_STDOUT",
 )
+# Among the options of every `docker compose up` controllerd runs: Compose
+# never removes orphan containers for controllerd. docker/compose's
+# removeOrphansFromEnv returns the flag's value whenever the flag was given,
+# so COMPOSE_REMOVE_ORPHANS (environment or .env) has no effect;
+# resolveIgnoreOrphans errors only when removal is on, so
+# COMPOSE_IGNORE_ORPHANS keeps working.
+NO_ORPHAN_REMOVAL = "--remove-orphans=false"
 # Set by the policy itself, exactly as procs.base_env() sets them (a C
 # locale; git and ssh never prompt); never taken from the pass-through list.
 FORCED: Tuple[str, ...] = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
@@ -172,13 +181,6 @@ def go_parse_bool(value: str) -> Optional[bool]:
     return None
 
 
-def string_to_bool(value: Optional[str]) -> bool:
-    """compose-go's utils.StringToBool (utils/stringutils.go): trimmed and
-    lower-cased, then strconv.ParseBool, errors read as false."""
-    s = (value or "").strip().lower()
-    return go_parse_bool(s) is True
-
-
 def _expand_user(path: str, process_env: Dict[str, str]) -> str:
     """compose's paths.ExpandUser: a leading "~" is os.UserHomeDir() ($HOME;
     unset: the path as it is)."""
@@ -243,13 +245,16 @@ def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Seque
 
 def first_environment(compose_dir: str, process_env: Optional[Dict[str, str]],
                       config_paths: Sequence[str] = ()) -> Dict[str, str]:
-    """compose's project environment right after its first WithEnvFiles /
-    WithDotEnv (toProjectOptions): WithOsEnv (the process environment, which
-    always wins), PWD when the process has none, then the values of
+    """The project environment of docker/compose's toProjectOptions (cmd/
+    compose/compose.go) right after its first cli.WithEnvFiles /
+    cli.WithDotEnv, before WithConfigFileEnv picks the compose files: what
+    file selection (compose_file_dir) reads. cli.WithOsEnv (the process
+    environment, which always wins), PWD when the process has none
+    (toProjectOptions' cli.WithEnv(PWD=os.Getwd())), then the values of
     env_files() for names not already set (dotenv.GetEnvFromFile: later
-    files win among themselves, interpolation looks in the process
-    environment first; Environment.Merge keeps what is set). Values are read
-    with config._load_env_file, controllerd's reader of compose's .env
+    files win among themselves, interpolation looks in this environment,
+    PWD included, first; Environment.Merge keeps what is set). Values are
+    read with config._load_env_file, controllerd's reader of compose's .env
     syntax (what it reads of these files is a few COMPOSE_* names)."""
     from .config import _load_env_file  # (config imports this module)
     from .fsutil import read_text
@@ -272,19 +277,6 @@ def first_environment(compose_dir: str, process_env: Optional[Dict[str, str]],
     for name, value in loaded.items():
         env.setdefault(name, value)
     return env
-
-
-def orphan_removal(compose_dir: str, process_env: Dict[str, str], config_paths: Sequence[str] = ()) -> bool:
-    """Whether `docker compose up` (no --remove-orphans flag) removes orphans:
-    docker/compose's removeOrphansFromEnv, utils.StringToBool of
-    COMPOSE_REMOVE_ORPHANS in its process environment, which
-    setEnvWithDotEnv first completes with the COMPOSE_* names of env_files()
-    the process doesn't have (not the project directory's .env that the
-    parent-directory search or COMPOSE_FILE may pick later: setEnvWithDotEnv
-    stops before those)."""
-    if "COMPOSE_REMOVE_ORPHANS" in process_env:
-        return string_to_bool(process_env["COMPOSE_REMOVE_ORPHANS"])
-    return string_to_bool(first_environment(compose_dir, process_env, config_paths).get("COMPOSE_REMOVE_ORPHANS"))
 
 
 def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = None) -> str:
@@ -350,7 +342,7 @@ def same_files(found: str, files: Sequence[str]) -> bool:
 
 def target_problems(
     target: ComposeTarget, project: str, working_dir: str, services: Sequence[str], containers: Sequence[dict],
-    also: Sequence[str] = (), orphans: Optional[Iterable[str]] = None,
+    also: Sequence[str] = (),
 ) -> List[str]:
     """Why the live containers don't match the selection (empty: they do).
 
@@ -358,7 +350,9 @@ def target_problems(
     name); working_dir: expected_working_dir(); containers: `docker
     inspect` items (Name, Config.Labels) of every container with a compose
     service label, daemon-wide. `docker compose run` one-offs are left out
-    of every rule. For the services acted on (services), every container of
+    of every rule. Containers of other services are not looked at: `up`
+    never removes orphans for controllerd (NO_ORPHAN_REMOVAL), so it leaves
+    them alone. For the services acted on (services), every container of
     the project (running or not) must carry working_dir, and with FILES set,
     config_files naming FILES (same_files); without FILES, config_files is
     not compared (a container started directly from an included file is
@@ -366,34 +360,21 @@ def target_problems(
     with every rule but the config_files one. A container of another
     project with one of these services and the same working directory means
     the selection points at the wrong project. A service with no container
-    at all is fine: compose creates it.
-
-    orphans: when `up` removes orphans (orphan_removal()), every service
-    compose reports now. Then every container of the project counts: the
-    working_dir rule for all of them, and the config_files one also for
-    those of services not reported (the orphans `up` would remove)."""
+    at all is fine: compose creates it."""
     full = set(services)
     wanted = full | set(also)
-    configured = None if orphans is None else set(orphans)
     problems: List[str] = []
     files_label = ",".join(target.files)
     for item in containers:
         labels = (item.get("Config") or {}).get("Labels") or {}
         service = labels.get(SERVICE_LABEL)
-        their_project = labels.get(PROJECT_LABEL, "")
-        orphan_rule = configured is not None and their_project == project and service not in wanted
-        if service not in wanted and not orphan_rule:
+        if service not in wanted:
             continue
         if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
             continue  # `docker compose run`, of any project: up leaves it alone
         name = str(item.get("Name") or item.get("Id") or "?").lstrip("/")
+        their_project = labels.get(PROJECT_LABEL, "")
         their_dir = labels.get(WORKING_DIR_LABEL, "")
-        why = ""
-        if orphan_rule:
-            gone = configured is not None and service not in configured
-            why = (" (checked because orphan removal is on, COMPOSE_REMOVE_ORPHANS: `docker compose up` would "
-                   + ("remove it as an orphan, its service no longer being in the compose files)" if gone else
-                      "treat every container of the project as its own)"))
         if their_project != project:
             if their_dir and _real(their_dir) == working_dir:
                 problems.append(
@@ -406,7 +387,7 @@ def target_problems(
         if not their_dir:
             problems.append(
                 f"container {name} (service {service}) has no {WORKING_DIR_LABEL} label (expected {working_dir}): "
-                f"it was not created by Compose for this selection; recreate it by hand, or fix the selection{why}"
+                "it was not created by Compose for this selection; recreate it by hand, or fix the selection"
             )
         elif _real(their_dir) != working_dir:
             fix = ("set CONTROLLERD_COMPOSE_FILES so its first file is in the directory the stack was started from"
@@ -414,16 +395,15 @@ def target_problems(
                    "set CONTROLLERD_COMPOSE_DIR (or CONTROLLERD_COMPOSE_FILES) to how the stack was started")
             problems.append(
                 f"container {name} (service {service}): label {WORKING_DIR_LABEL} is {their_dir}, expected "
-                f"{working_dir}; {fix}, or CONTROLLERD_COMPOSE_PROJECT if this is another project{why}"
+                f"{working_dir}; {fix}, or CONTROLLERD_COMPOSE_PROJECT if this is another project"
             )
-        compare_files = service in full or (orphan_rule and configured is not None and service not in configured)
-        if target.files and compare_files:
+        if target.files and service in full:
             found = labels.get(CONFIG_FILES_LABEL, "")
             if not same_files(found, target.files):
                 problems.append(
                     f"container {name} (service {service}): label {CONFIG_FILES_LABEL} is {found or '(none)'}, "
                     f"expected {files_label} (CONTROLLERD_COMPOSE_FILES); set CONTROLLERD_COMPOSE_FILES to the "
                     "files it was started with, in order, or leave it unset with "
-                    f"CONTROLLERD_COMPOSE_ENV_MODE=inherit{why}"
+                    "CONTROLLERD_COMPOSE_ENV_MODE=inherit"
                 )
     return problems

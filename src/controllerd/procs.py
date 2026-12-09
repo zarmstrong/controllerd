@@ -502,9 +502,14 @@ def stream(
     cwd: Optional[str] = None,
     cancel: Optional[CancelToken] = None,
     env: Optional[Mapping[str, str]] = None,
+    on_start: Optional[Callable[[], None]] = None,
 ) -> int:
     """Run a command, sending each output line to log. Returns the exit code.
-    env: as for run()."""
+    env: as for run(). on_start: called once the process exists (Popen
+    succeeded), before anything else can raise, inside the window where
+    signals are deferred: a deferred SIGTERM/SIGINT is raised only after it
+    ran, so a caller's "it started" flag never misses a started command. Not
+    called when nothing started (a cancel before the start, Popen failing)."""
     if cancel is not None:
         cancel.check()
     proc: Optional[subprocess.Popen] = None
@@ -520,6 +525,8 @@ def stream(
                 bufsize=0,
                 start_new_session=True,
             )
+            if on_start is not None:
+                on_start()
             if cancel is not None:
                 cancel.attach(proc)
         _Starting.armed()

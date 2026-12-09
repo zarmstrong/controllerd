@@ -31,7 +31,9 @@ PASSTHROUGH = "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH"
 PROJECT = "CONTROLLERD_COMPOSE_PROJECT"
 FILES = "CONTROLLERD_COMPOSE_FILES"
 
-# The isolated allowlist, as issue #12 stage 3a specifies it.
+# The isolated allowlist, as issue #12 stage 3a specifies it, without
+# COMPOSE_REMOVE_ORPHANS: controllerd's `up` always passes
+# --remove-orphans=false, so it would do nothing (review round 3).
 ALLOWLIST = (
     "PATH", "HOME", "SSH_AUTH_SOCK",
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_TLS",
@@ -39,7 +41,7 @@ ALLOWLIST = (
     "BUILDX_CONFIG",
     "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES",
     "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_PROFILES", "COMPOSE_PARALLEL_LIMIT", "COMPOSE_IGNORE_ORPHANS",
-    "COMPOSE_REMOVE_ORPHANS", "COMPOSE_BAKE", "COMPOSE_ANSI", "COMPOSE_PROGRESS", "COMPOSE_STATUS_STDOUT",
+    "COMPOSE_BAKE", "COMPOSE_ANSI", "COMPOSE_PROGRESS", "COMPOSE_STATUS_STDOUT",
 )
 
 
@@ -149,8 +151,10 @@ class Daemon:
             return ok()
         return subprocess.CompletedProcess(cmd, 1, "", f"fake daemon: unexpected {cmd}")
 
-    def stream(self, cmd, log, cwd=None, cancel=None, env=None):
+    def stream(self, cmd, log, cwd=None, cancel=None, env=None, on_start=None):
         self.calls.append(("stream", list(cmd), cwd, env))
+        if on_start is not None:
+            on_start()  # procs.stream's: the process started
         return 0
 
     def kinds(self):
@@ -443,8 +447,11 @@ def test_project_and_files_on_every_compose_command(tmp_path, monkeypatch):
         assert argv[:len(prefix)] == prefix and cwd == str(compose)
     subs = [argv[len(prefix):] for argv, _, _ in calls]
     assert ["pull", "--policy", "always", "--", "app"] in subs
-    assert ["up", "-d", "--no-deps", "--pull", "never", "--", "app"] in subs
-    assert ["build", "--no-cache", "--", "app"] in subs and ["up", "-d", "--build", "--", "app"] in subs
+    # Every `up` passes --remove-orphans=false (review round 3: controllerd
+    # never lets Compose remove orphans).
+    assert ["up", "-d", "--no-deps", "--pull", "never", "--remove-orphans=false", "--", "app"] in subs
+    assert ["build", "--no-cache", "--", "app"] in subs
+    assert ["up", "-d", "--build", "--remove-orphans=false", "--", "app"] in subs
     assert ["config", "--format", "json"] in subs and ["config", "--environment"] in subs
     logged = [line for line in lines if line.startswith("$ ")]
     assert len(logged) == 4
@@ -477,6 +484,16 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
         assert env == procs.base_env()
+    # The actions, exactly. The one deliberate change from the argv before
+    # this stage: every `up` passes --remove-orphans=false (review round 3:
+    # controllerd never lets Compose remove orphans, whatever
+    # COMPOSE_REMOVE_ORPHANS says).
+    assert [c[0][4:] for c in before[5:]] == [
+        ["pull", "--policy", "always", "--", "app"],
+        ["up", "-d", "--no-deps", "--pull", "never", "--remove-orphans=false", "--", "app"],
+        ["build", "--no-cache", "--", "app"],
+        ["up", "-d", "--build", "--remove-orphans=false", "--", "app"],
+    ]
 
 
 # -- isolated without files: refused before anything ------------------------------------

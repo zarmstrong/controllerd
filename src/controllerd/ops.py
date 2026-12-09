@@ -211,7 +211,8 @@ class Ops:
             raise self._refusal(str(exc)) from None
         except BaseException:
             # Cancelled or interrupted: it may have started (counted as a
-            # change), unless Docker says it stopped in the check before it.
+            # change), unless Docker says its process never started (stopped
+            # in the check before it, or cancelled before the start).
             if getattr(self.docker, "command_started", True):
                 self._note_change(kind, f"docker compose {what} {', '.join(names)} (stopped part-way)")
             raise
@@ -834,7 +835,8 @@ class Ops:
             except BaseException:
                 # `up` never started: Docker's last-line refusal (a mismatch,
                 # or a read its check couldn't make), or a cancel before or
-                # during the check or the no-cache build. No container was
+                # during the check, after it but before compose's process
+                # started, or during the no-cache build. No container was
                 # recreated (`build` alone recreates none): the records stand
                 # as they were. Once `up` started, the markers stay.
                 if sum(1 for kind, _ in self._done if kind == UP) == ups_before:

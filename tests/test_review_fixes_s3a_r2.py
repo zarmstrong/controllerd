@@ -4,8 +4,8 @@ each failing on the code under review (42ab4f3) by its behaviour.
 1. the last-line check before a compose command checks what that command
    acts on according to the compose config read then (a depends_on added
    during a long build), not just the names verified earlier;
-2. when `up` removes orphans (COMPOSE_REMOVE_ORPHANS in compose's
-   environment or its .env), every container of the project is checked;
+2. (orphan removal: dropped in review round 3, when controllerd's `up`
+   started passing --remove-orphans=false; see test_review_fixes_s3a_r3.py);
 3. config_files labels compare canonically in both directions;
 4. COMPOSE_FILE selects files only from the environment compose reads
    before it has chosen them (process environment, compose_dir/.env or
@@ -94,42 +94,6 @@ def test_the_last_check_covers_dependencies_added_since_the_first(tmp_path, monk
     assert closure(["up", "-d", "--build", "--", "app"], ["app"],
                    {"app": {"depends_on": ["db"]}, "db": {"network_mode": "service:vpn"}}) == {"app", "db", "vpn"}
     assert closure(["pull", "--policy", "always", "--", "app"], ["app"], daemon.services) == {"app"}
-
-
-# -- 2. orphan removal ------------------------------------------------------------------------
-
-@pytest.mark.parametrize("source", ["environment", "dotenv"])
-def test_orphan_removal_checks_every_container_of_the_project(source, tmp_path, monkeypatch):
-    compose, top = _stack(tmp_path)
-    if source == "environment":
-        monkeypatch.setenv("COMPOSE_REMOVE_ORPHANS", "True")  # in the isolated allowlist
-    else:
-        (compose / ".env").write_text("COMPOSE_REMOVE_ORPHANS=1\n")  # setEnvWithDotEnv copies it
-    d = Docker(compose, ComposeTarget("isolated", (), "stack", (str(top),)))
-    daemon = Daemon(containers=[
-        container("stack-app-1", "app", working_dir=compose, config_files=top),
-        # A service no longer in the compose files, started from another directory.
-        container("stack-legacy-1", "legacy", working_dir="/srv/other", config_files="/srv/other/c.yml"),
-        container("stack-legacy-run-1", "legacy", working_dir="/x", config_files="/x/c.yml", oneoff="True"),
-    ]).install(monkeypatch)
-    with pytest.raises(Exception) as exc:
-        d.verify_target(["app"])
-        raise AssertionError("not refused")
-    msg = str(exc.value)
-    assert isinstance(exc.value, TargetRefused), msg
-    assert "stack-legacy-1" in msg and "orphan" in msg and "COMPOSE_REMOVE_ORPHANS" in msg
-    assert "stack-legacy-run-1" not in msg  # one-offs are never orphans
-    # The guard right before `up` applies it too.
-    daemon.containers[1] = container("stack-legacy-1", "legacy", working_dir=compose, config_files=top)
-    d.verify_target(["app"])
-    daemon.containers[1] = container("stack-legacy-1", "legacy", working_dir=compose, config_files="/srv/x.yml")
-    with pytest.raises(TargetRefused, match="stack-legacy-1.*config_files"):
-        d.up_no_deps(["app"], lambda _l: None)
-    assert "stream" not in daemon.kinds()
-    # The process environment wins over .env, and false/unparsable is off.
-    monkeypatch.setenv("COMPOSE_REMOVE_ORPHANS", "no")
-    d.verify_target(["app"])
-    assert composeenv.string_to_bool(" TRUE ") and not composeenv.string_to_bool("yes")
 
 
 # -- 3. canonical config_files in both directions --------------------------------------------
