@@ -462,10 +462,15 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     verify = ours[5:7]
     daemon.calls.clear()
     before, before_lines = _compose_calls(Docker(compose), daemon, monkeypatch, verify=False)
-    # Reads, then the target check's two compose reads, then the actions.
-    assert [c[0][4:] for c in verify] == [["config", "--format", "json"], ["config", "--environment"]]
-    assert len(ours) == len(before) + 2 == 11
-    assert ours[:5] == before[:5] and ours[7:] == before[5:]
+    # Reads, then the target check's two compose reads, then the actions,
+    # each right after a fresh check of the labels (the same two reads).
+    reads = [["config", "--format", "json"], ["config", "--environment"]]
+    assert [c[0][4:] for c in verify] == reads
+    assert len(ours) == len(before) + 2 + 2 * 4 == 19
+    assert ours[:5] == before[:5]
+    for i in range(4):
+        assert [c[0][4:] for c in ours[7 + 3 * i:9 + 3 * i]] == reads
+        assert ours[9 + 3 * i] == before[5 + i]
     assert our_lines == before_lines
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
@@ -568,6 +573,7 @@ def _target_dirs(tmp_path):
     compose = tmp_path / "docker"
     compose.mkdir()
     top = compose / "docker-compose.yml"
+    top.write_text("services: {}\n")  # compose's file discovery stops here
     return compose, top
 
 
@@ -601,7 +607,8 @@ def test_wrong_working_dir_refuses(tmp_path, monkeypatch):
     msg = str(exc.value)
     assert "container stack-app-1 (service app)" in msg and "com.docker.compose.project.working_dir" in msg
     assert "is /srv/old, expected " + os.path.realpath(compose) in msg and "CONTROLLERD_COMPOSE_FILES" in msg
-    assert "nothing was changed" in msg
+    # What the action had changed is the caller's to say (ops.TargetRefusal).
+    assert "nothing was changed" not in msg and "nothing was changed" in str(TargetRefusal(msg))
 
 
 def test_missing_working_dir_label_refuses(tmp_path, monkeypatch):
@@ -744,10 +751,10 @@ class Mismatched(FakeDocker):
 
     refuse_from = 1
 
-    def verify_target(self, services):
-        super().verify_target(services)
+    def verify_target(self, services, also=()):
+        super().verify_target(services, also)
         if len(self.verified) >= self.refuse_from:
-            raise TargetRefused("the Compose selection doesn't match the running stack; nothing was changed: "
+            raise TargetRefused("the Compose selection doesn't match the running stack: "
                                 "container stack-app-1 (service app): label com.docker.compose.project.working_dir "
                                 "is /srv/old, expected /opt/docker")
 

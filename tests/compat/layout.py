@@ -217,7 +217,7 @@ class HelperDocker:
     def compose_services(self):
         return {"controllerd": {"build": None, "depends_on": []}}
 
-    def verify_target(self, services):
+    def verify_target(self, services, also=()):
         """The console's live container matches the Compose selection (its
         refusals are covered by tests/test_compose_target_env.py)."""
         self.verified.append(sorted(services))

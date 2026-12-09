@@ -245,7 +245,7 @@ class Console:
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
-            repo = ops.find(path)
+            repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
             refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)

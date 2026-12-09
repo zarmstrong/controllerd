@@ -29,6 +29,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   docker/compose command uses (isolated allowlist or inherit, `-p`/`-f`,
   the live-label checks before pull/build/up; stdlib only).
   `dockerctl.Docker.from_settings()` is the only production constructor
+- `src/controllerd/helperenv.py`: the variables the self-update helper
+  doesn't take from the console (shared by `ops.py` and `config.py`; stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
 - `tests/`: pytest; uses temporary git repos and a fake Docker client

@@ -12,6 +12,8 @@ from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
+from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
+from .helperenv import HELPER_SET as _HELPER_SET
 from .procs import CancelToken, LogFn
 from .store import Store
 
@@ -29,10 +31,8 @@ def _changed_after(files: Sequence[str], when: float) -> bool:
 
 SELF_UPDATE_LOGS = 10
 INCOMPLETE = engine.INCOMPLETE
-# The console container's own variables, not the environment it was given.
-_CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
-_HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_SELF_SERVICE",
-               "CONTROLLERD_REPO_ROOT", "CONTROLLERD_IN_CONTAINER"}
+# _CONTAINER_ENV (the console container's own variables, not the environment
+# it was given) and _HELPER_SET (set for the helper itself): helperenv.py.
 
 
 def _helper_env_names() -> List[str]:
@@ -51,15 +51,37 @@ class ActionError(Exception):
     pass
 
 
+# Kinds of change an Ops records (Ops._done), for the refusal's wording.
+GIT, PULL, BUILD, UP = "git", "pull", "build", "up"
+
+
+def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
+    """reason, and what the run had changed when it was refused: nothing, or
+    each change (a checkout moved, a compose command run) and what wasn't."""
+    if not done:
+        return f"{reason}; nothing was changed (no checkout moved; nothing pulled, built or recreated)"
+    kinds = {kind for kind, _ in done}
+    if UP in kinds:
+        rest = "nothing further was pulled, built or recreated"
+    elif kinds & {PULL, BUILD}:
+        rest = "no container was recreated"
+    else:
+        rest = "no container was pulled, built or recreated"
+    return f"{reason}. Changed before this refusal: {'; '.join(text for _, text in done)}; {rest}"
+
+
 class TargetRefusal(ActionError):
     """The Compose selection may not act, or doesn't match the live stack.
-    changed: whether this action had already changed something (a merge or
+    changed: whether this run had already changed something (a merge or
     switch, a compose command) when it was refused; if not, nothing was
-    written either, and callers skip their after-action refresh."""
+    written either, and callers skip their after-action refresh. done: those
+    changes, (kind, text) each; the message names them (refusal_message)."""
 
-    def __init__(self, message: str, changed: bool = False) -> None:
-        super().__init__(message)
-        self.changed = changed
+    def __init__(self, reason: str, changed: bool = False, done: Sequence[tuple] = ()) -> None:
+        self.reason = reason
+        self.done = tuple(done)
+        self.changed = bool(changed or self.done)
+        super().__init__(refusal_message(reason, self.done))
 
 
 def unchanged_refusal(exc: BaseException) -> bool:
@@ -106,11 +128,22 @@ class Ops:
         self.defer_self_update = False
         self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
         self._changed = False  # a merge/switch or compose command ran (see TargetRefusal)
+        self._done: List[tuple] = []  # what changed, (kind, text) each: refusals name it
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
         """require_actions() for this Ops' settings (see there)."""
-        require_actions(self.settings, changed=self._changed)
+        refused = ComposeTarget.from_settings(self.settings).actions_refused()
+        if refused:
+            raise self._refusal(refused)
+
+    def _refusal(self, reason: str) -> TargetRefusal:
+        """A TargetRefusal saying what this run had changed by now."""
+        return TargetRefusal(reason, changed=self._changed, done=self._done)
+
+    def _note_change(self, kind: str, text: str) -> None:
+        self._changed = True
+        self._done.append((kind, text))
 
     def _closure(self, names: Sequence[str], services: Optional[dict] = None) -> List[str]:
         """names and everything compose starts or builds along: depends_on
@@ -127,26 +160,58 @@ class Ops:
                     stack.append(dep)
         return sorted(seen)
 
-    def _verify_target(self, names: Sequence[str]) -> None:
+    def _verify_target(self, names: Sequence[str], also: Sequence[str] = ()) -> None:
         """Before compose pulls, builds or recreates names: the live containers
-        must match the Compose selection (Docker.verify_target). Read-only;
-        a refusal names the container, the label and the fix."""
+        must match the Compose selection (Docker.verify_target; also: checked
+        stack-wide, see there). Read-only; a refusal names the container,
+        the label and the fix."""
         self.require_actions()
         self.cancel.check()
         try:
-            self.docker.verify_target(sorted(set(names)))
+            if also:
+                self.docker.verify_target(sorted(set(names)), also=sorted(set(also)))
+            else:
+                self.docker.verify_target(sorted(set(names)))
         except TargetRefused as exc:
-            raise TargetRefusal(str(exc), changed=self._changed) from None
+            raise self._refusal(str(exc)) from None
         except DockerError as exc:
-            raise TargetRefusal(f"can't verify the Compose target: {exc}", changed=self._changed) from None
+            raise self._refusal(f"can't verify the Compose target: {exc}") from None
 
-    def _compose_action(self, run: Callable[[], int]) -> int:
+    def verify_repo(self, repo: RepoInfo) -> None:
+        """The repo's services, and what compose starts or builds along, must
+        match the selection: before an action on it fetches or changes anything."""
+        self._verify_target(self._closure([s.name for s in repo.services]))
+
+    def verify_stack(self) -> None:
+        """Before update / update-all fetch: every service compose reports must
+        match the selection (the project, working directory and label rules;
+        with CONTROLLERD_COMPOSE_FILES, config_files too for every service an
+        update could act on: the discovered repos' services and what compose
+        starts or builds along). A selection naming a project with no
+        containers, beside the stack's, refuses here instead of finding
+        nothing to update. Read-only."""
+        self.require_actions()
+        self.cancel.check()
+        try:
+            repos = self.repos(refresh=True)
+        except DockerError as exc:
+            raise self._refusal(f"can't verify the Compose target: {exc}") from None
+        services = self._services or {}
+        acted = self._closure([s.name for r in repos for s in r.services], services)
+        self._verify_target(acted, also=sorted(services))
+
+    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int]) -> int:
         """A compose pull/build/up; Docker's last-line refusal as a TargetRefusal."""
+        what = {PULL: "pulled images for", BUILD: "built images (no cache) for", UP: "ran up for"}[kind]
         try:
             code = run()
         except TargetRefused as exc:
-            raise TargetRefusal(str(exc), changed=self._changed) from None
-        self._changed = True
+            raise self._refusal(str(exc)) from None
+        except BaseException:
+            # Cancelled or interrupted: it may have started (counted as a change).
+            self._note_change(kind, f"docker compose {what} {', '.join(names)} (stopped part-way)")
+            raise
+        self._note_change(kind, f"docker compose {what} {', '.join(names)}")
         return code
 
     # -- discovery ------------------------------------------------------------
@@ -167,6 +232,17 @@ class Ops:
             if len(hits) > 1:
                 raise ActionError(f"{ref!r} is ambiguous: " + ", ".join(h.name for h in hits))
         raise ActionError(f"{ref!r} is not a repo with running source-built services")
+
+    def find_for_action(self, ref: str) -> RepoInfo:
+        """find() for an action (build, switch, a console repo job). A repo
+        it can't find may be the selection's doing (a project with no
+        containers beside the stack's): the stack check then refuses with
+        that reason instead."""
+        try:
+            return self.find(ref)
+        except ActionError:
+            self.verify_stack()
+            raise
 
     def fetched_ok(self, path: str) -> bool:
         """Whether this Ops fetched the repo successfully."""
@@ -287,7 +363,7 @@ class Ops:
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
-        code = self._compose_action(lambda: self.docker.pull(names, self.log, cancel=self.cancel))
+        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel))
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
@@ -318,7 +394,7 @@ class Ops:
                   for n in names}
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
-        code = self._compose_action(lambda: self.docker.up_no_deps(
+        code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
             names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}))
         if code != 0:
             self.log(f"docker compose exited with {code}")
@@ -745,10 +821,11 @@ class Ops:
                 )
             try:
                 if with_secrets:
-                    code = self._compose_action(
-                        lambda: self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel))
+                    code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
+                        with_secrets, self.log, cancel=self.cancel))
                 if code == 0:
-                    code = self._compose_action(lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
+                    code = self._compose_action(
+                        UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
             except TargetRefusal:
                 # Docker's last-line refusal (not reached when the check
                 # above passed): no container was recreated (a refused
@@ -929,7 +1006,13 @@ class Ops:
         target = st.remote_head or self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {target}")
         self._changed = True  # (a failed merge may have changed files too)
-        out = git.mutate("merge", "--ff-only", "--quiet", target)
+        short = st.remote_head[:10] if st.remote_head else target
+        try:
+            out = git.mutate("merge", "--ff-only", "--quiet", target)
+        except BaseException:
+            self._note_change(GIT, f"{st.name}: a fast-forward of the checkout to {short} was started and failed")
+            raise
+        self._note_change(GIT, f"{st.name}: the checkout was fast-forwarded to {short}")
         if out:
             self.log(out)
 
@@ -949,7 +1032,7 @@ class Ops:
         self.cancel.check()
         # Before the fetch and merge: a selection that doesn't match the live
         # containers refuses with the checkout untouched (build checks again).
-        self._verify_target(self._closure([s.name for s in repo.services]))
+        self.verify_repo(repo)
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -995,7 +1078,7 @@ class Ops:
         """Check out main/master, fast-forward it and rebuild every running service."""
         self.require_actions()
         self.cancel.check()
-        self._verify_target(self._closure([s.name for s in repo.services]))  # as in update()
+        self.verify_repo(repo)  # as in update()
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -1037,7 +1120,14 @@ class Ops:
             # (and a retry takes the already-on-default path).
             with procs._Shield():
                 self._changed = True  # (a failed switch may have changed files too)
-                git.mutate(*cmd, timeout=left())
+                try:
+                    git.mutate(*cmd, timeout=left())
+                except BaseException:
+                    self._note_change(GIT, f"{repo.name}: a switch of the checkout to {branch} was started and failed")
+                    raise
+                at = (local or st.remote_head or "")[:10]  # an existing branch: its own commit
+                self._note_change(GIT, f"{repo.name}: the checkout was switched from "
+                                       f"{st.branch or 'a detached HEAD'} to {branch}" + (f" at {at}" if at else ""))
                 if not local:
                     # Part of the switch: done even if a cancel arrived meanwhile.
                     remote = self.settings.remote
@@ -1080,7 +1170,9 @@ class Ops:
         Repos on other branches are left alone on purpose; repos that couldn't
         be checked (fetch or git errors) count as failures.
         """
-        self.require_actions()  # before the check's fetch
+        # Before the check's fetch: the whole stack must match the selection
+        # (refused, nothing is fetched, recorded or saved).
+        self.verify_stack()
         snap = self.check(fetch=True)
         results = []
         console_repo = self.settings.self_service

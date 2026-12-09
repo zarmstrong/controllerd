@@ -205,12 +205,16 @@ class ComposeTargetEnv(SandboxTest):
 
     def test_labels_that_disagree_refuse(self):
         head = self.box.git(self.co, "rev-parse", "HEAD")
+        remote = self.box.git(self.co, "rev-parse", "refs/remotes/origin/main")
         self.box.push("app/x.txt", "new\n")
         elsewhere = str(self.box.tmp / "elsewhere" / "docker-compose.yml")
         res = self.box.run("update", "--no-prompt", CONTROLLERD_COMPOSE_FILES=json.dumps([elsewhere]), **self.isolated)
         self.assertOk(res, 1)
-        self.assertIn("com.docker.compose.project.working_dir", res.stdout)
+        # The whole stack is checked before the fetch: the update itself is refused.
+        self.assertIn("com.docker.compose.project.working_dir", res.stderr)
+        self.assertIn("nothing was changed", res.stderr)
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "refs/remotes/origin/main"), remote)
         res = self.box.run("build", "stack", "--services", "app", CONTROLLERD_COMPOSE_PROJECT="other",
                            CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]), **self.isolated)
         self.assertOk(res, 1)

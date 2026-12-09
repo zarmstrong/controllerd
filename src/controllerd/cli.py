@@ -143,11 +143,15 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     ops.defer_self_update = True
     failures = 0
-    interrupted = False
+    interrupted = refused = False
     if not args.dry_run:
         require_actions(settings)  # before the check's fetch (a dry run only reads)
     with store.run_lock(timeout=args.wait_lock):
         try:
+            if not args.dry_run:
+                # The whole stack against the selection, before the check
+                # fetches, records or saves anything (Ops.update_all too).
+                ops.verify_stack()
             snap = ops.check(fetch=True)
             statuses = [engine.status_from_dict(r) for r in snap["repos"]]
             auto = [s for s in statuses if s.auto]
@@ -207,13 +211,17 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
             raise
+        except ActionError as exc:
+            refused = unchanged_refusal(exc)
+            raise
         finally:
             # Still under the run lock: a check started after this action
             # must not be outdated by it. After Ctrl-C or SIGTERM only the
             # quick part: no new git or compose work once asked to stop.
+            # Refused before it changed anything: nothing to refresh.
             if interrupted:
                 _outdate_quickly(store)
-            else:
+            elif not refused:
                 _after_action(ops, store, None)
     return 1 if failures else 0
 
@@ -263,7 +271,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             return 1
         require_actions(settings)  # before discovery (the self-update helper's build included)
         try:
-            repo = ops.find(args.repo)
+            repo = ops.find_for_action(args.repo)
             services = args.services.split(",") if args.services else None
             try:
                 built = ops.build(repo, services, require_clean=args.require_clean,
@@ -275,6 +283,9 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             return 0 if built else 1
         except (KeyboardInterrupt, SystemExit):
             interrupted = True
+            raise
+        except ActionError as exc:
+            refused = unchanged_refusal(exc)
             raise
         finally:
             # Still under the run lock: a check started after this action
@@ -293,7 +304,8 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
     require_actions(settings)  # before the status's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
-            repo = ops.find(args.repo)
+            repo = ops.find_for_action(args.repo)
+            ops.verify_repo(repo)  # before the status's fetch (switch checks again)
             st = ops.status(repo)
             if not args.yes and sys.stdin.isatty():
                 if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
@@ -329,6 +341,9 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
     with store.run_lock(timeout=args.wait_lock):
         try:
             if not store.snapshot():
+                # As before update: the whole stack, before a first check
+                # fetches and saves (pull_images checks its services again).
+                ops.verify_stack()
                 ops.check(fetch=True)
             row = ops.find_image(args.image)
             if not args.yes:

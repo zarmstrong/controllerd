@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from .composeenv import ISOLATED_NAMES
 from .fsutil import read_text
+from .helperenv import CONTAINER_ENV, HELPER_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
 
 # src/controllerd/config.py -> the repository root
@@ -281,6 +283,11 @@ HOST_CHECK_MODES = ("enforce", "report")
 COMPOSE_ENV_MODES = ("isolated", "inherit")
 # Names the isolated policy sets itself (composeenv.FORCED): never passed through.
 COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
+# Names whose value differs between the console and its self-update helper
+# (helperenv.py): never passed through. Allowlisted ones (PATH, HOME) are
+# accepted: the isolated environment has them anyway, so naming them changes
+# nothing.
+COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted((CONTAINER_ENV | HELPER_SET) - set(ISOLATED_NAMES)))
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -300,6 +307,12 @@ def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASS
         if entry in COMPOSE_ENV_FORCED:
             raise ConfigError(f"{name}[{i}] names {entry}, which the isolated environment sets itself "
                               f"({', '.join(COMPOSE_ENV_FORCED)} can't be passed through)")
+        if entry in COMPOSE_ENV_HELPER_DIFFERS:
+            raise ConfigError(
+                f"{name}[{i}] names {entry}, which differs between the console and its self-update helper (the "
+                "helper container has its own, or controllerd sets it for the helper), so a console build and a "
+                f"self-update build would see different values; these can't be passed through: "
+                f"{', '.join(COMPOSE_ENV_HELPER_DIFFERS)}")
         if entry in out:
             raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
         out.append(entry)

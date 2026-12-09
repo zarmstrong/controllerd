@@ -76,10 +76,9 @@ def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
 FILES_REFUSAL = (
     "CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but CONTROLLERD_COMPOSE_FILES is not set, so "
     "Compose would find its files on its own, with an environment that may not be the one the stack was "
-    "started with; not pulling, building or recreating anything. Set CONTROLLERD_COMPOSE_FILES to the "
-    "stack's top-level compose file(s), in order (a JSON array of absolute paths), or set "
-    "CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file discovery and controllerd's process "
-    "environment. Status and checks still work"
+    "started with. Set CONTROLLERD_COMPOSE_FILES to the stack's top-level compose file(s), in order (a JSON "
+    "array of absolute paths), or set CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file "
+    "discovery and controllerd's process environment. Status and checks still work"
 )
 
 
@@ -122,49 +121,109 @@ def _real(path: str) -> str:
     return os.path.realpath(path) if path else ""
 
 
-def compose_file_dir(compose_dir: str, compose_env: Dict[str, str]) -> str:
-    """The directory compose works in without -f: compose_dir, or, when
-    COMPOSE_FILE is set in compose's environment (the process environment
-    it gets, or the .env file in compose_dir; `config --environment` reports
-    both), the directory of its first entry, relative to compose_dir (the
-    directory compose runs in). Entries are separated by
-    COMPOSE_PATH_SEPARATOR, ':' by default (Linux)."""
-    files = (compose_env.get("COMPOSE_FILE") or "").strip()
-    if not files:
-        return compose_dir
-    sep = compose_env.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-    first = next((f for f in files.split(sep) if f.strip()), "")
-    if not first:
-        return compose_dir
-    return os.path.dirname(os.path.join(compose_dir, first.strip()))
+# compose-go's cli/options.go DefaultFileNames: what compose looks for, in
+# order of preference, when neither -f nor COMPOSE_FILE names its files.
+DEFAULT_FILE_NAMES: Tuple[str, ...] = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 
 
-def expected_working_dir(target: ComposeTarget, compose_dir: str, compose_env: Optional[Dict[str, str]]) -> str:
+def _getwd(cwd: str, process_env: Optional[Dict[str, str]]) -> str:
+    """os.Getwd() in compose's process, which runs in cwd: $PWD when it is
+    an absolute path to that same directory, otherwise the physical path."""
+    pwd = (process_env or {}).get("PWD") or ""
+    try:
+        if os.path.isabs(pwd) and os.path.samefile(pwd, cwd):
+            return os.path.normpath(pwd)
+    except OSError:
+        pass
+    return os.path.realpath(cwd)
+
+
+def _remote(entry: str) -> bool:
+    """A file compose's remote resource loaders (git, oci) would take: a URL
+    or an scp-style git address (an approximation of their Accept())."""
+    return "://" in entry or entry.startswith("git@")
+
+
+def _found(path: str) -> bool:
+    try:
+        os.stat(path)  # findFiles: any os.Stat success counts
+    except OSError:
+        return False
+    return True
+
+
+def compose_file_dir(compose_dir: str, compose_env: Dict[str, str],
+                     process_env: Optional[Dict[str, str]] = None) -> str:
+    """The project working directory compose resolves without -f, ported
+    from compose-go (cli/options.go) as `docker compose` runs it in
+    compose_dir:
+
+    - WithConfigFileEnv: COMPOSE_FILE (in compose's environment: the process
+      environment it gets, or the .env file; `config --environment` reports
+      both) set means its entries, split on COMPOSE_PATH_SEPARATOR (default
+      os.pathsep), are the files; acceptComposeFile makes a local entry
+      absolute against the process's working directory (filepath.Abs).
+      GetWorkingDir then takes the directory of the first entry that is not
+      "-" (stdin); a remote one first, or none, means the working directory.
+    - Otherwise WithDefaultConfigPath: from the working directory upwards to
+      the root, the first directory where findFiles finds one of
+      DEFAULT_FILE_NAMES; GetWorkingDir is that file's directory. Nothing
+      found: the working directory itself.
+
+    process_env: the environment compose's process gets (os.Getwd may
+    answer $PWD)."""
+    cwd = _getwd(compose_dir, process_env)
+    if "COMPOSE_FILE" in compose_env:  # WithConfigFileEnv
+        sep = compose_env.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
+        for entry in compose_env["COMPOSE_FILE"].split(sep):  # GetWorkingDir
+            if entry == "-":
+                continue
+            if _remote(entry):
+                break
+            # filepath.Abs: joined to the working directory and cleaned.
+            return os.path.dirname(os.path.normpath(os.path.join(cwd, entry)))
+        return cwd
+    pwd = cwd  # WithDefaultConfigPath
+    while True:
+        if any(_found(os.path.join(pwd, name)) for name in DEFAULT_FILE_NAMES):  # findFiles
+            return pwd
+        parent = os.path.dirname(pwd)
+        if parent == pwd:
+            return cwd
+        pwd = parent
+
+
+def expected_working_dir(target: ComposeTarget, compose_dir: str, compose_env: Optional[Dict[str, str]],
+                         process_env: Optional[Dict[str, str]] = None) -> str:
     """The working_dir label compose gives the containers it creates for this
     selection, canonicalised: the first file's directory with FILES set,
     otherwise compose_file_dir()."""
     if target.files:
         return _real(os.path.dirname(target.files[0]))
-    return _real(compose_file_dir(compose_dir, compose_env or {}))
+    return _real(compose_file_dir(compose_dir, compose_env or {}, process_env))
 
 
 def target_problems(
     target: ComposeTarget, project: str, working_dir: str, services: Sequence[str], containers: Sequence[dict],
+    also: Sequence[str] = (),
 ) -> List[str]:
     """Why the live containers don't match the selection (empty: they do).
 
     project: the effective project (`config --format json`'s top-level
     name); working_dir: expected_working_dir(); containers: `docker
     inspect` items (Name, Config.Labels) of every container with a compose
-    service label. For the services acted on, every container of the
-    project (running or not; `docker compose run` one-offs excluded) must
-    carry working_dir, and with FILES set, config_files equal to FILES as
-    compose joins them; without FILES, config_files is not compared (a
-    container started directly from an included file is fine). A container
+    service label, daemon-wide. `docker compose run` one-offs are left out
+    of every rule. For the services acted on (services), every container of
+    the project (running or not) must carry working_dir, and with FILES set,
+    config_files equal to FILES as compose joins them; without FILES,
+    config_files is not compared (a container started directly from an
+    included file is fine). also: services checked stack-wide (before an
+    update fetches), with every rule but the config_files one. A container
     of another project with one of these services and the same working
     directory means the selection points at the wrong project. A service
     with no container at all is fine: compose creates it."""
-    wanted = set(services)
+    full = set(services)
+    wanted = full | set(also)
     problems: List[str] = []
     files_label = ",".join(target.files)
     files_label_real = ",".join(_real(f) for f in target.files)
@@ -173,10 +232,11 @@ def target_problems(
         service = labels.get(SERVICE_LABEL)
         if service not in wanted:
             continue
+        if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
+            continue  # `docker compose run`, of any project: up leaves it alone
         name = str(item.get("Name") or item.get("Id") or "?").lstrip("/")
         their_project = labels.get(PROJECT_LABEL, "")
         their_dir = labels.get(WORKING_DIR_LABEL, "")
-        oneoff = str(labels.get(ONEOFF_LABEL, "")).lower() == "true"
         if their_project != project:
             if their_dir and _real(their_dir) == working_dir:
                 problems.append(
@@ -185,8 +245,6 @@ def target_problems(
                     f"selection resolves to project {project!r}: it points at the wrong project. Set "
                     f"CONTROLLERD_COMPOSE_PROJECT={their_project} if that is the stack controllerd manages"
                 )
-            continue
-        if oneoff:
             continue
         if not their_dir:
             problems.append(
@@ -201,7 +259,7 @@ def target_problems(
                 f"container {name} (service {service}): label {WORKING_DIR_LABEL} is {their_dir}, expected "
                 f"{working_dir}; {fix}, or CONTROLLERD_COMPOSE_PROJECT if this is another project"
             )
-        if target.files:
+        if target.files and service in full:
             found = labels.get(CONFIG_FILES_LABEL, "")
             if found not in (files_label, files_label_real):
                 problems.append(

@@ -219,11 +219,13 @@ class FakeDocker:
         self.build_code = 0
         self.compose_dir = "/tmp"
         self.verified = []  # services of each verify_target call, in order
+        self.verified_also = []  # and the services it checked stack-wide (also=)
 
-    def verify_target(self, services):
+    def verify_target(self, services, also=()):
         """The live containers match the Compose selection (Docker.verify_target
         refuses otherwise; test_compose_target_env.py covers that)."""
         self.__dict__.setdefault("verified", []).append(sorted(services))
+        self.__dict__.setdefault("verified_also", []).append(sorted(also))
 
     def compose_services(self):
         result = {n: {"build": {"extra_contexts": [], **spec}, "depends_on": self.deps.get(n, [])} for n, spec in self.services.items()}

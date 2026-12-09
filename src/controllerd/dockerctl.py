@@ -71,7 +71,8 @@ class DockerError(Exception):
 
 class TargetRefused(DockerError):
     """The Compose selection doesn't match the live project (or may not be
-    used for actions at all): nothing was pulled, built or recreated."""
+    used for actions at all): the compose command was not run. What the
+    action had already done is for its caller to say (ops.TargetRefusal)."""
 
 
 def parse_docker_time(value: str) -> Optional[float]:
@@ -149,30 +150,38 @@ class Docker:
 
     def _guard(self, services: Sequence[str], what: str) -> None:
         """Right before compose pulls, builds or recreates: the selection may
-        act, and verify_target() covered these services (callers verify
-        before they change anything; this is the last line)."""
+        act, verify_target() covered these services (callers verify before
+        they change anything), and the live labels still match: read again
+        now, for these services and those the caller verified with them
+        (another client may have recreated a container since, say during a
+        long build). Fails closed: services nobody verified are refused."""
         if self.target is None:
             return
         refused = self.target.actions_refused()
         if refused:
             raise TargetRefused(refused)
-        missing = sorted(set(services) - (self._verified or frozenset()))
+        verified = self._verified or frozenset()
+        missing = sorted(set(services) - verified)
         if missing:
             raise TargetRefused(f"not running docker compose {what}: the live containers of "
                                 f"{', '.join(missing)} were not checked against the Compose selection first")
+        self.verify_target(sorted(verified | set(services)))
 
-    def verify_target(self, services: Sequence[str]) -> None:
+    def verify_target(self, services: Sequence[str], also: Sequence[str] = ()) -> None:
         """Refuse (TargetRefused) unless the live containers of services match
         the selection: composeenv.target_problems against the project compose
         resolves with this argv and environment, from `docker inspect` label
-        maps. Read-only; anything it can't read refuses too."""
+        maps. also: services checked stack-wide, every rule but config_files
+        (they are not acted on, so not counted as verified). Read-only;
+        anything it can't read refuses too."""
         self._verified = None
         services = sorted(set(services))
+        also = sorted(set(also) - set(services))
         target = self.target or ComposeTarget()
         refused = target.actions_refused()
         if refused:
             raise TargetRefused(refused)
-        if not services:
+        if not services and not also:
             self._verified = frozenset()
             return
         res = self._compose("config", "--format", "json")
@@ -187,11 +196,11 @@ class Docker:
         if not project:
             raise TargetRefused("can't verify the Compose target: docker compose config reported no project name")
         compose_env = None if target.files else self.compose_env()
-        working_dir = composeenv.expected_working_dir(target, self.compose_dir, compose_env)
-        problems = composeenv.target_problems(target, project, working_dir, services, self._labelled_containers())
+        working_dir = composeenv.expected_working_dir(target, self.compose_dir, compose_env, self.env())
+        problems = composeenv.target_problems(target, project, working_dir, services, self._labelled_containers(),
+                                              also=also)
         if problems:
-            raise TargetRefused("the Compose selection doesn't match the running stack; nothing was changed: "
-                                + "; ".join(problems))
+            raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
         self._verified = frozenset(services)
 
     def _labelled_containers(self) -> List[dict]:

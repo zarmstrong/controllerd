@@ -368,7 +368,7 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
-| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them) |
+| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper); `PATH` and `HOME` are accepted (allowlisted anyway) |
 | `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
 | `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode** |
 
@@ -438,10 +438,11 @@ per file in order (which also turns off Compose's automatic override files
 and `COMPOSE_FILE`). Commands still run in `CONTROLLERD_COMPOSE_DIR`. Unset:
 no `-p`/`-f`, as before.
 
-**Refusals.** Reads (status, check, the dashboard's refresh) always run. An
-action (update, update all, build, switch, pull, the self-update) refuses,
-with nothing changed (no fetch, merge or switch, no container, record,
-snapshot or state write):
+**Refusals.** Reads (status, check, the dashboard's refresh, `update
+--dry-run`) always run. An action (update, update all, build, switch, pull,
+the self-update) refuses, with nothing changed (no fetch, merge or switch,
+no container, record, snapshot or state write), and says so ("nothing was
+changed"):
 
 - in isolated mode without `CONTROLLERD_COMPOSE_FILES`, at its start:
   "CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but
@@ -449,25 +450,49 @@ snapshot or state write):
   the stack's top-level compose file(s), in order ..., or set
   CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file
   discovery". Docker refuses again right before any compose pull/build/up.
-- when the live containers don't match the selection. Checked before the
-  fetch of an update or switch, and again right before every compose
-  pull, build or up (dependencies compose starts along included, and in the
-  console before it launches the self-update helper, which checks again):
-  from `docker inspect` label maps of every container with a compose service
-  label, for the services acted on (one-offs aside), against the project
-  `docker compose config` reports with the same arguments and environment:
+- when the live containers don't match the selection. Checked:
+  - for the whole stack before `controllerd update` (not `--dry-run`) and
+    the console's "update all" fetch anything, and before `controllerd
+    pull`'s first check when there is no snapshot yet: every service
+    `docker compose config` reports. A selection that names a project with
+    no containers, next to the stack's own from the same directory, refuses
+    here rather than finding nothing to update (a new stack with no
+    containers at all is fine). `config_files` (below) is compared there for
+    the services an update could act on: the discovered repos' services and
+    what compose starts or builds along;
+  - for a repo's services and what compose starts or builds along, before
+    an update or switch of it fetches (`controllerd switch` included, before
+    it shows the branch), and before a build writes anything; a `build`,
+    `switch` or console action whose repo isn't found checks the whole stack
+    first, so a wrong project is named as such;
+  - again, read fresh, right before every compose pull, build and up, for
+    that command's services and those the action checked with them (another
+    client may have recreated a container meanwhile, say during a long
+    `build --no-cache`; about 1.5s per command on a 70-service stack), and
+    in the console before it launches the self-update helper, which checks
+    again.
+
+  From `docker inspect` label maps of every container with a compose
+  service label, daemon-wide (`docker compose run` one-offs of any project
+  left out of every rule), against the project `docker compose config`
+  reports with the same arguments and environment:
   - each of the project's containers must have
     `com.docker.compose.project.working_dir` equal to the directory Compose
-    works in: with files set, the first file's directory; without, the
-    compose directory, or, when `COMPOSE_FILE` is set in Compose's
-    environment (the process's or `/opt/docker/.env`, as `docker compose
-    config --environment` reports it), the directory of its first entry
-    (relative to the compose directory; split on `COMPOSE_PATH_SEPARATOR`,
-    `:` by default). Paths compare canonically (symlinks resolved);
+    works in. With files set: the first file's directory. Without, as
+    compose-go resolves it, with the compose directory as its working
+    directory: when `COMPOSE_FILE` is set in Compose's environment (the
+    process's or `/opt/docker/.env`, as `docker compose config
+    --environment` reports it), the directory of its first entry that isn't
+    `-` (split on `COMPOSE_PATH_SEPARATOR`, `:` by default; relative entries
+    against the compose directory); otherwise the first directory, from
+    the compose directory up to `/`, holding `compose.yaml`, `compose.yml`,
+    `docker-compose.yml` or `docker-compose.yaml` (none anywhere: the compose
+    directory). Paths compare canonically (symlinks resolved);
   - with files set, `com.docker.compose.project.config_files` must be
-    exactly that list as Compose joins it (`a.yml,b.yml`); without files it
-    isn't compared (a container started straight from an included file, like
-    one started with `docker compose -f /opt/docker/tfd.yml up`, is fine);
+    exactly that list as Compose joins it (`a.yml,b.yml`) for the services
+    acted on; without files it isn't compared (a container started straight
+    from an included file, like one started with `docker compose -f
+    /opt/docker/tfd.yml up`, is fine);
   - a container of another project with the same service and the same
     working directory means the selection points at the wrong project;
   - a service with no container at all is fine (Compose creates it).
@@ -478,6 +503,13 @@ snapshot or state write):
   `CONTROLLERD_COMPOSE_DIR`). Anything that can't be read (`docker compose
   config` fails, `docker inspect` fails for a reason other than a container
   that just went away) refuses too.
+
+  A refusal after the action already changed something (an update's
+  fast-forward, a switch, a compose pull or a `build --no-cache` before the
+  `up` was refused) says what: "Changed before this refusal: \<repo>: the
+  checkout was fast-forwarded to \<commit>; no container was pulled, built or
+  recreated" (or "no container was recreated" after a pull or build). The
+  CLI and the console show the same text, and the dashboard is refreshed.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the
