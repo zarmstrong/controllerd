@@ -568,18 +568,24 @@ changed"):
   put back as they were (likewise when the job is cancelled before `up`
   started: `build --no-cache` alone recreates no container).
 
-  A refusal after the action already changed something (a check's fetches
-  and the status snapshot it saved, with any assumed build records, say
-  before `controllerd pull`'s first check was followed by a refused pull; a
-  repo's fetch before an update or switch; an update's fast-forward, a
-  switch, a compose pull or a `build --no-cache` before the `up` was
-  refused) says what: "Changed before this refusal: \<repo>: the checkout
-  was fast-forwarded to \<commit>; no container was pulled, built or
-  recreated" (or "no container was recreated" after a pull or build;
-  "fetched \<n> repo(s) from origin and saved the status snapshot; no
-  checkout moved; nothing was pulled, built or recreated" after a check).
-  The CLI and the console show the same text, and the dashboard is
-  refreshed.
+  A refusal after the action already attempted a step that may have changed
+  something lists each step with its known outcome: "Steps taken before
+  this refusal: ...". Every attempt counts, whatever its outcome: a `git
+  fetch` that started ("fetched origin for \<repo>", or "tried to fetch
+  origin for \<repo> (it failed; some remote-tracking refs may have
+  moved)": git fetch isn't atomic), a write to the status snapshot or the
+  build records ("saved the status snapshot", "recorded assumed builds for
+  ...", "marked the build records of \<services> as incomplete, then put
+  them back"), a fast-forward or switch of a checkout ("fast-forwarded the
+  checkout of \<repo> to \<commit>"), and a compose command once its process
+  started ("ran `docker compose build --no-cache` for \<services> (it
+  failed with exit 1)", "ran `docker compose pull` for \<services>
+  (succeeded)", "started `docker compose up --build` for \<services>
+  (stopped part-way)"). It ends with what no step did ("no checkout moved;
+  nothing was pulled, built or recreated", "no container was recreated",
+  ...). The CLI and the console show the same text, and the dashboard is
+  refreshed. Only a refusal before any such step says "nothing was changed"
+  and skips the refresh.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the

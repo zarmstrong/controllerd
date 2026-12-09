@@ -10,9 +10,10 @@ under review (d8060da) by its behaviour:
    multi-line values, ${VAR:-x} against earlier keys and the lookup
    environment, and errors that make compose fail (the check then can't
    verify the target);
-3. a check or status fetch that failed isn't reported as a fetch: a refusal
-   after it names only what was really written (the status snapshot), and a
-   failed status fetch alone leaves "nothing was changed".
+3. a check or status fetch that failed isn't reported as a fetch. (Round 7
+   changed this: a fetch that failed may still have moved some refs, so it
+   is named as tried, with its failure, and counts as a step: see the tests
+   of part 3 and test_review_fixes_s3a_r7.py.)
 
 Fake-backed only (FakeDocker, temporary git repos; composeenv reads env
 files from the pytest temp directory)."""
@@ -157,14 +158,14 @@ def test_an_env_file_compose_cant_parse_refuses_the_check(tmp_path):
     assert "hunter2" not in str(exc.value)
 
 
-# -- 3. a failed fetch isn't reported as one ------------------------------------------------
+# -- 3. a failed fetch isn't reported as a successful one ------------------------------------
 
 def _break_origin(checkout, tmp_path):
     git(checkout, "remote", "set-url", "origin", str(tmp_path / "no-such-origin.git"))
 
 
-def test_cli_pull_after_a_check_whose_fetch_failed_names_only_the_snapshot(settings, checkout, tmp_path,
-                                                                          monkeypatch):
+def test_cli_pull_after_a_check_whose_fetch_failed_names_it_as_failed(settings, checkout, tmp_path,
+                                                                     monkeypatch):
     s = dataclasses.replace(settings, check_images=True)
     _break_origin(checkout, tmp_path)
     docker = LateRefusal(checkout, 2)  # the stack check passes, pull_images' refuses
@@ -181,17 +182,25 @@ def test_cli_pull_after_a_check_whose_fetch_failed_names_only_the_snapshot(setti
     msg = str(exc.value)
     snap = Store(s.data_dir).snapshot()
     assert snap is not None and snap["repos"][0]["error"].startswith("fetch failed")
-    assert "fetched" not in msg  # the fetch failed: no remote-tracking ref moved
-    assert "Changed before this refusal: saved the status snapshot; " in msg
-    assert "no checkout moved; nothing was pulled, built or recreated" in msg
+    # Round 7: the failed fetch is named as tried (it may have moved some
+    # refs), never as "fetched".
+    assert "fetched origin" not in msg
+    assert (f"Steps taken before this refusal: tried to fetch origin for {checkout} (it failed; some "
+            "remote-tracking refs may have moved); recorded assumed builds for app, web; saved the status "
+            "snapshot; no checkout moved; nothing was pulled, built or recreated") in msg
     assert exc.value.changed is True and refreshed == [True]  # the snapshot was written
 
 
-def test_a_failed_status_fetch_alone_changes_nothing(settings, checkout, docker_for, tmp_path):
+def test_a_failed_status_fetch_alone_is_named_as_tried(settings, checkout, docker_for, tmp_path):
+    # Round 7 reversed this test's expectation (it was "changes nothing"):
+    # git fetch isn't atomic, so a failed fetch is a step that may have
+    # changed something.
     _break_origin(checkout, tmp_path)
     ops = Ops(settings, Store(settings.data_dir), lambda _l: None, docker=docker_for())
     st = ops.status(ops.find("checkout"), fetch=True)
     assert st.error.startswith("fetch failed")
     refusal = ops._refusal("refused")
-    assert refusal.changed is False and "nothing was changed" in str(refusal)
-    assert "fetched" not in str(refusal)
+    assert refusal.changed is True and "nothing was changed" not in str(refusal)
+    assert str(refusal) == (f"refused. Steps taken before this refusal: tried to fetch origin for {checkout} "
+                            "(it failed; some remote-tracking refs may have moved); no checkout moved; "
+                            "nothing was pulled, built or recreated")

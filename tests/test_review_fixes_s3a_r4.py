@@ -134,7 +134,9 @@ def test_an_interrupt_once_up_started_keeps_the_markers(when, settings, checkout
     if when == "while-running":
         assert ups[0].endswith("(stopped part-way)"), ups
     else:
-        assert ups[0] == "docker compose ran up for app", ups  # compose had finished
+        # Compose had finished, but the interrupt came before its exit status
+        # was read (round 7: the entry says so, never "stopped part-way").
+        assert ups[0] == "started `docker compose up --build` for app (its outcome is unknown)", ups
 
 
 # -- 2. setEnvWithDotEnv expands the .env's COMPOSE_* names without a synthesized PWD -----------

@@ -194,8 +194,9 @@ def test_cli_pull_without_a_snapshot_names_the_check_and_refreshes(refuse_from, 
     assert git(checkout, "rev-parse", "refs/remotes/origin/main") != remote_before
     assert Store(s.data_dir).snapshot() is not None
     assert exc.value.changed is True and "nothing was changed" not in msg
-    assert "Changed before this refusal: fetched 1 repo(s) from origin and saved the status snapshot" in msg
-    assert "no checkout moved; nothing was pulled, built or recreated" in msg
+    # (Round 7: the fetch is named per repo.)
+    assert (f"Steps taken before this refusal: fetched origin for {checkout}; recorded assumed builds for "
+            "app, web; saved the status snapshot; no checkout moved; nothing was pulled, built or recreated") in msg
     assert refreshed == [True]
 
 
@@ -212,7 +213,9 @@ def test_cli_switch_refusal_after_the_status_fetch_names_it_and_refreshes(settin
         cli.cmd_switch(settings, Store(settings.data_dir), args)
     msg = str(exc.value)
     assert exc.value.changed is True and "nothing was changed" not in msg
-    assert "Changed before this refusal: " in msg and f"{checkout.name}: fetched from origin; no checkout moved" in msg
+    # (Round 7's wording.)
+    assert (f"Steps taken before this refusal: fetched origin for {checkout}; no checkout moved; "
+            "nothing was pulled, built or recreated") in msg
     assert git(checkout, "branch", "--show-current") == "feature"  # the checkout didn't move
     assert after == [[str(checkout)]]
 
@@ -222,4 +225,6 @@ def test_check_records_assumed_builds_for_a_later_refusal(settings, checkout, do
               docker=docker_for())
     ops.check(fetch=False)  # no build records yet: the running services are assumed built
     msg = str(ops._refusal("refused"))
-    assert "Changed before this refusal: saved the status snapshot; recorded assumed builds for app, web" in msg
+    # (Round 7: in the order the check writes them.)
+    assert msg.endswith("Steps taken before this refusal: recorded assumed builds for app, web; saved the status "
+                        "snapshot; no checkout moved; nothing was pulled, built or recreated")

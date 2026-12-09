@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
@@ -52,15 +53,20 @@ class ActionError(Exception):
     pass
 
 
-# Kinds of change an Ops records (Ops._done), for the refusal's wording.
-# CHECK: a check or status fetch (remote-tracking refs, the status snapshot,
-# assumed build records): no checkout moved, no container touched.
-GIT, PULL, BUILD, UP, CHECK = "git", "pull", "build", "up", "check"
+# Kinds of step an Ops records (Ops._done), for the refusal's wording.
+# CHECK: a fetch (started, whatever its outcome) or a check (the status
+# snapshot, assumed build records). RECORD: a write to the build records or
+# the snapshot by an action. Neither moves a checkout or touches a container.
+GIT, PULL, BUILD, UP, CHECK, RECORD = "git", "pull", "build", "up", "check", "record"
+
+# What each kind of compose command runs, as a refusal names it.
+COMPOSE_COMMANDS = {PULL: "docker compose pull", BUILD: "docker compose build --no-cache", UP: "docker compose up"}
 
 
 def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
-    """reason, and what the run had changed when it was refused: nothing, or
-    each change (a checkout moved, a compose command run) and what wasn't."""
+    """reason, and what the run had attempted when it was refused: nothing,
+    or each step (a fetch, a write, a merge/switch, a compose command) with
+    its known outcome, and what no step did."""
     if not done:
         return f"{reason}; nothing was changed (no checkout moved; nothing pulled, built or recreated)"
     kinds = {kind for kind, _ in done}
@@ -68,20 +74,22 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
         rest = "nothing further was pulled, built or recreated"
     elif kinds & {PULL, BUILD}:
         rest = "no container was recreated"
-    elif kinds <= {CHECK}:
+    elif kinds <= {CHECK, RECORD}:
         rest = "no checkout moved; nothing was pulled, built or recreated"
     else:
         rest = "no container was pulled, built or recreated"
-    return f"{reason}. Changed before this refusal: {'; '.join(text for _, text in done)}; {rest}"
+    return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
 
 
 class TargetRefusal(ActionError):
     """The Compose selection may not act, or doesn't match the live stack.
-    changed: whether this run had already changed something (a fetch, the
-    status snapshot or assumed build records a check saved, a merge or
-    switch, a compose command) when it was refused; if not, nothing was
-    written either, and callers skip their after-action refresh. done: those
-    changes, (kind, text) each; the message names them (refusal_message)."""
+    changed: whether this run had already attempted a step that may have
+    changed something (a fetch, failed or not; a write to the snapshot or the
+    build records; a merge or switch; a compose command whose process
+    started) when it was refused. Only when it hadn't was nothing written,
+    and callers then skip their after-action refresh. done: those steps,
+    (kind, text) each, with their known outcome; the message names them
+    (refusal_message)."""
 
     def __init__(self, reason: str, changed: bool = False, done: Sequence[tuple] = ()) -> None:
         self.reason = reason
@@ -91,7 +99,8 @@ class TargetRefusal(ActionError):
 
 
 def unchanged_refusal(exc: BaseException) -> bool:
-    """Whether exc refused an action before it changed anything."""
+    """Whether exc refused an action before it attempted any step that may
+    have changed something."""
     return isinstance(exc, TargetRefusal) and not exc.changed
 
 
@@ -133,9 +142,12 @@ class Ops:
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
         self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
-        self._changed = False  # a fetch, check, merge/switch or compose command ran (see TargetRefusal)
-        self._done: List[tuple] = []  # what changed, (kind, text) each: refusals name it
-        self._fetched: set = set()  # repo paths this Ops fetched (named once in _done)
+        # A step that may have changed something was attempted (see TargetRefusal).
+        self._changed = False
+        # Those steps, (kind, text) each: refusals name them. An entry is
+        # written as its step starts and rewritten with its outcome.
+        self._done: List[tuple] = []
+        self._done_lock = threading.Lock()  # a check's fetches note theirs from its worker threads
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
@@ -145,12 +157,21 @@ class Ops:
             raise self._refusal(refused)
 
     def _refusal(self, reason: str) -> TargetRefusal:
-        """A TargetRefusal saying what this run had changed by now."""
+        """A TargetRefusal saying what this run had attempted by now."""
         return TargetRefusal(reason, changed=self._changed, done=self._done)
 
-    def _note_change(self, kind: str, text: str) -> None:
-        self._changed = True
-        self._done.append((kind, text))
+    def _note_change(self, kind: str, text: str) -> int:
+        """Record a step that may change something, as it starts (text: what
+        is known by then); its index in _done, for _note_outcome."""
+        with self._done_lock:
+            self._changed = True
+            self._done.append((kind, text))
+            return len(self._done) - 1
+
+    def _note_outcome(self, at: int, text: str) -> None:
+        """Rewrite step at's entry once its outcome is known."""
+        with self._done_lock:
+            self._done[at] = (self._done[at][0], text)
 
     def _closure(self, names: Sequence[str], services: Optional[dict] = None) -> List[str]:
         """names and everything compose starts or builds along: depends_on
@@ -207,30 +228,33 @@ class Ops:
         acted = self._closure([s.name for r in repos for s in r.services], services)
         self._verify_target(acted, also=sorted(services))
 
-    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int]) -> int:
+    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "") -> int:
         """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
         anything its check couldn't read) as a TargetRefusal: the command
-        never started.
+        never started. command: what runs (default COMPOSE_COMMANDS[kind]).
 
-        The change is recorded (_done, one entry) the moment the compose
-        process exists: Docker.on_command_start runs inside procs.stream's
-        deferred-signal window, so a SIGINT/SIGTERM can't fall between the
-        start and the record (build() reads it to keep its incomplete
-        markers). An interrupt or cancel afterwards only rewrites that
-        entry's text to "stopped part-way"."""
-        what = {PULL: "pulled images for", BUILD: "built images (no cache) for", UP: "ran up for"}[kind]
-        text = f"docker compose {what} {', '.join(names)}"
+        The step is recorded (_done, one entry) the moment the compose
+        process exists, as started (its outcome unknown): Docker.on_command_start
+        runs inside procs.stream's deferred-signal window, so a SIGINT/SIGTERM
+        can't fall between the start and the record (build() reads it to keep
+        its incomplete markers). The entry then gets the outcome: compose's
+        exit status once it returns, or "stopped part-way" on an interrupt or
+        cancel while it runs; one landing after it returned, before its status
+        was read, leaves "outcome unknown". Never "built" or "pulled": a
+        command that exited 0 "succeeded"."""
+        cmd = f"`{command or COMPOSE_COMMANDS[kind]}` for {', '.join(names)}"
         at: List[int] = []  # index of this command's entry in _done, once recorded
 
         def started() -> None:
             if not at:
-                at.append(len(self._done))
-                self._note_change(kind, text)
+                at.append(self._note_change(kind, f"started {cmd} (its outcome is unknown)"))
 
         self.docker.on_command_start = started
         try:
             code = run()
         except TargetRefused as exc:
+            if at:  # (Docker refuses before its process starts)
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
             raise self._refusal(str(exc)) from None
         except BaseException:
             # Cancelled or interrupted. A Docker that doesn't report its start
@@ -240,11 +264,12 @@ class Ops:
             if not at and getattr(self.docker, "command_started", True):
                 started()
             if at:
-                self._done[at[0]] = (kind, f"{text} (stopped part-way)")
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
             raise
         finally:
             self.docker.on_command_start = None
         started()  # (already done by Docker, which reports its start)
+        self._note_outcome(at[0], f"ran {cmd} (succeeded)" if code == 0 else f"ran {cmd} (it failed with exit {code})")
         return code
 
     # -- discovery ------------------------------------------------------------
@@ -278,7 +303,8 @@ class Ops:
             raise
 
     def fetched_ok(self, path: str) -> bool:
-        """Whether this Ops fetched the repo successfully."""
+        """Whether this Ops fetched the repo successfully (the remote reported
+        its default branch): a fetch error from before is resolved."""
         return path in self._remote_defaults
 
     def remote_default(self, path: str) -> Optional[str]:
@@ -290,21 +316,47 @@ class Ops:
         self.repos(refresh=True)
         return self.find(repo.path)
 
+    def _fetch_started(self, name: str) -> int:
+        """Record a `git fetch` of repo name as it starts: whatever its
+        outcome, remote-tracking refs may have moved (git fetch isn't atomic)."""
+        return self._note_change(CHECK, self._fetch_text(name, None))
+
+    def _fetch_text(self, name: str, error: Optional[str]) -> str:
+        """A fetch's entry: error None while its outcome is unknown (still
+        running, or interrupted), else the error of the repo's status after it."""
+        remote = self.settings.remote
+        if error is None:
+            return (f"started to fetch {remote} for {name} "
+                    "(its outcome is unknown; some remote-tracking refs may have moved)")
+        if error.startswith("fetch failed"):
+            return f"tried to fetch {remote} for {name} (it failed; some remote-tracking refs may have moved)"
+        return f"fetched {remote} for {name}"
+
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
+        at: List[int] = []  # the fetch's entry in _done, once it started
+
+        def fetching() -> None:
+            at.append(self._fetch_started(repo.name))
+
         st, _ = engine.inspect_repo(
             self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel,
             remote_default=self._remote_defaults.get(repo.path),
+            **({"on_fetch": fetching} if fetch else {}),
         )
         if fetch and st.default_branch and not st.error:
             self._remote_defaults[repo.path] = st.default_branch
         if fetch:
             self._note_fetch(repo.path, st.error)
-            if getattr(st, "fetched", False) and repo.path not in self._fetched:
-                # Remote-tracking refs may have moved: a later refusal says so,
-                # and callers refresh the dashboard after it. A failed fetch
-                # moved none: not recorded.
-                self._fetched.add(repo.path)
-                self._note_change(CHECK, f"{repo.name}: fetched from {self.settings.remote}")
+        if at:
+            # Every fetch that started counts, failed or not (callers refresh
+            # the dashboard after a later refusal). The same outcome for the
+            # same repo again (update after switch's fetch) is named once.
+            text = self._fetch_text(repo.name, st.error)
+            with self._done_lock:
+                if at[0] == len(self._done) - 1 and (CHECK, text) in self._done[:at[0]]:
+                    self._done.pop()
+                else:
+                    self._done[at[0]] = (CHECK, text)
         self.cancel.check()
         return st
 
@@ -322,26 +374,44 @@ class Ops:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         built_before = self.store.built()
-        fetched: set = set()  # repos whose fetch succeeded
-        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
-                                fetched=fetched)
-        # What the check wrote, for a later refusal's message (and so callers
-        # refresh after it): fetches that succeeded (a failed one moved no
-        # remote-tracking ref), the snapshot (check_all returned: saved),
-        # assumed build records.
-        assumed = sorted(s for s, rec in self.store.built().items()
-                         if rec.get("assumed") and rec != built_before.get(s))
+        # What the check does, for a later refusal's message (and so callers
+        # refresh after it): every fetch that started, recorded as it starts
+        # (from check_all's workers) and given its outcome below; assumed
+        # build records; the snapshot (check_all returned: saved).
+        first = len(self._done)
+        tried: dict = {}  # repo path -> its fetch's entry in _done
+
+        def fetching(path: str) -> None:
+            tried[path] = self._fetch_started(engine.repo_name(path))
+
+        try:
+            snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
+                                    **({"on_fetch": fetching} if fetch else {}))
+        except BaseException:
+            # Stopped part-way: the fetches that started keep their "outcome
+            # unknown" entries; assumed records it wrote count too.
+            self._note_assumed(built_before)
+            raise
         if fetch:
             for r in snap["repos"]:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
                 self._note_fetch(r["path"], r.get("error"))
-        self._fetched |= fetched
-        what = (f"fetched {len(fetched)} repo(s) from {self.settings.remote} and saved the status snapshot"
-                if fetched else "saved the status snapshot")
-        self._note_change(CHECK, what)
-        if assumed:
-            self._note_change(CHECK, "recorded assumed builds for " + ", ".join(assumed))
+        if tried:
+            # The fetches' outcomes, in the snapshot's order: one entry for
+            # those that succeeded, one per failed one.
+            rows = [r for r in snap["repos"] if r["path"] in tried]
+            ok = [r["name"] for r in rows if not (r.get("error") or "").startswith("fetch failed")]
+            failed = [(CHECK, self._fetch_text(r["name"], r["error"])) for r in rows
+                      if (r.get("error") or "").startswith("fetch failed")]
+            with self._done_lock:
+                unknown = [self._done[at] for p, at in tried.items() if p not in {r["path"] for r in rows}]
+                self._done[first:] = [
+                    *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
+                    *failed, *unknown,
+                ]
+        self._note_assumed(built_before)
+        self._note_change(CHECK, "saved the status snapshot")
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -353,6 +423,13 @@ class Ops:
             self.log(f"  skipped {s['service']}: {s['reason']} ({s['context']})")
         self._log_images(snap)
         return snap
+
+    def _note_assumed(self, built_before: dict) -> None:
+        """Record the assumed build records a check wrote (see check)."""
+        assumed = sorted(s for s, rec in self.store.built().items()
+                         if rec.get("assumed") and rec != built_before.get(s))
+        if assumed:
+            self._note_change(CHECK, "recorded assumed builds for " + ", ".join(assumed))
 
     def _log_images(self, snap: dict) -> None:
         from . import images
@@ -449,7 +526,8 @@ class Ops:
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
         code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
-            names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}))
+            names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
+            command="docker compose up --no-deps")
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
@@ -548,6 +626,7 @@ class Ops:
                 row["remote_checked_at"] = int(time.time())
                 if row.get("state") == images.ERROR:
                     row["error"] = ""  # the registry answered the pull
+        self._note_change(RECORD, f"saved what the pull of {ref} got to the status snapshot")
         self.store.save_snapshot(snap)
 
     def refresh_images(self) -> None:
@@ -853,9 +932,12 @@ class Ops:
             incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
             ups_before = sum(1 for kind, _ in self._done if kind == UP)
+            records = f"the build records of {', '.join(marked)}"
             # From the marker write on, every exception (a refusal below, a
             # cancel or interrupt in the last git checks or before compose's
             # process exists) puts the records back unless `up` started.
+            # Recorded first: a refusal after it names the write.
+            marking = self._note_change(RECORD, f"marked {records} as incomplete")
             try:
                 self.store.set_builds({n: dict(incomplete) for n in marked})
                 # Everything compose reads: the selected services, and every
@@ -881,8 +963,9 @@ class Ops:
                         with_secrets, self.log, cancel=self.cancel))
                 if code == 0:
                     code = self._compose_action(
-                        UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel))
-            except BaseException:
+                        UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
+                        command="docker compose up --build")
+            except BaseException as exc:
                 # `up` never started: a refusal of the last git checks above,
                 # a cancel or interrupt there (git.rev, git.changes), Docker's
                 # last-line refusal (a mismatch, or a read its check couldn't
@@ -896,8 +979,16 @@ class Ops:
                 # compose returned.
                 if sum(1 for kind, _ in self._done if kind == UP) == ups_before:
                     self.store.set_builds(self._prior_records)
+                    self._note_outcome(marking, f"marked {records} as incomplete, then put them back "
+                                                "(`docker compose up` never started)")
+                    if isinstance(exc, TargetRefusal):
+                        # Raised before the records were put back: says so now.
+                        raise self._refusal(exc.reason) from None
                 raise
             if code == 0:
+                # (Otherwise the markers stay, as the entry says.)
+                self._note_outcome(marking, f"marked {records} as incomplete, then started updating them "
+                                            "after the build")
                 config_moved = self._config_changed(config_before)
                 moved = self._record(
                     repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along, config_moved=config_moved
@@ -910,6 +1001,7 @@ class Ops:
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
                 self._record_started(repo, started_along, head, moved, config_moved, started)
+                self._note_outcome(marking, f"marked {records} as incomplete, then updated them after the build")
                 self.log(f"Built and restarted: {', '.join(others)}")
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an
@@ -1101,14 +1193,18 @@ class Ops:
         # fetch can move the shared ref to a commit nobody checked.
         target = st.remote_head or self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {target}")
-        self._changed = True  # (a failed merge may have changed files too)
         short = st.remote_head[:10] if st.remote_head else target
+        # Recorded as it starts (a failed or interrupted merge may have
+        # changed files too), then given its outcome.
+        at = self._note_change(GIT, f"started to fast-forward the checkout of {st.name} to {short} "
+                                    "(its outcome is unknown; files may have changed)")
         try:
             out = git.mutate("merge", "--ff-only", "--quiet", target)
-        except BaseException:
-            self._note_change(GIT, f"{st.name}: a fast-forward of the checkout to {short} was started and failed")
+        except GitError:
+            self._note_outcome(at, f"tried to fast-forward the checkout of {st.name} to {short} "
+                                   "(it failed; files may have changed)")
             raise
-        self._note_change(GIT, f"{st.name}: the checkout was fast-forwarded to {short}")
+        self._note_outcome(at, f"fast-forwarded the checkout of {st.name} to {short}")
         if out:
             self.log(out)
 
@@ -1215,15 +1311,20 @@ class Ops:
             # the switch, a new branch would be left without its upstream
             # (and a retry takes the already-on-default path).
             with procs._Shield():
-                self._changed = True  # (a failed switch may have changed files too)
+                # Recorded as it starts (a failed or interrupted switch may
+                # have changed files too), then given its outcome.
+                frm = st.branch or "a detached HEAD"
+                step = self._note_change(GIT, f"started to switch the checkout of {repo.name} from {frm} to "
+                                              f"{branch} (its outcome is unknown; files may have changed)")
                 try:
                     git.mutate(*cmd, timeout=left())
-                except BaseException:
-                    self._note_change(GIT, f"{repo.name}: a switch of the checkout to {branch} was started and failed")
+                except GitError:
+                    self._note_outcome(step, f"tried to switch the checkout of {repo.name} from {frm} to {branch} "
+                                             "(it failed; files may have changed)")
                     raise
                 at = (local or st.remote_head or "")[:10]  # an existing branch: its own commit
-                self._note_change(GIT, f"{repo.name}: the checkout was switched from "
-                                       f"{st.branch or 'a detached HEAD'} to {branch}" + (f" at {at}" if at else ""))
+                self._note_outcome(step, f"switched the checkout of {repo.name} from {frm} to {branch}"
+                                         + (f" at {at}" if at else ""))
                 if not local:
                     # Part of the switch: done even if a cancel arrived meanwhile.
                     remote = self.settings.remote

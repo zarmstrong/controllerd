@@ -213,4 +213,9 @@ def test_a_failed_read_at_the_last_check_runs_nothing_and_keeps_the_records(fail
         msg = str(exc.value)
         assert type(exc.value).__name__ == "TargetRefusal", repr(exc.value)
         assert "can't verify the Compose target" in msg and "timed out" in msg
-        assert "nothing was changed" in msg and "stopped part-way" not in msg
+        # Round 7: the incomplete markers were written (and put back) before
+        # the last check refused, and every record write counts as a step.
+        assert "nothing was changed" not in msg and "stopped part-way" not in msg
+        assert ("Steps taken before this refusal: marked the build records of app as incomplete, then put them "
+                "back (`docker compose up` never started); no checkout moved; nothing was pulled, built or "
+                "recreated") in msg

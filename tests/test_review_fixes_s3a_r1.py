@@ -353,7 +353,8 @@ def test_a_refusal_after_the_merge_says_the_checkout_moved(settings, checkout, u
     msg = str(exc.value)
     assert exc.value.changed is True and git(checkout, "rev-parse", "HEAD") == sha
     assert "nothing was changed" not in msg
-    assert f"checkout: the checkout was fast-forwarded to {sha[:10]}" in msg
+    # (Round 7: each step is named as attempted, with its outcome.)
+    assert f"; fast-forwarded the checkout of {checkout} to {sha[:10]};" in msg
     assert "no container was pulled, built or recreated" in msg
     # The console shows the same text (the job's summary is str(exc)).
     sha2 = upstream.push("app/y.txt", "newer\n")
@@ -362,7 +363,9 @@ def test_a_refusal_after_the_merge_says_the_checkout_moved(settings, checkout, u
     console, refreshed = console_for(settings, docker, monkeypatch)
     with pytest.raises(TargetRefusal) as exc:
         console.job_repo("update", str(checkout))(ctx_for())
-    assert f"fast-forwarded to {sha2[:10]}" in str(exc.value) and "nothing was changed" not in str(exc.value)
+    # (Round 7's wording.)
+    assert f"fast-forwarded the checkout of {checkout} to {sha2[:10]}" in str(exc.value)
+    assert "nothing was changed" not in str(exc.value)
     assert len(refreshed) == 1
 
 
@@ -376,7 +379,8 @@ def test_cli_update_shows_what_changed_before_a_refusal(settings, checkout, upst
         mp.setattr(controllerd.ops.Docker, "from_settings", lambda *_a, **_k: docker)
         assert cli.cmd_update(settings, Store(settings.data_dir), UpdateArgs()) == 1
     out = capsys.readouterr().out
-    assert "skipped: " in out and f"the checkout was fast-forwarded to {sha[:10]}" in out
+    # (Round 7's wording.)
+    assert "skipped: " in out and f"; fast-forwarded the checkout of {checkout} to {sha[:10]};" in out
     assert "no container was pulled, built or recreated" in out and "nothing was changed" not in out
 
 
@@ -392,9 +396,10 @@ def test_a_refusal_before_anything_says_nothing_changed(settings, checkout, upst
 
 def test_a_refused_compose_command_after_a_pull_says_no_container_was_recreated():
     assert "done" in inspect.signature(TargetRefusal).parameters, "a refusal can't say what changed"
+    # (Round 7: an entry names the command and its outcome, never "pulled images".)
     msg = str(TargetRefusal("labels moved", changed=True, done=(
-        (getattr(ops_module, "PULL", "pull"), "docker compose pulled images for a"),)))
-    assert "docker compose pulled images for a" in msg and "no container was recreated" in msg
+        (getattr(ops_module, "PULL", "pull"), "ran `docker compose pull` for a (succeeded)"),)))
+    assert "ran `docker compose pull` for a (succeeded)" in msg and "no container was recreated" in msg
     assert "nothing was changed" not in msg
 
 

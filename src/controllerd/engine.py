@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import Settings
 from .dockerctl import Docker
@@ -311,10 +311,6 @@ class RepoStatus:
     notes: List[str] = field(default_factory=list)
     error: str = ""
     web_url: str = ""
-    # Set on the instance by inspect_repo once `git fetch` succeeded (the
-    # remote-tracking refs may have moved). Not a field: never in to_dict,
-    # so the snapshot's format is unchanged.
-    fetched: ClassVar[bool] = False
 
     @property
     def on_default(self) -> bool:
@@ -419,9 +415,12 @@ def inspect_repo(
     cancel: Optional[CancelToken] = None,
     remote_default: Optional[str] = None,
     fetch_error: str = "",
+    on_fetch: Optional[Callable[[], None]] = None,
 ) -> Tuple[RepoStatus, Dict[str, str]]:
     """remote_default: the default branch the remote reported earlier (used
-    when not fetching, so the answer doesn't fall back to a stale origin/HEAD)."""
+    when not fetching, so the answer doesn't fall back to a stale origin/HEAD).
+    on_fetch: called right before `git fetch` starts (whatever its outcome,
+    even a failed fetch may have moved some remote-tracking refs)."""
     git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
@@ -432,8 +431,9 @@ def inspect_repo(
         if fetch:
             try:
                 with repo.fetch_lock or contextlib.nullcontext():
+                    if on_fetch is not None:
+                        on_fetch()  # about to start: counts as done from here (Ops' refusals)
                     git.fetch(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
-                    st.fetched = True
                     reported = git.fetch_default(settings.remote, timeout=settings.fetch_timeout, cancel=cancel)
                     if reported is None:
                         # Upstream has neither main nor master now: refs cached
@@ -510,12 +510,12 @@ def inspect_repo(
 
 def check_all(
     settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
-    fetched: Optional[set] = None,
+    on_fetch: Optional[Callable[[str], None]] = None,
 ) -> dict:
     """Inspect every repo and return a JSON-able snapshot (also saved to the store).
 
-    fetched: given a set, the paths of the repos whose `git fetch` succeeded
-    are added to it (a failed one moved no remote-tracking ref).
+    on_fetch: called with a repo's path right before its `git fetch` starts
+    (from the worker threads; see inspect_repo).
 
     A cancelled check raises Cancelled and saves nothing.
     """
@@ -537,7 +537,9 @@ def check_all(
         r.fetch_lock = fetch_locks.setdefault(key, threading.Lock())
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
-        results = list(pool.map(lambda r: inspect_repo(settings, r, built, fetch, cancel), repos))
+        results = list(pool.map(lambda r: inspect_repo(
+            settings, r, built, fetch, cancel,
+            **({"on_fetch": lambda p=r.path: on_fetch(p)} if on_fetch is not None else {})), repos))
     except BaseException:
         # Ctrl-C, SIGTERM or a failure: stop the other workers' commands
         # instead of waiting for them, then let the error through.
@@ -545,8 +547,6 @@ def check_all(
         pool.shutdown(wait=True, cancel_futures=True)
         raise
     pool.shutdown(wait=True)
-    if fetched is not None:
-        fetched.update(st.path for st, _ in results if st.fetched)
     cancel.check()
     for repo, (st, assume) in zip(repos, results):
         for service, rec in assume.items():
