@@ -198,6 +198,8 @@ def _release_pidfd(proc: subprocess.Popen) -> None:
 
 _RUNNING, _EXITED, _GONE = "running", "exited", "gone"
 _REAPED, _SENT, _PARTIAL = "reaped", "sent", "partial"
+# How long a reap waits, after the group's final SIGKILL, for its members to finish dying.
+SWEEP_WAIT = 1.0
 
 
 def _leader(proc: subprocess.Popen) -> str:
@@ -288,6 +290,17 @@ def _reap(proc: subprocess.Popen, force: bool = False) -> Optional[bool]:
             # that races with a group signal), so nothing in the group
             # outlives the reap.
             _signal_group(proc.pid, signal.SIGKILL)
+            # No process can join the group after that SIGKILL (a fork racing
+            # it is restarted and dies), so one scan that finds no live
+            # member really means none: wait (bounded) for the killed ones,
+            # a missed one included, to finish dying before the reap.
+            end = time.monotonic() + SWEEP_WAIT
+            left = _members_left(proc.pid)
+            while left and time.monotonic() < end:
+                time.sleep(0.01)
+                left = _members_left(proc.pid)
+            if left and not force:
+                return None  # still unreaped: the ID stays pinned; tried again later
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except ChildProcessError:  # reaped behind Popen's back: as Popen does
@@ -702,7 +715,9 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
                 attempt += 1
                 left = list(holders.values())
                 for sig in (signal.SIGTERM, signal.SIGKILL):
-                    left = [pidfd for pidfd in left if _pidfd_signal(pidfd, sig)]
+                    # Refused (None): says nothing about the process, so it
+                    # stays for the next signal; only False (gone) drops it.
+                    left = [pidfd for pidfd in left if _pidfd_signal(pidfd, sig) is not False]
                     left = _wait_exited(left, time.monotonic() + (grace if attempt == 1 else 1.0))
                     if not left:
                         break
