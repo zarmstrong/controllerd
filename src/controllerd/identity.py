@@ -306,14 +306,33 @@ def local_endpoint(env: Mapping[str, str], cwd: str) -> str:
     precedence: DOCKER_HOST (when set, the context is ignored), then
     DOCKER_CONTEXT, then the docker config's currentContext
     ($DOCKER_CONFIG/config.json, relative to cwd; default ~/.docker); no
-    context, or "default", is the unix socket. Anything it can't tell is
-    not local. Reads one small file."""
+    context, or "default", is the unix socket unless DOCKER_TLS or
+    DOCKER_TLS_VERIFY is set. Anything it can't tell is not local. Reads
+    one small file.
+
+    The default context's host follows docker/cli v29.0.0: a nonempty
+    DOCKER_HOST selects the default context (cli/command/cli.go,
+    resolveContextName), whose endpoint is getServerHost(hosts,
+    defaultToTLS) with defaultToTLS = opts.TLSOptions != nil
+    (resolveDefaultDockerEndpoint). TLSOptions is non-nil when DOCKER_TLS or
+    DOCKER_TLS_VERIFY is nonempty (cli/flags/options.go: `os.Getenv(...) !=
+    ""`, not a parsed bool, so "0" and "false" count too). opts/hosts.go
+    ParseHost then trims the host and, when that leaves it empty, uses
+    defaultTLSHost (tcp://localhost:2376) for TLS, the unix socket
+    otherwise."""
+    tls = bool(env.get("DOCKER_TLS")) or bool(env.get("DOCKER_TLS_VERIFY"))
+    tls_host = "DOCKER_TLS or DOCKER_TLS_VERIFY selects Docker's default TLS host (tcp://localhost:2376)"
     host = env.get("DOCKER_HOST") or ""
     if host:
+        host = host.strip()
+        if not host:  # ParseHost's default host
+            return tls_host if tls else ""
         return "" if host.startswith("unix://") else "DOCKER_HOST is not a unix socket"
     context = env.get("DOCKER_CONTEXT") or ""
     if context:
-        return "" if context == "default" else "DOCKER_CONTEXT selects another Docker context"
+        if context != "default":
+            return "DOCKER_CONTEXT selects another Docker context"
+        return tls_host if tls else ""
     config_dir = env.get("DOCKER_CONFIG") or ""
     if config_dir:
         path = os.path.join(cwd, config_dir, "config.json")  # an absolute one replaces cwd
@@ -330,8 +349,8 @@ def local_endpoint(env: Mapping[str, str], cwd: str) -> str:
     try:
         with open(path, "rb") as fh:
             raw = fh.read(_CONFIG_MAX + 1)
-    except FileNotFoundError:
-        return ""
+    except FileNotFoundError:  # no config: the default context
+        return tls_host if tls else ""
     except OSError:
         return "the docker config file can't be read"
     try:
@@ -341,7 +360,7 @@ def local_endpoint(env: Mapping[str, str], cwd: str) -> str:
     if not isinstance(data, dict):
         return "the docker config file isn't a JSON object"
     if data.get("currentContext") in (None, "", "default"):
-        return ""
+        return tls_host if tls else ""
     return "the docker config selects another Docker context"
 
 

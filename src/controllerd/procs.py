@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 LogFn = Callable[[str], None]
@@ -70,44 +71,186 @@ def _exited(proc: subprocess.Popen) -> bool:
         return True
 
 
-def _kill_unreaped(proc: subprocess.Popen, sig: int) -> bool:
-    """Signal proc's group only if its leader hasn't been reaped (then its
-    pid, the group id, may belong to an unrelated process). Popen reaps only
-    under its _waitpid_lock, so holding it makes the check and the signal
-    one step; when another thread holds it (blocked in wait() on a leader
-    still running), the returncode check alone. True if signalled."""
+# -- signalling without hitting a reused pid ---------------------------------------
+# A pid is free for reuse once its process is reaped. Signals to a command's
+# leader therefore go through a pidfd (Linux 5.3+, Python 3.9+), which names
+# that very process: once it is reaped, sending fails with
+# ProcessLookupError instead of reaching whoever has the pid now. killpg has
+# no pidfd form. The group is signalled by its id (the leader's pid) only
+# while the leader's pidfd shows it unreaped, checked under Popen's
+# _waitpid_lock (Popen reaps only under it): an alive or zombie leader pins
+# the id. Residual window: after the leader is reaped, a stop (stop_group)
+# still escalates to what is left of the group by its id, but only within
+# that stop's grace window (at most twice its grace), for a stop that was
+# running when the reap happened or that the runner starts right after its
+# own reap; this relies on a group id not being reusable while any member
+# of the group is alive. wait_stopped() and a cancel of an already reaped
+# command never do.
+# Without pidfd support (an old kernel) the leader and the group are
+# signalled together, under that lock, while poll() shows the leader
+# unreaped. Pipe holders (not our children) are signalled only through
+# pidfds; without them they aren't signalled at all (stop_pipe_holders).
+
+LOCK_WAIT = 0.2  # seconds to wait for Popen's _waitpid_lock before skipping a group signal
+_PIDFD_ATTR = "_controllerd_pidfd"
+_pidfd_ok: Optional[bool] = None
+
+
+def _pidfd_supported() -> bool:
+    """Whether pidfds work here: the API exists and the kernel has it."""
+    global _pidfd_ok
+    if _pidfd_ok is None:
+        ok = getattr(os, "pidfd_open", None) is not None and getattr(signal, "pidfd_send_signal", None) is not None
+        if ok:
+            try:
+                os.close(os.pidfd_open(os.getpid()))
+            except OSError:  # ENOSYS: a kernel before 5.3
+                ok = False
+        _pidfd_ok = ok
+    return _pidfd_ok
+
+
+def _open_pidfd(pid: int) -> Optional[int]:
+    """A pidfd for pid (close-on-exec), or None: no pidfd support, or the
+    process is gone or can't be opened."""
+    if not _pidfd_supported():
+        return None
+    try:
+        return os.pidfd_open(pid)
+    except OSError:
+        return None
+
+
+def _pidfd_signal(fd: int, sig: int) -> bool:
+    """Send sig through a pidfd. False when the process is gone (exited and
+    reaped: ProcessLookupError) or isn't ours to signal; never retried by
+    pid."""
+    try:
+        signal.pidfd_send_signal(fd, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+class _Pidfd:
+    """A command leader's pidfd, kept with its Popen. The lock orders every
+    use against close(), so a closed fd number (maybe reused by another
+    file) is never used. Closed only once Popen has reaped the leader."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd: Optional[int] = fd
+        self.lock = threading.Lock()
+
+    def close(self) -> None:
+        with self.lock:
+            fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _attach_pidfd(proc: subprocess.Popen) -> None:
+    """Open the leader's pidfd right after Popen (inside _Starting: the
+    child can't have been reaped yet) and keep it with proc."""
+    fd = _open_pidfd(proc.pid)
+    if fd is None:
+        return
+    handle = _Pidfd(fd)
+    setattr(proc, _PIDFD_ATTR, handle)
+    weakref.finalize(proc, handle.close)  # a Popen dropped unreaped
+
+
+def _release_pidfd(proc: subprocess.Popen) -> None:
+    """Close the leader's pidfd once proc has been reaped."""
+    handle = getattr(proc, _PIDFD_ATTR, None)
+    if handle is not None and proc.returncode is not None:
+        handle.close()
+
+
+_REAPED, _SENT, _PARTIAL = "reaped", "sent", "partial"
+
+
+def _signal(proc: subprocess.Popen, sig: int) -> str:
+    """Signal proc's leader and group, never through a pid that may have
+    been reused. _REAPED: the leader is gone (reaped), nothing was sent;
+    _SENT: the leader and its group; _PARTIAL: the leader at most, the group
+    skipped (Popen's wait lock busy: fail safe)."""
+    handle = getattr(proc, _PIDFD_ATTR, None)
+    if handle is None:
+        # No pidfd: the leader is signalled with its group, under the lock,
+        # while poll() (which reaps an exited leader) shows it unreaped.
+        if proc.poll() is not None:
+            return _REAPED
+        return _group_if_unreaped(proc, sig, None)
+    with handle.lock:
+        if handle.fd is None or not _pidfd_signal(handle.fd, sig):
+            return _REAPED  # gone: never a reason to signal by pid instead
+        return _group_if_unreaped(proc, sig, handle.fd)
+
+
+def _group_if_unreaped(proc: subprocess.Popen, sig: int, fd: Optional[int]) -> str:
+    """killpg(proc.pid) while the leader is unreaped: under Popen's
+    _waitpid_lock (bounded wait; skipped when busy), returncode unset and,
+    with a pidfd, waitid(P_PIDFD, WNOWAIT) still finding it (no result:
+    running; a result: a zombie, not reaped yet)."""
     lock = getattr(proc, "_waitpid_lock", None)
-    held = lock is not None and lock.acquire(timeout=0.2)
+    if lock is None or not lock.acquire(timeout=LOCK_WAIT):
+        return _PARTIAL
     try:
         if proc.returncode is not None:
-            return False
+            return _REAPED if fd is None else _PARTIAL
+        p_pidfd = getattr(os, "P_PIDFD", None)
+        if fd is not None and p_pidfd is not None:
+            try:
+                os.waitid(p_pidfd, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except OSError:  # ChildProcessError: reaped (or can't tell): skip
+                return _PARTIAL
         _signal_group(proc.pid, sig)
-        return True
+        return _SENT
     finally:
-        if held:
-            lock.release()
+        lock.release()
 
 
-def _stop_group(proc: subprocess.Popen, grace: float) -> None:
+def _stop_group(proc: subprocess.Popen, grace: float, runner: bool = True) -> None:
+    """runner: called by the command's runner, which may just have reaped
+    the leader. A cancel's stop (False) leaves a leader found reaped at its
+    first signal to the runner, which stops what is left right after its reap."""
     pgid = proc.pid  # start_new_session=True makes the leader's pid the group id
-    _signal_group(pgid, signal.SIGTERM)
+
+    def stop(sig: int) -> bool:
+        if _signal(proc, sig) != _REAPED:
+            return True
+        if not runner and sig == signal.SIGTERM:
+            return False
+        # Residual window (see above): the leader was reaped just before
+        # this stop or during it, and what is left of its group is
+        # signalled by its id, within this stop only.
+        _signal_group(pgid, sig)
+        return True
+
+    if not stop(signal.SIGTERM):
+        _release_pidfd(proc)
+        return
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         if proc.poll() is not None and not _group_alive(pgid):
             break
         time.sleep(0.05)
     else:
-        _signal_group(pgid, signal.SIGKILL)
+        stop(signal.SIGKILL)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         pass
     # The leader may have exited first; descendants still holding the group
-    # get the same treatment. Right after the reap, never later: while any of
-    # them lives the group id can't be reused, and once none does this finds
-    # nothing (wait_stopped and a later cancel skip reaped commands).
+    # get the same treatment, right after the reap and within this stop's
+    # window (the residual above). Later, wait_stopped and a cancel skip
+    # reaped commands.
     if _group_alive(pgid):
         _signal_group(pgid, signal.SIGKILL)
+    _release_pidfd(proc)
 
 
 class CancelToken:
@@ -161,22 +304,21 @@ class CancelToken:
         doesn't wait for: a caller about to exit calls this, or a command
         that ignores SIGTERM outlives it. A command already reaped (by its
         stop or its runner, which also stopped what was left in its group)
-        is never signalled: its pid may belong to an unrelated process by
-        now. True when no command was left running."""
+        is never signalled, nor its group: its pid may belong to an
+        unrelated process by now (see _signal). True when no command was
+        left running."""
         with self._lock:
             stops = list(self._stops)
         gone = True
         for t, proc in stops:
-            if proc.poll() is not None:
-                continue  # reaped
-            try:
-                t.join(max(0.0, deadline - time.monotonic()))
-            except RuntimeError:  # never started (no thread to be had): killed below
-                pass
-            if proc.poll() is not None:
-                continue
-            if _kill_unreaped(proc, signal.SIGKILL):
-                gone = False
+            if proc.poll() is None:
+                try:
+                    t.join(max(0.0, deadline - time.monotonic()))
+                except RuntimeError:  # never started (no thread to be had): killed below
+                    pass
+                if proc.poll() is None and _signal(proc, signal.SIGKILL) != _REAPED:
+                    gone = False
+            _release_pidfd(proc)
         return gone
 
 
@@ -185,7 +327,8 @@ def _stop_unreaped(proc: subprocess.Popen, grace: float) -> None:
     already reaped is the runner's to finish (it stops what is left in the
     group right after reaping); its pid may be reused by now."""
     if proc.returncode is None:
-        stop_group(proc, grace)
+        with _Shield():
+            _stop_group(proc, grace, runner=False)
 
 
 def base_env(source: Optional[Mapping[str, str]] = None) -> dict:
@@ -310,6 +453,8 @@ def run(
                 )
             except FileNotFoundError as exc:
                 missing = subprocess.CompletedProcess(list(cmd), 127, b"" if binary else "", str(exc))
+            if proc is not None:
+                _attach_pidfd(proc)
             if proc is not None and cancel is not None:
                 cancel.attach(proc)
         _Starting.armed()
@@ -357,6 +502,8 @@ def run(
     finally:
         if cancel is not None and proc is not None:
             cancel.detach(proc)
+        if proc is not None:
+            _release_pidfd(proc)
     if cancel is not None:
         cancel.check()
     return subprocess.CompletedProcess(list(cmd), proc.returncode, _out(out, binary), _text(err))
@@ -411,7 +558,13 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
     """Stop processes outside the command's group that still hold its output
     pipes: a child that detached into its own session (setsid) is beyond
     stop_group, but holding the pipe gives it away (Linux /proc). One that
-    detached and closed the pipes can't be traced; see the README."""
+    detached and closed the pipes can't be traced; see the README.
+
+    Holders aren't our children: one that exits is reaped by its parent and
+    its pid can be reused. Each is signalled only through a pidfd opened
+    when it was found (and its fd table confirmed after that), so a signal
+    reaches that process or nobody. Without pidfd support none is signalled:
+    this logs them, and the caller closes its end of the pipes."""
     inodes = set()
     for fd in fds:
         try:
@@ -419,6 +572,12 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
         except OSError:
             pass
     if not inodes or not os.path.isdir("/proc"):
+        return
+    if not _pidfd_supported():
+        found = _holder_pids(inodes)
+        if found:
+            _warn(f"controllerd: {len(found)} process(es) that left the command's process group still hold its "
+                  "output and were not stopped: no pidfd support (Linux 5.3+) to signal them safely")
         return
     with _Shield(unwinding):
         # Rescanned after every round: a holder can start another process
@@ -435,25 +594,50 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
                 empty += 1
                 time.sleep(0.05)
                 continue
-            attempt += 1
-            # Not our children: once one exits, its parent reaps it and the
-            # pid can be reused. Each is signalled only while it is the same
-            # process (pid and start time) the scan found.
-            seen = {pid: _incarnation(pid) for pid in holders}
-            seen = {pid: start for pid, start in seen.items() if start is not None}
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                for pid, start in seen.items():
-                    if _incarnation(pid) != start:
-                        continue
-                    try:
-                        os.kill(pid, sig)
-                    except ProcessLookupError:
-                        pass
-                end = time.monotonic() + (grace if attempt == 1 else 1.0)
-                while time.monotonic() < end and any(_incarnation(pid) == start for pid, start in seen.items()):
-                    time.sleep(0.05)
-                if not any(_incarnation(pid) == start for pid, start in seen.items()):
-                    break
+            try:
+                attempt += 1
+                left = list(holders.values())
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    left = [pidfd for pidfd in left if _pidfd_signal(pidfd, sig)]
+                    left = _wait_exited(left, time.monotonic() + (grace if attempt == 1 else 1.0))
+                    if not left:
+                        break
+            finally:
+                for pidfd in holders.values():
+                    os.close(pidfd)
+
+
+def _wait_exited(pidfds: list, end: float) -> list:
+    """Wait until the time.monotonic() end for the processes behind pidfds
+    to exit (a pidfd polls readable then); returns those still running."""
+    left = set(pidfds)
+    poller = select.poll()
+    for fd in left:
+        poller.register(fd, select.POLLIN)
+    while left:
+        wait = end - time.monotonic()
+        if wait <= 0:
+            break
+        for fd, _events in poller.poll(max(1, int(wait * 1000))):
+            left.discard(fd)
+            poller.unregister(fd)
+    return [fd for fd in pidfds if fd in left]
+
+
+def _warn(line: str) -> None:
+    """Log a line on stderr from a throwaway thread: never blocks, never raises."""
+    def write() -> None:
+        try:
+            data = (line + "\n").encode("utf-8", "replace")
+            while data:
+                data = data[os.write(2, data):]
+        except Exception:  # noqa: BLE001 - logging never fails anything
+            pass
+
+    try:
+        threading.Thread(target=write, daemon=True).start()
+    except RuntimeError:
+        pass
 
 
 HOLDER_ROUNDS = 5  # rescans for processes that took over a stopped holder's pipe
@@ -488,24 +672,43 @@ def _writers_remain(fds) -> bool:
     return False
 
 
-def _pipe_holders(inodes: set) -> set:
-    me = os.getpid()
-    holders = set()
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) == me:
-            continue
-        try:
-            for fd in os.listdir(f"/proc/{entry}/fd"):
-                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes and _writes(entry, fd):
-                    # Only writers keep the pipe open for us. A process with
-                    # just a read end can be another worker's command that
-                    # inherited ours while starting (before close_fds).
-                    if _alive(int(entry)):
-                        holders.add(int(entry))
-                    break
-        except OSError:
-            continue  # gone, or not ours to inspect
+def _pipe_holders(inodes: set) -> dict:
+    """{pid: pidfd} of the processes holding a write end of the pipes. Each
+    candidate's pidfd is opened first and its fd table read again after
+    that: the pidfd then names a process that held the pipe after it was
+    opened (a pid reused before the open is re-checked, one reused after it
+    leaves the pidfd on the old, exited process, and signals fail). The
+    caller closes the pidfds."""
+    holders = {}
+    for pid in _holder_pids(inodes):
+        pidfd = _open_pidfd(pid)
+        if pidfd is None:
+            continue  # gone (or no pidfd): never signalled
+        if _holds(pid, inodes):
+            holders[pid] = pidfd
+        else:
+            os.close(pidfd)
     return holders
+
+
+def _holder_pids(inodes: set) -> set:
+    me = os.getpid()
+    return {int(entry) for entry in os.listdir("/proc")
+            if entry.isdigit() and int(entry) != me and _holds(int(entry), inodes)}
+
+
+def _holds(pid: int, inodes: set) -> bool:
+    """Whether the live process pid has a write end of one of the pipes open."""
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            if os.readlink(f"/proc/{pid}/fd/{fd}") in inodes and _writes(str(pid), fd):
+                # Only writers keep the pipe open for us. A process with
+                # just a read end can be another worker's command that
+                # inherited ours while starting (before close_fds).
+                return _alive(pid)
+    except OSError:
+        pass  # gone, or not ours to inspect
+    return False
 
 
 def _writes(pid: str, fd: str) -> bool:
@@ -526,20 +729,6 @@ def _alive(pid: int) -> bool:
             return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:
         return False
-
-
-def _incarnation(pid: int) -> Optional[str]:
-    """The start time of the running (not zombie) process pid (proc(5)
-    field 22), which tells it apart from a later process given the same
-    pid; None when there is none."""
-    try:
-        with open(f"/proc/{pid}/stat") as fh:
-            fields = fh.read().rsplit(")", 1)[1].split()
-    except OSError:
-        return None
-    if len(fields) < 20 or fields[0] in ("Z", "X"):
-        return None
-    return fields[19]
 
 
 def _close_pipes(proc: subprocess.Popen) -> None:
@@ -627,6 +816,7 @@ def stream(
                 bufsize=0,
                 start_new_session=True,
             )
+            _attach_pidfd(proc)
             if on_start is not None:
                 on_start()
             if cancel is not None:
@@ -648,6 +838,7 @@ def stream(
                 cancel.detach(proc)
             if proc.stdout is not None:
                 proc.stdout.close()
+            _release_pidfd(proc)
     if cancel is not None and cancel.cancelled:
         raise Cancelled()
     return code

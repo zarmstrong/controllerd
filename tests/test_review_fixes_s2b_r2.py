@@ -159,9 +159,19 @@ def test_a_cancel_after_the_reap_never_signals_the_pid(monkeypatch):
             proc.wait()
 
 
+def _pid_of(pidfd):
+    """The pid a pidfd refers to (/proc/self/fdinfo "Pid:"; -1 once reaped)."""
+    with open(f"/proc/self/fdinfo/{pidfd}") as fh:
+        for line in fh:
+            if line.startswith("Pid:"):
+                return int(line.split()[1])
+    return None
+
+
 # 2c. Same pattern in stop_pipe_holders: a holder that died on SIGTERM (and
 # was reaped) doesn't get the SIGKILL meant for the one that ignored it;
-# its pid may be reused during the grace period.
+# its pid may be reused during the grace period. (Round 3: holders are
+# signalled through pidfds only, never os.kill.)
 def test_pipe_holders_are_signalled_only_while_they_are_the_same_process(tmp_path, monkeypatch):
     r, w = os.pipe()
     pidfile = tmp_path / "stubborn.pid"
@@ -170,21 +180,24 @@ def test_pipe_holders_are_signalled_only_while_they_are_the_same_process(tmp_pat
     meek = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"], pass_fds=(w,),
                             start_new_session=True)
     os.close(w)
-    real, calls = os.kill, []
+    real, calls, by_pid = signal.pidfd_send_signal, [], []
 
-    def kill(pid, sig):
+    def send(pidfd, sig, *a):
+        pid = _pid_of(pidfd)
         calls.append((pid, sig))
-        real(pid, sig)
+        real(pidfd, sig, *a)
         if pid == meek.pid and sig == signal.SIGTERM:
             meek.wait(5)  # its parent reaps it: from now on the pid is free for reuse
 
     try:
         _wait_for(pidfile)
-        monkeypatch.setattr(os, "kill", kill)
+        monkeypatch.setattr(signal, "pidfd_send_signal", send)
+        monkeypatch.setattr(os, "kill", lambda *a: by_pid.append(a))
         procs.stop_pipe_holders([r], grace=0.5)
         monkeypatch.undo()
+        assert not by_pid, by_pid
         assert (meek.pid, signal.SIGTERM) in calls
-        assert (meek.pid, signal.SIGKILL) not in calls, calls
+        assert (meek.pid, signal.SIGKILL) not in calls and (-1, signal.SIGKILL) not in calls, calls
         assert (stubborn.pid, signal.SIGKILL) in calls
         assert stubborn.wait(timeout=10) == -signal.SIGKILL
     finally:

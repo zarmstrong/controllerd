@@ -104,7 +104,21 @@ Limitations:
 - Commands (git, hooks, docker) are stopped with everything they started.
   A process that detaches into its own session is stopped too if it still
   holds the command's output; one that detaches and closes its output can't
-  be traced and may outlive the job.
+  be traced and may outlive the job. Such a process is signalled only
+  through a pidfd opened when it was found (Linux 5.3+), so a signal never
+  reaches a later process given its pid; without pidfd support it isn't
+  signalled at all, only logged, and may outlive the job.
+- No signal goes to a process that merely reuses a command's pid: the
+  command itself is signalled through a pidfd, and its process group (by
+  the group ID, the command's pid) only while the command hasn't been
+  reaped. One residual window remains: after the command is reaped,
+  controllerd still escalates to what is left of its group by that ID, but
+  only within that stop's grace window (from right after the reap, at most
+  twice the kill grace, which is 10 seconds by default). That relies on a group ID not being reusable
+  while any member of the group is alive; it can be hit only if the last
+  member exits and an unrelated process takes the ID as a new group within
+  that window. Without pidfd support (an old kernel) the command is
+  signalled with its group, by ID, while it hasn't been reaped.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
@@ -412,7 +426,10 @@ mounts the console's own, is accepted only when that Docker endpoint is
 this host's unix socket: `DOCKER_HOST` unset or `unix://...`, and, with no
 `DOCKER_HOST`, `DOCKER_CONTEXT` unset or `default` and, with neither, no
 `currentContext` other than `default` in `$DOCKER_CONFIG/config.json`
-(`~/.docker/config.json`); with any other endpoint, which could be another
+(`~/.docker/config.json`); in the default context without a `DOCKER_HOST`,
+a nonempty `DOCKER_TLS` or `DOCKER_TLS_VERIFY` (any value, `0` included)
+makes the docker CLI use `tcp://localhost:2376` instead, which isn't the
+socket either; with any other endpoint, which could be another
 daemon running a copy of this deployment, the console's identity is
 unverified) and then that exactly one eligible
 proxy container runs and that both share the named network. Nothing
