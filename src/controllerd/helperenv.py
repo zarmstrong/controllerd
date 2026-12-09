@@ -3,7 +3,8 @@
 The helper (ops.Ops._self_update) is a `docker run` of the console's image
 that gets the console's process environment by name, except these: the
 container's own variables (the helper container has its own values) and the
-ones controllerd sets for the helper itself (different values there). Shared
+ones controllerd sets for the helper itself (different values there), and
+the ones the helper's `sh -c` sets or resets before it execs (SHELL_SET). Shared
 by ops.py (the helper's launch) and config.py, which refuses them in
 CONTROLLERD_COMPOSE_ENV_PASSTHROUGH: a console build and a self-update build
 would interpolate different values. HOME and PATH are among them, and
@@ -16,6 +17,17 @@ CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TER
 # Set by the console for the helper (`-e NAME=value`), to the helper's values.
 HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_SELF_SERVICE",
               "CONTROLLERD_REPO_ROOT", "CONTROLLERD_IN_CONTAINER"}
+
+# The helper starts through `sh -c` (ops.HELPER_SCRIPT) before it execs
+# controllerd: /bin/sh in the image (python:*-slim, Debian) is dash, which
+# like busybox ash and any POSIX sh owns these variables. dash resets IFS,
+# OPTIND, PPID and PWD at startup whatever the environment says (and fails
+# on a non-numeric OPTIND before running anything); the others are the
+# shell's own too (prompts, LINENO, SHLVL and `_` that other shells set),
+# so the helper's values are the shell's, not the console's. Not in
+# CONTAINER_ENV (whose contents tests/compat freezes): config.py refuses
+# them in CONTROLLERD_COMPOSE_ENV_PASSTHROUGH alongside it.
+SHELL_SET = {"IFS", "OPTIND", "PPID", "PS1", "PS2", "PS4", "LINENO", "PWD", "OLDPWD", "SHLVL", "_"}
 
 # Of CONTAINER_ENV, the ones compose gets (composeenv: both modes hand them
 # on) and interpolates: the helper's come from its image, else from Docker's

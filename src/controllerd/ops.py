@@ -9,6 +9,7 @@ from typing import Callable, List, Optional, Sequence
 
 from . import engine, procs
 from .config import Settings
+from .composeenv import SETTING_NAMES as _COMPOSE_SETTING_NAMES
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
@@ -38,12 +39,23 @@ INCOMPLETE = engine.INCOMPLETE
 
 
 def _helper_env_names() -> List[str]:
+    """The names the helper gets from the console (`-e NAME`): its process
+    environment's, and controllerd's compose settings whether or not they
+    are in it (Docker.launch_env gives them the values the console used: a
+    .env file the console read may be one the helper can't)."""
     return sorted(
-        n for n in os.environ
-        # The helper runs the same image, so the image's own variables
-        # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
-        if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()
+        {n for n in os.environ
+         # The helper runs the same image, so the image's own variables
+         # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
+         if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()}
+        | set(_COMPOSE_SETTING_NAMES)
     )
+
+
+# How the helper container starts: values travel as positional arguments,
+# never inside the script text. The shell sets or resets some variables
+# before its exec (helperenv.SHELL_SET).
+HELPER_SCRIPT = 'log=$1; shift; exec "$@" >"$log" 2>&1'
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
 SELF_UPDATE_WAIT = 600
@@ -1108,8 +1120,7 @@ class Ops:
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
             old.unlink(missing_ok=True)
         logfile = f"{logs}/self-update-{stamp}.log"
-        # Values travel as positional arguments, never inside the script text.
-        script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
+        script = HELPER_SCRIPT
         # Unique: a retry within the same second must not inherit the
         # called-off marker of the launch before it.
         name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
@@ -1133,8 +1144,10 @@ class Ops:
             "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
             "-e", "CONTROLLERD_IN_CONTAINER=0",
             # Compose resolves build args, env-backed secrets and the default
-            # platform from its own environment: pass the console's on. "-e
-            # NAME" takes the value from this process, so none is on a command line.
+            # platform from its own environment: pass the console's on, and
+            # the compose settings the console used. "-e NAME" takes the
+            # value from the launch's environment (Docker.launch_env), so
+            # none is on a command line.
             *[a for name in _helper_env_names() for a in ("-e", name)],
             "--entrypoint", "sh",
             image, "-c", script, "sh", logfile,

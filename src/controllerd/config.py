@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
 
 from .fsutil import read_text
-from .helperenv import CONTAINER_ENV, HELPER_SET
+from .helperenv import CONTAINER_ENV, HELPER_SET, SHELL_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
 
 # src/controllerd/config.py -> the repository root
@@ -290,8 +290,9 @@ COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
 # (helperenv.py): never passed through. PATH and HOME included: the isolated
 # environment has them anyway (naming them adds nothing), and the console
 # checks before a self-update that the helper's equal its own
-# (ops.Ops._verify_helper_env).
-COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET))
+# (ops.Ops._verify_helper_env). SHELL_SET: the helper's `sh -c` sets or
+# resets them before controllerd runs.
+COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET | SHELL_SET))
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -314,7 +315,8 @@ def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASS
         if entry in COMPOSE_ENV_HELPER_DIFFERS:
             raise ConfigError(
                 f"{name}[{i}] names {entry}, which differs between the console and its self-update helper (the "
-                "helper container has its own, or controllerd sets it for the helper), so a console build and a "
+                "helper container has its own, controllerd sets it for the helper, or the helper's `sh -c` sets "
+                "or resets it before it runs controllerd), so a console build and a "
                 f"self-update build would see different values; these can't be passed through: "
                 f"{', '.join(COMPOSE_ENV_HELPER_DIFFERS)}")
         if entry in out:

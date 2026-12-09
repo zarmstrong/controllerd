@@ -648,11 +648,15 @@ class Docker:
         names' values from this process where the policy leaves them out
         (isolated mode). The policy's own values win (LC_ALL, the git/ssh
         defaults, as base_env() gives them), so the container gets what
-        inherit mode gives it."""
+        inherit mode gives it. controllerd's compose settings
+        (composeenv.SETTING_NAMES) get the values this Docker's target was
+        built from, wherever they were read (environment or .env file)."""
         args = list(args)
         names = [args[i + 1] for i in range(len(args) - 1) if args[i] == "-e" and "=" not in args[i + 1]]
         env = {n: os.environ[n] for n in names if n in os.environ}
         env.update(self.env())
+        if self.target is not None:
+            env.update({n: v for n, v in self.target.settings_env().items() if n in names})
         return env
 
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:

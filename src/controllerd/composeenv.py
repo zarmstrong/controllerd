@@ -19,6 +19,7 @@ environment". Environment values are never logged or stored.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 from dataclasses import dataclass
@@ -90,6 +91,17 @@ def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
     return env
 
 
+# controllerd's own settings for the target (config.Settings.from_env reads
+# them from the process environment, else from controllerd's .env file).
+# The self-update helper gets each one by name with the value the console
+# used (ComposeTarget.settings_env, dockerctl.Docker.launch_env): the
+# console's .env file may be one the helper can't read.
+SETTING_NAMES: Tuple[str, ...] = (
+    "CONTROLLERD_COMPOSE_ENV_MODE", "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH",
+    "CONTROLLERD_COMPOSE_PROJECT", "CONTROLLERD_COMPOSE_FILES",
+)
+
+
 FILES_REFUSAL = (
     "CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but CONTROLLERD_COMPOSE_FILES is not set, so "
     "Compose would find its files on its own, with an environment that may not be the one the stack was "
@@ -119,6 +131,16 @@ class ComposeTarget:
 
     def environment(self) -> Dict[str, str]:
         return environment(self.mode, self.passthrough)
+
+    def settings_env(self) -> Dict[str, str]:
+        """SETTING_NAMES with the values that select this target, as
+        config.Settings.from_env reads them back (values never logged)."""
+        return {
+            "CONTROLLERD_COMPOSE_ENV_MODE": self.mode,
+            "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH": json.dumps(list(self.passthrough)),
+            "CONTROLLERD_COMPOSE_PROJECT": self.project,
+            "CONTROLLERD_COMPOSE_FILES": json.dumps(list(self.files)),
+        }
 
     def hands(self, name: str) -> bool:
         """Whether the policy hands name, when set in the process
