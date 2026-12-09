@@ -2,12 +2,17 @@ import ipaddress
 import os
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from controllerd.config import Settings
+
+FAKES = Path(__file__).parent / "fakes"
+if FAKES.is_dir():  # tests/fakes: fake_docker (some tests copy this file elsewhere)
+    sys.path.insert(0, str(FAKES))
 
 # Hermetic tests (AGENTS.md, "Tests and real Docker"): every test runs with a
 # sanitized environment, a `docker` on PATH that refuses and reports any call,
@@ -21,6 +26,27 @@ _SANITIZED_NAMES = {"SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_
                     # git reads its global attributes file from here (Git.normalizes)
                     "XDG_CONFIG_HOME"}
 _PROXY_NAMES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+
+def fake_probe_env(args, image_config):
+    """What Docker.probe_env returns for the self-update helper's
+    environment probe (`docker run --rm` args), from a fake daemon whose
+    image(s) image_config(image) describes (raising DockerError: the probe
+    fails as when the image can't be run): tests/fakes/fake_docker.probe,
+    which runs the probe's own `sh -c` script through the host's /bin/sh,
+    with the container environment Docker would give it. The docker CLI's
+    environment is the console's launch environment (dockerctl.launch_env)
+    under procs.base_env(), as a bare Docker's."""
+    import fake_docker
+
+    from controllerd import dockerctl, procs
+
+    _options, image, _command = fake_docker.parse_run(list(args))
+    images = [{"Id": image, "Config": image_config(image)}]
+    try:
+        return fake_docker.probe_environment(list(args), dockerctl.launch_env(args, procs.base_env(), None), images)
+    except RuntimeError as exc:
+        raise dockerctl.DockerError(str(exc)) from None
 
 
 def sanitize_env(monkeypatch) -> None:
@@ -285,10 +311,17 @@ class FakeDocker:
         return "sha256:self"
 
     def image_config(self, image):
-        """The console's image sets the HOME and PATH the console runs with,
-        so the self-update helper gets the same (a mismatch's refusal:
+        """The fake daemon's console image (its Config, which probe_env
+        runs): it sets the HOME and PATH the console runs with, so the
+        self-update helper gets the same (a mismatch's refusal:
         tests/test_review_fixes_s3a_r5.py)."""
         return {"Env": [f"{n}={os.environ[n]}" for n in ("HOME", "PATH") if n in os.environ], "User": ""}
+
+    def probe_env(self, args):
+        """Docker.probe_env, answered by the host's /bin/sh running the
+        probe's script (fake_probe_env)."""
+        self.__dict__.setdefault("probed", []).append(list(args))
+        return fake_probe_env(args, self.image_config)
 
     def run_detached(self, args, log):
         self.detached.append(list(args))

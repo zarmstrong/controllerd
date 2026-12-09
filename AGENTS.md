@@ -37,7 +37,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   remote loader takes; stdlib only)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
-  assigns), and the private names it gets the compose settings under
+  assigns), the environment probe that reads the helper's real environment
+  back before a self-update, and the private names it gets the compose settings under
   (shared by `ops.py`, `composeenv.py` and `config.py`; stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console

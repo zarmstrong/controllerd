@@ -16,6 +16,7 @@ import types
 from pathlib import Path
 
 import pytest
+import fake_docker
 from conftest import FakeDocker, git
 
 from controllerd import cli, composeenv, config, dockerctl, procs
@@ -123,6 +124,7 @@ class Daemon:
         self.inspect_error = ""  # stderr of a failing container inspect
         self.config_code = 0
         self.run_code = 0  # of `docker run -d`
+        self.probe_code = 0  # of the helper's environment probe (124: it timed out)
         self.interrupt_run = False
 
     def install(self, monkeypatch):
@@ -180,6 +182,19 @@ class Daemon:
         if cmd[:3] == ["docker", "image", "inspect"]:
             wanted = [a for a in cmd[3:] if a != "--"]
             return ok(json.dumps([self.images[i] for i in wanted if i in self.images]))
+        if cmd[:3] == ["docker", "run", "--rm"] and fake_docker.is_probe(cmd[2:]):
+            # The self-update helper's environment probe: run for real
+            # through the host's /bin/sh, in the container environment
+            # Docker would give it (from env: the docker CLI's).
+            if self.probe_code:
+                name = cmd[cmd.index("--name") + 1]
+                # Created (a timed-out CLI leaves it behind): `docker rm -f` removes it.
+                self.containers.append({"Id": f"{name}-id", "Name": f"/{name}", "Image": "", "HostConfig": {},
+                                        "Config": {"Labels": {}}, "State": {"Status": "running"}})
+                stderr = f"timed out after {timeout}s" if self.probe_code == 124 else "docker: error"
+                return subprocess.CompletedProcess(cmd, self.probe_code, '{"PARTIAL": "secret-out', stderr)
+            res = fake_docker.probe(cmd[2:], env or {}, list(self.images.values()))
+            return subprocess.CompletedProcess(cmd, res.returncode, res.stdout, res.stderr)
         if cmd[:3] == ["docker", "run", "-d"]:
             if self.interrupt_run:
                 raise KeyboardInterrupt()

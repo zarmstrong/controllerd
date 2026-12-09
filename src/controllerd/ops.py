@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
-from . import dockerctl, engine, helperenv, procs
+from . import engine, helperenv, procs
 from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
@@ -58,6 +58,28 @@ def _helper_env_names() -> List[str]:
 # assigns, SCRIPT_SET). The shell sets or resets some variables before its
 # exec (helperenv.SHELL_SET).
 HELPER_SCRIPT = _HELPER_SCRIPT
+HELPER_PREFIX = "controllerd-self-update-"
+# What the helper mounts: the docker socket, the deployment, git's ssh keys.
+HELPER_VOLUMES = ("/var/run/docker.sock:/var/run/docker.sock", "/opt:/opt", "/root/.ssh:/root/.ssh:ro")
+
+
+def helper_container_args(name: str, image: str, env_args: Sequence[str], log: str,
+                          volumes: Sequence[str] = ()) -> List[str]:
+    """How a container of the console's image starts as the self-update
+    helper does (`docker run` options, image, `sh -c` HELPER_SCRIPT and its
+    log file), before the command the script execs: shared by the helper
+    (Ops._self_update) and its environment probe (Ops._verify_helper_env),
+    so the probe's process environment is the helper's."""
+    return [
+        "--name", name,
+        "--init",  # reaps what the build's commands leave behind
+        *[a for v in volumes for a in ("-v", v)],
+        *env_args,
+        "--entrypoint", "sh",
+        image, "-c", HELPER_SCRIPT, "sh", log,
+    ]
+
+
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
 SELF_UPDATE_WAIT = 600
@@ -1107,19 +1129,18 @@ class Ops:
         # below) and checks again before its compose up; refused here,
         # nothing is launched or written.
         self._verify_target(self._closure([self.settings.self_service]))
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # Unique: a retry within the same second must not inherit the
+        # called-off marker of the launch before it.
+        name = f"{HELPER_PREFIX}{stamp}-{os.urandom(3).hex()}"
         # Compose interpolates ${NAME} from its environment: the helper's
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
-        self._verify_helper_env(image, env_args)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self._verify_helper_env(image, env_args, name)
         logs = self.settings.data_dir / "logs"
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
             old.unlink(missing_ok=True)
         logfile = f"{logs}/self-update-{stamp}.log"
-        script = HELPER_SCRIPT
-        # Unique: a retry within the same second must not inherit the
-        # called-off marker of the launch before it.
-        name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
         # The commit the automatic action validated (passed in: by now, say
         # after update-all built the other repos, HEAD may have moved).
         expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
@@ -1129,14 +1150,7 @@ class Ops:
                 self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
                 return False
         args = [
-            "--name", name,
-            "--init",  # reaps what the build's commands leave behind
-            "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", "/opt:/opt",
-            "-v", "/root/.ssh:/root/.ssh:ro",
-            *env_args,
-            "--entrypoint", "sh",
-            image, "-c", script, "sh", logfile,
+            *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
             f"--wait-lock={SELF_UPDATE_WAIT}",
             # An automatic update approved this commit: the helper builds it
@@ -1182,65 +1196,70 @@ class Ops:
             *[a for name in _helper_env_names() for a in ("-e", name)],
         ]
 
-    def _verify_helper_env(self, image: str, env_args: Sequence[str]) -> None:
+    def _verify_helper_env(self, image: str, env_args: Sequence[str], name: str) -> None:
         """The environment the self-update helper's Compose gets must be the
-        one the console's gets. The helper's process environment
-        (helperenv.helper_process_env) is image's Config.Env, overlaid with
-        what env_args give it (dockerctl.container_env of the launch's
-        environment), Docker's HOSTNAME/HOME/PATH, and what its shell sets;
-        `docker run` can't unset a variable, so a name the console lacks
-        keeps the image's value there. The compose policy applied to both
-        (for the compose directory, so PWD is the same on both sides
-        whatever the helper's shell exports: composeenv.compose_pwd)
-        must give the same names and values (helperenv.parity_differences:
-        HOSTNAME and the names controllerd defines, config.CONTROLLERD_NAMES,
-        left out; any other CONTROLLERD_* name is compared). The helper's
-        shell drops names that aren't shell variable names
-        (helperenv.SHELL_NAME), so the console's Compose may not have one.
-        Refused (names only, never values) before anything is launched or
-        written, and when the image can't be read."""
+        one the console's gets. What the helper's process environment is
+        (image ENV, what env_args give it, Docker's defaults, what its `sh
+        -c` keeps, sets or drops) is read back, not predicted: a throwaway
+        container (name + helperenv.PROBE_SUFFIX, `--rm`, no network)
+        started as the helper is (helper_container_args: the same image,
+        `-e` options and launch environment, entrypoint and script) prints
+        it (helperenv.PROBE_COMMAND; Docker.probe_env). The compose policy
+        applied to both (for the compose directory, so PWD is the compose
+        directory on both sides: composeenv.compose_pwd) must give the same
+        names and values (helperenv.parity_differences: HOSTNAME and the
+        names controllerd defines, config.CONTROLLERD_NAMES, left out; any
+        other CONTROLLERD_* name is compared). Refused (names only, never
+        values; the probed values are only compared, never logged or kept)
+        before anything is launched or written, and when the probe fails or
+        times out (its container is removed)."""
         target = ComposeTarget.from_settings(self.settings)
         where = str(self.settings.compose_dir)
+        probe = ["--network", "none",
+                 *helper_container_args(name + helperenv.PROBE_SUFFIX, image, env_args, helperenv.PROBE_LOG),
+                 *helperenv.PROBE_COMMAND]
         self.cancel.check()
         try:
-            config = self.docker.image_config(image)
-            given = dockerctl.container_env(env_args, dockerctl.launch_env(env_args, target.environment(where), target))
-            helper = helperenv.helper_process_env(config, given)
-        except (DockerError, LookupError, ValueError) as exc:
+            probed = self.docker.probe_env(probe)
+        except DockerError as exc:
             raise self._refusal(
-                "can't verify the self-update helper's HOME and PATH, or the rest of the environment its Compose "
-                f"gets (it must equal the console's, which Compose interpolates): {exc}; not launching the "
-                "self-update") from None
+                f"can't verify the helper's environment (what the self-update helper's Compose gets must equal "
+                f"what the console's does, which Compose interpolates): its probe container {exc}; not launching "
+                "the self-update") from None
         # Both Composes run in the compose directory (the helper gets the
         # console's, CONTROLLERD_COMPOSE_DIR), so both get the same PWD.
         console = target.environment(where)
-        differ = helperenv.parity_differences(console, target.environment(where, helper), CONTROLLERD_NAMES)
-        if differ:
-            which = " and ".join(differ)
-            unset = [n for n in differ if n not in console]
-            note = (f" (the console has no {' and no '.join(unset)}, which its helper gets from the image or "
-                    "its shell: `docker run` can't unset a variable)") if unset else ""
-            dropped = [n for n in differ if n in console and not helperenv.SHELL_NAME.fullmatch(n)]
-            if dropped:
-                # Nothing in the image or the console can give the helper these.
-                raise self._refusal(
-                    f"the console's Compose gets {' and '.join(dropped)}, which its self-update helper's shell "
-                    "(`sh -c`) drops before it runs controllerd: not a shell variable name ([A-Za-z_][A-Za-z0-9_]*), "
-                    "so a self-update build would interpolate another "
-                    f"${{{dropped[0]}}} than a console build; not launching the self-update. Rename "
-                    f"{'them' if len(dropped) > 1 else 'it'}, or leave {'them' if len(dropped) > 1 else 'it'} "
-                    "out of what Compose gets (isolated mode)"
-                    + (f"; also differing: {' and '.join(n for n in differ if n not in dropped)}"
-                       if len(dropped) < len(differ) else ""))
-            raise self._refusal(
-                f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
-                f"would get{note} (the image's own, else Docker's default, then what the console passes on and "
-                f"what the helper's shell sets), so a self-update build would interpolate another "
-                f"${{{differ[0]}}} than a console build; not launching the self-update. Don't override {which} "
-                f"in the console's environment (its compose `environment:` or `docker run -e`), or set "
-                f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match"
-                + (", or leave the name out of what Compose gets (CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, or isolated "
-                   "mode)" if unset else ""))
+        helper = target.environment(where, probed)
+        differ = helperenv.parity_differences(console, helper, CONTROLLERD_NAMES)
+        if not differ:
+            return
+        # Names only, never values. Why a name differs is what the probe
+        # can't say; the notes say what can make it so.
+        which = " and ".join(differ)
+        unset = [n for n in differ if n not in console]
+        missing = [n for n in differ if n not in helper]
+        script = [n for n in differ if n in helperenv.SCRIPT_SET]
+        note = ""
+        if unset:
+            note += (f" (the console has no {' and no '.join(unset)}, which its helper gets from the image or "
+                     "its shell: `docker run` can't unset a variable)")
+        if missing:
+            note += (f" (its helper has no {' and no '.join(missing)}: what the console doesn't pass on, and a "
+                     "name that is not a shell variable name, [A-Za-z_][A-Za-z0-9_]* (say APP.TAG), which the "
+                     "helper's `sh -c` drops, never reaches it)")
+        if script:
+            note += (f" ({' and '.join(script)}: the helper's script sets {'them' if len(script) > 1 else 'it'} "
+                     "before it runs controllerd)")
+        raise self._refusal(
+            f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
+            f"would get{note} (the image's own, else Docker's default, then what the console passes on and "
+            f"what the helper's shell keeps or sets), so a self-update build would interpolate another "
+            f"${{{differ[0]}}} than a console build; not launching the self-update. Don't override {which} "
+            f"in the console's environment (its compose `environment:` or `docker run -e`), or set "
+            f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match"
+            + (", or rename a variable the helper can't get" if missing else "")
+            + (", or leave the name out of what Compose gets (CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, or isolated "
+               "mode)" if unset or missing or script else ""))
 
     # -- actions ----------------------------------------------------------------
     def _remote_ref(self, branch: str) -> str:

@@ -7,7 +7,9 @@ under review (0cb8496) by its behaviour:
    so CONTROLLERD_COMPOSE_ENV_PASSTHROUGH refuses them like the other
    helper-differing names, and the console refuses a self-update whose
    helper would see other values than its own (names only), or whose image
-   it can't read, before anything is launched or written;
+   it can't read, before anything is launched or written (since round 15
+   the helper's environment is read back by a probe container that the
+   fake daemons run through the host's /bin/sh: test_review_fixes_s3a_r15.py);
 2. Ops.check() and a status fetch record what they did (fetches, the status
    snapshot, assumed build records) where refusals read it: a refusal after
    them names it and isn't "unchanged", so the entry point refreshes
@@ -21,22 +23,18 @@ real on temporary repos)."""
 from __future__ import annotations
 
 import dataclasses
-import json
-import pwd
-import subprocess
 import types
 
 import pytest
 from conftest import FakeDocker, git
-from test_compose_target_env import Daemon, data_files
+from test_compose_target_env import data_files
 from test_images import ImageDocker, details
 from test_review_fixes_s3a_r1 import MISMATCH, services_of
 
 from controllerd import cli, engine
 from controllerd import ops as ops_module
-from controllerd.composeenv import ComposeTarget
 from controllerd.config import ConfigError
-from controllerd.dockerctl import Docker, DockerError, TargetRefused
+from controllerd.dockerctl import DockerError, TargetRefused
 from controllerd.ops import Ops, TargetRefusal
 from controllerd.store import Store
 
@@ -53,8 +51,9 @@ def test_passthrough_refuses_home_and_path(name, settings):
 
 
 class ImageEnvDocker(FakeDocker):
-    """FakeDocker whose console image has the given Config (Env, User), or
-    whose `docker image inspect` fails (config None)."""
+    """FakeDocker whose console image has the given Config (Env, User, the
+    environment probe's container starts from: conftest.fake_probe_env), or
+    can't be run (config None: the probe fails)."""
 
     def __init__(self, services, config):
         super().__init__(services)
@@ -64,7 +63,7 @@ class ImageEnvDocker(FakeDocker):
     def image_config(self, image):
         self.inspected.append(image)
         if self.config is None:
-            raise DockerError("docker image inspect failed: Error: No such image")
+            raise DockerError("failed (docker run exited with 125)")
         return self.config
 
 
@@ -79,7 +78,7 @@ def _self_update_setup(settings, checkout, config):
     return ops, repo, docker
 
 
-ROOT_HOME = pwd.getpwnam("root").pw_dir  # Docker's HOME for an image that sets none and runs as root
+ROOT_HOME = "/root"  # Docker's HOME for an image that sets none and runs as root (the fake daemon's too)
 
 
 @pytest.mark.parametrize("mode", ["inherit", "isolated"])
@@ -120,29 +119,10 @@ def test_self_update_refuses_a_helper_home_or_path_other_than_the_consoles(
 def test_self_update_refuses_when_the_image_cant_be_read(settings, checkout):
     ops, repo, docker = _self_update_setup(settings, checkout, None)
     before = data_files(settings.data_dir)
-    with pytest.raises(TargetRefusal, match="can't verify the self-update helper's HOME and PATH") as exc:
+    with pytest.raises(TargetRefusal, match="can't verify the helper's environment") as exc:
         ops._self_update(repo)
     assert "nothing was changed" in str(exc.value)
     assert docker.detached == [] and data_files(settings.data_dir) == before
-
-
-def test_the_image_is_read_with_the_policy_environment(tmp_path, monkeypatch):
-    class ImageDaemon(Daemon):
-        def run(self, cmd, cwd=None, timeout=None, cancel=None, env=None, **kw):
-            if list(cmd)[:3] == ["docker", "image", "inspect"]:
-                self.calls.append(("run", list(cmd), cwd, env))
-                return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Config": {"Env": ["HOME=/root"]}}]), "")
-            return super().run(cmd, cwd=cwd, timeout=timeout, cancel=cancel, env=env, **kw)
-
-    monkeypatch.setenv("UNRELATED_SECRET", "x")
-    daemon = ImageDaemon().install(monkeypatch)
-    d = Docker(tmp_path, ComposeTarget("isolated", files=(str(tmp_path / "c.yml"),)))
-    read = getattr(d, "image_config", None)
-    assert read is not None, "Docker reads no image Config"
-    assert read("sha256:self") == {"Env": ["HOME=/root"]}
-    [(_k, argv, _cwd, env)] = daemon.calls
-    assert argv == ["docker", "image", "inspect", "--", "sha256:self"]
-    assert env == d.env() and "UNRELATED_SECRET" not in env
 
 
 # -- 2. a refusal after a check or status fetch says so and refreshes ------------------

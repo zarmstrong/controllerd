@@ -18,6 +18,10 @@ Read-only commands it answers:
   docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
   docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
 
+  docker run --rm [--network none] --name <...>-envprobe ... IMAGE ARGS...
+                                              the self-update helper's environment probe,
+                                              run for real through the host's /bin/sh (probe())
+
 Changing commands (compose up/build/pull, run, rm) are answered (exit 0,
 logged) only with FAKE_DOCKER_MUTATIONS=1. Anything else exits 97.
 
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -177,6 +182,84 @@ def _image_inspect(args) -> int:
     return 0
 
 
+# `docker run` options that take a value (the ones the console's helper
+# and its probe use, and a few more).
+RUN_VALUE_OPTIONS = {"--name", "-v", "--volume", "-e", "--env", "--entrypoint", "-l", "--label", "-w", "--workdir",
+                     "-u", "--user", "--network"}
+PROBE_SUFFIX = "-envprobe"  # controllerd.helperenv.PROBE_SUFFIX
+# Docker's PATH for a Linux container whose image sets none (moby oci.DefaultPathEnv).
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def parse_run(args):
+    """The options (a list of (option, value or None)), image and command
+    of `docker run` arguments (after "run")."""
+    options, i = [], 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in RUN_VALUE_OPTIONS:
+            options.append((args[i], args[i + 1]))
+            i += 2
+        else:
+            options.append((args[i], None))
+            i += 1
+    return options, args[i], list(args[i + 1:])
+
+
+def is_probe(args) -> bool:
+    """A `docker run` (args after "run") of the helper's environment probe."""
+    options, _image, _command = parse_run(args)
+    return ("--rm", None) in options and any(o == "--name" and v.endswith(PROBE_SUFFIX) for o, v in options)
+
+
+def probe(args, client_env, images, python=sys.executable, hostname="0123456789ab"):
+    """Answer the self-update helper's environment probe (`docker run --rm`
+    args, after "run") as a daemon would, but on this host: the entrypoint
+    (sh: the host's /bin/sh, a real shell) runs the command, in the
+    container's environment (the image's Config.Env, then each `-e`:
+    NAME=value as written, NAME from client_env, the docker CLI's
+    environment, when set there; then Docker's HOSTNAME, and PATH and HOME,
+    root's, when still unset), in the image's WorkingDir when this host has
+    it, else "/". The command's `python3` is python (this interpreter). An
+    image not in images (`docker image inspect` items) fails as docker
+    does (125). Returns the CompletedProcess (stdout: what the command
+    printed)."""
+    options, image, command = parse_run(args)
+    found = [it for it in images if it.get("Id") == image or image in (it.get("RepoTags") or [])]
+    if not found:
+        return subprocess.CompletedProcess(args, 125, "", "Unable to find image locally\n")
+    config = found[0].get("Config") or {}
+    env = {}
+    for entry in config.get("Env") or []:
+        name, sep, value = entry.partition("=")
+        if sep:
+            env[name] = value
+    for opt, value in options:
+        if opt in ("-e", "--env"):
+            name, sep, given = value.partition("=")
+            if sep:
+                env[name] = given
+            elif name in client_env:
+                env[name] = client_env[name]
+    env["HOSTNAME"] = hostname
+    env.setdefault("PATH", DEFAULT_PATH)
+    env.setdefault("HOME", "/root")
+    if dict(options).get("--entrypoint") != "sh":
+        return subprocess.CompletedProcess(args, 127, "", "fake docker: the probe's entrypoint isn't sh\n")
+    workdir = config.get("WorkingDir") or "/"
+    argv = ["/bin/sh"] + [python if a == "python3" else a for a in command]
+    return subprocess.run(argv, env=env, cwd=workdir if os.path.isdir(workdir) else "/",
+                          capture_output=True, text=True, timeout=60)
+
+
+def probe_environment(args, client_env, images) -> dict:
+    """probe()'s environment, read back as the console reads it; RuntimeError
+    when the probe fails (in-process fakes turn it into a DockerError)."""
+    res = probe(args, client_env, images)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed (docker run exited with {res.returncode})")
+    return json.loads(res.stdout)
+
+
 def main(argv) -> int:
     log = os.environ.get("FAKE_DOCKER_LOG")
     if log:
@@ -200,6 +283,11 @@ def main(argv) -> int:
         return _ps(argv[1:], argv)
     if argv[:2] == ["image", "inspect"]:
         return _image_inspect(argv[2:])
+    if argv[:1] == ["run"] and is_probe(argv[1:]):
+        res = probe(argv[1:], os.environ, json.loads(_read("images.json", "[]")))
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode
     if argv[:1] in (["run"], ["rm"]) and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":
         print(f"fake docker {argv[0]}")
         return 0

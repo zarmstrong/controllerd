@@ -213,6 +213,7 @@ class HelperDocker:
     def __init__(self):
         self.detached = []
         self.verified = []
+        self.probed = []
 
     def compose_services(self):
         return {"controllerd": {"build": None, "depends_on": []}}
@@ -230,6 +231,24 @@ class HelperDocker:
         so the self-update helper gets the same (a mismatch's refusal:
         tests/test_review_fixes_s3a_r5.py)."""
         return {"Env": [f"{n}={os.environ[n]}" for n in ("HOME", "PATH") if n in os.environ], "User": ""}
+
+    def probe_env(self, args):
+        """Docker.probe_env: tests/fakes/fake_docker.probe runs the probe's
+        own `sh -c` script through the host's /bin/sh (as conftest's
+        fake_probe_env; the CLI's environment: the console's launch
+        environment under procs.base_env())."""
+        from controllerd import dockerctl, procs
+
+        sys.path.insert(0, str(FAKE_DOCKER.parent))
+        import fake_docker
+
+        self.probed.append(list(args))
+        _options, image, _command = fake_docker.parse_run(list(args))
+        images = [{"Id": image, "Config": self.image_config(image)}]
+        try:
+            return fake_docker.probe_environment(list(args), dockerctl.launch_env(args, procs.base_env(), None), images)
+        except RuntimeError as exc:
+            raise dockerctl.DockerError(str(exc)) from None
 
     def run_detached(self, args, log):
         self.detached.append(list(args))

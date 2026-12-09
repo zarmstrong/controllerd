@@ -28,6 +28,10 @@ DETACHED_TIMEOUT = 30
 # "Error: No such container: <id>" / "Error response from daemon: No such container: <id>".
 _NO_SUCH_CONTAINER = re.compile(r"\bNo such container: (\S+)\s*$", re.IGNORECASE)
 RECONCILE_TIMEOUT = 20
+# Seconds for the self-update helper's environment probe (Docker.probe_env):
+# a container of a local image that prints its environment and exits. With
+# its removal (10s) and procs.GRACE, inside the console's shutdown wait.
+PROBE_TIMEOUT = 30
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
     names = []
@@ -669,23 +673,6 @@ class Docker:
         image = res.stdout.strip()
         return image if res.returncode == 0 and image else None
 
-    def image_config(self, image: str) -> dict:
-        """The Config of `docker image inspect` of one image (Env, User, ...);
-        DockerError when it can't be read."""
-        res = self._run(["docker", "image", "inspect", "--", image], timeout=30, cancel=self.cancel)
-        if res.returncode != 0:
-            raise DockerError("docker image inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
-        try:
-            items = json.loads(res.stdout or "")
-        except ValueError:
-            raise DockerError("docker image inspect printed unparsable output") from None
-        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
-            raise DockerError("docker image inspect didn't report exactly that image")
-        config = items[0].get("Config") or {}
-        if not isinstance(config, dict):
-            raise DockerError("docker image inspect reported no Config object")
-        return config
-
     def launch_env(self, args: Sequence[str]) -> dict:
         """The environment of a `docker run` whose args pass variables by
         name (`-e NAME`: docker takes the value from its own environment, so
@@ -698,6 +685,47 @@ class Docker:
         Docker's target was built from, wherever they were read (environment
         or .env file)."""
         return launch_env(args, self.env(), self.target)
+
+    def probe_env(self, args: Sequence[str], timeout: float = PROBE_TIMEOUT) -> Dict[str, str]:
+        """Run a throwaway container (`docker run --rm` with args: its
+        options, `--name` among them, its image and command) whose command
+        prints its process environment as a JSON object on stdout, and
+        return that environment. Launched as run_detached launches (the
+        launch environment, in the compose directory), cancellable, bounded
+        by timeout. The values are only returned: never logged, nor in an
+        error (no output is quoted). DockerError when it fails, times out
+        or prints anything else; the container (by name) is then removed,
+        as it is when this is interrupted."""
+        args = list(args)
+        name = args[args.index("--name") + 1]
+        cmd = ["docker", "run", "--rm", *args]
+        try:
+            res = procs.run(cmd, timeout=timeout, cancel=self.cancel, env=self.launch_env(args),
+                            cwd=str(self.compose_dir) if self.target is not None else None)
+        except BaseException:
+            self._remove(name)
+            raise
+        error, env = "", None
+        if res.returncode == 124 and (res.stderr or "").startswith("timed out after"):
+            error = f"{name} didn't finish within {timeout:g}s"
+        elif res.returncode != 0:
+            error = f"{name} failed (docker run exited with {res.returncode})"
+        else:
+            try:
+                env = json.loads(res.stdout or "")
+            except ValueError:
+                env = None
+            if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+                error, env = f"{name} printed something other than an environment", None
+        if error:
+            self._remove(name)
+            raise DockerError(error)
+        return env
+
+    def _remove(self, name: str) -> None:
+        """`docker rm -f` a container controllerd started, bounded; its
+        outcome isn't reported (gone already is the usual one)."""
+        self._run(["docker", "rm", "-f", name], timeout=10)
 
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:
         cmd = ["docker", "run", "-d", "--rm", *args]

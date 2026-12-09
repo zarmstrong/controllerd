@@ -14,8 +14,9 @@ assertion, not an import):
 2. the helper's shell (dash) drops environment entries whose name isn't a
    shell variable name (`APP.TAG`) before it execs controllerd; the model
    of the helper's environment kept them, so parity passed while the
-   helper's Compose lost them. The model drops them (helperenv.SHELL_NAME),
-   checked against the host's real /bin/sh, and the check refuses;
+   helper's Compose lost them. Checked against the host's real /bin/sh,
+   and the check refuses (since round 15 the helper's environment is read
+   back by a probe container, not modelled: test_review_fixes_s3a_r15.py);
 3. an action that failed before attempting any step (a Docker error in
    discovery: CONTROLLERD_COMPOSE_FILES naming a missing file) still ran
    the after-action refresh, whose own lookup failed too and wrote
@@ -45,9 +46,8 @@ from controllerd.config import ConfigError, Settings
 from controllerd.ops import HELPER_SCRIPT, TargetRefusal
 from controllerd.store import Store
 
-# 5173911 has neither: nothing is left out but HOSTNAME and the prefix, no name is dropped.
+# 5173911 doesn't have it: nothing is left out but HOSTNAME and the prefix.
 CONTROLLERD_NAMES = getattr(config, "CONTROLLERD_NAMES", frozenset())
-SHELL_NAME = getattr(helperenv, "SHELL_NAME", None)
 
 
 def _refused(settings, checkout, cfg, console_env) -> str:
@@ -110,7 +110,7 @@ DROPPED = {"APP.TAG", "A-B", "9X"}
 
 
 @pytest.mark.skipif(not os.path.exists("/bin/sh"), reason="no /bin/sh")
-def test_names_the_helpers_shell_drops_are_dropped_by_the_model_and_refused(settings, checkout, tmp_path):
+def test_names_the_helpers_shell_drops_are_refused(settings, checkout, tmp_path):
     # The real /bin/sh, running the helper's script: the names that aren't
     # shell variable names are gone from what it execs.
     log = tmp_path / "helper.log"
@@ -122,20 +122,17 @@ def test_names_the_helpers_shell_drops_are_dropped_by_the_model_and_refused(sett
     seen = json.loads(log.read_text())
     assert {n for n in given if n not in seen} == DROPPED
     assert seen["APP_TAG"] == "kept"
-    # The model agrees, name for name.
-    model = helperenv.helper_process_env({"Env": [], "WorkingDir": str(tmp_path)}, given)
-    assert {n for n in given if n not in model} == DROPPED
-    assert SHELL_NAME is not None and not any(SHELL_NAME.fullmatch(n) for n in DROPPED)
 
     # The console (inherit) has the image's APP.TAG; its helper's controllerd
-    # never will: refused, with the reason, and nothing launched.
+    # never will (its probe, which the fake daemon runs through the host's
+    # /bin/sh, says so): refused, with the reason, and nothing launched.
     cfg = _owner_image(settings)
     cfg["Env"].append("APP.TAG=x")
     console_env = _owner_console_env(cfg)
     assert console_env["APP.TAG"] == "x"
     msg = _refused(settings, checkout, cfg, console_env)
-    assert "the console's Compose gets APP.TAG, which its self-update helper's shell (`sh -c`) drops" in msg, msg
-    assert "not a shell variable name" in msg
+    assert "the console's APP.TAG differs from what its self-update helper would get" in msg, msg
+    assert "its helper has no APP.TAG" in msg and "not a shell variable name" in msg and "x" not in msg.split()
 
 
 # -- 3. nothing attempted: no refresh, no notify write -----------------------------------------

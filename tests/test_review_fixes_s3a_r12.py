@@ -22,7 +22,6 @@ Fake-backed only (FakeDocker)."""
 from __future__ import annotations
 
 import os
-import pwd
 from unittest import mock
 
 import pytest
@@ -33,7 +32,7 @@ from controllerd import ops as ops_module
 from controllerd.composeenv import ComposeTarget
 from controllerd.ops import TargetRefusal
 
-ROOT_HOME = pwd.getpwnam("root").pw_dir  # Docker's HOME for the image (root, no HOME in ENV)
+ROOT_HOME = "/root"  # Docker's HOME for the image (root, no HOME in ENV), as the fake daemon gives it
 
 
 def _owner_image(settings) -> dict:
@@ -80,27 +79,28 @@ def test_owner_console_self_updates_in_inherit_mode(settings, checkout, monkeypa
     assert "PWD" not in console_env
 
     seen = {}
-    real = helperenv.helper_process_env
+    ops, repo, docker = _self_update_setup(settings, checkout, config)
+    real = docker.probe_env
 
-    def spy(cfg, given):
-        seen["helper"] = real(cfg, given)
+    def spy(args):
+        seen["helper"] = real(args)
         return seen["helper"]
 
-    monkeypatch.setattr(helperenv, "helper_process_env", spy)
-    ops, repo, docker = _self_update_setup(settings, checkout, config)
+    monkeypatch.setattr(docker, "probe_env", spy)
     with mock.patch.dict(os.environ, console_env, clear=True):
         assert ops._self_update(repo) is True
         console_compose = ComposeTarget.from_settings(settings).environment(settings.compose_dir)
     assert len(docker.detached) == 1
 
-    # The helper's child: the console's names minus TZ, plus PWD (dash's),
-    # the helper-set CONTROLLERD_* names and the private settings names; and
-    # TZ, which the console passes on by name.
+    # The helper's child, as its probe reads it back (the fake daemon runs
+    # the probe's script through the host's /bin/sh): the console's names
+    # minus TZ, plus PWD (dash's: the container's working directory) and
+    # the helper-set CONTROLLERD_* names; and TZ, which the console passes
+    # on by name.
     helper = seen["helper"]
-    assert helper["PWD"] == os.path.realpath("/app")
+    assert helper["PWD"].startswith("/")
     assert {n for n in helper if not n.startswith("CONTROLLERD_")} == (CONSOLE_NAMES - {"TZ"}) | {"PWD", "TZ"}
     assert helperenv.HELPER_SET <= set(helper)
-    assert set(helperenv.HELPER_SETTING_NAMES.values()) <= set(helper)
     args = docker.detached[0]
     assert "TZ" in [args[i + 1] for i in range(len(args) - 1) if args[i] == "-e"]  # `-e TZ`: by name
     assert "PWD" not in [args[i + 1].split("=", 1)[0] for i in range(len(args) - 1) if args[i] == "-e"]

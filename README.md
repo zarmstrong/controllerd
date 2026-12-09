@@ -447,24 +447,26 @@ private names (`CONTROLLERD_HELPER_COMPOSE_ENV_MODE`, `_FILES`, `_PROJECT`,
 in either mode, so the helper's Compose interpolates what the console's did
 (the settings' own names reach it only when they are in the console's
 process environment, like any other variable). It doesn't get the console's `HOME` and
-`PATH`: Docker gives it the image's (`ENV`), else its defaults (`PATH`
-`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME` the
-home of the image's user, `/root` for root). And `docker run -e NAME` can't
-unset a variable: a name the console doesn't have keeps the image's value
-(say `PYTHON_VERSION`). Its `sh -c` (dash) exports `PWD` (the image's
-working directory), owns the shell variables listed above, and drops every
-variable whose name isn't a shell variable name (`[A-Za-z_][A-Za-z0-9_]*`:
-`APP.TAG`, `A-B` never reach the helper's controllerd). So before
-launching the helper the console works out the environment the helper's
-Compose would get (the image's `Config.Env` from `docker image inspect`,
-what it passes on, Docker's `HOME`/`PATH`, what the shell sets, then the
-same policy) and compares it with what its own Compose gets: if any name
-differs or is set on one side only (`HOSTNAME` and the names controllerd
-defines left out: the settings it reads, the `CONTROLLERD_HELPER_COMPOSE_*`
-names and the ones it sets for the helper; any other `CONTROLLERD_*` name is
-compared like every variable), or the image can't be read, the
-self-update is refused before anything is launched or written, naming the
-variables (never their values). Make both match: don't override a variable
+`PATH`: Docker gives it the image's (`ENV`), else its defaults. And `docker
+run -e NAME` can't unset a variable: a name the console doesn't have keeps
+the image's value (say `PYTHON_VERSION`). Its `sh -c` (dash) exports `PWD`
+(the image's working directory), owns the shell variables listed above, and
+drops every variable whose name isn't a shell variable name
+(`[A-Za-z_][A-Za-z0-9_]*`: `APP.TAG`, `A-B` never reach the helper's
+controllerd). So before launching the helper the console reads the helper's
+environment back: it runs a throwaway container started exactly as the
+helper is (the same image, `-e` names and launch environment, `--entrypoint
+sh` and script; `--rm`, no network, no mounts, named after the helper with
+`-envprobe`), whose script runs `python3` to print its environment instead
+of `controllerd build` (bounded by a timeout; the values stay in memory,
+never logged or written). It applies the same policy to that environment
+and compares it with what its own Compose gets: if any name differs or is
+set on one side only (`HOSTNAME` and the names controllerd defines left
+out: the settings it reads, the `CONTROLLERD_HELPER_COMPOSE_*` names and the
+ones it sets for the helper; any other `CONTROLLERD_*` name is compared like
+every variable), or the probe fails or times out (its container is then
+removed), the self-update is refused before anything is launched or
+written, naming the variables (never their values). Make both match: don't override a variable
 in the console's environment (its compose `environment:` or `docker run
 -e`) that the image sets otherwise, set it in the image (`ENV`), or leave
 it out of what Compose gets (a name the helper's shell drops can only be
