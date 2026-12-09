@@ -69,9 +69,15 @@ def data_files(path: Path) -> dict:
 
 # -- a fake daemon behind procs.run / procs.stream ------------------------------------
 
-def container(name, service, project="stack", working_dir="", config_files="", oneoff="False", **extra):
+def container(name, service, project="stack", working_dir="", config_files="", oneoff="False",
+              config_hash="0" * 64, **extra):
+    """A container as Compose creates it: with its config-hash label (the
+    mark of a container Compose manages; config_hash None leaves it out, as
+    on a plain `docker run` of an image Compose built)."""
     labels = {"com.docker.compose.project": project, "com.docker.compose.service": service,
               "com.docker.compose.oneoff": oneoff}
+    if config_hash is not None:
+        labels["com.docker.compose.config-hash"] = config_hash
     if working_dir is not None:
         labels["com.docker.compose.project.working_dir"] = str(working_dir)
     if config_files is not None:
@@ -81,12 +87,36 @@ def container(name, service, project="stack", working_dir="", config_files="", o
             "Config": {"Labels": labels}, "State": {"Status": "running"}}
 
 
-class Daemon:
-    """Answers the docker commands Docker runs; records argv, cwd and env."""
+# `docker run` options (of those controllerd passes) that take a value.
+RUN_VALUE_OPTIONS = {"--name", "-v", "--volume", "-e", "--env", "--entrypoint", "-l", "--label", "-w", "--workdir",
+                     "-u", "--user", "--network"}
 
-    def __init__(self, project="stack", containers=(), environment="", services=None):
+
+def _label_filters(cmd):
+    """The KEY[=VALUE] pairs of a `docker ps`'s --filter label=... options."""
+    out = []
+    for i, arg in enumerate(cmd[:-1]):
+        if arg == "--filter" and cmd[i + 1].startswith("label="):
+            key, eq, value = cmd[i + 1][len("label="):].partition("=")
+            out.append((key, value if eq else None))
+    return out
+
+
+class Daemon:
+    """Answers the docker commands Docker runs; records argv, cwd and env.
+
+    `docker ps --filter label=K[=V]...` lists the containers carrying every
+    one of those labels, as the daemon does. images: image ID -> `docker
+    image inspect` item (Id, Config: Env, User, Labels). `docker run -d`
+    creates the container (running) with its image's labels merged with
+    any --label of its own, as the daemon does: an image Compose built
+    carries the project, service and version labels, so a `docker run` of
+    it (the self-update helper) does too."""
+
+    def __init__(self, project="stack", containers=(), environment="", services=None, images=None):
         self.project = project
         self.containers = list(containers)
+        self.images = dict(images or {})
         self.environment = environment
         self.services = services if services is not None else {"app": {"image": "x/app:1"}}
         self.calls = []  # (kind, argv, cwd, env)
@@ -128,7 +158,13 @@ class Daemon:
             if sub[:1] == ["ps"]:
                 return ok("")
         if cmd[:3] == ["docker", "ps", "-a"]:
-            return ok("".join(c["Id"] + "\n" for c in self.containers))
+            filters = _label_filters(cmd)
+
+            def listed(c):
+                labels = c["Config"]["Labels"]
+                return all(k in labels and (v is None or labels[k] == v) for k, v in filters)
+
+            return ok("".join(c["Id"] + "\n" for c in self.containers if listed(c)))
         if cmd[:4] == ["docker", "inspect", "--type", "container"]:
             wanted = cmd[cmd.index("--") + 1:]
             found = [c for c in self.containers if c["Id"] in wanted or c["Name"].lstrip("/") in wanted]
@@ -142,14 +178,42 @@ class Daemon:
         if cmd[:2] == ["docker", "inspect"]:
             return ok(json.dumps([c for c in self.containers if c["Name"].lstrip("/") in cmd[2:]]))
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return ok("[]")
+            wanted = [a for a in cmd[3:] if a != "--"]
+            return ok(json.dumps([self.images[i] for i in wanted if i in self.images]))
         if cmd[:3] == ["docker", "run", "-d"]:
             if self.interrupt_run:
                 raise KeyboardInterrupt()
-            return subprocess.CompletedProcess(cmd, self.run_code, "", "timed out" if self.run_code else "")
+            if self.run_code:
+                return subprocess.CompletedProcess(cmd, self.run_code, "", "timed out")
+            self.containers.append(self._created(cmd[3:]))
+            return ok(self.containers[-1]["Id"] + "\n")
         if cmd[:3] == ["docker", "rm", "-f"]:
+            gone = set(cmd[3:])
+            self.containers = [c for c in self.containers if c["Name"].lstrip("/") not in gone and c["Id"] not in gone]
             return ok()
         return subprocess.CompletedProcess(cmd, 1, "", f"fake daemon: unexpected {cmd}")
+
+    def _created(self, args):
+        """The container a `docker run -d` (its options and image: args)
+        creates: the image's labels, then its own --label values."""
+        name, own, i = "", {}, 0
+        while i < len(args) and args[i].startswith("-"):
+            opt = args[i]
+            if opt in RUN_VALUE_OPTIONS:
+                if opt == "--name":
+                    name = args[i + 1]
+                elif opt in ("-l", "--label"):
+                    key, _, value = args[i + 1].partition("=")
+                    own[key] = value
+                i += 2
+            else:
+                i += 1
+        image = args[i]
+        config = (self.images.get(image) or {}).get("Config") or {}
+        labels = {**(config.get("Labels") or {}), **own}
+        cid = f"{name or 'run'}-{len(self.containers)}-id"
+        return {"Id": cid, "Name": f"/{name or cid}", "Image": image, "HostConfig": {},
+                "Config": {"Labels": labels}, "State": {"Status": "running"}}
 
     def stream(self, cmd, log, cwd=None, cancel=None, env=None, on_start=None):
         self.calls.append(("stream", list(cmd), cwd, env))

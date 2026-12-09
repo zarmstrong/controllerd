@@ -130,6 +130,7 @@ class Sandbox:
         # Compose's labels as `docker compose up` in the compose dir gives them
         # (checked before every pull/build/up; composeenv.target_problems).
         labels = {"com.docker.compose.project": "stack", "com.docker.compose.oneoff": "False",
+                  "com.docker.compose.config-hash": "0" * 64,
                   "com.docker.compose.project.working_dir": str(self.compose),
                   "com.docker.compose.project.config_files": str(self.compose / "docker-compose.yml")}
         (self.fake / "inspect.json").write_text(json.dumps(

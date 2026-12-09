@@ -221,7 +221,7 @@ class Console:
         try:
             results = ops.update_all()
         except ActionError as exc:
-            refresh = not unchanged_refusal(exc)  # refused before anything changed
+            refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
             raise
         finally:
             # Also after a failure part-way: earlier repos may be updated.
@@ -250,7 +250,7 @@ class Console:
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
             except ActionError as exc:
-                refresh = not unchanged_refusal(exc)  # refused before anything changed
+                refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
                 raise
             finally:
                 if refresh:
@@ -264,9 +264,14 @@ class Console:
             ops = self.ops_factory(ctx)
             refresh = True
             try:
+                # The whole stack against the selection first, as the CLI's
+                # pull (pull_images checks its services again): a selection
+                # naming a project with no containers refuses here, unchanged,
+                # instead of finding no service that runs ref.
+                ops.verify_stack()
                 ok = ops.pull_images(ref)
             except ActionError as exc:
-                refresh = not unchanged_refusal(exc)  # refused before anything changed
+                refresh = not unchanged_refusal(exc, ops)  # refused before anything changed
                 raise
             finally:
                 if refresh:

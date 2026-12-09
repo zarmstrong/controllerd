@@ -20,13 +20,11 @@ environment". Environment values are never logged or stored.
 from __future__ import annotations
 
 import os
-import re
 import stat
-import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import composedotenv, procs
+from . import composedotenv, gitref, procs
 
 ISOLATED = "isolated"
 INHERIT = "inherit"
@@ -66,6 +64,13 @@ SERVICE_LABEL = "com.docker.compose.service"
 WORKING_DIR_LABEL = "com.docker.compose.project.working_dir"
 CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
 ONEOFF_LABEL = "com.docker.compose.oneoff"
+# The containers Compose manages, and the only ones it acts on: docker/compose
+# (v5.8.0) pkg/compose/containers.go getDefaultFilters lists only containers
+# that carry this label (with its project and oneoff filters). Compose stamps
+# the project, service and version labels on the images it builds too, so a
+# plain `docker run` of such an image (the self-update helper is one) carries
+# project and service labels but never this one: it is not Compose's.
+CONFIG_HASH_LABEL = "com.docker.compose.config-hash"
 
 
 def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
@@ -155,37 +160,16 @@ def _getwd(cwd: str, process_env: Optional[Dict[str, str]]) -> str:
     return os.path.realpath(cwd)
 
 
-# buildkit util/gitutil (what docker/compose's git loader parses with):
-# ParseURL's protoRegexp and supportedProtos, and the scp-style address
-# (user@host:path[#fragment]) of util/sshutil's ParseSCPStyleURL.
-_GIT_PROTO = re.compile(r"^[a-zA-Z0-9]+://")
-_GIT_PROTOCOLS = ("http", "https", "ssh", "git")
-_GIT_SCP = re.compile(r"^[A-Za-z0-9_-]+@[A-Za-z0-9.-]+:.*$", re.S)
 # docker/compose pkg/remote/oci.go: the prefix ociRemoteLoader.Accept takes.
 OCI_PREFIX = "oci://"
 
 
 def _git_remote(entry: str) -> bool:
     """docker/compose's gitRemoteLoader.Accept: buildkit's
-    gitutil.ParseGitRef(entry) succeeds. "./" and "../" are local;
-    "github.com/..." is a GitHub repository; a URL needs a git protocol
-    (ParseURL: http, https, ssh, git; scheme case-insensitive), and over
-    http(s) a path ending in ".git"; otherwise an scp-style user@host:path."""
-    if entry.startswith(("./", "../")):
-        return False
-    if entry.startswith("github.com/"):
-        return True
-    proto = _GIT_PROTO.match(entry)
-    if proto:
-        scheme = proto.group(0)[:-3].lower()
-        if scheme not in _GIT_PROTOCOLS:
-            return False  # ErrInvalidProtocol
-        try:
-            path = urllib.parse.urlsplit(entry).path  # url.Parse
-        except ValueError:
-            return False
-        return scheme not in ("http", "https") or path.endswith(".git")
-    return bool(_GIT_SCP.match(entry))
+    dfgitutil.ParseGitRef(entry) succeeds (gitref: ParseGitRef, its
+    gitutil/sshutil helpers and Go's url.Parse, which decodes the path
+    before the ".git" suffix is checked)."""
+    return gitref.is_git_ref(entry)
 
 
 def _remote(entry: str) -> bool:
@@ -226,13 +210,35 @@ def go_parse_bool(value: str) -> Optional[bool]:
     return None
 
 
-def _expand_user(path: str, process_env: Dict[str, str]) -> str:
-    """compose's paths.ExpandUser: a leading "~" is os.UserHomeDir() ($HOME;
-    unset: the path as it is)."""
-    home = process_env.get("HOME") or ""
-    if path.startswith("~") and home:
-        return os.path.join(home, path[1:].lstrip("/"))
-    return path
+def _go_clean(path: str) -> str:
+    """Go's filepath.Clean (Unix): posixpath.normpath, except that Go also
+    reduces a leading "//" to "/"."""
+    cleaned = os.path.normpath(path)
+    return cleaned[1:] if cleaned.startswith("//") else cleaned
+
+
+def _is_home_path(p: str) -> bool:
+    """compose-go paths.isHomePath: p is "~", or "~" then a path separator
+    ("/" on Unix, where filepath.Separator is "/" too)."""
+    if not p.startswith("~"):
+        return False
+    if len(p) == 1:
+        return True
+    return p[1] == "/" or p[1] == os.sep
+
+
+def expand_user(p: str, process_env: Dict[str, str]) -> str:
+    """compose-go paths.ExpandUser (paths/home.go), ported: only "~" alone or
+    "~/..." (isHomePath) is the home directory, os.UserHomeDir() (Unix: $HOME
+    of process_env; empty or unset is an error, and the path stays as it
+    is), filepath.Join(home, p[1:]). "~name/..." is left untouched (no other
+    user's home is looked up)."""
+    if _is_home_path(p):
+        home = process_env.get("HOME") or ""
+        if not home:
+            return p  # compose warns: "cannot expand '~', because the environment lacks HOME"
+        return _go_clean(home + "/" + p[1:]) if p[1:] else _go_clean(home)  # filepath.Join
+    return p
 
 
 def _first_config_dir(config_paths: Sequence[str], cwd: str) -> str:
@@ -279,7 +285,9 @@ def env_files(compose_dir: str, process_env: Dict[str, str], config_paths: Seque
     cwd = _getwd(compose_dir, process_env)
     explicit = _explicit_env_files(process_env) if explicit is None else list(explicit)
     if explicit:
-        return [os.path.normpath(os.path.join(cwd, _expand_user(f, process_env) if normalized else f))
+        # filepath.Abs (normalizeProjectOptions, dotenv.GetEnvFromFile):
+        # joined to the working directory and cleaned.
+        return [_go_clean(os.path.join(cwd, expand_user(f, process_env) if normalized else f))
                 for f in explicit]
     if "COMPOSE_DISABLE_ENV_FILE" in process_env:
         disabled = go_parse_bool(process_env["COMPOSE_DISABLE_ENV_FILE"])
@@ -444,13 +452,16 @@ def same_files(found: str, files: Sequence[str]) -> bool:
 
 
 def _checked(containers: Sequence[dict], wanted: set):
-    """(name, service, labels) of the containers of the wanted services,
-    `docker compose run` one-offs left out."""
+    """(name, service, labels) of the containers of the wanted services
+    that Compose manages (CONFIG_HASH_LABEL, as getDefaultFilters selects
+    them), `docker compose run` one-offs left out."""
     for item in containers:
         labels = (item.get("Config") or {}).get("Labels") or {}
         service = labels.get(SERVICE_LABEL)
         if service not in wanted:
             continue
+        if CONFIG_HASH_LABEL not in labels:
+            continue  # not Compose's (say, a `docker run` of an image it built): it never acts on it
         if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
             continue  # `docker compose run`, of any project: up leaves it alone
         yield str(item.get("Name") or item.get("Id") or "?").lstrip("/"), service, labels
@@ -465,10 +476,14 @@ def target_problems(
     project: the effective project (`config --format json`'s top-level
     name); working_dir: expected_working_dir(); containers: `docker
     inspect` items (Name, Config.Labels) of every container with a compose
-    service label, daemon-wide. `docker compose run` one-offs are left out
-    of every rule. Containers of other services are not looked at: `up`
-    never removes orphans for controllerd (NO_ORPHAN_REMOVAL), so it leaves
-    them alone. For the services acted on (services), every container of
+    service label, daemon-wide. Only containers carrying CONFIG_HASH_LABEL
+    count, for every rule (docker/compose's getDefaultFilters: the ones it
+    manages and acts on; a `docker run` of an image Compose built, like the
+    self-update helper, inherits the image's project and service labels but
+    not that one), and `docker compose run` one-offs are left out of every
+    rule. Containers of other services are not looked at: `up` never
+    removes orphans for controllerd (NO_ORPHAN_REMOVAL), so it leaves them
+    alone. For the services acted on (services), every container of
     the project (running or not) must carry working_dir, and with FILES set,
     config_files naming FILES (same_files); without FILES, config_files is
     not compared (a container started directly from an included file is

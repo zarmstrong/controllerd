@@ -98,10 +98,14 @@ class TargetRefusal(ActionError):
         super().__init__(refusal_message(reason, self.done))
 
 
-def unchanged_refusal(exc: BaseException) -> bool:
+def unchanged_refusal(exc: BaseException, ops: Optional["Ops"] = None) -> bool:
     """Whether exc refused an action before it attempted any step that may
-    have changed something."""
-    return isinstance(exc, TargetRefusal) and not exc.changed
+    have changed something: a TargetRefusal that says so, or any other
+    ActionError raised while ops (the action's Ops) had recorded no step
+    (Ops.attempted). Callers then skip their after-action refresh."""
+    if isinstance(exc, TargetRefusal):
+        return not exc.changed
+    return isinstance(exc, ActionError) and ops is not None and not ops.attempted()
 
 
 def require_actions(settings: Settings, changed: bool = False) -> None:
@@ -155,6 +159,11 @@ class Ops:
         refused = ComposeTarget.from_settings(self.settings).actions_refused()
         if refused:
             raise self._refusal(refused)
+
+    def attempted(self) -> bool:
+        """Whether this Ops has attempted a step that may have changed
+        something (see TargetRefusal)."""
+        return self._changed
 
     def _refusal(self, reason: str) -> TargetRefusal:
         """A TargetRefusal saying what this run had attempted by now."""
@@ -319,18 +328,18 @@ class Ops:
     def _fetch_started(self, name: str) -> int:
         """Record a `git fetch` of repo name as it starts: whatever its
         outcome, remote-tracking refs may have moved (git fetch isn't atomic)."""
-        return self._note_change(CHECK, self._fetch_text(name, None))
+        return self._note_change(CHECK, self._fetch_text(name, ""))
 
-    def _fetch_text(self, name: str, error: Optional[str]) -> str:
-        """A fetch's entry: error None while its outcome is unknown (still
-        running, or interrupted), else the error of the repo's status after it."""
+    def _fetch_text(self, name: str, outcome: str) -> str:
+        """A fetch's entry: outcome as inspect_repo's fetch step recorded it
+        (RepoStatus.fetch_outcome; "": unknown, still running or interrupted)."""
         remote = self.settings.remote
-        if error is None:
-            return (f"started to fetch {remote} for {name} "
-                    "(its outcome is unknown; some remote-tracking refs may have moved)")
-        if error.startswith("fetch failed"):
+        if outcome == engine.FETCH_FAILED:
             return f"tried to fetch {remote} for {name} (it failed; some remote-tracking refs may have moved)"
-        return f"fetched {remote} for {name}"
+        if outcome == engine.FETCHED:
+            return f"fetched {remote} for {name}"
+        return (f"started to fetch {remote} for {name} "
+                "(its outcome is unknown; some remote-tracking refs may have moved)")
 
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
         at: List[int] = []  # the fetch's entry in _done, once it started
@@ -346,12 +355,12 @@ class Ops:
         if fetch and st.default_branch and not st.error:
             self._remote_defaults[repo.path] = st.default_branch
         if fetch:
-            self._note_fetch(repo.path, st.error)
+            self._note_fetch(repo.path, st.fetch_outcome, st.fetch_error)
         if at:
             # Every fetch that started counts, failed or not (callers refresh
             # the dashboard after a later refusal). The same outcome for the
             # same repo again (update after switch's fetch) is named once.
-            text = self._fetch_text(repo.name, st.error)
+            text = self._fetch_text(repo.name, st.fetch_outcome)
             with self._done_lock:
                 if at[0] == len(self._done) - 1 and (CHECK, text) in self._done[:at[0]]:
                     self._done.pop()
@@ -360,8 +369,10 @@ class Ops:
         self.cancel.check()
         return st
 
-    def _note_fetch(self, path: str, error: Optional[str]) -> None:
-        if (error or "").startswith("fetch failed"):
+    def _note_fetch(self, path: str, outcome: str, error: str) -> None:
+        """A fetch's outcome and error, as inspect_repo's fetch step recorded
+        them (RepoStatus.fetch_outcome / fetch_error)."""
+        if outcome == engine.FETCH_FAILED:
             self._fetch_errors[path] = error
         else:
             self._fetch_errors.pop(path, None)
@@ -380,13 +391,14 @@ class Ops:
         # build records; the snapshot (check_all returned: saved).
         first = len(self._done)
         tried: dict = {}  # repo path -> its fetch's entry in _done
+        outcomes: dict = {}  # repo path -> (outcome, error) of its fetch, as the fetch step recorded them
 
         def fetching(path: str) -> None:
             tried[path] = self._fetch_started(engine.repo_name(path))
 
         try:
             snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
-                                    **({"on_fetch": fetching} if fetch else {}))
+                                    **({"on_fetch": fetching, "fetch_outcomes": outcomes} if fetch else {}))
         except BaseException:
             # Stopped part-way: the fetches that started keep their "outcome
             # unknown" entries; assumed records it wrote count too.
@@ -396,14 +408,15 @@ class Ops:
             for r in snap["repos"]:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
-                self._note_fetch(r["path"], r.get("error"))
+                self._note_fetch(r["path"], *outcomes.get(r["path"], ("", "")))
         if tried:
             # The fetches' outcomes, in the snapshot's order: one entry for
-            # those that succeeded, one per failed one.
-            rows = [r for r in snap["repos"] if r["path"] in tried]
-            ok = [r["name"] for r in rows if not (r.get("error") or "").startswith("fetch failed")]
-            failed = [(CHECK, self._fetch_text(r["name"], r["error"])) for r in rows
-                      if (r.get("error") or "").startswith("fetch failed")]
+            # those that succeeded, one per failed one (the fetch step's own
+            # record, never the row's error, which a later git error replaces).
+            rows = [r for r in snap["repos"] if r["path"] in tried and r["path"] in outcomes]
+            ok = [r["name"] for r in rows if outcomes[r["path"]][0] == engine.FETCHED]
+            failed = [(CHECK, self._fetch_text(r["name"], engine.FETCH_FAILED)) for r in rows
+                      if outcomes[r["path"]][0] == engine.FETCH_FAILED]
             with self._done_lock:
                 unknown = [self._done[at] for p, at in tried.items() if p not in {r["path"] for r in rows}]
                 self._done[first:] = [

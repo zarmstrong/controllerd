@@ -212,7 +212,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
             interrupted = True
             raise
         except ActionError as exc:
-            refused = unchanged_refusal(exc)
+            refused = unchanged_refusal(exc, ops)
             raise
         finally:
             # Still under the run lock: a check started after this action
@@ -277,7 +277,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
                 built = ops.build(repo, services, require_clean=args.require_clean,
                                   expect_head=getattr(args, "expect_head", ""))
             except ActionError as exc:
-                refused = unchanged_refusal(exc)
+                refused = unchanged_refusal(exc, ops)
                 print(str(exc))
                 return 1
             return 0 if built else 1
@@ -285,7 +285,7 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             interrupted = True
             raise
         except ActionError as exc:
-            refused = unchanged_refusal(exc)
+            refused = unchanged_refusal(exc, ops)
             raise
         finally:
             # Still under the run lock: a check started after this action
@@ -315,7 +315,7 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
             interrupted = True
             raise
         except ActionError as exc:
-            refused = unchanged_refusal(exc)
+            refused = unchanged_refusal(exc, ops)
             raise
         finally:
             # Still under the run lock: a check started after this action
@@ -340,10 +340,14 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
     require_actions(settings)  # before a first check's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
+            # As before update: the whole stack, before anything else (a
+            # first check's fetch and save, resolving the image against the
+            # snapshot), whether or not a snapshot exists: a selection naming
+            # a project with no containers refuses here, unchanged, instead of
+            # finding no service that runs the image. pull_images checks its
+            # services again.
+            ops.verify_stack()
             if not store.snapshot():
-                # As before update: the whole stack, before a first check
-                # fetches and saves (pull_images checks its services again).
-                ops.verify_stack()
                 ops.check(fetch=True)
             row = ops.find_image(args.image)
             if not args.yes:
@@ -356,7 +360,7 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
             interrupted = True
             raise
         except ActionError as exc:
-            refused = unchanged_refusal(exc)
+            refused = unchanged_refusal(exc, ops)
             raise
         finally:
             # As after the other actions: the dashboard shows what runs now,

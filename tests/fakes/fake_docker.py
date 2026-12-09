@@ -12,8 +12,8 @@ Read-only commands it answers:
   docker compose [--profile *] config --format json   <dir>/config.json
   docker compose [--profile *] config --environment   <dir>/environment.txt
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
-  docker ps -a -q --no-trunc --filter label=KEY[=VALUE]
-                                              Ids of the <dir>/inspect.json items carrying that label
+  docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
+                                              Ids of the <dir>/inspect.json items carrying all those labels
   docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
   docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
   docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
@@ -147,13 +147,21 @@ def _inspect(args) -> int:
 
 
 def _ps(args, argv) -> int:
-    """Only `ps -a -q --no-trunc --filter label=KEY[=VALUE]` (container IDs)."""
-    if args[:4] != ["-a", "-q", "--no-trunc", "--filter"] or len(args) != 5 or not args[4].startswith("label="):
+    """Only `ps -a -q --no-trunc (--filter label=KEY[=VALUE])...` (the IDs
+    of the items carrying every one of those labels: the daemon ANDs label
+    filters)."""
+    rest = args[3:]
+    if args[:3] != ["-a", "-q", "--no-trunc"] or not rest or len(rest) % 2:
         return _refuse(argv)
-    key, eq, value = args[4][len("label="):].partition("=")
+    wanted = []
+    for opt, value in zip(rest[::2], rest[1::2]):
+        if opt != "--filter" or not value.startswith("label="):
+            return _refuse(argv)
+        key, eq, val = value[len("label="):].partition("=")
+        wanted.append((key, eq, val))
     for it in json.loads(_read("inspect.json", "[]")):
         labels = (it.get("Config") or {}).get("Labels") or {}
-        if key in labels and (not eq or labels[key] == value):
+        if all(key in labels and (not eq or labels[key] == val) for key, eq, val in wanted):
             print(it.get("Id", ""))
     return 0
 

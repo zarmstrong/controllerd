@@ -311,9 +311,16 @@ class Docker:
 
     def _labelled_containers(self) -> List[dict]:
         """`docker inspect` of every container (any state) with a compose
-        service label, daemon-wide. One removed in between is skipped; any
-        other failure refuses."""
-        res = self._run(["docker", "ps", "-a", "-q", "--no-trunc", "--filter", f"label={composeenv.SERVICE_LABEL}"],
+        service label and Compose's config-hash label, daemon-wide: the
+        containers Compose manages (docker/compose getDefaultFilters adds
+        `label=com.docker.compose.config-hash` to every listing), not a
+        `docker run` of an image Compose built, which inherits the image's
+        project and service labels (the self-update helper). target_problems
+        applies the same rule to what inspect returns. One removed in between
+        is skipped; any other failure refuses."""
+        res = self._run(["docker", "ps", "-a", "-q", "--no-trunc",
+                         "--filter", f"label={composeenv.SERVICE_LABEL}",
+                         "--filter", f"label={composeenv.CONFIG_HASH_LABEL}"],
                         timeout=60, cancel=self.cancel)
         if res.returncode != 0:
             raise TargetRefused("can't verify the Compose target: docker ps failed: "

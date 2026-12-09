@@ -32,6 +32,9 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 - `src/controllerd/composedotenv.py`: compose-go's env-file parser and
   `${VAR...}` substitution, ported (how composeenv reads compose's env
   files; controllerd's own .env stays with `config.py`; stdlib only)
+- `src/controllerd/gitref.py`: BuildKit's `ParseGitRef` and the Go
+  `url.Parse` it relies on, ported (which compose files compose's git
+  remote loader takes; stdlib only)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console (shared by `ops.py` and `config.py`; stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI

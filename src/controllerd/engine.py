@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 from .config import Settings
 from .dockerctl import Docker
@@ -26,6 +26,11 @@ DIVERGED = "diverged"  # local main/master has commits origin does not
 ERROR = "error"
 OFF_DEFAULT = "off-default"  # on another branch, nothing new on main/master
 OK = "ok"
+
+# A fetch's outcome (RepoStatus.fetch_outcome), as inspect_repo's fetch step
+# records it.
+FETCHED = "fetched"
+FETCH_FAILED = "failed"
 
 STATE_ORDER = [UPDATE, REBUILD, OFF_DEFAULT_UPDATES, DIVERGED, ERROR, OFF_DEFAULT, OK]
 STATE_LABELS = {
@@ -311,6 +316,12 @@ class RepoStatus:
     notes: List[str] = field(default_factory=list)
     error: str = ""
     web_url: str = ""
+    # Set on the instance by inspect_repo's fetch step itself, as it ends:
+    # FETCHED or FETCH_FAILED ("": no fetch finished), and a failed fetch's
+    # error. Never inferred from error, which a later git error replaces.
+    # ClassVars, not fields: the snapshot (to_dict) doesn't change.
+    fetch_outcome: ClassVar[str] = ""
+    fetch_error: ClassVar[str] = ""
 
     @property
     def on_default(self) -> bool:
@@ -441,7 +452,10 @@ def inspect_repo(
                         raise GitError(f"{settings.remote} has no main or master branch")
                     remote_default = reported
             except GitError as exc:
-                st.error = f"fetch failed: {exc}"
+                st.error = st.fetch_error = f"fetch failed: {exc}"
+                st.fetch_outcome = FETCH_FAILED
+            else:
+                st.fetch_outcome = FETCHED
         st.remote_default = remote_default
         st.default_branch = git.default_branch(settings.remote, prefer=remote_default)
         st.branch = git.current_branch()
@@ -510,12 +524,14 @@ def inspect_repo(
 
 def check_all(
     settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
-    on_fetch: Optional[Callable[[str], None]] = None,
+    on_fetch: Optional[Callable[[str], None]] = None, fetch_outcomes: Optional[dict] = None,
 ) -> dict:
     """Inspect every repo and return a JSON-able snapshot (also saved to the store).
 
     on_fetch: called with a repo's path right before its `git fetch` starts
-    (from the worker threads; see inspect_repo).
+    (from the worker threads; see inspect_repo). fetch_outcomes: filled with
+    repo path -> (fetch_outcome, fetch_error) of each repo whose fetch ended
+    (RepoStatus), once every repo was inspected.
 
     A cancelled check raises Cancelled and saves nothing.
     """
@@ -555,6 +571,8 @@ def check_all(
                 config=rec["config"], modes=rec["modes"],
             )
     statuses = [st for st, _ in results]
+    if fetch_outcomes is not None:
+        fetch_outcomes.update((st.path, (st.fetch_outcome, st.fetch_error)) for st in statuses if st.fetch_outcome)
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
     image_rows, images_error = check_images(settings, docker, store, services, remote=fetch, cancel=cancel)
     cancel.check()

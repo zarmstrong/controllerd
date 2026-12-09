@@ -205,7 +205,9 @@ class ComposeTargetEnv(SandboxTest):
         up = prefix + ["up", "-d", "--build", "--remove-orphans=false", "--", "app"]
         self.assertIn(up, compose)
         # The live labels were read before the build.
-        ps = ["ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.service"]
+        # Only containers Compose manages (config-hash: its getDefaultFilters).
+        ps = ["ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.service",
+              "--filter", "label=com.docker.compose.config-hash"]
         self.assertLess(calls.index(ps), calls.index(up))
         self.assertIn("Built and restarted: app", res.stdout)
 

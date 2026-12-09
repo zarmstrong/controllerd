@@ -501,10 +501,16 @@ changed"):
     services. And in the console before it launches the self-update helper,
     which checks again.
 
-  From `docker inspect` label maps of every container with a compose
-  service label, daemon-wide (`docker compose run` one-offs of any project
-  left out of every rule), against the project `docker compose config`
-  reports with the same arguments and environment:
+  From `docker inspect` label maps of every container Compose manages,
+  daemon-wide: those with a compose service label and
+  `com.docker.compose.config-hash`, the label Compose itself lists its
+  containers by (`docker compose run` one-offs of any project left out of
+  every rule). Compose also stamps the project and service labels on the
+  images it builds, so a plain `docker run` of such an image (the
+  self-update helper is one) carries them, but not the config hash: Compose
+  never acts on it, and no rule looks at it. The rules apply against the
+  project `docker compose config` reports with the same arguments and
+  environment:
   - each of the project's containers must have
     `com.docker.compose.project.working_dir` equal to the directory Compose
     works in. With files set: the first file's directory. Without, as
