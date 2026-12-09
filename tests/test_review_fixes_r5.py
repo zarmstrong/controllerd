@@ -71,7 +71,8 @@ sys.exit(cli.main(["serve", "--host", "127.0.0.1", "--port", str(PORT)]))
 def test_serve_sigterm_cancels_job_with_open_stream(tmp_path):
     pidfile, flag = tmp_path / "pid", tmp_path / "stream-open"
     env = {**os.environ, "PYTHONPATH": SRC, "CONTROLLERD_DATA_DIR": str(tmp_path / "data"),
-           "CONTROLLERD_CHECK_INTERVAL": "0", "CONTROLLERD_COOKIE_SECURE": "0"}
+           "CONTROLLERD_CHECK_INTERVAL": "0", "CONTROLLERD_COOKIE_SECURE": "0",
+           "CONTROLLERD_ALLOWED_HOSTS": '["127.0.0.1:18731"]'}  # the Host urllib sends below
     proc = subprocess.Popen([sys.executable, "-c", SERVE_SCRIPT, str(pidfile), "18731", str(flag)], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

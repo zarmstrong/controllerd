@@ -32,7 +32,9 @@ def data_settings(tmp_path, **kw):
     values = dict(compose_dir=tmp_path / "compose", data_dir=tmp_path / "data", self_service="controllerd",
                   in_container=False, public_url="https://controllerd.example", discord_webhook_url="",
                   check_interval=0, fetch_timeout=30, cookie_secure=True, session_max_age=7 * 24 * 3600,
-                  repo_root=tmp_path / "opt")
+                  repo_root=tmp_path / "opt",
+                  # The Host TestClient sends (base_url https://testserver), besides the public URL's.
+                  allowed_hosts=["controllerd.example", "testserver"])
     values.update(kw)
     return Settings(**values)
 

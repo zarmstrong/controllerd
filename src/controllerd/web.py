@@ -13,10 +13,10 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
-from urllib.parse import urlsplit
+from typing import Dict, Optional
+from urllib.parse import parse_qsl
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -25,20 +25,61 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, engine, images, notify, settings_page, summary
 from .auth import MAX_USERNAME, RateLimiter, Users
-from .config import Settings
+from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
+from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
 from .procs import Cancelled, CancelToken
 from .store import Busy, Store
+from .urlpolicy import commit_href, safe_href
 
 HERE = Path(__file__).resolve().parent
 
 AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
+FORM_FIELDS = 10  # fields a login/logout form may carry
 
-CSP = (
-    "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
-    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-)
+__all__ = ["CSP", "create_app"]
+
+
+def tokens_match(given, expected) -> bool:
+    """Constant-time comparison of a submitted token with the session's;
+    False for an empty or non-string one (compare_digest refuses non-ASCII str)."""
+    if not isinstance(given, str) or not isinstance(expected, str) or not given or not expected:
+        return False
+    return hmac.compare_digest(given.encode("utf-8", "surrogateescape"), expected.encode("utf-8", "surrogateescape"))
+
+
+def parse_form(request: Request, body: bytes) -> Dict[str, str]:
+    """An application/x-www-form-urlencoded body (already size-limited):
+    each field at most once. HTTPException 415/400 otherwise. No body at
+    all is an empty form, whatever its type."""
+    if not body:
+        return {}
+    ctype = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if ctype != "application/x-www-form-urlencoded":
+        raise HTTPException(status_code=415, detail="Expected a form (application/x-www-form-urlencoded)")
+    try:
+        pairs = parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+                          encoding="utf-8", errors="strict", max_num_fields=FORM_FIELDS)
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="Malformed form") from None
+    form: Dict[str, str] = {}
+    for key, value in pairs:
+        if key in form:
+            raise HTTPException(status_code=400, detail="Malformed form")
+        form[key] = value
+    return form
+
+
+def parse_json_object(body: bytes) -> dict:
+    """A JSON object body (already size-limited); HTTPException 400 otherwise."""
+    try:
+        value = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):  # RecursionError: nested too deeply
+        raise HTTPException(status_code=400, detail="Malformed JSON body") from None
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object")
+    return value
 
 
 def reltime(ts: Optional[float]) -> str:
@@ -294,12 +335,20 @@ def asset_version() -> str:
     return digest.hexdigest()[:12]
 
 
-def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True) -> FastAPI:
+def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True,
+               report_log: Optional[ReportLog] = None) -> FastAPI:
     settings = settings or Settings.from_env()
+    problems = settings.serve_problems()
+    if problems:
+        raise ConfigError("; ".join(problems))
     console = Console(settings, ops_factory)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
+    # Links built from data (registry labels, GitHub answers, git remotes):
+    # only absolute http(s) URLs become <a href>; anything else is shown inert.
+    templates.env.filters["safe_href"] = safe_href
+    templates.env.globals["commit_href"] = commit_href
     templates.env.globals["version"] = __version__
     templates.env.globals["release_url"] = RELEASE_URL.format(version=__version__)
     # Cache-busts the stylesheet and script by their content, not the package
@@ -309,16 +358,22 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     templates.env.globals["labels"] = engine.STATE_LABELS
     settings.apply_saved()  # the Settings page's values (from_env applied them already)
 
+    report = report_log or ReportLog()
+    gate = BodyGate()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_scheduler and settings.check_interval > 0:
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
+        # Off the event loop: the flush waits (bounded) for a slow stderr.
+        await asyncio.to_thread(report.flush)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console
-    app.state.console = console
+    app.state.body_gate = gate  # the body limits (tests shorten the timeout)
+    app.state.report_log = report
     app.add_middleware(
         SessionMiddleware,
         secret_key=console.store.session_secret(),
@@ -327,22 +382,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         same_site="strict",
         https_only=settings.cookie_secure,
     )
+    # Added last = outermost: Host/Origin/body checks run before the session
+    # is decoded, and every response (refusals too) gets the security headers.
+    app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report)
+    app.add_middleware(SecurityHeaders)
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
-
-    @app.middleware("http")
-    async def security_headers(request: Request, call_next):
-        if request.method == "POST":
-            origin = request.headers.get("origin")
-            if origin and origin != "null" and urlsplit(origin).netloc != request.headers.get("host", ""):
-                return PlainTextResponse("Cross-origin request refused", status_code=403)
-        response = await call_next(request)
-        response.headers.setdefault("Content-Security-Policy", CSP)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "same-origin")
-        if not request.url.path.startswith("/static/"):
-            response.headers.setdefault("Cache-Control", "no-store")
-        return response
 
     # -- auth helpers ----------------------------------------------------------
     def current_user(request: Request) -> Optional[str]:
@@ -364,10 +408,19 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return user
 
     def require_csrf(request: Request) -> None:
-        token = request.headers.get("x-csrf-token", "")
-        expected = request.session.get("csrf", "")
-        if not expected or not hmac.compare_digest(token, expected):
+        if not tokens_match(request.headers.get("x-csrf-token", ""), request.session.get("csrf", "")):
             raise HTTPException(status_code=403, detail="Invalid CSRF token; reload the page")
+
+    async def require_action(request: Request) -> str:
+        """The signed-in user and the action's CSRF header, checked before a
+        body is read (users.json is read off the event loop)."""
+        user = await asyncio.to_thread(require_user, request)
+        require_csrf(request)
+        return user
+
+    async def json_body(request: Request) -> dict:
+        # The boundary bounds the body (size, time, concurrent readers).
+        return parse_json_object(await request.body())
 
     def login_page(request: Request, error: str = "", status: int = 200, username: str = ""):
         request.session["login_csrf"] = secrets.token_urlsafe(24)
@@ -396,11 +449,23 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return login_page(request)
 
     @app.post("/login")
-    def login(request: Request, username: str = Form(""), password: str = Form(""), csrf: str = Form("")):
-        expected = request.session.pop("login_csrf", "")
-        if not expected or not hmac.compare_digest(csrf, expected):
-            return login_page(request, "Your session expired. Try again.", 400, username[:MAX_USERNAME])
+    async def login(request: Request):
         ip_key = "ip:" + client_ip(request)
+        # A blocked client gets its answer before its body is read (blocked()
+        # records nothing; the attempt itself is reserved further down).
+        blocked = console.ip_limiter.blocked(ip_key)
+        if blocked:
+            return await asyncio.to_thread(
+                login_page, request, f"Too many attempts. Try again in {int(blocked // 60) + 1} min.", 429)
+        form = parse_form(request, await request.body())
+        # Password hashing and users.json reads: off the event loop.
+        return await asyncio.to_thread(finish_login, request, ip_key, form.get("username", ""),
+                                       form.get("password", ""), form.get("csrf", ""))
+
+    def finish_login(request: Request, ip_key: str, username: str, password: str, csrf: str):
+        expected = request.session.pop("login_csrf", "")
+        if not tokens_match(csrf, expected):
+            return login_page(request, "Your session expired. Try again.", 400, username[:MAX_USERNAME])
         # Reserve the attempt before checking the password: concurrent requests
         # can't all pass the limit, and a blocked IP adds no per-user entries.
         wait = console.ip_limiter.reserve(ip_key)
@@ -425,9 +490,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return RedirectResponse("/", status_code=303)
 
     @app.post("/logout")
-    def logout(request: Request, csrf: str = Form("")):
-        if hmac.compare_digest(csrf, request.session.get("csrf", "")):
-            request.session.clear()
+    async def logout(request: Request):
+        expected = request.session.get("csrf", "")
+        if not expected:  # not signed in: nothing to read
+            return PlainTextResponse("Invalid CSRF token; reload the page", status_code=403)
+        form = parse_form(request, await request.body())
+        if not tokens_match(form.get("csrf", ""), expected):
+            return PlainTextResponse("Invalid CSRF token; reload the page", status_code=403)
+        request.session.clear()
         return RedirectResponse("/login", status_code=303)
 
     def page_context(request: Request, user: str) -> dict:
@@ -499,13 +569,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     @app.post("/api/settings")
     async def api_settings(request: Request):
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, ValueError):
-            body = None
+        # Sign-in and CSRF before the body is read.
+        user = await require_action(request)
+        body = await json_body(request)
 
         def act():
-            user = require_user(request)
+            # Again after the body: a password change meanwhile revokes the session.
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
             require_csrf(request)
             try:
                 changed = settings_page.save(settings, console.store, body, user)
@@ -531,11 +602,15 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return templates.TemplateResponse(request, f"_{name}.html", page_context(request, user))
 
     # -- API ---------------------------------------------------------------------
-    def start(request: Request, kind: str, title: str, fn, repo: str = ""):
-        user = require_user(request)
+    def start(request: Request, kind: str, title: str, fn, repo: str = "", user: Optional[str] = None):
+        # Checked again here even when the caller checked before reading a
+        # body: a password change while the body arrived revokes the session.
+        current = require_user(request)
         require_csrf(request)
+        if user is not None and current != user:
+            raise HTTPException(status_code=401, detail="Sign in again")
         try:
-            job = console.jobs.submit(kind, title, user, fn, repo=repo)
+            job = console.jobs.submit(kind, title, current, fn, repo=repo)
         except Busy as exc:
             return JSONResponse({"error": f"Busy: {exc}"}, status_code=409)
         return JSONResponse({"job": job.to_dict()}, status_code=202)
@@ -552,64 +627,57 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     async def api_repo(request: Request, action: str):
         if action not in {"build", "update", "switch"}:
             raise HTTPException(status_code=404)
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, ValueError):
-            body = {}
+        # Sign-in and CSRF before the body is read.
+        user = await require_action(request)
+        body = await json_body(request)
 
         def act():
-            # Sync work (session lookup, snapshot read, jobs.json write) runs
-            # in a thread so a slow disk can't stall the event loop.
-            require_user(request)
-            path = str(body.get("repo", "")) if isinstance(body, dict) else ""
+            # Sync work (snapshot read, jobs.json write) runs in a thread so
+            # a slow disk can't stall the event loop.
+            path = str(body.get("repo", ""))
             snap = console.store.snapshot() or {"repos": []}
             repo = next((r for r in snap["repos"] if r["path"] == path), None)
             if repo is None:
                 return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
             verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
-            return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"])
+            return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"],
+                         user=user)
 
         return await asyncio.to_thread(act)
 
     @app.post("/api/image/pull")
     async def api_image_pull(request: Request):
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, ValueError):
-            body = {}
+        user = await require_action(request)
+        body = await json_body(request)
 
         def act():
-            require_user(request)
-            ref = str(body.get("ref", "")) if isinstance(body, dict) else ""
+            ref = str(body.get("ref", ""))
             snap = console.store.snapshot() or {}
             row = next((r for r in snap.get("images") or [] if r.get("ref") == ref), None)
             if row is None:
                 return JSONResponse({"error": "Unknown image; run a check first"}, status_code=404)
-            return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"])
+            return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"], user=user)
 
         return await asyncio.to_thread(act)
 
     @app.post("/api/summarize")
     async def api_summarize(request: Request):
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, ValueError):
-            body = {}
+        user = await require_action(request)
+        body = await json_body(request)
 
         def act():
-            require_user(request)
             now = summary.current(settings)  # as saved now (a repaired or removed file counts)
             if not summary.configured(now):
                 return JSONResponse({"error": "AI summaries aren't set up (Settings, or CONTROLLERD_AI_MODEL)"}, status_code=409)
             if summary.problem(now):
                 return JSONResponse({"error": summary.problem(now)}, status_code=409)
-            target = str(body.get("target", "")) if isinstance(body, dict) else ""
+            target = str(body.get("target", ""))
             found = summary.find(now, console.store.snapshot(), target)
             if found is None:
                 return JSONResponse({"error": "Nothing to summarize there; run a check first"}, status_code=404)
             row = found[0]
             return start(request, "summarize", f"AI summary: {row.get('name') or row['path']}",
-                         console.job_summarize(target), repo=row["path"])
+                         console.job_summarize(target), repo=row["path"], user=user)
 
         return await asyncio.to_thread(act)
 

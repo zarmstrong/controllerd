@@ -402,6 +402,85 @@ def bootstrap_login(ctx: Context) -> str:
     return f"user {USERNAME} created via compose exec; signed in through the proxy; dashboard 200"
 
 
+OTHER_SITE = "https://elsewhere.qualification.invalid"
+UNLISTED_HOST = "unlisted.qualification.invalid"
+
+
+def _declared_only(path: str, declared: int, headers: List[Tuple[str, str]]) -> bytes:
+    """A POST that declares a body of `declared` bytes and sends none of it:
+    an answer proves the console refused it without reading the body."""
+    lines = [f"POST {path} HTTP/1.1", f"Host: {HOST_HEADER}", "Connection: close"]
+    lines += [f"{k}: {v}" for k, v in headers]
+    lines += ["Content-Type: application/json", f"Content-Length: {declared}"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+
+@scenario("browser_boundaries", requires=("bootstrap_login",))
+def browser_boundaries(ctx: Context) -> str:
+    """The console's browser boundaries through the proxy (which forwards the
+    Host header unchanged): an unlisted Host gets 400; with the signed-in
+    session cookie and the page's CSRF token, a POST with another site's
+    Origin and one with `Origin: null` get 403, and one declaring a
+    20000-byte body (none of it sent) gets 413 at once; POST /logout with a
+    wrong token gets 403 and the session still works afterwards; a
+    same-origin POST passes the boundary (cancelling a job that isn't
+    running: 409, nothing started); /healthz over HTTP/1.0 without a Host
+    header still answers 200 through the proxy."""
+    session = str(ctx.state.get("session_cookie") or "")
+    if not session:
+        raise ScenarioFailed("no session cookie from bootstrap_login")
+    cookie = ("Cookie", f"{COOKIE}={session}")
+    port = ctx.proxy_port
+
+    unlisted = http("127.0.0.1", port, rawhttp.build("GET", "/login", host=UNLISTED_HOST))
+    if unlisted.status != 400:
+        raise ScenarioFailed(f"GET /login with an unlisted Host: {unlisted.status}, expected 400")
+
+    page = proxy_get(ctx, "/", session)
+    m = re.search(r'name="csrf-token" content="([^"]+)"', page.text)
+    if page.status != 200 or not m:
+        raise ScenarioFailed(f"the dashboard with the session cookie: {page.status}, csrf token "
+                             f"{'found' if m else 'missing'}")
+    token = m.group(1)
+    ctx.redact.add(token)
+    action = [cookie, ("X-CSRF-Token", token)]
+
+    for what, origin in (("another site's Origin", OTHER_SITE), ("Origin: null", "null")):
+        resp = http("127.0.0.1", port, rawhttp.build("POST", "/api/check", host=HOST_HEADER,
+                                                      headers=action + [("Origin", origin)]))
+        if resp.status != 403:
+            raise ScenarioFailed(f"POST /api/check with {what}: {resp.status}, expected 403")
+
+    try:
+        # Only the head: the proxy keeps the client side open waiting for the
+        # declared body after relaying the answer, so EOF never comes.
+        big = rawhttp.send_head("127.0.0.1", port, _declared_only("/api/check", 20000, action), timeout=15)
+    except OSError as exc:  # e.g. a timeout: the console waited for the body
+        raise ScenarioFailed(f"POST /api/check declaring 20000 bytes got no answer ({type(exc).__name__})") from None
+    if big.status != 413:
+        raise ScenarioFailed(f"POST /api/check declaring 20000 bytes: {big.status}, expected 413")
+
+    wrong = rawhttp.form({"csrf": "wrong-" + secrets.token_hex(8)})
+    out = http("127.0.0.1", port, rawhttp.build(
+        "POST", "/logout", host=HOST_HEADER, body=wrong,
+        headers=[cookie, ("Content-Type", "application/x-www-form-urlencoded")]))
+    if out.status != 403:
+        raise ScenarioFailed(f"POST /logout with a wrong token: {out.status}, expected 403")
+    again = proxy_get(ctx, "/", session)
+    if again.status != 200 or USERNAME not in again.text:
+        raise ScenarioFailed(f"after a refused logout the session gets {again.status}, not the dashboard")
+
+    job = "qualification-" + secrets.token_hex(6)
+    same = http("127.0.0.1", port, rawhttp.build(
+        "POST", f"/api/jobs/{job}/cancel", host=HOST_HEADER, headers=action + [("Origin", f"https://{HOST_HEADER}")]))
+    if same.status != 409:
+        raise ScenarioFailed(f"a same-origin POST with the CSRF token: {same.status}, expected 409 (no such job)")
+
+    expect_health("127.0.0.1", port, "proxy")
+    return ("unlisted Host 400; cross-site and null Origin 403; declared 20000-byte body 413 unread; "
+            "wrong logout token 403, session kept; same-origin POST passes (409); /healthz without Host 200")
+
+
 def _stat_sig(path: Path) -> Tuple[int, int, int]:
     try:
         st = path.stat()

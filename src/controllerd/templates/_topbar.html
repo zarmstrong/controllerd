@@ -3,8 +3,8 @@
   <div class="brand">
     <a class="brand-home" href="/" title="All services"><img src="/static/logo.png" alt="" width="32" height="32">
     <span class="brand-name">controllerd</span></a>
-    <a class="version-chip" href="{{ release_url }}" target="_blank" rel="noopener noreferrer"
-       title="controllerd {{ version }}: the version this console runs. Opens its release notes on GitHub.">{{ icon("tag") }}<span>v{{ version }}</span></a>
+    {% if release_url|safe_href %}<a class="version-chip" href="{{ release_url|safe_href }}" target="_blank" rel="noopener noreferrer"
+       title="controllerd {{ version }}: the version this console runs. Opens its release notes on GitHub.">{{ icon("tag") }}<span>v{{ version }}</span></a>{% else %}<span class="version-chip">{{ icon("tag") }}<span>v{{ version }}</span></span>{% endif %}
   </div>
   <div class="topbar-right">
     <span class="whoami" title="Signed in as {{ user }}">{{ user }}</span>

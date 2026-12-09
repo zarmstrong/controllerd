@@ -23,7 +23,10 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   sends only the compiled changelog; tests use a loopback fake API)
 - `src/controllerd/cli.py`: CLI; everything except `serve` must keep working on
   the host's system python3 with no third-party packages
-- `src/controllerd/web.py`, `jobs.py`, `auth.py`, `templates/`, `static/`: console
+- `src/controllerd/config.py`, `urlpolicy.py`: strict settings and the
+  host/origin/link parsing they share with the console (stdlib only)
+- `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
+  middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings
   saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
