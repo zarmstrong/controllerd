@@ -369,7 +369,8 @@ class ProxyTrust:
                 batch.thread.join(max(0.0, deadline - time.monotonic()))
             except RuntimeError:  # it never started: nothing ran
                 pass
-        batch.cancel.wait_stopped(deadline)
+        # It waits at least KILL_WAIT for a SIGKILLed group to empty: keep that inside timeout.
+        batch.cancel.wait_stopped(deadline - procs.KILL_WAIT)
 
 
 def _eligible(item: dict, sel: ComposeSelector) -> bool:

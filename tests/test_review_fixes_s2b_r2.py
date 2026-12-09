@@ -129,9 +129,11 @@ def test_wait_stopped_never_kills_a_reaped_commands_group(tmp_path, monkeypatch)
             time.sleep(0.02)
         assert quick.returncode == -signal.SIGTERM
         calls = _record_killpg(monkeypatch, reused={quick.pid})
-        assert token.wait_stopped(time.monotonic() + 1.0) is False  # stubborn was still running
+        # stubborn was still running: SIGKILLed, waited for and reaped. (Round
+        # 5: wait_stopped reports True once every group is really gone.)
+        assert token.wait_stopped(time.monotonic() + 1.0) is True
         assert not [c for c in calls if c[0] == quick.pid], calls
-        assert stubborn.wait(timeout=10) == -signal.SIGKILL
+        assert stubborn.returncode == -signal.SIGKILL
     finally:
         for proc in (quick, stubborn):
             if proc.returncode is None:

@@ -141,7 +141,9 @@ def test_a_reaped_leaders_pidfd_send_is_gone_and_no_killpg_follows(monkeypatch):
     send = getattr(procs, "_signal", None) or getattr(procs, "_kill_unreaped")
     send(proc, signal.SIGKILL)
     monkeypatch.undo()
-    assert log["pidfd"] == [(-1, signal.SIGKILL, "gone")], log
+    # Round 5: the reap is seen under the wait lock (waitid on the pidfd)
+    # before any send; at most a pidfd send that comes back "gone".
+    assert all(outcome == "gone" for _pid, _sig, outcome in log["pidfd"]), log
     assert not log["killpg"] and not log["kill"], log
     getattr(procs, "_release_pidfd", lambda p: None)(proc)
 

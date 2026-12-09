@@ -28,6 +28,7 @@ class Cancelled(Exception):
 
 
 def _group_alive(pgid: int) -> bool:
+    """killpg(pgid, 0). Counts a zombie leader as a member: see _members_left."""
     try:
         os.killpg(pgid, 0)
         return True
@@ -45,7 +46,8 @@ def _signal_group(pgid: int, sig: int) -> None:
 
 
 def stop_group(proc: subprocess.Popen, grace: float = GRACE, unwinding: bool = False) -> None:
-    """Stop every process in proc's group, whether or not the leader is still alive.
+    """Stop every process in proc's group, whether or not the leader is still
+    alive, then reap the leader (see _stop_group).
 
     Another Ctrl-C or SIGTERM during the grace period must not cut this short
     (the lock would be released with the command still running): signals are
@@ -57,42 +59,58 @@ def stop_group(proc: subprocess.Popen, grace: float = GRACE, unwinding: bool = F
 
 
 def _exited(proc: subprocess.Popen) -> bool:
-    """Whether proc's leader has exited, *without* reaping it: an unreaped
-    (zombie) leader keeps its pid, and the group id with it, from being
-    reused, so the group can still be signalled safely afterwards."""
+    """Whether proc's leader has exited, *without* reaping it (lock-free; see
+    "process cleanup" below)."""
     if proc.returncode is not None:
         return True
     waitid = getattr(os, "waitid", None)
-    if waitid is None:  # no waitid: poll() reaps, the best there is
+    if waitid is None:  # no waitid (not Linux): poll() reaps; leftovers then aren't stopped
         return proc.poll() is not None
     try:
         return waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    except ChildProcessError:  # reaped meanwhile (another thread's wait)
+    except ChildProcessError:  # reaped behind Popen's back: gone
         return True
 
 
-# -- signalling without hitting a reused pid ---------------------------------------
-# A pid is free for reuse once its process is reaped. Signals to a command's
-# leader therefore go through a pidfd (Linux 5.3+, Python 3.9+), which names
-# that very process: once it is reaped, sending fails with
-# ProcessLookupError instead of reaching whoever has the pid now. killpg has
-# no pidfd form. The group is signalled by its id (the leader's pid) only
-# while the leader's pidfd shows it unreaped, checked under Popen's
-# _waitpid_lock (Popen reaps only under it): an alive or zombie leader pins
-# the id. Residual window: after the leader is reaped, a stop (stop_group)
-# still escalates to what is left of the group by its id, but only within
-# that stop's grace window (at most twice its grace), for a stop that was
-# running when the reap happened or that the runner starts right after its
-# own reap; this relies on a group id not being reusable while any member
-# of the group is alive. wait_stopped() and a cancel of an already reaped
-# command never do.
-# Without pidfd support (an old kernel) the leader and the group are
-# signalled together, under that lock, while poll() shows the leader
-# unreaped. Pipe holders (not our children) are signalled only through
-# pidfds; without them they aren't signalled at all (stop_pipe_holders).
+def _wait_exit(proc: subprocess.Popen, timeout: Optional[float]) -> bool:
+    """Wait (timeout seconds; None: no limit) for proc's leader to exit,
+    without reaping it. Whether it did."""
+    end = None if timeout is None else time.monotonic() + timeout
+    delay = 0.0005  # a command that closed its output is usually a moment from exiting
+    while not _exited(proc):
+        if end is not None and time.monotonic() >= end:
+            return False
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
+    return True
 
-LOCK_WAIT = 0.2  # seconds to wait for Popen's _waitpid_lock before skipping a group signal
+
+# -- process cleanup: one rule -------------------------------------------------------
+# A process group ID is only ever signalled while the group's leader is
+# unreaped. An unreaped leader, running or a zombie, keeps its pid, and with
+# it the group ID, from being reused; so nothing reaps a command's leader
+# before every signal to its group is done:
+# - exit is detected without reaping (waitid WNOWAIT: _exited, _leader);
+# - once the leader has exited, what is left of its group is stopped
+#   (SIGTERM, SIGKILL after the grace) and waited for, until the group is
+#   empty or the stop's time is up; only then is the leader reaped (_reap)
+#   and its pidfd closed;
+# - every check-and-signal (_signal) and the check-and-reap (_reap) run
+#   under Popen's _waitpid_lock, the lock Popen itself reaps under (poll,
+#   wait, __del__), so no reap can slip in between the check and the
+#   killpg. The cancel's stop thread, wait_stopped() and the runner may all
+#   stop a command; whichever reaps it has finished its group first, and
+#   after the reap nobody signals the group ID again. No procs-started Popen
+#   is poll()ed, wait()ed or communicate()d anywhere else.
+# The leader itself is signalled through a pidfd (Linux 5.3+, Python 3.9+),
+# or by pid (a refused pidfd send, no pidfd support), safe under the lock
+# while it is unreaped. Pipe holders (other sessions, not our children) are
+# signalled only through pidfds, pinned when found (stop_pipe_holders).
+
+LOCK_WAIT = 2.0  # seconds to wait for Popen's _waitpid_lock (held only briefly) before skipping a step
+KILL_WAIT = 0.5  # seconds wait_stopped() waits for SIGKILLed groups to empty, at least
 _PIDFD_ATTR = "_controllerd_pidfd"
+_LEFT_ATTR = "_controllerd_left"  # set when a stop ran out of time and reaped with group members still alive
 _pidfd_ok: Optional[bool] = None
 
 
@@ -129,10 +147,9 @@ def _open_pidfd(pid: int) -> Optional[int]:
 
 def _pidfd_signal(fd: int, sig: int) -> Optional[bool]:
     """Send sig through a pidfd. True: sent. False: the process is gone
-    (exited and reaped: ProcessLookupError); never retried by pid. None:
-    the send was refused (PermissionError, e.g. a seccomp policy): that says
-    nothing about the process, so the caller falls back to the poll()-guarded
-    path instead of taking it for gone."""
+    (exited and reaped: ProcessLookupError). None: the send was refused
+    (PermissionError, e.g. a seccomp policy): that says nothing about the
+    process."""
     try:
         signal.pidfd_send_signal(fd, sig)
         return True
@@ -145,7 +162,7 @@ def _pidfd_signal(fd: int, sig: int) -> Optional[bool]:
 class _Pidfd:
     """A command leader's pidfd, kept with its Popen. The lock orders every
     use against close(), so a closed fd number (maybe reused by another
-    file) is never used. Closed only once Popen has reaped the leader."""
+    file) is never used. Closed once the leader is reaped."""
 
     def __init__(self, fd: int) -> None:
         self.fd: Optional[int] = fd
@@ -179,102 +196,157 @@ def _release_pidfd(proc: subprocess.Popen) -> None:
         handle.close()
 
 
+_RUNNING, _EXITED, _GONE = "running", "exited", "gone"
 _REAPED, _SENT, _PARTIAL = "reaped", "sent", "partial"
-# Set on a Popen once a stop has reaped it and finished with its group: a
-# later stop (its runner, back late) then never signals the group by id.
-_FINISHED_ATTR = "_controllerd_stop_finished"
+
+
+def _leader(proc: subprocess.Popen) -> str:
+    """Call under proc._waitpid_lock. _RUNNING; _EXITED: a zombie, not reaped
+    (its pid, and the group ID, can't be reused); _GONE: reaped (by us, or
+    behind Popen's back)."""
+    if proc.returncode is not None:
+        return _GONE
+    if getattr(os, "waitid", None) is None:
+        return _RUNNING  # can't tell without reaping (see _exited)
+    flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+    handle = getattr(proc, _PIDFD_ATTR, None)
+    p_pidfd = getattr(os, "P_PIDFD", None)
+    try:
+        if handle is not None and handle.fd is not None and p_pidfd is not None:
+            got = os.waitid(p_pidfd, handle.fd, flags)
+        else:
+            got = os.waitid(os.P_PID, proc.pid, flags)
+    except ChildProcessError:
+        return _GONE
+    return _RUNNING if got is None else _EXITED
+
+
+def _members_left(pgid: int) -> bool:
+    """Whether a live process other than the leader is in group pgid. Only
+    meaningful while the leader is unreaped (the ID is pinned). killpg(pgid,
+    0) can't tell: it counts a zombie leader. Without /proc it is all there is."""
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return _group_alive(pgid)
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == pgid:
+            continue
+        try:
+            if os.getpgid(int(entry)) == pgid and _alive(int(entry)):  # a zombie can't do anything
+                return True
+        except OSError:
+            continue  # gone meanwhile
+    return False
 
 
 def _signal(proc: subprocess.Popen, sig: int) -> str:
-    """Signal proc's leader and group, never through a pid that may have
-    been reused. _REAPED: the leader is gone (reaped), nothing was sent;
-    _SENT: the leader and its group; _PARTIAL: the leader at most, the group
-    skipped (Popen's wait lock busy: fail safe)."""
+    """Signal proc's leader and group, never through an ID that may have been
+    reused. _REAPED: the leader is reaped, nothing was sent; _SENT: the group
+    (and a running leader through its pidfd); _PARTIAL: Popen's wait lock
+    stayed busy, so the reap can't be ruled out: the leader got it through
+    its pidfd at most, the group nothing."""
     handle = getattr(proc, _PIDFD_ATTR, None)
-    if handle is not None:
-        with handle.lock:
-            sent = None if handle.fd is None else _pidfd_signal(handle.fd, sig)
-            if sent is False or (sent is None and handle.fd is None):
-                return _REAPED  # gone: never a reason to signal by pid instead
-            if sent:
-                return _group_if_unreaped(proc, sig, handle.fd)
-        # The pidfd send was refused: that proves nothing about the process.
-    # No usable pidfd: the leader is signalled with its group, under the
-    # lock, while poll() (which reaps an exited leader) shows it unreaped.
-    if proc.poll() is not None:
-        return _REAPED
-    return _group_if_unreaped(proc, sig, None)
-
-
-def _group_if_unreaped(proc: subprocess.Popen, sig: int, fd: Optional[int]) -> str:
-    """killpg(proc.pid) while the leader is unreaped: under Popen's
-    _waitpid_lock (bounded wait; skipped when busy), returncode unset and,
-    with a pidfd, waitid(P_PIDFD, WNOWAIT) still finding it (no result:
-    running; a result: a zombie, not reaped yet)."""
-    lock = getattr(proc, "_waitpid_lock", None)
-    if lock is None or not lock.acquire(timeout=LOCK_WAIT):
+    lock = proc._waitpid_lock
+    if not lock.acquire(timeout=LOCK_WAIT):
+        if handle is not None:
+            with handle.lock:  # a pidfd names that process or nobody: safe without the lock
+                if handle.fd is not None and _pidfd_signal(handle.fd, sig) is False:
+                    return _REAPED
         return _PARTIAL
     try:
-        if proc.returncode is not None:
-            return _REAPED if fd is None else _PARTIAL
-        p_pidfd = getattr(os, "P_PIDFD", None)
-        if fd is not None and p_pidfd is not None:
-            try:
-                os.waitid(p_pidfd, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            except OSError:  # ChildProcessError: reaped (or can't tell): skip
-                return _PARTIAL
+        state = _leader(proc)
+        if state == _GONE:
+            return _REAPED
+        if state == _RUNNING:
+            sent = None
+            if handle is not None:
+                with handle.lock:
+                    sent = None if handle.fd is None else _pidfd_signal(handle.fd, sig)
+            if sent is False:
+                return _REAPED  # reaped behind Popen's back just now: the ID is free
+            if sent is None:  # no pidfd, or the send was refused: by pid, unreaped under the lock
+                try:
+                    os.kill(proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
         _signal_group(proc.pid, sig)
         return _SENT
     finally:
         lock.release()
 
 
-def _stop_group(proc: subprocess.Popen, grace: float, runner: bool = True) -> None:
-    """runner: called by the command's runner, which may just have reaped
-    the leader. A cancel's stop (False) leaves a leader found reaped at its
-    first signal to the runner, which stops what is left right after its reap."""
-    pgid = proc.pid  # start_new_session=True makes the leader's pid the group id
-
-    def stop(sig: int) -> bool:
-        if _signal(proc, sig) != _REAPED:
-            return True
-        if not runner and sig == signal.SIGTERM:
-            return False
-        if getattr(proc, _FINISHED_ATTR, False):
-            # Another stop (a cancel's, or wait_stopped) already reaped the
-            # leader and finished with its group: a runner that comes back
-            # to this late (say, blocked in its log callback meanwhile) must
-            # not signal a group id that may have been reused since.
-            return False
-        # Residual window (see above): the leader was reaped just before
-        # this stop or during it, and what is left of its group is
-        # signalled by its id, within this stop only.
-        _signal_group(pgid, sig)
-        return True
-
-    if not stop(signal.SIGTERM):
-        _release_pidfd(proc)
-        return
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if proc.poll() is not None and not _group_alive(pgid):
-            break
-        time.sleep(0.05)
-    else:
-        stop(signal.SIGKILL)
+def _reap(proc: subprocess.Popen, force: bool = False) -> Optional[bool]:
+    """Reap proc's exited leader once its group has no other live member
+    (force: also with members left, a stop whose time is up), under Popen's
+    _waitpid_lock, then close its pidfd. None: not reaped (still running,
+    members left, or the lock busy). True: reaped (now or before) with the
+    group empty; False: reaped with members left."""
+    lock = proc._waitpid_lock
+    if not lock.acquire(timeout=LOCK_WAIT):
+        return None
     try:
-        proc.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
-    # The leader may have exited first; descendants still holding the group
-    # get the same treatment, right after the reap and within this stop's
-    # window (the residual above). Later, wait_stopped and a cancel skip
-    # reaped commands.
-    if not getattr(proc, _FINISHED_ATTR, False) and _group_alive(pgid):
-        _signal_group(pgid, signal.SIGKILL)
-    if proc.returncode is not None:
-        setattr(proc, _FINISHED_ATTR, True)
+        if proc.returncode is not None:
+            return not getattr(proc, _LEFT_ATTR, False)
+        state = _leader(proc)
+        if state == _RUNNING:
+            return None
+        left = state == _EXITED and _members_left(proc.pid)  # _GONE: the ID may be anyone's now
+        if left and not force:
+            return None
+        try:
+            pid, status = os.waitpid(proc.pid, os.WNOHANG)
+        except ChildProcessError:  # reaped behind Popen's back: as Popen does
+            pid, status = proc.pid, 0
+        if pid != proc.pid:
+            return None
+        if left:
+            setattr(proc, _LEFT_ATTR, True)
+        handle_exitstatus = getattr(proc, "_handle_exitstatus", None)
+        if handle_exitstatus is not None:
+            handle_exitstatus(status)
+        else:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+    finally:
+        lock.release()
     _release_pidfd(proc)
+    return not left
+
+
+def _settle(proc: subprocess.Popen, end: float) -> Optional[bool]:
+    """Wait until the time.monotonic() end for the leader to exit and its
+    group to empty, and reap it then (see _reap). None: not reaped by then."""
+    while True:
+        got = _reap(proc)
+        if got is not None or time.monotonic() >= end:
+            return got
+        time.sleep(0.05)
+
+
+def _stop_group(proc: subprocess.Popen, grace: float) -> bool:
+    """Stop proc's group and reap its leader: SIGTERM, SIGKILL after grace,
+    reaped as soon as the leader has exited and the group is empty, or
+    after another grace past the SIGKILL. True: reaped (by this stop or
+    another) with nothing left in the group."""
+    got = _reap(proc)  # exited with nothing left (or reaped already): nothing to signal
+    sent = _SENT
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        if got is not None:
+            return got
+        sent = _signal(proc, sig)
+        got = _settle(proc, time.monotonic() + grace)
+    if got is None and sent == _SENT:
+        got = _reap(proc, force=True)
+    return bool(got)
+
+
+def _await_reap(proc: subprocess.Popen) -> None:
+    """The runner, after stopping proc's group: block until the leader is
+    reaped (normally it already is; else it is stuck, or the wait lock was
+    busy). Its group got its signals; this only reaps."""
+    while proc.returncode is None:
+        if not (_exited(proc) and _reap(proc, force=True) is not None):
+            time.sleep(0.05)
 
 
 class CancelToken:
@@ -323,38 +395,44 @@ class CancelToken:
 
     def wait_stopped(self, deadline: float) -> bool:
         """Wait (until the time.monotonic() deadline) for the stops cancel()
-        started, then SIGKILL the group of any of their commands still
-        running. The stops run on daemon threads, which the interpreter
-        doesn't wait for: a caller about to exit calls this, or a command
-        that ignores SIGTERM outlives it. A command already reaped (by its
-        stop or its runner, which also stopped what was left in its group)
-        is never signalled, nor its group: its pid may belong to an
-        unrelated process by now (see _signal). True when no command was
-        left running."""
+        started, then SIGKILL the group of each of their commands not reaped
+        yet, wait for those groups to empty (until the deadline, but at least
+        KILL_WAIT seconds) and reap them. The stops run on daemon threads,
+        which the interpreter doesn't wait for: a caller about to exit calls
+        this, or a command that ignores SIGTERM outlives it. A reaped
+        command's group is never signalled (its ID may be reused); whoever
+        reaped it stopped the group first. True only when every group is gone."""
         with self._lock:
             stops = list(self._stops)
-        gone = True
         for t, proc in stops:
-            if proc.poll() is None:
+            if proc.returncode is None:
                 try:
                     t.join(max(0.0, deadline - time.monotonic()))
                 except RuntimeError:  # never started (no thread to be had): killed below
                     pass
-                if proc.poll() is None and _signal(proc, signal.SIGKILL) != _REAPED:
-                    gone = False
-            if proc.returncode is not None:
-                setattr(proc, _FINISHED_ATTR, True)  # see _stop_group's stop()
-            _release_pidfd(proc)
+        gone, killed = True, []
+        for _t, proc in stops:
+            got = _reap(proc)
+            if got is None:
+                killed.append((proc, _signal(proc, signal.SIGKILL)))
+            elif not got:
+                gone = False
+        end = max(deadline, time.monotonic() + KILL_WAIT)
+        for proc, sent in killed:
+            got = _settle(proc, end)
+            if got is None and sent == _SENT:
+                got = _reap(proc, force=True)
+            if not got:
+                gone = False
         return gone
 
 
 def _stop_unreaped(proc: subprocess.Popen, grace: float) -> None:
-    """A cancel's stop: only for a command not reaped yet. One its runner
-    already reaped is the runner's to finish (it stops what is left in the
-    group right after reaping); its pid may be reused by now."""
+    """A cancel's stop. One already reaped is finished: whoever reaped it
+    stopped its group first."""
     if proc.returncode is None:
         with _Shield():
-            _stop_group(proc, grace, runner=False)
+            _stop_group(proc, grace)
 
 
 def base_env(source: Optional[Mapping[str, str]] = None) -> dict:
@@ -493,8 +571,10 @@ def run(
         with _Shield():
             if cancel is not None:
                 cancel.detach(proc)
-            if _group_alive(proc.pid):
-                stop_group(proc, grace)  # leftovers that detached from the pipes
+            # Leftovers in the group (ones that detached from the pipes),
+            # then the reap: the leader has exited but isn't reaped yet.
+            stop_group(proc, grace)
+            _await_reap(proc)
     except subprocess.TimeoutExpired:
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
@@ -505,7 +585,7 @@ def run(
             # A child that left the group (setsid) may still hold the pipes.
             stop_pipe_holders(_open_fds(proc), grace=min(grace, 5.0))
             _close_pipes(proc)
-            proc.wait()
+            _await_reap(proc)
         if cancel is not None:
             cancel.check()  # cancelled meanwhile: that's the outcome, not the timeout
         return subprocess.CompletedProcess(list(cmd), 124, _out(partial["out"], binary), f"timed out after {timeout}s")
@@ -517,7 +597,10 @@ def run(
                 with _Shield(unwinding=True):
                     # The rest of its time, not a fresh timeout.
                     left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
-                    proc.communicate(timeout=left)
+                    if len(_open_fds(proc)) == 2:  # keep reading, or it may block on a full pipe
+                        _communicate(proc, left, partial)
+                    elif not _wait_exit(proc, left):
+                        raise subprocess.TimeoutExpired(proc.args, left)
             except BaseException:  # noqa: BLE001 - out of time
                 pass
             # Hooks may leave background children: stop them too (the leader
@@ -542,8 +625,8 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
     """Like proc.communicate(timeout), except that it returns once the command
     has exited and DRAIN seconds have passed: a child that detached into its
     own session (setsid) and kept the pipes open can't hold it up for ever,
-    and no stop_group reaches it. Raises TimeoutExpired; partial gets the
-    output read so far."""
+    and no stop_group reaches it. The leader is left unreaped (see "process
+    cleanup"). Raises TimeoutExpired; partial gets the output read so far."""
     bufs = {proc.stdout.fileno(): bytearray(), proc.stderr.fileno(): bytearray()}
     out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
     open_fds = set(bufs)
@@ -559,8 +642,8 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
                 else:
                     open_fds.discard(fd)
             now = time.monotonic()
-            # Not reaped until the drain is over: the caller's check for
-            # leftovers in the group then follows the reap at once.
+            # Never reaped here: the caller stops what is left of the group
+            # first, while the leader still pins the group ID.
             if exited_at is None and _exited(proc):
                 exited_at = now
             if exited_at is not None and now - exited_at >= DRAIN:
@@ -569,7 +652,8 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
             if deadline is not None and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
         left = None if deadline is None else max(0.0, deadline - time.monotonic())
-        proc.wait(timeout=left)
+        if not _wait_exit(proc, left):  # the pipes closed, the command runs on
+            raise subprocess.TimeoutExpired(proc.args, timeout)
     finally:
         partial["out"], partial["err"] = bytes(bufs[out_fd]), bytes(bufs[err_fd])
     _close_pipes(proc)
@@ -850,9 +934,10 @@ def stream(
         _Starting.armed()
         assert proc.stdout is not None
         _stream_lines(proc, log)
-        code = proc.wait()
-        if _group_alive(proc.pid):
-            stop_group(proc)
+        _wait_exit(proc, None)  # the pipe can close before the command exits
+        stop_group(proc)  # leftovers, then the reap (see "process cleanup")
+        _await_reap(proc)
+        code = proc.returncode
     except BaseException:
         if proc is not None:
             stop_group(proc, unwinding=True)

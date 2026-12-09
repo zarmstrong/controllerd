@@ -108,20 +108,16 @@ Limitations:
   through a pidfd opened when it was found (Linux 5.3+), so a signal never
   reaches a later process given its pid; without pidfd support it isn't
   signalled at all, only logged, and may outlive the job.
-- No signal goes to a process that merely reuses a command's pid: the
-  command itself is signalled through a pidfd, and its process group (by
-  the group ID, the command's pid) only while the command hasn't been
-  reaped. One residual window remains: after the command is reaped,
-  controllerd still escalates to what is left of its group by that ID, but
-  only within that stop's grace window (from right after the reap, at most
-  twice the kill grace, which is 10 seconds by default). That relies on a group ID not being reusable
-  while any member of the group is alive; it can be hit only if the last
-  member exits and an unrelated process takes the ID as a new group within
-  that window. Once one stop has reaped the command and finished with its
-  group, no later stop (its runner coming back late, say) signals the group
-  ID again. Without pidfd support (an old kernel, or a policy that refuses
-  pidfd signals) the command is signalled with its group, by ID, while it
-  hasn't been reaped.
+- No signal goes to a process that merely reuses a command's pid. A
+  command's process group is signalled (by its ID, the command's pid) only
+  while the command itself hasn't been reaped, so that ID can't have been
+  reused. The command is reaped only after its group is stopped: when it
+  exits and something it started is still in its group, that is stopped
+  first (SIGTERM, SIGKILL after the kill grace), and nothing signals the
+  group once the command is reaped. The command itself is signalled
+  through a pidfd (by pid without pidfd support, or when a policy refuses
+  pidfd signals; it is unreaped then too). Detached processes (the ones
+  holding the output above) are pinned by pidfds.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
