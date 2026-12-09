@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
 
 from .fsutil import read_text
-from .helperenv import CONTAINER_ENV, HELPER_SET, SHELL_SET
+from .helperenv import CONTAINER_ENV, HELPER_SET, HELPER_SETTING_NAMES, SCRIPT_SET, SETTING_NAMES, SHELL_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
 
 # src/controllerd/config.py -> the repository root
@@ -169,6 +169,15 @@ def _interpolate(value: str, earlier: dict, environ: Optional[Mapping[str, str]]
 
 def _get(name: str, default: str = "") -> str:
     """The environment wins; otherwise the .env file (as compose would load it)."""
+    # A self-update helper gets the console's compose settings under private
+    # names (helperenv.HELPER_SETTING_NAMES), wherever the console read them:
+    # its .env file may be one the helper can't read, and under their own
+    # names they would be in the helper's Compose environment (inherit mode)
+    # when the console's Compose never saw them. Read first, only when
+    # present (only in a helper: composeenv keeps them from Compose).
+    private = HELPER_SETTING_NAMES.get(name)
+    if private is not None and private in os.environ:
+        return os.environ[private]
     value = os.environ.get(name)
     return value if value is not None else _FILE_ENV.get(name, default)
 
@@ -291,8 +300,12 @@ COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
 # environment has them anyway (naming them adds nothing), and the console
 # checks before a self-update that the helper's equal its own
 # (ops.Ops._verify_helper_env). SHELL_SET: the helper's `sh -c` sets or
-# resets them before controllerd runs.
-COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET | SHELL_SET))
+# resets them before controllerd runs; SCRIPT_SET: its script assigns them.
+COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET | SHELL_SET | SCRIPT_SET))
+# controllerd's compose settings and the private names a self-update helper
+# gets them under (helperenv.py): they describe controllerd's selection, not
+# the stack. Never passed through.
+COMPOSE_ENV_SETTINGS = tuple(SETTING_NAMES) + tuple(HELPER_SETTING_NAMES[n] for n in SETTING_NAMES)
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 
@@ -312,6 +325,11 @@ def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASS
         if entry in COMPOSE_ENV_FORCED:
             raise ConfigError(f"{name}[{i}] names {entry}, which the isolated environment sets itself "
                               f"({', '.join(COMPOSE_ENV_FORCED)} can't be passed through)")
+        if entry in COMPOSE_ENV_SETTINGS:
+            raise ConfigError(
+                f"{name}[{i}] names {entry}, one of controllerd's own Compose target settings (or the name its "
+                "self-update helper gets one under): they describe controllerd's selection, not the stack; "
+                f"these can't be passed through: {', '.join(COMPOSE_ENV_SETTINGS)}")
         if entry in COMPOSE_ENV_HELPER_DIFFERS:
             raise ConfigError(
                 f"{name}[{i}] names {entry}, which differs between the console and its self-update helper (the "

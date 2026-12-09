@@ -9,14 +9,15 @@ from typing import Callable, List, Optional, Sequence
 
 from . import engine, procs
 from .config import Settings
-from .composeenv import SETTING_NAMES as _COMPOSE_SETTING_NAMES
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
 from .helperenv import HELPER_DEFAULTED, helper_value
+from .helperenv import HELPER_SCRIPT as _HELPER_SCRIPT
 from .helperenv import HELPER_SET as _HELPER_SET
+from .helperenv import HELPER_SETTING_NAMES as _HELPER_SETTING_NAMES
 from .procs import CancelToken, LogFn
 from .store import Store
 
@@ -40,22 +41,24 @@ INCOMPLETE = engine.INCOMPLETE
 
 def _helper_env_names() -> List[str]:
     """The names the helper gets from the console (`-e NAME`): its process
-    environment's, and controllerd's compose settings whether or not they
-    are in it (Docker.launch_env gives them the values the console used: a
-    .env file the console read may be one the helper can't)."""
+    environment's (controllerd's compose settings among them only when they
+    are in it, as any other variable), and the private names of those
+    settings (helperenv.HELPER_SETTING_NAMES), always: Docker.launch_env
+    gives them the values the console used, as a .env file the console
+    read may be one the helper can't."""
     return sorted(
         {n for n in os.environ
          # The helper runs the same image, so the image's own variables
          # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
          if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()}
-        | set(_COMPOSE_SETTING_NAMES)
+        | set(_HELPER_SETTING_NAMES.values())
     )
 
 
-# How the helper container starts: values travel as positional arguments,
-# never inside the script text. The shell sets or resets some variables
-# before its exec (helperenv.SHELL_SET).
-HELPER_SCRIPT = 'log=$1; shift; exec "$@" >"$log" 2>&1'
+# How the helper container starts (helperenv.py, which reads the names it
+# assigns, SCRIPT_SET). The shell sets or resets some variables before its
+# exec (helperenv.SHELL_SET).
+HELPER_SCRIPT = _HELPER_SCRIPT
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
 SELF_UPDATE_WAIT = 600

@@ -11,7 +11,8 @@ each failing on the code under review (acfd09c) by its behaviour:
 2. controllerd's compose settings (CONTROLLERD_COMPOSE_ENV_MODE, _FILES,
    _PROJECT, _PASSTHROUGH) read from an env file the helper may not see
    (CONTROLLERD_ENV_FILE outside what it mounts) reach the helper anyway:
-   each is passed by name (`-e NAME`, the golden's placeholder), with the
+   each is passed by name (`-e NAME`, the golden's placeholder; since
+   round 10 under its private name, helperenv.HELPER_SETTING_NAMES), with the
    value the console used in the `docker run` process environment (never
    on its command line or in the log). Read from the process environment,
    the helper gets them as before.
@@ -33,7 +34,7 @@ from test_review_fixes_s3a_helper import _stack
 from test_review_fixes_s3a_r5 import _self_update_setup
 
 from controllerd import engine
-from controllerd.composeenv import ComposeTarget
+from controllerd.composeenv import HELPER_SETTING_NAMES, ComposeTarget
 from controllerd.config import ConfigError, Settings
 from controllerd.ops import Ops
 from controllerd.store import Store
@@ -118,8 +119,12 @@ def test_compose_settings_from_an_env_file_reach_the_helper(source, settings, tm
     argv, launch_env = run[1], run[3]
     named = {argv[i + 1] for i in range(len(argv) - 1) if argv[i] == "-e"}
     for name, value in values.items():
-        assert name in named  # by name: the helper takes it from the launch's environment
-        assert launch_env[name] == value  # what the console used, wherever it was read
+        # By name, under the private name (round 10: the real name only
+        # when the console's process has it, as any other variable).
+        private = HELPER_SETTING_NAMES[name]
+        assert private in named  # by name: the helper takes it from the launch's environment
+        assert launch_env[private] == value  # what the console used, wherever it was read
+        assert (name in named) == (source == "process")
     assert launch_env["APP_ARG"] == APP_VALUE
     # Values are never on the command line or in the log.
     logged = "\n".join(lines)

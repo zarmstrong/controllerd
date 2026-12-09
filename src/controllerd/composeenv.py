@@ -8,6 +8,8 @@ Settings (config.py) choose:
   in ISOLATED_NAMES, the values the policy forces (FORCED) and the names
   listed in CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, all taken from the process
   environment (os.environ). controllerd's own .env file is never exported.
+  Neither mode hands on PRIVATE_NAMES (a self-update helper's copy of the
+  console's settings).
 - the project and files: `-p <project>` and one `-f <file>` per file, in
   order, on every compose command (none when unset: compose's own
   discovery in compose_dir, as before).
@@ -25,7 +27,7 @@ import stat
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import composedotenv, gitref, procs
+from . import composedotenv, gitref, helperenv, procs
 
 ISOLATED = "isolated"
 INHERIT = "inherit"
@@ -78,28 +80,33 @@ def environment(mode: str, passthrough: Iterable[str] = ()) -> Dict[str, str]:
     """The environment docker/compose commands run with (see the module doc)."""
     base = procs.base_env()
     if mode == INHERIT:
-        return base
-    if mode != ISOLATED:
+        env = base
+    elif mode == ISOLATED:
+        source = os.environ
+        env = {name: source[name] for name in ISOLATED_NAMES if name in source}
+        for name in FORCED:
+            env[name] = base[name]
+        for name in passthrough:
+            if name in source and name not in FORCED:
+                env[name] = source[name]
+    else:
         raise ValueError(f"unknown compose environment mode: {mode!r}")
-    source = os.environ
-    env = {name: source[name] for name in ISOLATED_NAMES if name in source}
-    for name in FORCED:
-        env[name] = base[name]
-    for name in passthrough:
-        if name in source and name not in FORCED:
-            env[name] = source[name]
+    for name in PRIVATE_NAMES:  # a helper's own (see PRIVATE_NAMES)
+        env.pop(name, None)
     return env
 
 
-# controllerd's own settings for the target (config.Settings.from_env reads
-# them from the process environment, else from controllerd's .env file).
-# The self-update helper gets each one by name with the value the console
-# used (ComposeTarget.settings_env, dockerctl.Docker.launch_env): the
-# console's .env file may be one the helper can't read.
-SETTING_NAMES: Tuple[str, ...] = (
-    "CONTROLLERD_COMPOSE_ENV_MODE", "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH",
-    "CONTROLLERD_COMPOSE_PROJECT", "CONTROLLERD_COMPOSE_FILES",
-)
+# controllerd's own settings for the target, and the private names the
+# self-update helper gets the console's values under (helperenv.py;
+# ComposeTarget.helper_env, dockerctl.Docker.launch_env).
+SETTING_NAMES: Tuple[str, ...] = helperenv.SETTING_NAMES
+HELPER_SETTING_NAMES: Dict[str, str] = dict(helperenv.HELPER_SETTING_NAMES)
+# Never in docker/compose's environment, in either mode: they exist only in
+# a helper's process (from its launch) and describe controllerd's
+# selection, not the stack, so the helper's Compose interpolates what the
+# console's did. The console never has them: its inherit environment is
+# exactly procs.base_env().
+PRIVATE_NAMES = frozenset(HELPER_SETTING_NAMES.values())
 
 
 FILES_REFUSAL = (
@@ -132,19 +139,23 @@ class ComposeTarget:
     def environment(self) -> Dict[str, str]:
         return environment(self.mode, self.passthrough)
 
-    def settings_env(self) -> Dict[str, str]:
-        """SETTING_NAMES with the values that select this target, as
-        config.Settings.from_env reads them back (values never logged)."""
-        return {
+    def helper_env(self) -> Dict[str, str]:
+        """The values that select this target, under the private names a
+        self-update helper's config.Settings.from_env reads first
+        (HELPER_SETTING_NAMES; values never logged)."""
+        values = {
             "CONTROLLERD_COMPOSE_ENV_MODE": self.mode,
             "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH": json.dumps(list(self.passthrough)),
             "CONTROLLERD_COMPOSE_PROJECT": self.project,
             "CONTROLLERD_COMPOSE_FILES": json.dumps(list(self.files)),
         }
+        return {HELPER_SETTING_NAMES[name]: value for name, value in values.items()}
 
     def hands(self, name: str) -> bool:
         """Whether the policy hands name, when set in the process
         environment, on to docker/compose (inherit: every name)."""
+        if name in PRIVATE_NAMES:
+            return False
         return self.mode == INHERIT or name in ISOLATED_NAMES or name in FORCED or name in self.passthrough
 
     def selection_args(self) -> List[str]:
