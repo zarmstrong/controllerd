@@ -410,6 +410,12 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     return 0
 
 
+# Seconds uvicorn waits for open responses before the lifespan shutdown
+# (Console.stop: jobs.SHUTDOWN_WAIT, then proxytrust.CLOSE_WAIT); all of it
+# fits in compose.yaml's stop_grace_period.
+GRACEFUL_SHUTDOWN = 15
+
+
 def console_server(config):
     """A uvicorn server that starts the console's shutdown on the first signal."""
     import uvicorn
@@ -441,7 +447,8 @@ def cmd_serve(settings: Settings, store: Store, args) -> int:
     app = create_app(settings)
     app.state.console.install_shutdown_watcher()
     config = uvicorn.Config(
-        app, host=args.host, port=args.port, proxy_headers=False, access_log=False, timeout_graceful_shutdown=15
+        app, host=args.host, port=args.port, proxy_headers=False, access_log=False,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN,
     )
     console_server(config).run()
     return 0

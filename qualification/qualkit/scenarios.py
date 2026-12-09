@@ -27,7 +27,7 @@ from typing import Callable, Dict, List, Tuple
 
 from . import rawhttp
 from .context import Context
-from .errors import CommandTimeout, RunAborted, ScenarioFailed
+from .errors import CommandTimeout, DeadlineExceeded, Interrupted, RunAborted, ScenarioFailed
 from .fixture import push_change
 from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
 
@@ -673,22 +673,77 @@ def proxy_trust(ctx: Context) -> str:
         failure = exc
         raise
     finally:
-        problems = []
-        if probe_started:
-            res = ctx.docker("rm", "-f", probe, timeout=60, quiet=True)
-            if not res.ok and "no such container" not in (res.err + res.out).lower():
-                problems.append(f"removing the probe (exit {res.code})")
-        try:
-            env_file.write_bytes(original)
-            _recreate(ctx, "controllerd")
-            if container_running(ctx, ctx.service_container("qproxy")["Id"]) is not True:
-                _recreate(ctx, "qproxy")
-            _ready(ctx, "after restoring")
-        except (ScenarioFailed, OSError) as exc:
-            problems.append(f"restoring the console and proxy: {exc}")
-        if problems and failure is None:
-            raise ScenarioFailed("; ".join(problems))
+        _proxy_trust_cleanup(ctx, env_file, original, probe if probe_started else "", failure)
     return "; ".join(done) + "; .env restored, console recreated without the setting"
+
+
+def _proxy_trust_cleanup(ctx: Context, env_file: Path, original: bytes, probe: str, failure) -> None:
+    """proxy_trust's restoration, every step whatever the others did: .env
+    back byte for byte (first: it is local and can't hang on Docker), the
+    probe removed, the console recreated, qproxy running, both answering.
+    A step's failure (a CommandTimeout included) becomes a note and the
+    rest still run. With an original failure, that failure is what the
+    scenario reports, the notes appended to it; otherwise the notes fail it.
+    The run's deadline, RunAborted or a signal ends the chain (the teardown,
+    which runs next, removes what the run started); a signal then wins over
+    the original failure, since it stops the run."""
+
+    def remove_probe() -> None:
+        res = ctx.docker("rm", "-f", probe, timeout=60, quiet=True)
+        if not res.ok and "no such container" not in (res.err + res.out).lower():
+            raise ScenarioFailed(f"exit {res.code} (the teardown removes it by its run label)")
+
+    def proxy_running() -> None:
+        if container_running(ctx, ctx.service_container("qproxy")["Id"]) is not True:
+            _recreate(ctx, "qproxy")
+
+    steps: List[Tuple[str, Callable[[], object]]] = [
+        ("restoring the console's .env", lambda: env_file.write_bytes(original)),
+        *([("removing the probe", remove_probe)] if probe else []),
+        ("recreating the console without the setting", lambda: _recreate(ctx, "controllerd")),
+        ("checking qproxy is running", proxy_running),
+        ("waiting for the console and proxy", lambda: _ready(ctx, "after restoring")),
+    ]
+    problems: List[str] = []
+    stop = None  # what ended the chain early
+    for what, fn in steps:
+        try:
+            fn()
+        except (DeadlineExceeded, RunAborted) as exc:
+            problems.append(f"{what}: {exc}")
+            stop = exc
+            break
+        except Exception as exc:  # noqa: BLE001 - a note; the next step still runs
+            problems.append(f"{what}: {_describe(exc)}")
+        except BaseException as exc:  # Interrupted
+            stop = exc
+            break
+    if problems:
+        ctx.runner.log("proxy_trust cleanup: " + "; ".join(problems))
+    if failure is not None:
+        _add_cleanup_notes(failure, problems)
+    if stop is not None and (failure is None or not isinstance(stop, Exception)):
+        raise stop
+    if failure is None and problems:
+        raise ScenarioFailed("cleanup failed: " + "; ".join(problems))
+
+
+def _describe(exc: BaseException) -> str:
+    if isinstance(exc, (ScenarioFailed, CommandTimeout)):
+        return str(exc)
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _add_cleanup_notes(failure: BaseException, problems: List[str]) -> None:
+    """Append the cleanup's notes to the failure the scenario raises: its
+    own message, which the results record, stays first."""
+    if not problems or isinstance(failure, Interrupted):
+        return
+    note = "cleanup also failed: " + "; ".join(problems)
+    if len(failure.args) == 1 and isinstance(failure.args[0], str):
+        failure.args = (f"{failure.args[0]}; {note}",)
+    elif not failure.args:
+        failure.args = (note,)
 
 
 def _stat_sig(path: Path) -> Tuple[int, int, int]:

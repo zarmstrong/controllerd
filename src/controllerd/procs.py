@@ -82,6 +82,8 @@ class CancelToken:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._procs: set = set()
+        # (thread, proc) of each stop started by cancel(), for wait_stopped().
+        self._stops: list = []
         self.grace = grace
 
     @property
@@ -112,7 +114,30 @@ class CancelToken:
     def _stop(self, proc: subprocess.Popen) -> None:
         # Escalates to SIGKILL in the background, so a command that ignores
         # SIGTERM still ends (and the reader loop with it).
-        threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True).start()
+        t = threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True)
+        with self._lock:
+            self._stops.append((t, proc))
+        t.start()
+
+    def wait_stopped(self, deadline: float) -> bool:
+        """Wait (until the time.monotonic() deadline) for the stops cancel()
+        started, then SIGKILL any of their process groups still alive. The
+        stops run on daemon threads, which the interpreter doesn't wait for:
+        a caller about to exit calls this, or a command that ignores SIGTERM
+        outlives it. True when every group is gone."""
+        with self._lock:
+            stops = list(self._stops)
+        for t, _proc in stops:
+            try:
+                t.join(max(0.0, deadline - time.monotonic()))
+            except RuntimeError:  # never started (no thread to be had): killed below
+                pass
+        gone = True
+        for _t, proc in stops:
+            if _group_alive(proc.pid):
+                _signal_group(proc.pid, signal.SIGKILL)
+                gone = False
+        return gone
 
 
 def base_env(source: Optional[Mapping[str, str]] = None) -> dict:

@@ -340,8 +340,15 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
-        self.proxy.close()
-        self.jobs.shutdown()
+        # The proxy lookup's docker process is stopped while the job winds
+        # down; close() then waits out what is left of that (at most
+        # proxytrust.CLOSE_WAIT after jobs.SHUTDOWN_WAIT, both inside
+        # compose.yaml's stop_grace_period with uvicorn's graceful timeout).
+        self.proxy.cancel()
+        try:
+            self.jobs.shutdown()
+        finally:
+            self.proxy.close()
 
 
 # The GitHub release release-please creates for each version (tag vX.Y.Z).

@@ -551,10 +551,20 @@ def parse_compose_files(entries, name: str = "CONTROLLERD_COMPOSE_FILES") -> Tup
 
 
 # -- trusted proxies (proxytrust.py) ---------------------------------------------
-# Compose/Docker names: a project as Compose normalizes it, a service and a
-# Docker network as Docker accepts them (moby's restrictedNameChars). No
-# wildcards, spaces or separators: a selector names exactly one thing.
-_SERVICE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+# The selector's three names, each as the tool that makes it accepts it:
+# - project (_PROJECT_NAME above): compose-go's loader/loader.go
+#   NormalizeProjectName keeps only [a-z0-9_-] (lowercased) and trims leading
+#   '_' and '-', and projectName() refuses an explicit name that normalization
+#   would change, or an empty one: ^[a-z0-9][a-z0-9_-]*$.
+# - service: the compose-spec schema (schema/compose-spec.json, `services`
+#   patternProperties) allows ^[a-zA-Z0-9._-]+$, a leading '.', '-' or '_'
+#   included.
+# - network: Docker's restricted name characters (moby daemon/names/names.go
+#   RestrictedNameChars, [a-zA-Z0-9][a-zA-Z0-9_.-]); a network Compose creates
+#   is named <project>_<key>, which starts with the project's first character.
+# None of them contains '/' or '@', so `compose:<project>/<service>@<network>`
+# splits one way only; no wildcards or spaces: a selector names one thing.
+_SERVICE_NAME = re.compile(r"[a-zA-Z0-9._-]+")
 _NETWORK_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 _SELECTOR = re.compile(r"compose:([^/@]*)/([^/@]*)@(.*)", re.S)
 _PREFIX_LENGTH = re.compile(r"[0-9]{1,3}")
@@ -626,7 +636,7 @@ def parse_trusted_proxies(entries, name: str = "CONTROLLERD_TRUSTED_PROXIES") ->
                                   "digits, '-' and '_', starting with a letter or digit; no wildcards)")
             if not _SERVICE_NAME.fullmatch(service):
                 raise ConfigError(f"{name}[{i}]: the service must be a Compose service name (letters, digits, "
-                                  "'.', '-' and '_', starting with a letter or digit; no wildcards)")
+                                  "'.', '-' and '_'; no wildcards)")
             if not _NETWORK_NAME.fullmatch(network):
                 raise ConfigError(f"{name}[{i}]: the network must be a Docker network name as `docker network ls` "
                                   "shows it (letters, digits, '.', '-' and '_', starting with a letter or digit; "

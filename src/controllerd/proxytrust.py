@@ -53,6 +53,11 @@ DEADLINE = 5.0  # seconds for a batch, from its start
 DENY_FOR = 1.0  # seconds an unverified answer is remembered (it only ever denies)
 KILL_GRACE = 1.0  # seconds between SIGTERM and SIGKILL for a batch's docker process
 MAX_CANDIDATES = 32  # containers a batch inspects besides the console
+# Seconds close() waits for a batch to end (its docker process stopped):
+# the batch's whole deadline, the SIGTERM-to-SIGKILL grace and a margin.
+# Console.stop() spends it beside jobs.SHUTDOWN_WAIT, inside the
+# stop_grace_period in compose.yaml (cli.GRACEFUL_SHUTDOWN on top).
+CLOSE_WAIT = DEADLINE + KILL_GRACE + 2.0
 RETRY_AFTER = "5"
 
 HEADER = b"x-real-ip"
@@ -122,6 +127,7 @@ class _Batch:
         self.waiters = 0
         self.running = True
         self.cancel = procs.CancelToken(grace=KILL_GRACE)
+        self.thread: Optional[threading.Thread] = None
 
 
 Query = Callable[..., object]
@@ -230,7 +236,8 @@ class ProxyTrust:
 
     def _start(self, batch: _Batch) -> None:
         try:
-            threading.Thread(target=self._run_batch, args=(batch,), name="proxy-trust", daemon=True).start()
+            batch.thread = threading.Thread(target=self._run_batch, args=(batch,), name="proxy-trust", daemon=True)
+            batch.thread.start()
         except BaseException as exc:  # noqa: BLE001 - no thread: this batch is over, unverified
             self._finish(batch, Verdict(False, reason=f"the Docker lookup could not start ({type(exc).__name__})"))
             if not isinstance(exc, Exception):
@@ -331,13 +338,33 @@ class ProxyTrust:
         with self._lock:
             self._closed = False
 
-    def close(self) -> None:
-        """Stop a running batch's docker process (shutdown); refuse from now on."""
+    def cancel(self) -> None:
+        """Refuse from now on and start stopping a running batch's docker
+        process (SIGTERM, SIGKILL after KILL_GRACE), without waiting."""
         with self._lock:
             self._closed = True
             batch = self._batch
-        if batch is not None and batch.running:
+        if batch is not None and not batch.cancel.cancelled:
             batch.cancel.cancel()
+
+    def close(self, timeout: float = CLOSE_WAIT) -> None:
+        """Shutdown: cancel(), then wait (at most timeout seconds) for the
+        batch's thread and the SIGTERM-to-SIGKILL escalation, and SIGKILL the
+        docker process group if it is still alive then. Both run on daemon
+        threads, which the interpreter doesn't wait for: without this a docker
+        process that ignores SIGTERM could outlive the console."""
+        deadline = time.monotonic() + timeout
+        self.cancel()
+        with self._lock:
+            batch = self._batch
+        if batch is None:
+            return
+        if batch.thread is not None:
+            try:
+                batch.thread.join(max(0.0, deadline - time.monotonic()))
+            except RuntimeError:  # it never started: nothing ran
+                pass
+        batch.cancel.wait_stopped(deadline)
 
 
 def _eligible(item: dict, sel: ComposeSelector) -> bool:
