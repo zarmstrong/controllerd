@@ -53,11 +53,14 @@ DEADLINE = 5.0  # seconds for a batch, from its start
 DENY_FOR = 1.0  # seconds an unverified answer is remembered (it only ever denies)
 KILL_GRACE = 1.0  # seconds between SIGTERM and SIGKILL for a batch's docker process
 MAX_CANDIDATES = 32  # containers a batch inspects besides the console
-# Seconds close() waits for a batch to end (its docker process stopped):
-# the batch's whole deadline, the SIGTERM-to-SIGKILL grace and a margin.
-# Console.stop() spends it beside jobs.SHUTDOWN_WAIT, inside the
-# stop_grace_period in compose.yaml (cli.GRACEFUL_SHUTDOWN on top).
-CLOSE_WAIT = DEADLINE + KILL_GRACE + 2.0
+# Seconds close() waits for a batch to end: the batch's whole deadline, then
+# its docker process's group stop (SIGTERM, SIGKILL after KILL_GRACE, and
+# procs.SWEEP_WAIT for the killed to die), then the bounded stop of any
+# detached processes still holding its output (procs.stop_pipe_holders:
+# 2 * KILL_GRACE + 2), and a margin. Console.stop() spends it beside
+# jobs.SHUTDOWN_WAIT, inside the stop_grace_period in compose.yaml
+# (cli.GRACEFUL_SHUTDOWN on top).
+CLOSE_WAIT = DEADLINE + 2 * KILL_GRACE + procs.SWEEP_WAIT + (2 * KILL_GRACE + 2.0) + 1.0
 RETRY_AFTER = "5"
 
 HEADER = b"x-real-ip"

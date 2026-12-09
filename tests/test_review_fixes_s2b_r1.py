@@ -159,8 +159,11 @@ def test_close_waits_until_a_lookup_that_ignores_sigterm_is_gone(settings, tmp_p
     # The wait is bounded by the batch's deadline and kill grace, and fits in
     # the console's shutdown: jobs, then the proxy, after uvicorn's graceful
     # wait, all inside compose.yaml's stop_grace_period.
+    # Round 8: close() also covers the bounded stop of detached output
+    # holders (2 * KILL_GRACE + 2) and the post-SIGKILL sweep; the compose
+    # budget check below is what bounds it from above.
     assert proxytrust.DEADLINE + proxytrust.KILL_GRACE <= close_wait <= (
-        proxytrust.DEADLINE + proxytrust.KILL_GRACE + 5)
+        proxytrust.DEADLINE + 4 * proxytrust.KILL_GRACE + procs.SWEEP_WAIT + 3)
     grace = re.search(r"stop_grace_period:\s*(\d+)s", (ROOT / "compose.yaml").read_text())
     assert grace and jobs.SHUTDOWN_WAIT + close_wait + getattr(cli, "GRACEFUL_SHUTDOWN", 15) + 5 <= int(
         grace.group(1))

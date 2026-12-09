@@ -572,7 +572,7 @@ def run(
         if proc is None:
             return missing
         started = time.monotonic()
-        out, err = _communicate(proc, timeout, partial)
+        out, err = _communicate(proc, timeout, partial, grace)
         # Still inside the try: a signal arriving before the shield goes to
         # the cleanup below; inside it, it waits until leftovers are stopped.
         with _Shield():
@@ -605,7 +605,7 @@ def run(
                     # The rest of its time, not a fresh timeout.
                     left = None if timeout is None else max(0.0, timeout - (time.monotonic() - started))
                     if len(_open_fds(proc)) == 2:  # keep reading, or it may block on a full pipe
-                        _communicate(proc, left, partial)
+                        _communicate(proc, left, partial, grace)
                     elif not _wait_exit(proc, left):
                         raise subprocess.TimeoutExpired(proc.args, left)
             except BaseException:  # noqa: BLE001 - out of time
@@ -628,7 +628,8 @@ def run(
 DRAIN = 2.0  # seconds of output still read after a command exits
 
 
-def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict) -> Tuple[bytes, bytes]:
+def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict,
+                 grace: float = GRACE) -> Tuple[bytes, bytes]:
     """Like proc.communicate(timeout), except that it returns once the command
     has exited and DRAIN seconds have passed: a child that detached into its
     own session (setsid) and kept the pipes open can't hold it up for ever,
@@ -654,7 +655,7 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
             if exited_at is None and _exited(proc):
                 exited_at = now
             if exited_at is not None and now - exited_at >= DRAIN:
-                stop_pipe_holders(open_fds)
+                stop_pipe_holders(open_fds, grace=min(grace, 5.0))  # the caller's grace: a lookup's is short
                 break
             if deadline is not None and now >= deadline:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
@@ -693,14 +694,19 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
     if not _pidfd_supported():
         found = _holder_pids(inodes)
         if found:
-            _warn(f"controllerd: {len(found)} process(es) that left the command's process group still hold its "
-                  "output and were not stopped: no pidfd support (Linux 5.3+) to signal them safely")
+            # Some may still be in the command's group (stop_group handles
+            # those); ones that left it can't be signalled safely here.
+            _warn(f"controllerd: {len(found)} process(es) still hold the command's output; without pidfd support "
+                  "(Linux 5.3+) any that left its process group can't be stopped safely and may outlive it")
         return
     with _Shield(unwinding):
         # Rescanned after every round: a holder can start another process
         # (say, from its SIGTERM handler) that inherits the pipe.
         attempt = empty = 0
-        while attempt < HOLDER_ROUNDS:
+        # A bounded whole: holders that keep handing the pipe on can't hold
+        # up the caller (a console shutting down) past it.
+        budget_end = time.monotonic() + 2 * grace + 2.0
+        while attempt < HOLDER_ROUNDS and time.monotonic() < budget_end:
             holders = _pipe_holders(inodes)
             if not holders:
                 # An empty scan can miss a holder that handed the pipe to a
@@ -718,7 +724,7 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
                     # Refused (None): says nothing about the process, so it
                     # stays for the next signal; only False (gone) drops it.
                     left = [pidfd for pidfd in left if _pidfd_signal(pidfd, sig) is not False]
-                    left = _wait_exited(left, time.monotonic() + (grace if attempt == 1 else 1.0))
+                    left = _wait_exited(left, min(budget_end, time.monotonic() + (grace if attempt == 1 else 1.0)))
                     if not left:
                         break
             finally:
