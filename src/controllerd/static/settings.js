@@ -41,6 +41,54 @@
   const urls = JSON.parse(provider.dataset.urls || "{}");
   provider.addEventListener("change", () => { baseUrl.placeholder = urls[provider.value] || ""; });
 
+  // "Fill in for a service": puts a preset's provider, base URL and model
+  // in the fields (nothing is saved until Save). A key isn't sent to a
+  // server it wasn't entered for, so going to another server (or having no
+  // key yet) opens "Enter a new key", with a link to the service's key page.
+  const presetSelect = document.getElementById("ai_preset");
+  const presetFill = document.getElementById("preset-fill");
+  const presetNote = document.getElementById("preset-note");
+  if (presetSelect && presetFill) {
+    let presets = [];
+    try { presets = JSON.parse(presetSelect.dataset.presets || "[]"); } catch (_) { presets = []; }
+    const syncFill = () => { presetFill.disabled = !presetSelect.value; };
+    presetSelect.addEventListener("change", syncFill);
+    syncFill();
+    presetFill.addEventListener("click", () => {
+      const p = presets.find((x) => x.id === presetSelect.value);
+      if (!p) return;
+      provider.value = p.provider;
+      provider.dispatchEvent(new Event("change"));
+      baseUrl.value = p.base_url;
+      document.getElementById("ai_model").value = p.model;
+      const newKey = p.endpoint !== presetSelect.dataset.endpoint || !presetSelect.dataset.hasKey;
+      const pick = (value) => form.querySelector(`input[name="ai_api_key_action"][value="${value}"]`);
+      const setRadio = pick("set");
+      const keepRadio = pick("keep");
+      if (newKey && setRadio && !setRadio.checked) {
+        setRadio.checked = true;
+        syncKey();
+      } else if (!newKey && setRadio && setRadio.checked && !keyInput.value && keepRadio) {
+        // Back on the key's own server (after filling in another one): keep it.
+        keepRadio.checked = true;
+        syncKey();
+      }
+      if (presetNote) {
+        presetNote.textContent = `Filled in for ${p.label}, model ${p.model}. `;
+        if (newKey) {
+          const a = document.createElement("a");
+          a.href = p.keys;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = p.keys.replace(/^https:\/\//, "");
+          presetNote.append("Enter its API key below (get one at ", a, "), then Save.");
+        } else {
+          presetNote.append("The current key stays. Save to use it.");
+        }
+      }
+    });
+  }
+
   // "Use .env value": puts the .env value in the field; saving drops the override.
   form.addEventListener("click", (ev) => {
     const btn = ev.target.closest("button.set-reset");

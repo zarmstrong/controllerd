@@ -511,6 +511,9 @@ a.pill { color: var(--accent); }
 .set-key-state { color: var(--text); }
 .set-key-choices { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 13.5px; }
 .set-key-choices label { display: inline-flex; align-items: center; gap: 6px; }
+.set-preset-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.set-preset-row select { flex: 1 1 220px; min-width: 0; }
+.set-preset-row .btn { flex: none; }
 .set-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
 .settings-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--border); }
 .settings-foot .alert { margin: 0; flex: 1 1 240px; }

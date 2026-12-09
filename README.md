@@ -231,6 +231,17 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   page says why) rather than falling back to `.env`, which could turn back on
   something the page turned off; saving the page again repairs it. An older image
   ignores `data/settings.json` (after a rollback, `.env` applies again).
+- **Fill in for a service:** the Settings page can fill in the provider,
+  base URL and a suggested small model for OpenAI (`gpt-6-luna`), Anthropic
+  (`claude-haiku-5-5`), Google Gemini (`gemini-3.5-flash-lite` through its
+  OpenAI-compatible API), Mistral (`mistral-small-latest`), xAI
+  (`grok-4.20-0309-non-reasoning`) and OpenRouter
+  (`anthropic/claude-haiku-5.5`), and links to the service's API key page.
+  It only fills the form: check the model, enter the key, then Save. Going to
+  another server asks for its key, as above. Models that think at length by
+  default (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts
+  against the answer's token cap and can cut the summary short. Any other
+  OpenAI-compatible service still works with its base URL and model typed in.
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
