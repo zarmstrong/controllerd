@@ -6,3 +6,7 @@ CONTROLLERD_CHECK_INTERVAL=0
 CONTROLLERD_PUBLIC_URL=https://controllerd.qualification.invalid
 CONTROLLERD_CHECK_IMAGES=0
 CONTROLLERD_GITHUB_TOKEN=
+# As the owner runs it: compose gets the console's whole environment and
+# finds its own files (no project or files set). compose_target_env
+# overrides these per command (docker exec -e) to exercise isolated mode.
+CONTROLLERD_COMPOSE_ENV_MODE=inherit

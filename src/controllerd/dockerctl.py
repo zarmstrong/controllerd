@@ -11,10 +11,10 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import procs
-
+from . import composeenv, procs
+from .composeenv import ComposeTarget
 
 
 # Every profile: a service started with --profile keeps running whatever
@@ -24,7 +24,14 @@ ALL_PROFILES = ("--profile", "*")
 # finding out what the daemon did. With procs.GRACE for stopping a timed-out
 # client, all of it fits in the console's shutdown wait (jobs.SHUTDOWN_WAIT).
 DETACHED_TIMEOUT = 30
+# The docker CLI's error for a container that doesn't exist (any more):
+# "Error: No such container: <id>" / "Error response from daemon: No such container: <id>".
+_NO_SUCH_CONTAINER = re.compile(r"\bNo such container: (\S+)\s*$", re.IGNORECASE)
 RECONCILE_TIMEOUT = 20
+# Seconds for the self-update helper's environment probe (Docker.probe_env):
+# a container of a local image that prints its environment and exits. With
+# its removal (10s) and procs.GRACE, inside the console's shutdown wait.
+PROBE_TIMEOUT = 30
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
     names = []
@@ -69,6 +76,12 @@ class DockerError(Exception):
     pass
 
 
+class TargetRefused(DockerError):
+    """The Compose selection doesn't match the live project (or may not be
+    used for actions at all): the compose command was not run. What the
+    action had already done is for its caller to say (ops.TargetRefusal)."""
+
+
 def parse_docker_time(value: str) -> Optional[float]:
     """Docker timestamps carry nanoseconds; Python parses at most microseconds."""
     if not value:
@@ -93,6 +106,35 @@ def _env_args(args) -> List[str]:
     return []
 
 
+def launch_env(args: Sequence[str], policy_env: Dict[str, str], target: Optional[ComposeTarget]) -> Dict[str, str]:
+    """Docker.launch_env, for the policy environment policy_env and target."""
+    args = list(args)
+    names = [args[i + 1] for i in range(len(args) - 1) if args[i] == "-e" and "=" not in args[i + 1]]
+    env = {n: os.environ[n] for n in names if n in os.environ}
+    env.update(policy_env)
+    if target is not None:
+        env.update({n: v for n, v in target.helper_env().items() if n in names})
+    return env
+
+
+def container_env(args: Sequence[str], client_env: Dict[str, str]) -> Dict[str, str]:
+    """The variables the `-e` options of `docker run` args give the
+    container: `-e NAME=value` as written; `-e NAME` the value in the docker
+    CLI's environment (client_env), none when unset there (the image's own,
+    if any, stays)."""
+    args = list(args)
+    env: Dict[str, str] = {}
+    for i in range(len(args) - 1):
+        if args[i] != "-e":
+            continue
+        name, sep, value = args[i + 1].partition("=")
+        if sep:
+            env[name] = value
+        elif name in client_env:
+            env[name] = client_env[name]
+    return env
+
+
 def _unescape(value):
     """Undo compose config's "$$" escaping of a literal "$"."""
     return value.replace("$$", "$") if isinstance(value, str) else value
@@ -107,11 +149,241 @@ def _json_lines(text: str) -> List[dict]:
     return [json.loads(line) for line in text.splitlines() if line.strip()]
 
 
+class _Unverifiable:
+    """Turns any failure while verifying the target (a docker command that
+    fails or times out, unparsable output) into a TargetRefused, so nothing
+    runs after it. A cancel stays a cancel."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, exc, tb):
+        if exc is None or not isinstance(exc, Exception) or isinstance(exc, (TargetRefused, procs.Cancelled)):
+            return False
+        raise TargetRefused(f"can't verify the Compose target: {exc}") from None
+
+
+def _service_names(value) -> List[str]:
+    """Names of a depends_on map or list."""
+    if isinstance(value, dict):
+        return [str(k) for k in value]
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return []
+
+
+def _context_services(build) -> List[str]:
+    """Services a build uses as a context (additional_contexts "service:x")."""
+    if not isinstance(build, dict):
+        return []
+    extra = build.get("additional_contexts") or {}
+    values = extra.values() if isinstance(extra, dict) else [str(e).split("=", 1)[-1] for e in extra]
+    return [str(v)[len("service:"):] for v in values if str(v).startswith("service:")]
+
+
+def command_closure(cmd: Sequence[str], services: Sequence[str], config: dict) -> frozenset:
+    """What a compose pull/build/up of services acts on (cmd: the
+    subcommand and its options, as after `docker compose -p .. -f ..`), from the raw
+    `config --format json` services read now (config), by Ops._closure's
+    rule (depends_on and service: build contexts, transitively; compose-go
+    also fills depends_on from network_mode/volumes_from/links, read here
+    from those keys too), as far as cmd's subcommand goes: `up` starts the
+    dependencies unless cmd really passes --no-deps (and builds what it
+    must, service: contexts included); `build` builds service: contexts
+    (dependencies only with --with-dependencies); `pull` pulls the services
+    named (dependencies only with --include-deps)."""
+    args = list(cmd)  # the subcommand and its options: `docker compose -p .. -f ..` left out
+    if "--" in args:
+        args = args[:args.index("--")]
+    sub, opts = (args[0], args[1:]) if args else ("up", [])
+    if sub == "up":
+        deps, contexts = "--no-deps" not in opts, True
+    elif sub == "build":
+        deps, contexts = "--with-dependencies" in opts, True
+    else:
+        deps, contexts = "--include-deps" in opts, False
+    seen = set(services)
+    stack = list(services)
+    while stack:
+        svc = config.get(stack.pop())
+        if not isinstance(svc, dict):
+            continue
+        found: List[str] = []
+        if deps:
+            found += _service_names(svc.get("depends_on"))
+            found += [s for s in _shared_with(svc) if not s.startswith("container:")]
+            found += [str(link).split(":", 1)[0] for link in svc.get("links") or [] if str(link)]
+        if contexts:
+            found += _context_services(svc.get("build"))
+        for dep in found:
+            if dep and dep not in seen:
+                seen.add(dep)
+                stack.append(dep)
+    return frozenset(seen)
+
+
 class Docker:
-    def __init__(self, compose_dir: Path) -> None:
+    """Every docker and compose command controllerd runs.
+
+    Production code builds it with from_settings(): the settings' Compose
+    environment (composeenv.py) for every command, -p/-f on every compose
+    command, and no pull/build/up unless the selection may act and
+    verify_target() passed for those services. A bare Docker(compose_dir)
+    (tests) behaves as before that existed: procs.base_env(), no -p/-f,
+    no refusals."""
+
+    def __init__(self, compose_dir: Path, target: Optional[ComposeTarget] = None) -> None:
         self.compose_dir = str(compose_dir)
+        self.target = target
+        # Services the last verify_target() found matching (None: not run).
+        self._verified: Optional[frozenset] = None
+        # Whether the last pull/build/up's process was started (procs.stream's on_start).
+        self.command_started = False
+        # Called once a pull/build/up's process exists, inside procs.stream's
+        # deferred-signal window (Ops records the change there: see
+        # Ops._compose_action). None: nothing to call.
+        self.on_command_start: Optional[Callable[[], None]] = None
+
+    @classmethod
+    def from_settings(cls, settings) -> "Docker":
+        return cls(settings.compose_dir, ComposeTarget.from_settings(settings))
 
     cancel: Optional[procs.CancelToken] = None  # set by Ops: reads stop when its job is cancelled
+
+    def env(self) -> dict:
+        """The environment of every docker/compose command (values never logged)."""
+        return procs.base_env() if self.target is None else self.target.environment(self.compose_dir)
+
+    def compose_argv(self) -> List[str]:
+        """`docker compose`, the selection's -p/-f, every profile: the start
+        of every compose command (and of its log line)."""
+        selection = self.target.selection_args() if self.target is not None else []
+        return ["docker", "compose", *selection, *ALL_PROFILES]
+
+    def _run(self, cmd: Sequence[str], **kw):
+        # Every docker command runs where compose runs (compose_dir): a
+        # relative DOCKER_CONFIG / DOCKER_CERT_PATH then names the same
+        # directory for `docker inspect` as for `docker compose`, so the
+        # label checks read the daemon compose will act on. (A bare
+        # Docker(compose_dir), used by tests only, keeps the caller's cwd.)
+        if self.target is not None:
+            kw.setdefault("cwd", str(self.compose_dir))
+        return procs.run(cmd, env=self.env(), **kw)
+
+    def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = ()) -> None:
+        """Right before compose pulls, builds or recreates: the selection may
+        act, verify_target() covered these services (callers verify before
+        they change anything), and the live labels still match, read again
+        now: for what this command acts on according to the compose config
+        read now (command_closure() of cmd) and the services the caller
+        verified with them (another client may have recreated a container
+        since, say during a long build). Fails closed: services nobody
+        verified are refused, and so is anything it can't read (a docker
+        command that fails or times out, unparsable output): a TargetRefused, raised before the command starts."""
+        if self.target is None:
+            return
+        refused = self.target.actions_refused()
+        if refused:
+            raise TargetRefused(refused)
+        verified = self._verified or frozenset()
+        missing = sorted(set(services) - verified)
+        if missing:
+            raise TargetRefused(f"not running docker compose {what}: the live containers of "
+                                f"{', '.join(missing)} were not checked against the Compose selection first")
+        self._verified = None  # until this check passes, nothing counts as verified
+        with _Unverifiable():
+            data = self._config_data()
+            # What this command acts on per the config read now (a depends_on
+            # added during a long build counts), with what was verified before.
+            sub = list(cmd)[len(self.compose_argv()):] if cmd else ["up"]
+            checked = sorted(verified | command_closure(sub, services, data["services"]))
+            self._check_target(self.target, checked, [], data)
+        self._verified = frozenset(checked)
+
+    def verify_target(self, services: Sequence[str], also: Sequence[str] = ()) -> None:
+        """Refuse (TargetRefused) unless the live containers of services match
+        the selection: composeenv.target_problems against the project compose
+        resolves with this argv and environment, from `docker inspect` label
+        maps. also: services checked stack-wide, every rule but config_files
+        (they are not acted on, so not counted as verified). Containers of
+        other services are left out: controllerd's `up` never removes
+        orphans (composeenv.NO_ORPHAN_REMOVAL). Read-only; anything it can't
+        read refuses too."""
+        self._verified = None
+        services = sorted(set(services))
+        also = sorted(set(also) - set(services))
+        target = self.target or ComposeTarget()
+        refused = target.actions_refused()
+        if refused:
+            raise TargetRefused(refused)
+        if not services and not also:
+            self._verified = frozenset()
+            return
+        with _Unverifiable():
+            self._check_target(target, services, also, self._config_data())
+        self._verified = frozenset(services)
+
+    def _config_data(self) -> dict:
+        """`config --format json`, checked: {name, services: {...}}."""
+        res = self._compose("config", "--format", "json")
+        if res.returncode != 0:
+            raise TargetRefused("can't verify the Compose target: docker compose config failed: "
+                                + (res.stderr.strip().splitlines() or ["?"])[-1])
+        try:
+            data = json.loads(res.stdout)
+        except (ValueError, RecursionError):
+            data = None
+        project = str(data.get("name") or "") if isinstance(data, dict) else ""
+        if not project:
+            raise TargetRefused("can't verify the Compose target: docker compose config reported no project name")
+        services = data.get("services") or {}
+        if not isinstance(services, dict):
+            raise TargetRefused("can't verify the Compose target: docker compose config reported no services map")
+        return {"name": project, "services": services}
+
+    def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict) -> None:
+        """target_problems for services/also against the config read (data)."""
+        working_dir = composeenv.expected_working_dir(target)
+        problems = composeenv.target_problems(target, data["name"], working_dir, services,
+                                              self._labelled_containers(), also=also, compose_dir=self.compose_dir)
+        if problems:
+            raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
+
+    def _labelled_containers(self) -> List[dict]:
+        """`docker inspect` of every container (any state) with a compose
+        service label and Compose's config-hash label, daemon-wide: the
+        containers Compose manages (docker/compose getDefaultFilters adds
+        `label=com.docker.compose.config-hash` to every listing), not a
+        `docker run` of an image Compose built, which inherits the image's
+        project and service labels (the self-update helper). target_problems
+        applies the same rule to what inspect returns. One removed in between
+        is skipped; any other failure refuses."""
+        res = self._run(["docker", "ps", "-a", "-q", "--no-trunc",
+                         "--filter", f"label={composeenv.SERVICE_LABEL}",
+                         "--filter", f"label={composeenv.CONFIG_HASH_LABEL}"],
+                        timeout=60, cancel=self.cancel)
+        if res.returncode != 0:
+            raise TargetRefused("can't verify the Compose target: docker ps failed: "
+                                + (res.stderr.strip().splitlines() or ["?"])[-1])
+        ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+        if not ids:
+            return []
+        res = self._run(["docker", "inspect", "--type", "container", "--", *ids], timeout=60, cancel=self.cancel)
+        try:
+            items = json.loads(res.stdout or "[]")
+        except (ValueError, RecursionError):
+            items = None
+        errors = [line for line in res.stderr.strip().splitlines() if line.strip()]
+        # Only the docker CLI's own "No such container: <id>" for one of the
+        # IDs just listed means it was removed in between; anything else
+        # ("no such file or directory" for a socket or certificate, ...)
+        # is a failed read and refuses.
+        asked = set(ids)
+        missing = [_NO_SUCH_CONTAINER.search(line) for line in errors]
+        gone = bool(errors) and all(m is not None and m.group(1) in asked for m in missing)
+        if not isinstance(items, list) or (res.returncode != 0 and not gone):
+            raise TargetRefused("can't verify the Compose target: docker inspect failed: " + (errors or ["?"])[-1])
+        return [item for item in items if isinstance(item, dict)]
 
     def compose_env(self) -> dict:
         """The environment compose interpolates with, as compose itself reports
@@ -141,7 +413,7 @@ class Docker:
         return hashlib.sha256(json.dumps(services, sort_keys=True).encode()).hexdigest()
 
     def _compose(self, *args: str, timeout: float = 180):
-        return procs.run(["docker", "compose", *ALL_PROFILES, *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
+        return self._run([*self.compose_argv(), *args], cwd=self.compose_dir, timeout=timeout, cancel=self.cancel)
 
     def compose_services(self) -> Dict[str, dict]:
         """Every service: name -> {build: {context, dockerfile, extra_contexts} | None, depends_on: [...]}."""
@@ -268,7 +540,7 @@ class Docker:
         containers = [c for c in containers if c]
         if not containers:
             return {}
-        res = procs.run(["docker", "inspect", *containers], timeout=60, cancel=self.cancel)
+        res = self._run(["docker", "inspect", *containers], timeout=60, cancel=self.cancel)
         if res.returncode != 0 and not res.stdout.strip():
             return {}
         images = {}
@@ -277,7 +549,7 @@ class Docker:
         ids = sorted({i for i in images.values() if i})
         if not ids:
             return {}
-        res = procs.run(["docker", "image", "inspect", *ids], timeout=60, cancel=self.cancel)
+        res = self._run(["docker", "image", "inspect", *ids], timeout=60, cancel=self.cancel)
         created = {}
         for item in json.loads(res.stdout or "[]"):
             created[item.get("Id")] = parse_docker_time(item.get("Created", ""))
@@ -294,7 +566,7 @@ class Docker:
         containers = [c for c in containers if c]
         if not containers:
             return {}
-        res = procs.run(["docker", "inspect", "--type", "container", "--", *containers], timeout=60, cancel=self.cancel)
+        res = self._run(["docker", "inspect", "--type", "container", "--", *containers], timeout=60, cancel=self.cancel)
         if res.returncode != 0 and not res.stdout.strip():
             raise DockerError("docker inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         out = {}
@@ -321,7 +593,7 @@ class Docker:
         names = sorted({n for n in names if n})
         if not names:
             return []
-        res = procs.run(["docker", "image", "inspect", "--", *names], timeout=60, cancel=self.cancel)
+        res = self._run(["docker", "image", "inspect", "--", *names], timeout=60, cancel=self.cancel)
         try:
             items = json.loads(res.stdout or "[]")
         except ValueError:
@@ -345,9 +617,8 @@ class Docker:
     def pull(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # --policy always: pull_policy missing/if_not_present would skip a
         # tag that is present locally, however old.
-        cmd = ["docker", "compose", *ALL_PROFILES, "pull", "--policy", "always", "--", *services]
-        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+        cmd = [*self.compose_argv(), "pull", "--policy", "always", "--", *services]
+        return self._stream(cmd, services, "pull", log, cancel)
 
     def up_no_deps(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None,
                    scales: Optional[Dict[str, int]] = None) -> int:
@@ -360,26 +631,102 @@ class Docker:
         # Compose resolves the tag when it creates the containers; another
         # client retagging meanwhile is caught by the check afterwards.
         scale_args = [a for s, n in sorted((scales or {}).items()) for a in ("--scale", f"{s}={n}")]
-        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--no-deps", "--pull", "never", *scale_args, "--", *services]
-        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+        cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never", *scale_args,
+               composeenv.NO_ORPHAN_REMOVAL, "--", *services]
+        return self._stream(cmd, services, "up", log, cancel)
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
         # "--" keeps a service name from ever being read as an option.
-        cmd = ["docker", "compose", *ALL_PROFILES, "up", "-d", "--build", "--", *services]
-        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+        cmd = [*self.compose_argv(), "up", "-d", "--build", composeenv.NO_ORPHAN_REMOVAL, "--", *services]
+        return self._stream(cmd, services, "up --build", log, cancel)
 
     def build_no_cache(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
-        cmd = ["docker", "compose", *ALL_PROFILES, "build", "--no-cache", "--", *services]
+        cmd = [*self.compose_argv(), "build", "--no-cache", "--", *services]
+        return self._stream(cmd, services, "build", log, cancel)
+
+    def _stream(self, cmd: List[str], services: Sequence[str], what: str, log: procs.LogFn,
+                cancel: Optional[procs.CancelToken]) -> int:
+        """A compose pull/build/up: guarded, logged (never its environment),
+        streamed. command_started: whether the compose process was actually
+        started, set by procs.stream right after Popen (inside its deferred-
+        signal window), where on_command_start is called too. A refusal, a
+        cancel during the guard's reads or after them but before the start,
+        or a failed start ran nothing."""
+        self.command_started = False
+        self._guard(services, what, cmd)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel)
+        hook = self.on_command_start
+
+        def started() -> None:
+            self.command_started = True
+            if hook is not None:
+                hook()
+
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env(), on_start=started)
 
     def own_image(self) -> Optional[str]:
         """Image ID of the container this process runs in (by its hostname)."""
-        res = procs.run(["docker", "inspect", "--format", "{{.Image}}", socket.gethostname()], timeout=30, cancel=self.cancel)
+        res = self._run(["docker", "inspect", "--format", "{{.Image}}", socket.gethostname()], timeout=30, cancel=self.cancel)
         image = res.stdout.strip()
         return image if res.returncode == 0 and image else None
+
+    def launch_env(self, args: Sequence[str]) -> dict:
+        """The environment of a `docker run` whose args pass variables by
+        name (`-e NAME`: docker takes the value from its own environment, so
+        none is on a command line): the policy's environment, plus those
+        names' values from this process where the policy leaves them out
+        (isolated mode). The policy's own values win (LC_ALL, the git/ssh
+        defaults, as base_env() gives them), so the container gets what
+        inherit mode gives it. The private names of controllerd's compose
+        settings (composeenv.HELPER_SETTING_NAMES) get the values this
+        Docker's target was built from, wherever they were read (environment
+        or .env file)."""
+        return launch_env(args, self.env(), self.target)
+
+    def probe_env(self, args: Sequence[str], timeout: float = PROBE_TIMEOUT) -> Dict[str, str]:
+        """Run a throwaway container (`docker run --rm` with args: its
+        options, `--name` among them, its image and command) whose command
+        prints its process environment as a JSON object on stdout, and
+        return that environment. Launched as run_detached launches (the
+        launch environment, in the compose directory), cancellable, bounded
+        by timeout. The values are only returned: never logged, nor in an
+        error (no output is quoted). DockerError when it fails, times out
+        or prints anything else; the container (by name) is then removed,
+        as it is when this is interrupted."""
+        args = list(args)
+        name = args[args.index("--name") + 1]
+        # --log-driver none: the probe prints the environment (credentials
+        # included) to stdout. `docker run` still receives it attached, but
+        # the daemon's logging driver (json-file, journald, a remote one)
+        # never records it, so no copy outlives the container.
+        cmd = ["docker", "run", "--rm", "--log-driver", "none", *args]
+        try:
+            res = procs.run(cmd, timeout=timeout, cancel=self.cancel, env=self.launch_env(args),
+                            cwd=str(self.compose_dir) if self.target is not None else None)
+        except BaseException:
+            self._remove(name)
+            raise
+        error, env = "", None
+        if res.returncode == 124 and (res.stderr or "").startswith("timed out after"):
+            error = f"{name} didn't finish within {timeout:g}s"
+        elif res.returncode != 0:
+            error = f"{name} failed (docker run exited with {res.returncode})"
+        else:
+            try:
+                env = json.loads(res.stdout or "")
+            except ValueError:
+                env = None
+            if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+                error, env = f"{name} printed something other than an environment", None
+        if error:
+            self._remove(name)
+            raise DockerError(error)
+        return env
+
+    def _remove(self, name: str) -> None:
+        """`docker rm -f` a container controllerd started, bounded; its
+        outcome isn't reported (gone already is the usual one)."""
+        self._run(["docker", "rm", "-f", name], timeout=10)
 
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:
         cmd = ["docker", "run", "-d", "--rm", *args]
@@ -389,13 +736,14 @@ class Docker:
         # (jobs.SHUTDOWN_WAIT), so a stalled docker can't outlive shutdown.
         name = args[list(args).index("--name") + 1] if "--name" in args else ""
         try:
-            res = procs.run(cmd, timeout=DETACHED_TIMEOUT)
+            res = procs.run(cmd, timeout=DETACHED_TIMEOUT, env=self.launch_env(args),
+                            cwd=str(self.compose_dir) if self.target is not None else None)
         except (KeyboardInterrupt, SystemExit):
             # Interrupted (CLI Ctrl-C/SIGTERM): the daemon may still start
             # it. It can't have built anything yet (it waits for the run
             # lock this process holds), so it is removed whatever its state.
             if name:
-                procs.run(["docker", "rm", "-f", name], timeout=10)
+                self._run(["docker", "rm", "-f", name], timeout=10)
             raise
         for line in (res.stdout + res.stderr).strip().splitlines():
             log(line)
@@ -419,7 +767,7 @@ class Docker:
         state = ""
         res = subprocess.CompletedProcess([], 1, "", "")
         while left() >= 6:  # leaves room for the removal below
-            res = procs.run(["docker", "inspect", "-f", "{{.State.Status}}", name], timeout=min(5.0, left() - 5))
+            res = self._run(["docker", "inspect", "-f", "{{.State.Status}}", name], timeout=min(5.0, left() - 5))
             state = res.stdout.strip() if res.returncode == 0 else ""
             if state in ("running", "exited", "dead", "removing", "restarting", "paused"):
                 log(f"{name} started after all ({state})")
@@ -428,7 +776,7 @@ class Docker:
         if state == "created" and left() >= 1:
             # Only then: a container inspect couldn't see (slow daemon) may be
             # running a build, and killing it half-way is worse.
-            gone = procs.run(["docker", "rm", "-f", name], timeout=min(10.0, left()))
+            gone = self._run(["docker", "rm", "-f", name], timeout=min(10.0, left()))
             if gone.returncode == 0:
                 log(f"Removed {name}, created but not started")
         elif state == "created":

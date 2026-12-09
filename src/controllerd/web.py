@@ -218,11 +218,18 @@ class Console:
 
     def job_update_all(self, ctx: JobContext) -> JobResult:
         ops = self.ops_factory(ctx)
+        refresh = True
         try:
             results = ops.update_all()
+        except BaseException:
+            # Whatever ended it (a refusal, a Docker error, cancellation):
+            # no step attempted, nothing changed or resolved, no refresh.
+            refresh = ops.attempted()
+            raise
         finally:
             # Also after a failure part-way: earlier repos may be updated.
-            self._refresh_after(ctx, ops, None)
+            if refresh:
+                self._refresh_after(ctx, ops, None)
         if not results:
             return JobResult(True, "nothing to update")
         built = sum(1 for _, r in results if r == "built")
@@ -241,11 +248,16 @@ class Console:
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
-            repo = ops.find(path)
+            repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
+            refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
+            except BaseException:
+                refresh = ops.attempted()  # as job_update_all
+                raise
             finally:
-                self._refresh_after(ctx, ops, {repo.path})
+                if refresh:
+                    self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
 
         return fn
@@ -253,10 +265,20 @@ class Console:
     def job_image(self, ref: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
+            refresh = True
             try:
+                # The whole stack against the selection first, as the CLI's
+                # pull (pull_images checks its services again): a selection
+                # naming a project with no containers refuses here, unchanged,
+                # instead of finding no service that runs ref.
+                ops.verify_stack()
                 ok = ops.pull_images(ref)
+            except BaseException:
+                refresh = ops.attempted()  # as job_update_all
+                raise
             finally:
-                self._refresh_images_after(ctx, ops)
+                if refresh:
+                    self._refresh_images_after(ctx, ops)
             return ok if not ok else None
 
         return fn

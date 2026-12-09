@@ -8,12 +8,19 @@ every call to FAKE_DOCKER_LOG (one JSON line: argv and cwd).
 Read-only commands it answers:
   docker --version | docker version ...      a fixed fake version
   docker compose [--profile *] version        a fixed fake version
+  docker compose [-p P] [-f F]... [--profile *] ...   (the same answers; -p sets config's "name")
   docker compose [--profile *] config --format json   <dir>/config.json
   docker compose [--profile *] config --environment   <dir>/environment.txt
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
-  docker inspect [--type container] [--] NAME...      matching items of <dir>/inspect.json
+  docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
+                                              Ids of the <dir>/inspect.json items carrying all those labels
+  docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
   docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
   docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
+
+  docker run --rm [--network none] --name <...>-envprobe ... IMAGE ARGS...
+                                              the self-update helper's environment probe,
+                                              run for real through the host's /bin/sh (probe())
 
 Changing commands (compose up/build/pull, run, rm) are answered (exit 0,
 logged) only with FAKE_DOCKER_MUTATIONS=1. Anything else exits 97.
@@ -27,6 +34,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -57,9 +65,11 @@ def _refuse(argv) -> int:
 
 
 def _strip_profiles(args):
+    """The compose subcommand and its arguments: the global options before it
+    (--profile, and the -p/-f a configured selection adds) are dropped."""
     out, i = [], 0
     while i < len(args):
-        if args[i] == "--profile" and i + 1 < len(args):
+        if not out and args[i] in ("--profile", "-p", "-f") and i + 1 < len(args):
             i += 2
             continue
         out.append(args[i])
@@ -67,12 +77,18 @@ def _strip_profiles(args):
     return out
 
 
-def _select(items, names, key):
-    wanted = [n for n in names if n != "--"]
-    return [it for it in items if key(it) in wanted]
+def _project(args):
+    """The -p value given before the compose subcommand ('' if none)."""
+    i = 0
+    while i + 1 < len(args) and args[i] in ("--profile", "-p", "-f"):
+        if args[i] == "-p":
+            return args[i + 1]
+        i += 2
+    return ""
 
 
 def _compose(args, argv) -> int:
+    project = _project(args)
     args = _strip_profiles(args)
     if not args:
         return _refuse(argv)
@@ -81,7 +97,10 @@ def _compose(args, argv) -> int:
         print(VERSION if "--short" in rest else f"Docker Compose version v{VERSION}")
         return 0
     if sub == "config" and rest == ["--format", "json"]:
-        sys.stdout.write(_read("config.json", "{}"))
+        text = _read("config.json", "{}")
+        if project:  # -p names the project, as compose reports it
+            text = json.dumps({**json.loads(text), "name": project})
+        sys.stdout.write(text)
         return 0
     if sub == "config" and rest == ["--environment"]:
         sys.stdout.write(_read("environment.txt"))
@@ -112,7 +131,8 @@ def _inspect(args) -> int:
         if a != "--":
             names.append(a)
         i += 1
-    found = _select(items, names, lambda it: str(it.get("Name", "")).lstrip("/"))
+    wanted = [n for n in names if n != "--"]
+    found = [it for it in items if str(it.get("Name", "")).lstrip("/") in wanted or it.get("Id") in wanted]
     if fmt is not None:
         if not found:
             sys.stderr.write("Error: No such object\n")
@@ -131,6 +151,26 @@ def _inspect(args) -> int:
     return 0
 
 
+def _ps(args, argv) -> int:
+    """Only `ps -a -q --no-trunc (--filter label=KEY[=VALUE])...` (the IDs
+    of the items carrying every one of those labels: the daemon ANDs label
+    filters)."""
+    rest = args[3:]
+    if args[:3] != ["-a", "-q", "--no-trunc"] or not rest or len(rest) % 2:
+        return _refuse(argv)
+    wanted = []
+    for opt, value in zip(rest[::2], rest[1::2]):
+        if opt != "--filter" or not value.startswith("label="):
+            return _refuse(argv)
+        key, eq, val = value[len("label="):].partition("=")
+        wanted.append((key, eq, val))
+    for it in json.loads(_read("inspect.json", "[]")):
+        labels = (it.get("Config") or {}).get("Labels") or {}
+        if all(key in labels and (not eq or labels[key] == val) for key, eq, val in wanted):
+            print(it.get("Id", ""))
+    return 0
+
+
 def _image_inspect(args) -> int:
     items = json.loads(_read("images.json", "[]"))
     names = [a for a in args if a != "--"]
@@ -140,6 +180,84 @@ def _image_inspect(args) -> int:
         sys.stderr.write("Error: No such image\n")
         return 1
     return 0
+
+
+# `docker run` options that take a value (the ones the console's helper
+# and its probe use, and a few more).
+RUN_VALUE_OPTIONS = {"--name", "-v", "--volume", "-e", "--env", "--entrypoint", "-l", "--label", "-w", "--workdir",
+                     "-u", "--user", "--network", "--log-driver"}
+PROBE_SUFFIX = "-envprobe"  # controllerd.helperenv.PROBE_SUFFIX
+# Docker's PATH for a Linux container whose image sets none (moby oci.DefaultPathEnv).
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def parse_run(args):
+    """The options (a list of (option, value or None)), image and command
+    of `docker run` arguments (after "run")."""
+    options, i = [], 0
+    while i < len(args) and args[i].startswith("-"):
+        if args[i] in RUN_VALUE_OPTIONS:
+            options.append((args[i], args[i + 1]))
+            i += 2
+        else:
+            options.append((args[i], None))
+            i += 1
+    return options, args[i], list(args[i + 1:])
+
+
+def is_probe(args) -> bool:
+    """A `docker run` (args after "run") of the helper's environment probe."""
+    options, _image, _command = parse_run(args)
+    return ("--rm", None) in options and any(o == "--name" and v.endswith(PROBE_SUFFIX) for o, v in options)
+
+
+def probe(args, client_env, images, python=sys.executable, hostname="0123456789ab"):
+    """Answer the self-update helper's environment probe (`docker run --rm`
+    args, after "run") as a daemon would, but on this host: the entrypoint
+    (sh: the host's /bin/sh, a real shell) runs the command, in the
+    container's environment (the image's Config.Env, then each `-e`:
+    NAME=value as written, NAME from client_env, the docker CLI's
+    environment, when set there; then Docker's HOSTNAME, and PATH and HOME,
+    root's, when still unset), in the image's WorkingDir when this host has
+    it, else "/". The command's `python3` is python (this interpreter). An
+    image not in images (`docker image inspect` items) fails as docker
+    does (125). Returns the CompletedProcess (stdout: what the command
+    printed)."""
+    options, image, command = parse_run(args)
+    found = [it for it in images if it.get("Id") == image or image in (it.get("RepoTags") or [])]
+    if not found:
+        return subprocess.CompletedProcess(args, 125, "", "Unable to find image locally\n")
+    config = found[0].get("Config") or {}
+    env = {}
+    for entry in config.get("Env") or []:
+        name, sep, value = entry.partition("=")
+        if sep:
+            env[name] = value
+    for opt, value in options:
+        if opt in ("-e", "--env"):
+            name, sep, given = value.partition("=")
+            if sep:
+                env[name] = given
+            elif name in client_env:
+                env[name] = client_env[name]
+    env["HOSTNAME"] = hostname
+    env.setdefault("PATH", DEFAULT_PATH)
+    env.setdefault("HOME", "/root")
+    if dict(options).get("--entrypoint") != "sh":
+        return subprocess.CompletedProcess(args, 127, "", "fake docker: the probe's entrypoint isn't sh\n")
+    workdir = config.get("WorkingDir") or "/"
+    argv = ["/bin/sh"] + [python if a == "python3" else a for a in command]
+    return subprocess.run(argv, env=env, cwd=workdir if os.path.isdir(workdir) else "/",
+                          capture_output=True, text=True, timeout=60)
+
+
+def probe_environment(args, client_env, images) -> dict:
+    """probe()'s environment, read back as the console reads it; RuntimeError
+    when the probe fails (in-process fakes turn it into a DockerError)."""
+    res = probe(args, client_env, images)
+    if res.returncode != 0:
+        raise RuntimeError(f"failed (docker run exited with {res.returncode})")
+    return json.loads(res.stdout)
 
 
 def main(argv) -> int:
@@ -161,8 +279,15 @@ def main(argv) -> int:
         return _compose(argv[1:], argv)
     if argv[:1] == ["inspect"]:
         return _inspect(argv[1:])
+    if argv[:1] == ["ps"]:
+        return _ps(argv[1:], argv)
     if argv[:2] == ["image", "inspect"]:
         return _image_inspect(argv[2:])
+    if argv[:1] == ["run"] and is_probe(argv[1:]):
+        res = probe(argv[1:], os.environ, json.loads(_read("images.json", "[]")))
+        sys.stdout.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        return res.returncode
     if argv[:1] in (["run"], ["rm"]) and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":
         print(f"fake docker {argv[0]}")
         return 0

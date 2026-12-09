@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Optional, Sequence, Tuple
+from typing import Callable, Mapping, Optional, Sequence, Tuple
 
 LogFn = Callable[[str], None]
 GRACE = 10.0
@@ -115,8 +115,11 @@ class CancelToken:
         threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True).start()
 
 
-def base_env() -> dict:
-    env = dict(os.environ)
+def base_env(source: Optional[Mapping[str, str]] = None) -> dict:
+    """The environment of git (and of docker/compose in inherit mode): the
+    process environment (source: another process's, say the self-update
+    helper's, ops.Ops._verify_helper_env), a C locale, git/ssh never prompt."""
+    env = dict(os.environ if source is None else source)
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
     env["LC_ALL"] = "C"
@@ -197,6 +200,7 @@ def run(
     cancel: Optional[CancelToken] = None,
     protect: bool = False,
     binary: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Never raises on a non-zero exit,
     but raises Cancelled when cancel fires before or during the run.
@@ -205,6 +209,9 @@ def run(
     An interrupt of the caller (Ctrl-C, SIGTERM) then waits for it to finish
     within its timeout before propagating.
     binary: stdout is returned as bytes (exact file names); stderr stays text.
+    env: the command's whole environment; None = base_env() (git and
+    everything else). Docker/compose commands pass their policy's
+    (composeenv.py).
     """
     if cancel is not None:
         cancel.check()
@@ -219,7 +226,7 @@ def run(
                 proc = subprocess.Popen(
                     list(cmd),
                     cwd=cwd,
-                    env=base_env(),
+                    env=base_env() if env is None else dict(env),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -497,8 +504,15 @@ def stream(
     log: LogFn,
     cwd: Optional[str] = None,
     cancel: Optional[CancelToken] = None,
+    env: Optional[Mapping[str, str]] = None,
+    on_start: Optional[Callable[[], None]] = None,
 ) -> int:
-    """Run a command, sending each output line to log. Returns the exit code."""
+    """Run a command, sending each output line to log. Returns the exit code.
+    env: as for run(). on_start: called once the process exists (Popen
+    succeeded), before anything else can raise, inside the window where
+    signals are deferred: a deferred SIGTERM/SIGINT is raised only after it
+    ran, so a caller's "it started" flag never misses a started command. Not
+    called when nothing started (a cancel before the start, Popen failing)."""
     if cancel is not None:
         cancel.check()
     proc: Optional[subprocess.Popen] = None
@@ -507,13 +521,15 @@ def stream(
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=cwd,
-                env=base_env(),
+                env=base_env() if env is None else dict(env),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
                 start_new_session=True,
             )
+            if on_start is not None:
+                on_start()
             if cancel is not None:
                 cancel.attach(proc)
         _Starting.armed()

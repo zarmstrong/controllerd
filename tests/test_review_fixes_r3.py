@@ -212,7 +212,8 @@ def test_cancelled_job_does_not_merge_or_hand_off(settings, docker_for, upstream
 def test_cli_update_exit_code_on_fetch_failure(settings, docker_for, checkout, monkeypatch):
     git(checkout, "remote", "set-url", "origin", "/nonexistent/repo.git")
     docker = docker_for()
-    monkeypatch.setattr("controllerd.ops.Docker", lambda *_a, **_k: docker)
+    # (Ops builds its Docker from the settings: Docker.from_settings)
+    monkeypatch.setattr("controllerd.ops.Docker.from_settings", lambda *_a, **_k: docker)
 
     class Args:
         wait_lock = 0

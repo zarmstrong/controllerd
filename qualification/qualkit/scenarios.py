@@ -96,8 +96,10 @@ print(h.hexdigest())
 """
 
 
-def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = None):
+def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = None, env: Dict[str, str] = None):
     """A command inside the console, as the README runs it (docker exec controllerd ...).
+    env: variables set for this command only (`docker exec -e NAME=value`;
+    synthetic values only: they are on the command line).
 
     Killing the local `docker exec` client on a timeout leaves the command
     running inside the container (the daemon owns it), where it could go on
@@ -106,7 +108,8 @@ def console_exec(ctx: Context, *args: str, timeout: float = 300, input: str = No
     console container, which ends every process in it; later scenarios then
     find it stopped and fail."""
     try:
-        res = ctx.docker("exec", *(["-i"] if input is not None else []), CONSOLE_CONTAINER, *args,
+        res = ctx.docker("exec", *(["-i"] if input is not None else []),
+                         *[a for k, v in (env or {}).items() for a in ("-e", f"{k}={v}")], CONSOLE_CONTAINER, *args,
                          timeout=timeout, input=input)
     except CommandTimeout:
         kill_console(ctx)
@@ -701,3 +704,117 @@ def _helper_log_tail(ctx: Context, lines: int = 8) -> str:
     except OSError as exc:
         return f"(unreadable: {exc})"
     return ctx.redact(" | ".join(text.strip().splitlines()[-lines:]))
+
+
+# -- stage 3a: the Compose target and environment --------------------------------
+
+ENV_MODE = "CONTROLLERD_COMPOSE_ENV_MODE"
+ENV_PASSTHROUGH = "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH"
+COMPOSE_PROJECT = "CONTROLLERD_COMPOSE_PROJECT"
+COMPOSE_FILES = "CONTROLLERD_COMPOSE_FILES"
+# qapp's interpolation probes (fixtures/owner/docker/docker-compose.yml).
+PROCESS_ONLY_PROBE = "QUAL_PROCESS_ONLY_PROBE"
+PASSTHROUGH_PROBE = "QUAL_PASSTHROUGH_PROBE"
+# An extra compose file none of the containers was started with.
+EXTRA_FILE = "qual-extra.yml"
+UPDATE = ("controllerd", "update", "--no-prompt", "--wait-lock", "120")
+
+
+def container_env(info: dict) -> Dict[str, str]:
+    return dict(str(e).split("=", 1) for e in (info.get("Config") or {}).get("Env") or [] if "=" in str(e))
+
+
+def expect_refusal(ctx: Context, res, what: str, needles: Tuple[str, ...]) -> str:
+    """An update that must have been refused (exit 1) with a message naming needles."""
+    text = res.out + "\n" + res.err
+    if res.ok:
+        raise ScenarioFailed(f"{what}: the update succeeded; it must refuse")
+    missing = [n for n in needles if n not in text]
+    if res.code != 1 or missing:
+        raise ScenarioFailed(f"{what}: exit {res.code}, the refusal does not name {', '.join(missing) or '?'}: "
+                             f"{res.tail(ctx.redact, 4)}")
+    return what
+
+
+@scenario("compose_target_env", requires=("status", "update_service"))
+def compose_target_env(ctx: Context) -> str:
+    """The Compose target and environment settings (CONTROLLERD_COMPOSE_*),
+    set per command with `docker exec -e` while the console's own .env says
+    inherit (the owner's mode), against a commit pushed to qapp's origin:
+    (c) isolated mode without CONTROLLERD_COMPOSE_FILES refuses the update
+    before the checkout moves; (b) a selection the live labels disagree with
+    (another project name; an extra compose file) refuses, naming the label,
+    with the checkout unmoved; through both, qapp, qjob, qtfd, qproxy and the
+    console keep their container IDs, run state and labels; (a) isolated mode
+    with the fixture's project and top-level file deploys the commit: qapp
+    is recreated on a new image, and of two variables set only in the
+    console's process environment for that command, the one named in
+    CONTROLLERD_COMPOSE_ENV_PASSTHROUGH reaches compose's interpolation (in
+    qapp's environment) and the other does not; nothing else is touched."""
+    repo = ctx.layout.repo("qapp")
+    top = str(ctx.layout.compose_dir / "docker-compose.yml")
+    extra = ctx.layout.compose_dir / EXTRA_FILE
+    watched = BYSTANDERS + ("qapp",)
+    before = bystanders(ctx, watched, console=True)
+    head = ctx.head(repo)
+    new = push_change(ctx, "qapp", "VERSION", "3\n", "qapp: version 3")
+
+    def unmoved(what: str) -> None:
+        now = ctx.head(repo)
+        if now != head:
+            raise ScenarioFailed(f"{what}: /opt/qapp moved to {now[:12]} although the update was refused")
+        check_bystanders(ctx, before, what)
+
+    # (c) isolated without files: refused before the fetch and merge.
+    res = console_exec(ctx, *UPDATE, timeout=600, env={ENV_MODE: "isolated"})
+    done = [expect_refusal(ctx, res, "isolated without files", (COMPOSE_FILES, f"{ENV_MODE}=inherit"))]
+    unmoved("the isolated update without files")
+
+    # (b) selections that disagree with the live containers' labels.
+    fd = os.open(extra, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("# compose_target_env: a file no container was started with\nservices: {}\n")
+    selection = {ENV_MODE: "isolated", COMPOSE_FILES: json.dumps([top])}
+    other = f"{ctx.project}-other"
+    for what, env, needles in (
+        ("another project", {**selection, COMPOSE_PROJECT: other},
+         (f"belongs to Compose project {ctx.project!r}", f"{COMPOSE_PROJECT}={ctx.project}")),
+        ("an extra file", {**selection, COMPOSE_FILES: json.dumps([top, str(extra)])},
+         ("com.docker.compose.project.config_files", COMPOSE_FILES)),
+    ):
+        res = console_exec(ctx, *UPDATE, timeout=600, env=env)
+        done.append(expect_refusal(ctx, res, what, needles + ("nothing was changed",)))
+        unmoved(f"the update with {what}")
+
+    # (a) isolated, matching selection, one variable passed through.
+    token = secrets.token_hex(6)
+    qapp = ctx.service_container("qapp")
+    ctx.note_image(qapp.get("Image", ""))
+    others = bystanders(ctx, BYSTANDERS, console=True)
+    env = {ENV_MODE: "isolated", COMPOSE_FILES: json.dumps([top]), COMPOSE_PROJECT: ctx.project,
+           ENV_PASSTHROUGH: json.dumps([PASSTHROUGH_PROBE]),
+           PROCESS_ONLY_PROBE: f"leaked-{token}", PASSTHROUGH_PROBE: f"passed-{token}"}
+    ctx.must(console_exec(ctx, *UPDATE, timeout=1200, env=env), "controllerd update --no-prompt (isolated)")
+    if ctx.head(repo) != new:
+        raise ScenarioFailed(f"/opt/qapp is not at the pushed {new[:12]} after the isolated update")
+    after = ctx.service_container("qapp")
+    ctx.note_image(after.get("Image", ""))
+    if after["Id"] == qapp["Id"] or after.get("Image") == qapp.get("Image"):
+        raise ScenarioFailed("the isolated update did not recreate qapp on a new image")
+    seen = container_env(after)
+    if seen.get("QUAL_PROCESS_ONLY") != "unset":
+        raise ScenarioFailed("a variable only in the console's process environment reached compose's interpolation "
+                             f"in isolated mode (QUAL_PROCESS_ONLY={seen.get('QUAL_PROCESS_ONLY')!r})")
+    if seen.get("QUAL_PASSED") != f"passed-{token}":
+        raise ScenarioFailed(f"the pass-through variable did not reach compose (QUAL_PASSED={seen.get('QUAL_PASSED')!r})")
+    labels = (after.get("Config") or {}).get("Labels") or {}
+    if labels.get(PROJECT_LABEL) != ctx.project or labels.get("com.docker.compose.project.config_files") != top:
+        raise ScenarioFailed("the recreated qapp carries another project or files label than the selection")
+    rec = (read_state(ctx).get("built") or {}).get("qapp") or {}
+    if rec.get("sha") != new or rec.get("image") != after.get("Image"):
+        raise ScenarioFailed(f"state.json's qapp record is not the isolated build (sha {str(rec.get('sha'))[:12]})")
+    served = retry(lambda: _expect_qapp(ctx.container_ip(after, ctx.default_network()), "3"), 30, ctx)
+    check_bystanders(ctx, others, "the isolated update")
+    return (f"refused with the checkout unmoved and nothing touched: {'; '.join(done)}; isolated update with "
+            f"project and file deployed {new[:12]}: qapp recreated ({served}), pass-through variable reached "
+            "interpolation, process-only one did not; qjob, qtfd, qproxy, console untouched")

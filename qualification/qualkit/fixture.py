@@ -53,6 +53,11 @@ def render_all(run_id: str, proxy_port: int, root: Path = FIXTURE_ROOT) -> Dict[
     return out
 
 
+# Keys of the rendered .env files whose values are words, not secrets:
+# redacting "inherit" would also mangle every line that mentions the setting.
+PUBLIC_KEYS = ("CONTROLLERD_COMPOSE_ENV_MODE",)
+
+
 def env_values(rendered: Dict[str, str]) -> List[str]:
     """The values of the rendered .env files (redacted from every output)."""
     values = []
@@ -60,7 +65,9 @@ def env_values(rendered: Dict[str, str]) -> List[str]:
         for line in rendered[name].splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
-                values.append(line.split("=", 1)[1].strip())
+                key, value = line.split("=", 1)
+                if key.strip() not in PUBLIC_KEYS:
+                    values.append(value.strip())
     return [v for v in values if v]
 
 

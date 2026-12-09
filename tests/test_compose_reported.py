@@ -50,14 +50,17 @@ class ComposeReplay:
         self.project = project
         self.real_run = real_run
         self.calls = []
+        self.envs = []  # the environment each docker command was given
 
-    def scenario(self) -> str:
+    def scenario(self, env: dict) -> str:
+        """The capture matching the project on disk and the environment the
+        command was given (what compose itself would have seen)."""
         files = _project_files(self.project)
         scenarios = MANIFEST["scenarios"]
         env_names = {k for s in scenarios.values() for k in s["env_set"]}
         hits = [
             name for name, s in scenarios.items()
-            if s["files"] == files and all(os.environ.get(k) == s["env_set"].get(k) for k in env_names)
+            if s["files"] == files and all(env.get(k) == s["env_set"].get(k) for k in env_names)
         ]
         assert len(hits) == 1, f"no single captured scenario matches the project on disk: {hits or files}"
         return hits[0]
@@ -65,8 +68,13 @@ class ComposeReplay:
     def __call__(self, cmd, cwd=None, timeout=None, cancel=None, **kw):
         if list(cmd)[:1] != ["docker"]:
             return self.real_run(cmd, cwd=cwd, timeout=timeout, cancel=cancel, **kw)
+        # Every docker command gets its environment from the Compose
+        # environment policy (Docker.env()); none may fall back to procs'.
+        env = kw.get("env")
+        assert env is not None, f"Docker ran {list(cmd)} without passing its environment"
         self.calls.append((list(cmd), cwd))
-        name = self.scenario()
+        self.envs.append(dict(env))
+        name = self.scenario(env)
         entry = MANIFEST["scenarios"][name]
         recorded = {tuple(c["argv"]): c["stdout"] for c in entry["commands"]}
         assert tuple(cmd) in recorded, (
@@ -132,6 +140,25 @@ def test_disabled_env_file_is_respected(project, replay, monkeypatch):
     monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
     assert "FLAVOR" not in d.compose_env()  # compose no longer reads .env
     assert d.compose_services()["app"]["config_hash"] != with_file
+
+
+def test_replay_follows_the_environment_docker_passed(project, replay, monkeypatch):
+    """The replay answers for the environment compose was given, not for
+    os.environ: an isolated policy keeps COMPOSE_DISABLE_ENV_FILE (allowlisted)
+    and the replay sees it; a policy without it gets compose's .env reading."""
+    from controllerd import composeenv
+    from controllerd.composeenv import ComposeTarget
+
+    monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
+    d = Docker(project, ComposeTarget("isolated"))
+    assert "FLAVOR" not in d.compose_env()
+    assert replay.envs[-1]["COMPOSE_DISABLE_ENV_FILE"] == "1" and "TZ" not in replay.envs[-1]
+    monkeypatch.setattr(composeenv, "ISOLATED_NAMES",
+                        tuple(n for n in composeenv.ISOLATED_NAMES if n != "COMPOSE_DISABLE_ENV_FILE"))
+    assert d.compose_env()["FLAVOR"]  # still set in os.environ, but compose wasn't given it
+    assert "COMPOSE_DISABLE_ENV_FILE" not in replay.envs[-1]
+    with pytest.raises(AssertionError, match="without passing its environment"):
+        replay(["docker", "compose", "--profile", "*", "config", "--environment"], cwd=str(project))
 
 
 def test_included_file_change_shows_in_snapshot(project, replay):

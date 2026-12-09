@@ -2,12 +2,17 @@ import ipaddress
 import os
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 from controllerd.config import Settings
+
+FAKES = Path(__file__).parent / "fakes"
+if FAKES.is_dir():  # tests/fakes: fake_docker (some tests copy this file elsewhere)
+    sys.path.insert(0, str(FAKES))
 
 # Hermetic tests (AGENTS.md, "Tests and real Docker"): every test runs with a
 # sanitized environment, a `docker` on PATH that refuses and reports any call,
@@ -21,6 +26,27 @@ _SANITIZED_NAMES = {"SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_
                     # git reads its global attributes file from here (Git.normalizes)
                     "XDG_CONFIG_HOME"}
 _PROXY_NAMES = {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+
+
+def fake_probe_env(args, image_config):
+    """What Docker.probe_env returns for the self-update helper's
+    environment probe (`docker run --rm` args), from a fake daemon whose
+    image(s) image_config(image) describes (raising DockerError: the probe
+    fails as when the image can't be run): tests/fakes/fake_docker.probe,
+    which runs the probe's own `sh -c` script through the host's /bin/sh,
+    with the container environment Docker would give it. The docker CLI's
+    environment is the console's launch environment (dockerctl.launch_env)
+    under procs.base_env(), as a bare Docker's."""
+    import fake_docker
+
+    from controllerd import dockerctl, procs
+
+    _options, image, _command = fake_docker.parse_run(list(args))
+    images = [{"Id": image, "Config": image_config(image)}]
+    try:
+        return fake_docker.probe_environment(list(args), dockerctl.launch_env(args, procs.base_env(), None), images)
+    except RuntimeError as exc:
+        raise dockerctl.DockerError(str(exc)) from None
 
 
 def sanitize_env(monkeypatch) -> None:
@@ -126,6 +152,24 @@ def git_env(tmp_path_factory, monkeypatch, request):
     monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(env_root / "data"))
     monkeypatch.setenv("CONTROLLERD_COMPOSE_DIR", str(env_root / "compose"))
     monkeypatch.setenv("CONTROLLERD_REPO_ROOT", str(env_root / "opt"))
+    # Compose gets controllerd's whole environment and finds its own files,
+    # as in the owner's deployment (CONTROLLERD_COMPOSE_ENV_MODE=inherit,
+    # no project or files set); the default (isolated) is tested on its own
+    # (test_compose_target_env.py). The sanitizer above removed every other
+    # CONTROLLERD_COMPOSE_* variable.
+    monkeypatch.setenv("CONTROLLERD_COMPOSE_ENV_MODE", "inherit")
+    # The console as its container runs it: controllerd is the image's
+    # entrypoint, with no shell's variables (SHLVL, _, OLDPWD, ...) and none
+    # of the container's own beyond HOME/PATH, which its image sets
+    # (FakeDocker.image_config), and no PWD (no shell exported one; the
+    # compose policy sets the one Compose gets, composeenv.compose_pwd). In
+    # inherit mode Compose gets all of them, so the console's self-update
+    # check (Ops._verify_helper_env) compares them with the helper's; its
+    # refusals: tests/test_review_fixes_s3a_r5.py and _r11.py.
+    from controllerd import helperenv
+
+    for name in (helperenv.CONTAINER_ENV | helperenv.SHELL_SET | helperenv.SCRIPT_SET) - {"HOME", "PATH", "HOSTNAME"}:
+        monkeypatch.delenv(name, raising=False)
     # Never a Docker daemon or its credentials.
     monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent/controllerd-tests.sock")
     (home / "docker-config").mkdir()
@@ -212,6 +256,14 @@ class FakeDocker:
         self.detached = []
         self.build_code = 0
         self.compose_dir = "/tmp"
+        self.verified = []  # services of each verify_target call, in order
+        self.verified_also = []  # and the services it checked stack-wide (also=)
+
+    def verify_target(self, services, also=()):
+        """The live containers match the Compose selection (Docker.verify_target
+        refuses otherwise; test_compose_target_env.py covers that)."""
+        self.__dict__.setdefault("verified", []).append(sorted(services))
+        self.__dict__.setdefault("verified_also", []).append(sorted(also))
 
     def compose_services(self):
         result = {n: {"build": {"extra_contexts": [], **spec}, "depends_on": self.deps.get(n, [])} for n, spec in self.services.items()}
@@ -258,6 +310,19 @@ class FakeDocker:
     def own_image(self):
         return "sha256:self"
 
+    def image_config(self, image):
+        """The fake daemon's console image (its Config, which probe_env
+        runs): it sets the HOME and PATH the console runs with, so the
+        self-update helper gets the same (a mismatch's refusal:
+        tests/test_review_fixes_s3a_r5.py)."""
+        return {"Env": [f"{n}={os.environ[n]}" for n in ("HOME", "PATH") if n in os.environ], "User": ""}
+
+    def probe_env(self, args):
+        """Docker.probe_env, answered by the host's /bin/sh running the
+        probe's script (fake_probe_env)."""
+        self.__dict__.setdefault("probed", []).append(list(args))
+        return fake_probe_env(args, self.image_config)
+
     def run_detached(self, args, log):
         self.detached.append(list(args))
         return 0
@@ -284,6 +349,10 @@ def settings(tmp_path):
         repo_root=tmp_path,
         # TestClient's Host (base_url http://testserver) besides the public URL's.
         allowed_hosts=["controllerd.example", "testserver"],
+        # The owner's deployment: compose with controllerd's environment and
+        # its own file discovery (the default, isolated, refuses actions
+        # without CONTROLLERD_COMPOSE_FILES; test_compose_target_env.py).
+        compose_env_mode="inherit",
     )
 
 

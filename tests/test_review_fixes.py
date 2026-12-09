@@ -70,9 +70,11 @@ def test_cancel_stops_the_command():
 # 3. service names can't become compose options
 def test_up_build_ends_options_before_services(monkeypatch):
     seen = []
-    monkeypatch.setattr(procs, "stream", lambda cmd, log, cwd=None, cancel=None: seen.append(cmd) or 0)
+    monkeypatch.setattr(procs, "stream", lambda cmd, log, cwd=None, cancel=None, env=None, on_start=None: seen.append(cmd) or 0)
     Docker("/tmp").up_build(["--remove-orphans"], lambda _l: None)
-    assert seen[0][-2:] == ["--", "--remove-orphans"]
+    # The options end with --remove-orphans=false (review round 3: controllerd
+    # never lets Compose remove orphans), then "--" and the names.
+    assert seen[0][-6:] == ["up", "-d", "--build", "--remove-orphans=false", "--", "--remove-orphans"]
 
 
 # 4. a password change racing a login can't hand out the new fingerprint

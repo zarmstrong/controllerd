@@ -98,7 +98,8 @@ of the owner's), rendered with the run id:
 - `/opt/controllerd`: a git checkout of the revision (its origin is a bare
   repo under `/opt/qual-remotes`, so pushing to it simulates upstream
   commits), `data/` empty, root, 0700, and `.env` with synthetic values
-  (scheduled checks and registry lookups off); the console is the
+  (scheduled checks and registry lookups off;
+  `CONTROLLERD_COMPOSE_ENV_MODE=inherit`, the owner's mode); the console is the
   revision's own `compose.yaml`, **unmodified**, brought up by running
   `/opt/controllerd/build.sh`; `/root/.ssh` exists, empty, 0700;
 - `qproxy`: HAProxy built from the git checkout `/opt/qproxy`, on the default
@@ -106,7 +107,9 @@ of the owner's), rendered with the run id:
   (resolved through Docker's DNS), replacing `X-Real-IP` with the peer
   (or `CF-Connecting-IP`), health-checking `/healthz` with HAProxy's default
   HTTP/1.0 request without a Host header; published on a free loopback port;
-- `qapp`: a tiny Python HTTP app built from the git checkout `/opt/qapp`;
+- `qapp`: a tiny Python HTTP app built from the git checkout `/opt/qapp`,
+  with two interpolation probes in its environment (`QUAL_PROCESS_ONLY`,
+  `QUAL_PASSED`, `unset` unless compose saw their variables);
 - `qjob`: top-level, image-only, runs and exits 0 (`restart: "no"`);
 - `qtfd`: defined in `tfd.yml` and started directly
   (`docker compose -f /opt/docker/tfd.yml -p <project> up -d`), so its labels
@@ -148,7 +151,21 @@ docstrings.
    that commit; users.json, session.key (bytes, modes), the run.lock inode and
    the earlier session survive. `data/` is archived first (the rollback
    archive, kept on the VM).
-8. `teardown_scope` (always, last): after the teardown nothing with the run's
+8. `compose_target_env` (issue #12 stage 3a; the console's `.env` says
+   `CONTROLLERD_COMPOSE_ENV_MODE=inherit`, as the owner's will, and this
+   scenario sets the other `CONTROLLERD_COMPOSE_*` settings per command with
+   `docker exec -e`): with a commit pushed to qapp's origin, `controllerd
+   update --no-prompt` in isolated mode without `CONTROLLERD_COMPOSE_FILES`
+   refuses before the checkout moves; with a project name or an extra
+   compose file (`/opt/docker/qual-extra.yml`) the live labels disagree with,
+   it refuses naming the label, checkout unmoved; through both, qapp, qjob,
+   qtfd, qproxy and the console keep their IDs, run state and labels. Then
+   in isolated mode with the fixture's project and top-level file it deploys
+   the commit: qapp recreated on a new image whose environment shows that a
+   variable set only in the console's process environment did not reach
+   compose's interpolation (`QUAL_PROCESS_ONLY=unset`) while the one named in
+   `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` did; the others untouched.
+9. `teardown_scope` (always, last): after the teardown nothing with the run's
    labels (or a helper, or an image the run recorded) remains as of the
    check, and every resource that predates the run still exists.
 

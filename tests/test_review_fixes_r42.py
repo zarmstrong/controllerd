@@ -92,6 +92,7 @@ def test_interrupted_cli_skips_slow_cleanup(tmp_path):
                 pass
             def find(self, repo):
                 return repo
+            find_for_action = find  # cmd_build's lookup (the stack check only when not found)
             def build(self, *a, **k):
                 print("building", flush=True)
                 time.sleep(60)

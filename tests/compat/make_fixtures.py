@@ -214,7 +214,10 @@ def snapshot_and_notices(out: Path, tmp: Path) -> None:
     settings = Settings(compose_dir=root / "compose", data_dir=root / "data", self_service="controllerd",
                         in_container=False, public_url="https://controllerd.example", discord_webhook_url="",
                         check_interval=0, fetch_timeout=30, cookie_secure=True, session_max_age=3600,
-                        repo_root=paths["opt"])
+                        repo_root=paths["opt"],
+                        # The baseline's (and the owner's) behaviour: compose
+                        # with controllerd's environment, its own file discovery.
+                        compose_env_mode="inherit")
     (root / "compose").mkdir()
     env = dict(paths["env"], PATH=f"{tmp / 'fakebin'}{os.pathsep}{os.environ.get('PATH', '')}",
                FAKE_DOCKER_DIR=str(tmp / "fake"), DOCKER_HOST="unix:///nonexistent/make-fixtures.sock")

@@ -41,6 +41,11 @@ services:
     restart: unless-stopped
     labels:
       controllerd.qualification.run: "@@RUN_ID@@"
+    # Interpolation probes (compose_target_env): what compose saw of the
+    # console's process environment when it created the container.
+    environment:
+      QUAL_PROCESS_ONLY: ${QUAL_PROCESS_ONLY_PROBE:-unset}
+      QUAL_PASSED: ${QUAL_PASSTHROUGH_PROBE:-unset}
     networks:
       - default
       - qbackend

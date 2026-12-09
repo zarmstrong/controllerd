@@ -25,6 +25,25 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   the host's system python3 with no third-party packages
 - `src/controllerd/config.py`, `urlpolicy.py`: strict settings and the
   host/origin/link parsing they share with the console (stdlib only)
+- `src/controllerd/composeenv.py`: the Compose target and environment every
+  docker/compose command uses (isolated allowlist or inherit, `-p`/`-f`,
+  the live-label checks before pull/build/up; stdlib only).
+  `dockerctl.Docker.from_settings()` is the only production constructor.
+  Without `CONTROLLERD_COMPOSE_FILES` it doesn't predict Compose's file
+  selection (no port of compose-go's discovery, env-file parsing or remote
+  loaders); the checks are consistency rules instead (README.md, "Compose
+  target and environment"): (1) the project's Compose-managed, non-one-off
+  containers of the checked services all carry one `working_dir` label;
+  (2) another project's such container of a checked service refuses
+  (wrong project) when started from that shared directory, the compose
+  directory or a parent of it; (3) a project with no containers passes
+  unless (2). With FILES set: the first file's directory and exact
+  `config_files`
+- `src/controllerd/helperenv.py`: the variables the self-update helper
+  doesn't take from the console, its `sh -c` script (and the names it
+  assigns), the environment probe that reads the helper's real environment
+  back before a self-update, and the private names it gets the compose settings under
+  (shared by `ops.py`, `composeenv.py` and `config.py`; stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings

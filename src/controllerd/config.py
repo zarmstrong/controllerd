@@ -10,9 +10,10 @@ import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Mapping, Optional, Tuple
 
 from .fsutil import read_text
+from .helperenv import CONTAINER_ENV, HELPER_SET, HELPER_SETTING_NAMES, SCRIPT_SET, SETTING_NAMES, SHELL_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
 
 # src/controllerd/config.py -> the repository root
@@ -184,10 +185,12 @@ def _values(data: dict) -> dict:
     return out
 
 
-def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
+def _load_env_file(path: Path, earlier: Optional[dict] = None, environ: Optional[Mapping[str, str]] = None) -> dict:
     """KEY=VALUE lines of a compose-style .env file (comments, quotes, export).
     earlier: values of env files read before this one; they are kept in the
-    result and visible to this file's interpolation."""
+    result and visible to this file's interpolation. environ: the
+    environment interpolation looks in first (default: os.environ; compose
+    looks in its own process environment)."""
     values = dict(earlier or {})
     text = read_text(str(path))  # None for a FIFO: never block on one
     if text is None:
@@ -218,7 +221,7 @@ def _load_env_file(path: Path, earlier: Optional[dict] = None) -> dict:
                     value = value[:j].rstrip()
                     break
         if quote != "'":  # single quotes are literal; otherwise compose interpolates
-            value = _interpolate(value, values)
+            value = _interpolate(value, values, environ)
         values[key] = value
     return values
 
@@ -263,14 +266,16 @@ def _double_quoted(value: str) -> str:
     return "".join(out)
 
 
-def _interpolate(value: str, earlier: dict) -> str:
+def _interpolate(value: str, earlier: dict, environ: Optional[Mapping[str, str]] = None) -> str:
     """Compose interpolation: ${VAR}, ${VAR:-default}, ${VAR-default},
     ${VAR:+alt}, ${VAR+alt}, ${VAR:?err}, $VAR and $$, with defaults that
     may nest further expressions. Resolved from the environment, then earlier
     lines of the file."""
 
+    source = os.environ if environ is None else environ
+
     def lookup(name: str):
-        return os.environ.get(name, earlier.get(name))
+        return source.get(name, earlier.get(name))
 
     def parse(s: str, i: int, stop: str):
         """Expand s from i until an unmatched stop char; returns (text, end)."""
@@ -329,6 +334,15 @@ def _interpolate(value: str, earlier: dict) -> str:
 
 def _get(name: str, default: str = "") -> str:
     """The environment wins; otherwise the .env file (as compose would load it)."""
+    # A self-update helper gets the console's compose settings under private
+    # names (helperenv.HELPER_SETTING_NAMES), wherever the console read them:
+    # its .env file may be one the helper can't read, and under their own
+    # names they would be in the helper's Compose environment (inherit mode)
+    # when the console's Compose never saw them. Read first, only when
+    # present (only in a helper: composeenv keeps them from Compose).
+    private = HELPER_SETTING_NAMES.get(name)
+    if private is not None and private in os.environ:
+        return os.environ[private]
     value = os.environ.get(name)
     return value if value is not None else _FILE_ENV.get(name, default)
 
@@ -442,6 +456,98 @@ def parse_public_url(raw: str, name: str = "CONTROLLERD_PUBLIC_URL") -> str:
 
 HOST_CHECK_MODES = ("enforce", "report")
 
+# Compose target and environment (composeenv.py).
+COMPOSE_ENV_MODES = ("isolated", "inherit")
+# Names the isolated policy sets itself (composeenv.FORCED): never passed through.
+COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
+# Names whose value differs between the console and its self-update helper
+# (helperenv.py): never passed through. PATH and HOME included: the isolated
+# environment has them anyway (naming them adds nothing), and the console
+# checks before a self-update that the helper's equal its own
+# (ops.Ops._verify_helper_env). SHELL_SET: the helper's `sh -c` sets or
+# resets them before controllerd runs; SCRIPT_SET: its script assigns them.
+COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET | SHELL_SET | SCRIPT_SET))
+# controllerd's compose settings and the private names a self-update helper
+# gets them under (helperenv.py): they describe controllerd's selection, not
+# the stack. Never passed through.
+COMPOSE_ENV_SETTINGS = tuple(SETTING_NAMES) + tuple(HELPER_SETTING_NAMES[n] for n in SETTING_NAMES)
+# controllerd's own settings' prefix (and any it adds later): never passed
+# through, whatever the name (the checks above give the specific reasons
+# for the ones it already has).
+COMPOSE_ENV_OWN_PREFIX = "CONTROLLERD_"
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
+
+
+def parse_compose_env_mode(raw: str, name: str = "CONTROLLERD_COMPOSE_ENV_MODE") -> str:
+    if raw not in COMPOSE_ENV_MODES:
+        raise ConfigError(f"{name} must be one of: {', '.join(COMPOSE_ENV_MODES)}")
+    return raw
+
+
+def parse_compose_passthrough(entries, name: str = "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") -> Tuple[str, ...]:
+    """Environment variable names, no duplicates, none the policy forces."""
+    out: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str) or not _ENV_NAME.fullmatch(entry):
+            raise ConfigError(f"{name}[{i}] must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*)")
+        if entry in COMPOSE_ENV_FORCED:
+            raise ConfigError(f"{name}[{i}] names {entry}, which the isolated environment sets itself "
+                              f"({', '.join(COMPOSE_ENV_FORCED)} can't be passed through)")
+        if entry in COMPOSE_ENV_SETTINGS:
+            raise ConfigError(
+                f"{name}[{i}] names {entry}, one of controllerd's own Compose target settings (or the name its "
+                "self-update helper gets one under): they describe controllerd's selection, not the stack; "
+                f"these can't be passed through: {', '.join(COMPOSE_ENV_SETTINGS)}")
+        if entry in COMPOSE_ENV_HELPER_DIFFERS:
+            raise ConfigError(
+                f"{name}[{i}] names {entry}, which differs between the console and its self-update helper (the "
+                "helper container has its own, controllerd sets it for the helper, or the helper's `sh -c` sets "
+                "or resets it before it runs controllerd), so a console build and a "
+                f"self-update build would see different values; these can't be passed through: "
+                f"{', '.join(COMPOSE_ENV_HELPER_DIFFERS)}")
+        if entry.startswith(COMPOSE_ENV_OWN_PREFIX):
+            raise ConfigError(
+                f"{name}[{i}] names {entry}: the {COMPOSE_ENV_OWN_PREFIX} prefix belongs to controllerd's own "
+                f"settings, so no {COMPOSE_ENV_OWN_PREFIX}* name can be passed through; give the variable "
+                "Compose interpolates another name")
+        if entry in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(entry)
+    return tuple(out)
+
+
+def parse_compose_project(raw: str, name: str = "CONTROLLERD_COMPOSE_PROJECT") -> str:
+    """'' (unset) or a Compose project name."""
+    text = (raw or "").strip()
+    if text and not _PROJECT_NAME.fullmatch(text):
+        raise ConfigError(f"{name} must be a Compose project name: lowercase letters, digits, '-' and '_', "
+                          "starting with a letter or digit")
+    return text
+
+
+def parse_compose_files(entries, name: str = "CONTROLLERD_COMPOSE_FILES") -> Tuple[str, ...]:
+    """Absolute compose file paths, in order (normalized: no '.' or doubled
+    slashes); no relative paths, '..' segments, control characters or
+    duplicates."""
+    out: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str) or not entry:
+            raise ConfigError(f"{name}[{i}] must be a non-empty string")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in entry):
+            raise ConfigError(f"{name}[{i}] contains a control character")
+        if not entry.startswith("/"):
+            raise ConfigError(f"{name}[{i}] must be an absolute path")
+        if ".." in entry.split("/"):
+            raise ConfigError(f"{name}[{i}] must not contain '..'")
+        if entry.endswith("/"):
+            raise ConfigError(f"{name}[{i}] must name a file, not a directory")
+        path = "/" + os.path.normpath(entry).lstrip("/")
+        if path in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(path)
+    return tuple(out)
+
 
 @dataclass
 class Settings:
@@ -534,8 +640,22 @@ class Settings:
     allowed_origins: Optional[Tuple[Origin, ...]] = None
     # enforce: refuse unlisted Hosts/Origins; report: allow and log aliases.
     host_check_mode: str = "enforce"
+    # The environment docker/compose commands get (composeenv.py): isolated
+    # (an allowlist) or inherit (controllerd's whole process environment).
+    compose_env_mode: str = "isolated"
+    # Names of process variables also handed to compose in isolated mode.
+    compose_env_passthrough: Tuple[str, ...] = ()
+    # `-p <project>` on every compose command; '' = compose's own choice.
+    compose_project: str = ""
+    # `-f <file>` per file, in order; () = compose's own discovery.
+    compose_files: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        # Strict whichever way they arrive (tests construct Settings directly).
+        self.compose_env_mode = parse_compose_env_mode(self.compose_env_mode)
+        self.compose_env_passthrough = parse_compose_passthrough(self.compose_env_passthrough)
+        self.compose_project = parse_compose_project(self.compose_project)
+        self.compose_files = parse_compose_files(self.compose_files)
         # Entries may be given as strings (tests, from_env): normalize them.
         if self.allowed_hosts is not None:
             self.allowed_hosts = parse_allowed_hosts(self.allowed_hosts)
@@ -605,6 +725,9 @@ class Settings:
         _FILE_ENV = _load_env_file(Path(os.environ.get("CONTROLLERD_ENV_FILE", str(REPO_ROOT / ".env"))))
         hosts = _env_json_list("CONTROLLERD_ALLOWED_HOSTS")
         origins = _env_json_list("CONTROLLERD_ALLOWED_ORIGINS")
+        # Unset, empty or [] all mean none.
+        passthrough = _env_json_list("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") or []
+        files = _env_json_list("CONTROLLERD_COMPOSE_FILES") or []
         settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
@@ -631,9 +754,37 @@ class Settings:
             allowed_hosts=parse_allowed_hosts(hosts) if hosts is not None else None,
             allowed_origins=parse_allowed_origins(origins) if origins is not None else None,
             host_check_mode=_env_choice("CONTROLLERD_HOST_CHECK_MODE", "enforce", HOST_CHECK_MODES),
+            compose_env_mode=_env_choice("CONTROLLERD_COMPOSE_ENV_MODE", "isolated", COMPOSE_ENV_MODES),
+            compose_env_passthrough=parse_compose_passthrough(passthrough),
+            compose_project=parse_compose_project(_get("CONTROLLERD_COMPOSE_PROJECT", "")),
+            compose_files=parse_compose_files(files),
         )
         problem = settings._origin_problem()
         if problem:
             raise ConfigError(problem)
         settings.apply_saved()
         return settings
+
+
+def _names_read(code) -> frozenset:
+    """The CONTROLLERD_* names a function's code reads: the string constants
+    it holds (and the functions it defines, comprehensions included) that
+    are such a name. Read from the bytecode, so no list to keep in step."""
+    names = set()
+    for const in code.co_consts:
+        if isinstance(const, str) and _SETTING_NAME.fullmatch(const):
+            names.add(const)
+        elif hasattr(const, "co_consts"):
+            names |= _names_read(const)
+    return frozenset(names)
+
+
+_SETTING_NAME = re.compile(r"CONTROLLERD_[A-Z0-9_]+")
+# Every name controllerd defines for itself: what Settings.from_env reads
+# (CONTROLLERD_ENV_FILE included), the Compose target settings and the
+# private names its self-update helper gets them under, and what the console
+# sets for the helper (helperenv.HELPER_SET). The helper/console Compose
+# environment parity check leaves exactly these out (helperenv.
+# parity_differences); any other CONTROLLERD_* name is compared.
+CONTROLLERD_NAMES = (_names_read(Settings.from_env.__func__.__code__)
+                     | frozenset(SETTING_NAMES) | frozenset(HELPER_SETTING_NAMES.values()) | frozenset(HELPER_SET))

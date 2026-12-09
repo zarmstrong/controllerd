@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
-from . import engine, procs
-from .config import Settings
-from .dockerctl import Docker, DockerError
+from . import engine, helperenv, procs
+from .config import CONTROLLERD_NAMES, Settings
+from .composeenv import ComposeTarget
+from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
+from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
+from .helperenv import HELPER_SCRIPT as _HELPER_SCRIPT
+from .helperenv import HELPER_SET as _HELPER_SET
+from .helperenv import HELPER_SETTING_NAMES as _HELPER_SETTING_NAMES
 from .procs import CancelToken, LogFn
 from .store import Store
 
@@ -28,19 +34,52 @@ def _changed_after(files: Sequence[str], when: float) -> bool:
 
 SELF_UPDATE_LOGS = 10
 INCOMPLETE = engine.INCOMPLETE
-# The console container's own variables, not the environment it was given.
-_CONTAINER_ENV = {"HOSTNAME", "HOME", "PATH", "PWD", "OLDPWD", "SHLVL", "_", "TERM", "GPG_KEY"}
-_HELPER_SET = {"CONTROLLERD_DATA_DIR", "CONTROLLERD_COMPOSE_DIR", "CONTROLLERD_SELF_SERVICE",
-               "CONTROLLERD_REPO_ROOT", "CONTROLLERD_IN_CONTAINER"}
+# _CONTAINER_ENV (the console container's own variables, not the environment
+# it was given) and _HELPER_SET (set for the helper itself): helperenv.py.
 
 
 def _helper_env_names() -> List[str]:
+    """The names the helper gets from the console (`-e NAME`): its process
+    environment's (controllerd's compose settings among them only when they
+    are in it, as any other variable), and the private names of those
+    settings (helperenv.HELPER_SETTING_NAMES), always: Docker.launch_env
+    gives them the values the console used, as a .env file the console
+    read may be one the helper can't."""
     return sorted(
-        n for n in os.environ
-        # The helper runs the same image, so the image's own variables
-        # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
-        if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()
+        {n for n in os.environ
+         # The helper runs the same image, so the image's own variables
+         # (PYTHON_VERSION, ...) pass through unchanged; only per-container ones are left out.
+         if n not in _CONTAINER_ENV and n not in _HELPER_SET and n.isidentifier()}
+        | set(_HELPER_SETTING_NAMES.values())
     )
+
+
+# How the helper container starts (helperenv.py, which reads the names it
+# assigns, SCRIPT_SET). The shell sets or resets some variables before its
+# exec (helperenv.SHELL_SET).
+HELPER_SCRIPT = _HELPER_SCRIPT
+HELPER_PREFIX = "controllerd-self-update-"
+# What the helper mounts: the docker socket, the deployment, git's ssh keys.
+HELPER_VOLUMES = ("/var/run/docker.sock:/var/run/docker.sock", "/opt:/opt", "/root/.ssh:/root/.ssh:ro")
+
+
+def helper_container_args(name: str, image: str, env_args: Sequence[str], log: str,
+                          volumes: Sequence[str] = ()) -> List[str]:
+    """How a container of the console's image starts as the self-update
+    helper does (`docker run` options, image, `sh -c` HELPER_SCRIPT and its
+    log file), before the command the script execs: shared by the helper
+    (Ops._self_update) and its environment probe (Ops._verify_helper_env),
+    so the probe's process environment is the helper's."""
+    return [
+        "--name", name,
+        "--init",  # reaps what the build's commands leave behind
+        *[a for v in volumes for a in ("-v", v)],
+        *env_args,
+        "--entrypoint", "sh",
+        image, "-c", HELPER_SCRIPT, "sh", log,
+    ]
+
+
 # How long the self-update helper waits for the run lock (owner's choice).
 # It is started last in a run, so it normally gets the lock within seconds.
 SELF_UPDATE_WAIT = 600
@@ -48,6 +87,61 @@ SELF_UPDATE_WAIT = 600
 
 class ActionError(Exception):
     pass
+
+
+# Kinds of step an Ops records (Ops._done), for the refusal's wording.
+# CHECK: a fetch (started, whatever its outcome) or a check (the status
+# snapshot, assumed build records). RECORD: a write to the build records or
+# the snapshot by an action. Neither moves a checkout or touches a container.
+GIT, PULL, BUILD, UP, CHECK, RECORD = "git", "pull", "build", "up", "check", "record"
+
+# What each kind of compose command runs, as a refusal names it.
+COMPOSE_COMMANDS = {PULL: "docker compose pull", BUILD: "docker compose build --no-cache", UP: "docker compose up"}
+
+
+def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
+    """reason, and what the run had attempted when it was refused: nothing,
+    or each step (a fetch, a write, a merge/switch, a compose command) with
+    its known outcome, and what no step did."""
+    if not done:
+        return f"{reason}; nothing was changed (no checkout moved; nothing pulled, built or recreated)"
+    kinds = {kind for kind, _ in done}
+    if UP in kinds:
+        rest = "nothing further was pulled, built or recreated"
+    elif kinds & {PULL, BUILD}:
+        rest = "no container was recreated"
+    elif kinds <= {CHECK, RECORD}:
+        rest = "no checkout moved; nothing was pulled, built or recreated"
+    else:
+        rest = "no container was pulled, built or recreated"
+    return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
+
+
+class TargetRefusal(ActionError):
+    """The Compose selection may not act, or doesn't match the live stack.
+    changed: whether this run had already attempted a step that may have
+    changed something (a fetch, failed or not; a write to the snapshot or the
+    build records; a merge or switch; a compose command whose process
+    started) when it was refused. Only when it hadn't was nothing written.
+    Callers decide on their after-action refresh from Ops.attempted, the
+    same record, whatever ended the action (cli._end_action). done: those steps,
+    (kind, text) each, with their known outcome; the message names them
+    (refusal_message)."""
+
+    def __init__(self, reason: str, changed: bool = False, done: Sequence[tuple] = ()) -> None:
+        self.reason = reason
+        self.done = tuple(done)
+        self.changed = bool(changed or self.done)
+        super().__init__(refusal_message(reason, self.done))
+
+
+def require_actions(settings: Settings, changed: bool = False) -> None:
+    """At the start of every action that may run compose pull/build/up:
+    refuse when the settings' selection may not act at all (isolated
+    environment without CONTROLLERD_COMPOSE_FILES)."""
+    refused = ComposeTarget.from_settings(settings).actions_refused()
+    if refused:
+        raise TargetRefusal(refused, changed=changed)
 
 
 class Ops:
@@ -62,7 +156,9 @@ class Ops:
         self.settings = settings
         self.store = store
         self.log = log
-        self.docker = docker or Docker(settings.compose_dir)
+        # Every docker/compose command with the settings' Compose target and
+        # environment (tests may pass a fake).
+        self.docker = docker or Docker.from_settings(settings)
         self.cancel = cancel or CancelToken()
         self.docker.cancel = self.cancel
         self._repos: Optional[List[RepoInfo]] = None
@@ -77,6 +173,142 @@ class Ops:
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
         self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
+        # A step that may have changed something was attempted (see TargetRefusal).
+        self._changed = False
+        # Those steps, (kind, text) each: refusals name them. An entry is
+        # written as its step starts and rewritten with its outcome.
+        self._done: List[tuple] = []
+        self._done_lock = threading.Lock()  # a check's fetches note theirs from its worker threads
+
+    # -- the Compose target ------------------------------------------------------
+    def require_actions(self) -> None:
+        """require_actions() for this Ops' settings (see there)."""
+        refused = ComposeTarget.from_settings(self.settings).actions_refused()
+        if refused:
+            raise self._refusal(refused)
+
+    def attempted(self) -> bool:
+        """Whether this Ops has attempted a step that may have changed
+        something (see TargetRefusal). An action that ends, however, before
+        any did changed nothing: the CLI and the console skip their
+        after-action refresh and notify write then."""
+        return self._changed
+
+    def _refusal(self, reason: str) -> TargetRefusal:
+        """A TargetRefusal saying what this run had attempted by now."""
+        return TargetRefusal(reason, changed=self._changed, done=self._done)
+
+    def _note_change(self, kind: str, text: str) -> int:
+        """Record a step that may change something, as it starts (text: what
+        is known by then); its index in _done, for _note_outcome."""
+        with self._done_lock:
+            self._changed = True
+            self._done.append((kind, text))
+            return len(self._done) - 1
+
+    def _note_outcome(self, at: int, text: str) -> None:
+        """Rewrite step at's entry once its outcome is known."""
+        with self._done_lock:
+            self._done[at] = (self._done[at][0], text)
+
+    def _closure(self, names: Sequence[str], services: Optional[dict] = None) -> List[str]:
+        """names and everything compose starts or builds along: depends_on
+        and service: build contexts, transitively."""
+        if services is None:
+            services = self._services if self._services is not None else self.docker.compose_services()
+        seen = set(names)
+        stack = list(names)
+        while stack:
+            entry = services.get(stack.pop()) or {}
+            for dep in list(entry.get("depends_on", [])) + list((entry.get("build") or {}).get("service_contexts", [])):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        return sorted(seen)
+
+    def _verify_target(self, names: Sequence[str], also: Sequence[str] = ()) -> None:
+        """Before compose pulls, builds or recreates names: the live containers
+        must match the Compose selection (Docker.verify_target; also: checked
+        stack-wide, see there). Read-only; a refusal names the container,
+        the label and the fix."""
+        self.require_actions()
+        self.cancel.check()
+        try:
+            if also:
+                self.docker.verify_target(sorted(set(names)), also=sorted(set(also)))
+            else:
+                self.docker.verify_target(sorted(set(names)))
+        except TargetRefused as exc:
+            raise self._refusal(str(exc)) from None
+        except DockerError as exc:
+            raise self._refusal(f"can't verify the Compose target: {exc}") from None
+
+    def verify_repo(self, repo: RepoInfo) -> None:
+        """The repo's services, and what compose starts or builds along, must
+        match the selection: before an action on it fetches or changes anything."""
+        self._verify_target(self._closure([s.name for s in repo.services]))
+
+    def verify_stack(self) -> None:
+        """Before update / update-all fetch: every service compose reports must
+        match the selection (the project, working directory and label rules;
+        with CONTROLLERD_COMPOSE_FILES, config_files too for every service an
+        update could act on: the discovered repos' services and what compose
+        starts or builds along). A selection naming a project with no
+        containers, beside the stack's, refuses here instead of finding
+        nothing to update. Read-only."""
+        self.require_actions()
+        self.cancel.check()
+        try:
+            repos = self.repos(refresh=True)
+        except DockerError as exc:
+            raise self._refusal(f"can't verify the Compose target: {exc}") from None
+        services = self._services or {}
+        acted = self._closure([s.name for r in repos for s in r.services], services)
+        self._verify_target(acted, also=sorted(services))
+
+    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "") -> int:
+        """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
+        anything its check couldn't read) as a TargetRefusal: the command
+        never started. command: what runs (default COMPOSE_COMMANDS[kind]).
+
+        The step is recorded (_done, one entry) the moment the compose
+        process exists, as started (its outcome unknown): Docker.on_command_start
+        runs inside procs.stream's deferred-signal window, so a SIGINT/SIGTERM
+        can't fall between the start and the record (build() reads it to keep
+        its incomplete markers). The entry then gets the outcome: compose's
+        exit status once it returns, or "stopped part-way" on an interrupt or
+        cancel while it runs; one landing after it returned, before its status
+        was read, leaves "outcome unknown". Never "built" or "pulled": a
+        command that exited 0 "succeeded"."""
+        cmd = f"`{command or COMPOSE_COMMANDS[kind]}` for {', '.join(names)}"
+        at: List[int] = []  # index of this command's entry in _done, once recorded
+
+        def started() -> None:
+            if not at:
+                at.append(self._note_change(kind, f"started {cmd} (its outcome is unknown)"))
+
+        self.docker.on_command_start = started
+        try:
+            code = run()
+        except TargetRefused as exc:
+            if at:  # (Docker refuses before its process starts)
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+            raise self._refusal(str(exc)) from None
+        except BaseException:
+            # Cancelled or interrupted. A Docker that doesn't report its start
+            # (on_command_start never called) may have started it: counted,
+            # unless it says its process never started (stopped in the check
+            # before it, or cancelled before the start).
+            if not at and getattr(self.docker, "command_started", True):
+                started()
+            if at:
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+            raise
+        finally:
+            self.docker.on_command_start = None
+        started()  # (already done by Docker, which reports its start)
+        self._note_outcome(at[0], f"ran {cmd} (succeeded)" if code == 0 else f"ran {cmd} (it failed with exit {code})")
+        return code
 
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
@@ -97,8 +329,20 @@ class Ops:
                 raise ActionError(f"{ref!r} is ambiguous: " + ", ".join(h.name for h in hits))
         raise ActionError(f"{ref!r} is not a repo with running source-built services")
 
+    def find_for_action(self, ref: str) -> RepoInfo:
+        """find() for an action (build, switch, a console repo job). A repo
+        it can't find may be the selection's doing (a project with no
+        containers beside the stack's): the stack check then refuses with
+        that reason instead."""
+        try:
+            return self.find(ref)
+        except ActionError:
+            self.verify_stack()
+            raise
+
     def fetched_ok(self, path: str) -> bool:
-        """Whether this Ops fetched the repo successfully."""
+        """Whether this Ops fetched the repo successfully (the remote reported
+        its default branch): a fetch error from before is resolved."""
         return path in self._remote_defaults
 
     def remote_default(self, path: str) -> Optional[str]:
@@ -110,20 +354,54 @@ class Ops:
         self.repos(refresh=True)
         return self.find(repo.path)
 
+    def _fetch_started(self, name: str) -> int:
+        """Record a `git fetch` of repo name as it starts: whatever its
+        outcome, remote-tracking refs may have moved (git fetch isn't atomic)."""
+        return self._note_change(CHECK, self._fetch_text(name, ""))
+
+    def _fetch_text(self, name: str, outcome: str) -> str:
+        """A fetch's entry: outcome as inspect_repo's fetch step recorded it
+        (RepoStatus.fetch_outcome; "": unknown, still running or interrupted)."""
+        remote = self.settings.remote
+        if outcome == engine.FETCH_FAILED:
+            return f"tried to fetch {remote} for {name} (it failed; some remote-tracking refs may have moved)"
+        if outcome == engine.FETCHED:
+            return f"fetched {remote} for {name}"
+        return (f"started to fetch {remote} for {name} "
+                "(its outcome is unknown; some remote-tracking refs may have moved)")
+
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
+        at: List[int] = []  # the fetch's entry in _done, once it started
+
+        def fetching() -> None:
+            at.append(self._fetch_started(repo.name))
+
         st, _ = engine.inspect_repo(
             self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel,
             remote_default=self._remote_defaults.get(repo.path),
+            **({"on_fetch": fetching} if fetch else {}),
         )
         if fetch and st.default_branch and not st.error:
             self._remote_defaults[repo.path] = st.default_branch
         if fetch:
-            self._note_fetch(repo.path, st.error)
+            self._note_fetch(repo.path, st.fetch_outcome, st.fetch_error)
+        if at:
+            # Every fetch that started counts, failed or not (callers refresh
+            # the dashboard after a later refusal). The same outcome for the
+            # same repo again (update after switch's fetch) is named once.
+            text = self._fetch_text(repo.name, st.fetch_outcome)
+            with self._done_lock:
+                if at[0] == len(self._done) - 1 and (CHECK, text) in self._done[:at[0]]:
+                    self._done.pop()
+                else:
+                    self._done[at[0]] = (CHECK, text)
         self.cancel.check()
         return st
 
-    def _note_fetch(self, path: str, error: Optional[str]) -> None:
-        if (error or "").startswith("fetch failed"):
+    def _note_fetch(self, path: str, outcome: str, error: str) -> None:
+        """A fetch's outcome and error, as inspect_repo's fetch step recorded
+        them (RepoStatus.fetch_outcome / fetch_error)."""
+        if outcome == engine.FETCH_FAILED:
             self._fetch_errors[path] = error
         else:
             self._fetch_errors.pop(path, None)
@@ -135,12 +413,47 @@ class Ops:
     def check(self, fetch: bool = True) -> dict:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
-        snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel)
+        built_before = self.store.built()
+        # What the check does, for a later refusal's message (and so callers
+        # refresh after it): every fetch that started, recorded as it starts
+        # (from check_all's workers) and given its outcome below; assumed
+        # build records; the snapshot (check_all returned: saved).
+        first = len(self._done)
+        tried: dict = {}  # repo path -> its fetch's entry in _done
+        outcomes: dict = {}  # repo path -> (outcome, error) of its fetch, as the fetch step recorded them
+
+        def fetching(path: str) -> None:
+            tried[path] = self._fetch_started(engine.repo_name(path))
+
+        try:
+            snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
+                                    **({"on_fetch": fetching, "fetch_outcomes": outcomes} if fetch else {}))
+        except BaseException:
+            # Stopped part-way: the fetches that started keep their "outcome
+            # unknown" entries; assumed records it wrote count too.
+            self._note_assumed(built_before)
+            raise
         if fetch:
             for r in snap["repos"]:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
-                self._note_fetch(r["path"], r.get("error"))
+                self._note_fetch(r["path"], *outcomes.get(r["path"], ("", "")))
+        if tried:
+            # The fetches' outcomes, in the snapshot's order: one entry for
+            # those that succeeded, one per failed one (the fetch step's own
+            # record, never the row's error, which a later git error replaces).
+            rows = [r for r in snap["repos"] if r["path"] in tried and r["path"] in outcomes]
+            ok = [r["name"] for r in rows if outcomes[r["path"]][0] == engine.FETCHED]
+            failed = [(CHECK, self._fetch_text(r["name"], engine.FETCH_FAILED)) for r in rows
+                      if outcomes[r["path"]][0] == engine.FETCH_FAILED]
+            with self._done_lock:
+                unknown = [self._done[at] for p, at in tried.items() if p not in {r["path"] for r in rows}]
+                self._done[first:] = [
+                    *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
+                    *failed, *unknown,
+                ]
+        self._note_assumed(built_before)
+        self._note_change(CHECK, "saved the status snapshot")
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -152,6 +465,13 @@ class Ops:
             self.log(f"  skipped {s['service']}: {s['reason']} ({s['context']})")
         self._log_images(snap)
         return snap
+
+    def _note_assumed(self, built_before: dict) -> None:
+        """Record the assumed build records a check wrote (see check)."""
+        assumed = sorted(s for s, rec in self.store.built().items()
+                         if rec.get("assumed") and rec != built_before.get(s))
+        if assumed:
+            self._note_change(CHECK, "recorded assumed builds for " + ", ".join(assumed))
 
     def _log_images(self, snap: dict) -> None:
         from . import images
@@ -191,6 +511,7 @@ class Ops:
         (only those: --no-deps), so they start on the image the tag points at now."""
         from . import images
 
+        self.require_actions()
         self.cancel.check()
         services = self.docker.compose_services()
         self._services = services
@@ -210,10 +531,12 @@ class Ops:
         self._refuse_joined(ref, names, services, self.docker.active(oneoff=True))
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
+        # The containers compose recreates after the pull must be this selection's.
+        self._verify_target(names)
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
-        code = self.docker.pull(names, self.log, cancel=self.cancel)
+        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel))
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
@@ -242,7 +565,11 @@ class Ops:
         active = self.docker.active()
         scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
                   for n in names}
-        code = self.docker.up_no_deps(names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c})
+        # Again right before up: containers may have been recreated meanwhile.
+        self._verify_target(names)
+        code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
+            names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
+            command="docker compose up --no-deps")
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
@@ -341,6 +668,7 @@ class Ops:
                 row["remote_checked_at"] = int(time.time())
                 if row.get("state") == images.ERROR:
                     row["error"] = ""  # the registry answered the pull
+        self._note_change(RECORD, f"saved what the pull of {ref} got to the status snapshot")
         self.store.save_snapshot(snap)
 
     def refresh_images(self) -> None:
@@ -555,6 +883,7 @@ class Ops:
         require_clean: part of an automatic update or switch, which only ever
         deploys committed code; a manual rebuild may include local edits.
         """
+        self.require_actions()
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -632,6 +961,10 @@ class Ops:
                 # services' builds, whose own cache keys don't see the change.
                 with_secrets = sorted(set(with_secrets) | set(others))
             code = 0
+            # Last read-only step: the containers compose may build or
+            # recreate (these, and dependencies it starts along) must be the
+            # selection's. Before the markers below, so a refusal writes nothing.
+            self._verify_target([*others, *deps])
             # Until _record replaces them, the services compose may recreate
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
@@ -640,32 +973,64 @@ class Ops:
             self._prior_records = {n: self.store.built().get(n) for n in marked}
             incomplete = {"repo": repo.path, "sha": head, "at": int(time.time()), "assumed": False,
                           "tree": INCOMPLETE, "image": "", "config": "", "modes": ""}
-            self.store.set_builds({n: dict(incomplete) for n in marked})
-            # Everything compose reads: the selected services, and every
-            # dependency at the inputs found for this build (not discovery's).
-            selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
-            selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
-            if (require_clean or expect_head) and (git.rev("HEAD") or "") != head:
-                # Re-checked last, with the edits below: a clean switch since
-                # HEAD was read would otherwise build another commit.
-                self.store.set_builds(self._prior_records)  # nothing was built
-                raise ActionError(
-                    f"{repo.name}: the checkout moved off {head[:10]} while the build was prepared; "
-                    "not building automatically"
-                )
-            if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
-                # Re-checked last, right before docker reads the files:
-                # edits made since the update's check were never vetted.
-                self.store.set_builds(self._prior_records)  # nothing was built
-                raise ActionError(
-                    f"{repo.name}: tracked files changed since the check; not building automatically. "
-                    "Review them, then rebuild by hand"
-                )
-            if with_secrets:
-                code = self.docker.build_no_cache(with_secrets, self.log, cancel=self.cancel)
+            ups_before = sum(1 for kind, _ in self._done if kind == UP)
+            records = f"the build records of {', '.join(marked)}"
+            # From the marker write on, every exception (a refusal below, a
+            # cancel or interrupt in the last git checks or before compose's
+            # process exists) puts the records back unless `up` started.
+            # Recorded first: a refusal after it names the write.
+            marking = self._note_change(RECORD, f"marked {records} as incomplete")
+            try:
+                self.store.set_builds({n: dict(incomplete) for n in marked})
+                # Everything compose reads: the selected services, and every
+                # dependency at the inputs found for this build (not discovery's).
+                selected_paths = [p for s in repo.services if s.name in others for p in s.paths]
+                selected_paths += [p for dp, _ in self._dep_inputs.values() for p in dp]
+                if (require_clean or expect_head) and (git.rev("HEAD") or "") != head:
+                    # Re-checked last, with the edits below: a clean switch since
+                    # HEAD was read would otherwise build another commit.
+                    raise ActionError(
+                        f"{repo.name}: the checkout moved off {head[:10]} while the build was prepared; "
+                        "not building automatically"
+                    )
+                if require_clean and (git.changes()[0] or git.raw_changed_after(selected_paths, 0.0)):
+                    # Re-checked last, right before docker reads the files:
+                    # edits made since the update's check were never vetted.
+                    raise ActionError(
+                        f"{repo.name}: tracked files changed since the check; not building automatically. "
+                        "Review them, then rebuild by hand"
+                    )
+                if with_secrets:
+                    code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
+                        with_secrets, self.log, cancel=self.cancel))
+                if code == 0:
+                    code = self._compose_action(
+                        UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
+                        command="docker compose up --build")
+            except BaseException as exc:
+                # `up` never started: a refusal of the last git checks above,
+                # a cancel or interrupt there (git.rev, git.changes), Docker's
+                # last-line refusal (a mismatch, or a read its check couldn't
+                # make), or a cancel before or during the check, after it but
+                # before compose's process started, or during the no-cache
+                # build. No container was
+                # recreated (`build` alone recreates none): the records stand
+                # as they were. Once `up` started, the markers stay: its UP
+                # entry is in _done from the moment its process exists
+                # (_compose_action), even if an interrupt lands right after
+                # compose returned.
+                if sum(1 for kind, _ in self._done if kind == UP) == ups_before:
+                    self.store.set_builds(self._prior_records)
+                    self._note_outcome(marking, f"marked {records} as incomplete, then put them back "
+                                                "(`docker compose up` never started)")
+                    if isinstance(exc, TargetRefusal):
+                        # Raised before the records were put back: says so now.
+                        raise self._refusal(exc.reason) from None
+                raise
             if code == 0:
-                code = self.docker.up_build(others, self.log, cancel=self.cancel)
-            if code == 0:
+                # (Otherwise the markers stay, as the entry says.)
+                self._note_outcome(marking, f"marked {records} as incomplete, then started updating them "
+                                            "after the build")
                 config_moved = self._config_changed(config_before)
                 moved = self._record(
                     repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along, config_moved=config_moved
@@ -678,6 +1043,7 @@ class Ops:
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
                 self._record_started(repo, started_along, head, moved, config_moved, started)
+                self._note_outcome(marking, f"marked {records} as incomplete, then updated them after the build")
                 self.log(f"Built and restarted: {', '.join(others)}")
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an
@@ -753,21 +1119,28 @@ class Ops:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
         which builds later: it refuses edits made in the meantime."""
+        self.require_actions()
         image = self.docker.own_image()
         self.cancel.check()
         if not image:
             self.log("Cannot find this container's image; rebuild the console from the host: /opt/controllerd/build.sh")
             return False
+        # The helper builds under the same settings (passed to it by name
+        # below) and checks again before its compose up; refused here,
+        # nothing is launched or written.
+        self._verify_target(self._closure([self.settings.self_service]))
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        # Unique: a retry within the same second must not inherit the
+        # called-off marker of the launch before it.
+        name = f"{HELPER_PREFIX}{stamp}-{os.urandom(3).hex()}"
+        # Compose interpolates ${NAME} from its environment: the helper's
+        # Compose must get what the console's does, or a self-update builds otherwise.
+        env_args = self._helper_env_args()
+        self._verify_helper_env(image, env_args, name)
         logs = self.settings.data_dir / "logs"
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
             old.unlink(missing_ok=True)
         logfile = f"{logs}/self-update-{stamp}.log"
-        # Values travel as positional arguments, never inside the script text.
-        script = 'log=$1; shift; exec "$@" >"$log" 2>&1'
-        # Unique: a retry within the same second must not inherit the
-        # called-off marker of the launch before it.
-        name = f"controllerd-self-update-{stamp}-{os.urandom(3).hex()}"
         # The commit the automatic action validated (passed in: by now, say
         # after update-all built the other repos, HEAD may have moved).
         expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
@@ -777,22 +1150,7 @@ class Ops:
                 self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
                 return False
         args = [
-            "--name", name,
-            "--init",  # reaps what the build's commands leave behind
-            "-v", "/var/run/docker.sock:/var/run/docker.sock",
-            "-v", "/opt:/opt",
-            "-v", "/root/.ssh:/root/.ssh:ro",
-            "-e", f"CONTROLLERD_DATA_DIR={self.settings.data_dir}",
-            "-e", f"CONTROLLERD_COMPOSE_DIR={self.settings.compose_dir}",
-            "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
-            "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
-            "-e", "CONTROLLERD_IN_CONTAINER=0",
-            # Compose resolves build args, env-backed secrets and the default
-            # platform from its own environment: pass the console's on. "-e
-            # NAME" takes the value from this process, so none is on a command line.
-            *[a for name in _helper_env_names() for a in ("-e", name)],
-            "--entrypoint", "sh",
-            image, "-c", script, "sh", logfile,
+            *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
             f"--wait-lock={SELF_UPDATE_WAIT}",
             # An automatic update approved this commit: the helper builds it
@@ -822,6 +1180,87 @@ class Ops:
         self.log(f"The console rebuilds itself in a helper container once this job ends; it will restart in a minute or two. Log: {logfile}")
         return True
 
+    def _helper_env_args(self) -> List[str]:
+        """The self-update helper's `-e` options: the values controllerd sets
+        for it (helperenv.HELPER_SET), and by name the console's variables
+        and the compose settings the console used. Compose resolves build
+        args, env-backed secrets and the default platform from its own
+        environment. "-e NAME" takes the value from the launch's environment
+        (Docker.launch_env), so none is on a command line."""
+        return [
+            "-e", f"CONTROLLERD_DATA_DIR={self.settings.data_dir}",
+            "-e", f"CONTROLLERD_COMPOSE_DIR={self.settings.compose_dir}",
+            "-e", f"CONTROLLERD_SELF_SERVICE={self.settings.self_service}",
+            "-e", f"CONTROLLERD_REPO_ROOT={self.settings.repo_root}",
+            "-e", "CONTROLLERD_IN_CONTAINER=0",
+            *[a for name in _helper_env_names() for a in ("-e", name)],
+        ]
+
+    def _verify_helper_env(self, image: str, env_args: Sequence[str], name: str) -> None:
+        """The environment the self-update helper's Compose gets must be the
+        one the console's gets. What the helper's process environment is
+        (image ENV, what env_args give it, Docker's defaults, what its `sh
+        -c` keeps, sets or drops) is read back, not predicted: a throwaway
+        container (name + helperenv.PROBE_SUFFIX, `--rm`, no network)
+        started as the helper is (helper_container_args: the same image,
+        `-e` options and launch environment, entrypoint and script) prints
+        it (helperenv.PROBE_COMMAND; Docker.probe_env). The compose policy
+        applied to both (for the compose directory, so PWD is the compose
+        directory on both sides: composeenv.compose_pwd) must give the same
+        names and values (helperenv.parity_differences: HOSTNAME and the
+        names controllerd defines, config.CONTROLLERD_NAMES, left out; any
+        other CONTROLLERD_* name is compared). Refused (names only, never
+        values; the probed values are only compared, never logged or kept)
+        before anything is launched or written, and when the probe fails or
+        times out (its container is removed)."""
+        target = ComposeTarget.from_settings(self.settings)
+        where = str(self.settings.compose_dir)
+        probe = ["--network", "none",
+                 *helper_container_args(name + helperenv.PROBE_SUFFIX, image, env_args, helperenv.PROBE_LOG),
+                 *helperenv.PROBE_COMMAND]
+        self.cancel.check()
+        try:
+            probed = self.docker.probe_env(probe)
+        except DockerError as exc:
+            raise self._refusal(
+                f"can't verify the helper's environment (what the self-update helper's Compose gets must equal "
+                f"what the console's does, which Compose interpolates): its probe container {exc}; not launching "
+                "the self-update") from None
+        # Both Composes run in the compose directory (the helper gets the
+        # console's, CONTROLLERD_COMPOSE_DIR), so both get the same PWD.
+        console = target.environment(where)
+        helper = target.environment(where, probed)
+        differ = helperenv.parity_differences(console, helper, CONTROLLERD_NAMES)
+        if not differ:
+            return
+        # Names only, never values. Why a name differs is what the probe
+        # can't say; the notes say what can make it so.
+        which = " and ".join(differ)
+        unset = [n for n in differ if n not in console]
+        missing = [n for n in differ if n not in helper]
+        script = [n for n in differ if n in helperenv.SCRIPT_SET]
+        note = ""
+        if unset:
+            note += (f" (the console has no {' and no '.join(unset)}, which its helper gets from the image or "
+                     "its shell: `docker run` can't unset a variable)")
+        if missing:
+            note += (f" (its helper has no {' and no '.join(missing)}: what the console doesn't pass on, and a "
+                     "name that is not a shell variable name, [A-Za-z_][A-Za-z0-9_]* (say APP.TAG), which the "
+                     "helper's `sh -c` drops, never reaches it)")
+        if script:
+            note += (f" ({' and '.join(script)}: the helper's script sets {'them' if len(script) > 1 else 'it'} "
+                     "before it runs controllerd)")
+        raise self._refusal(
+            f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
+            f"would get{note} (the image's own, else Docker's default, then what the console passes on and "
+            f"what the helper's shell keeps or sets), so a self-update build would interpolate another "
+            f"${{{differ[0]}}} than a console build; not launching the self-update. Don't override {which} "
+            f"in the console's environment (its compose `environment:` or `docker run -e`), or set "
+            f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match"
+            + (", or rename a variable the helper can't get" if missing else "")
+            + (", or leave the name out of what Compose gets (CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, or isolated "
+               "mode)" if unset or missing or script else ""))
+
     # -- actions ----------------------------------------------------------------
     def _remote_ref(self, branch: str) -> str:
         # Fully qualified: a tag called "origin/main" must never be merged instead.
@@ -833,7 +1272,18 @@ class Ops:
         # fetch can move the shared ref to a commit nobody checked.
         target = st.remote_head or self._remote_ref(st.default_branch or "")
         self.log(f"$ git -C {git.path} merge --ff-only {target}")
-        out = git.mutate("merge", "--ff-only", "--quiet", target)
+        short = st.remote_head[:10] if st.remote_head else target
+        # Recorded as it starts (a failed or interrupted merge may have
+        # changed files too), then given its outcome.
+        at = self._note_change(GIT, f"started to fast-forward the checkout of {st.name} to {short} "
+                                    "(its outcome is unknown; files may have changed)")
+        try:
+            out = git.mutate("merge", "--ff-only", "--quiet", target)
+        except GitError:
+            self._note_outcome(at, f"tried to fast-forward the checkout of {st.name} to {short} "
+                                   "(it failed; files may have changed)")
+            raise
+        self._note_outcome(at, f"fast-forwarded the checkout of {st.name} to {short}")
         if out:
             self.log(out)
 
@@ -849,7 +1299,11 @@ class Ops:
 
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
+        self.require_actions()
         self.cancel.check()
+        # Before the fetch and merge: a selection that doesn't match the live
+        # containers refuses with the checkout untouched (build checks again).
+        self.verify_repo(repo)
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -893,7 +1347,9 @@ class Ops:
 
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
+        self.require_actions()
         self.cancel.check()
+        self.verify_repo(repo)  # as in update()
         st = self.status(repo)
         if st.state == engine.ERROR:
             raise ActionError(f"{repo.name}: {st.error}")
@@ -934,7 +1390,20 @@ class Ops:
             # the switch, a new branch would be left without its upstream
             # (and a retry takes the already-on-default path).
             with procs._Shield():
-                git.mutate(*cmd, timeout=left())
+                # Recorded as it starts (a failed or interrupted switch may
+                # have changed files too), then given its outcome.
+                frm = st.branch or "a detached HEAD"
+                step = self._note_change(GIT, f"started to switch the checkout of {repo.name} from {frm} to "
+                                              f"{branch} (its outcome is unknown; files may have changed)")
+                try:
+                    git.mutate(*cmd, timeout=left())
+                except GitError:
+                    self._note_outcome(step, f"tried to switch the checkout of {repo.name} from {frm} to {branch} "
+                                             "(it failed; files may have changed)")
+                    raise
+                at = (local or st.remote_head or "")[:10]  # an existing branch: its own commit
+                self._note_outcome(step, f"switched the checkout of {repo.name} from {frm} to {branch}"
+                                         + (f" at {at}" if at else ""))
                 if not local:
                     # Part of the switch: done even if a cancel arrived meanwhile.
                     remote = self.settings.remote
@@ -977,6 +1446,9 @@ class Ops:
         Repos on other branches are left alone on purpose; repos that couldn't
         be checked (fetch or git errors) count as failures.
         """
+        # Before the check's fetch: the whole stack must match the selection
+        # (refused, nothing is fetched, recorded or saved).
+        self.verify_stack()
         snap = self.check(fetch=True)
         results = []
         console_repo = self.settings.self_service

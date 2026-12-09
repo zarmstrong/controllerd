@@ -212,9 +212,43 @@ class HelperDocker:
 
     def __init__(self):
         self.detached = []
+        self.verified = []
+        self.probed = []
+
+    def compose_services(self):
+        return {"controllerd": {"build": None, "depends_on": []}}
+
+    def verify_target(self, services, also=()):
+        """The console's live container matches the Compose selection (its
+        refusals are covered by tests/test_compose_target_env.py)."""
+        self.verified.append(sorted(services))
 
     def own_image(self):
         return "sha256:" + "9" * 64
+
+    def image_config(self, image):
+        """The console's image sets the HOME and PATH the console runs with,
+        so the self-update helper gets the same (a mismatch's refusal:
+        tests/test_review_fixes_s3a_r5.py)."""
+        return {"Env": [f"{n}={os.environ[n]}" for n in ("HOME", "PATH") if n in os.environ], "User": ""}
+
+    def probe_env(self, args):
+        """Docker.probe_env: tests/fakes/fake_docker.probe runs the probe's
+        own `sh -c` script through the host's /bin/sh (as conftest's
+        fake_probe_env; the CLI's environment: the console's launch
+        environment under procs.base_env())."""
+        from controllerd import dockerctl, procs
+
+        sys.path.insert(0, str(FAKE_DOCKER.parent))
+        import fake_docker
+
+        self.probed.append(list(args))
+        _options, image, _command = fake_docker.parse_run(list(args))
+        images = [{"Id": image, "Config": self.image_config(image)}]
+        try:
+            return fake_docker.probe_environment(list(args), dockerctl.launch_env(args, procs.base_env(), None), images)
+        except RuntimeError as exc:
+            raise dockerctl.DockerError(str(exc)) from None
 
     def run_detached(self, args, log):
         self.detached.append(list(args))
