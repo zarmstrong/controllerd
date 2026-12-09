@@ -115,6 +115,11 @@ class ComposeTarget:
     def environment(self) -> Dict[str, str]:
         return environment(self.mode, self.passthrough)
 
+    def hands(self, name: str) -> bool:
+        """Whether the policy hands name, when set in the process
+        environment, on to docker/compose (inherit: every name)."""
+        return self.mode == INHERIT or name in ISOLATED_NAMES or name in FORCED or name in self.passthrough
+
     def selection_args(self) -> List[str]:
         """-p/-f for every compose command (before --profile)."""
         args: List[str] = ["-p", self.project] if self.project else []

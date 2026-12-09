@@ -411,6 +411,8 @@ def test_passthrough_refuses_names_that_differ_in_the_self_update_helper(setting
         with pytest.raises(ConfigError) as exc:
             Settings.from_env()
         assert "CONTROLLERD_COMPOSE_ENV_PASSTHROUGH[1]" in str(exc.value) and "self-update helper" in str(exc.value)
-    # Allowlisted ones are accepted: the isolated environment has them anyway.
-    s = dataclasses.replace(settings, compose_env_passthrough=["PATH", "HOME", "TZ"])
-    assert s.compose_env_passthrough == ("PATH", "HOME", "TZ")
+    # Allowlisted ones (PATH, HOME) are refused too since review s3a round 5
+    # (naming them adds nothing; test_review_fixes_s3a_r5.py).
+    for name in ("PATH", "HOME"):
+        with pytest.raises(ConfigError, match="differs between the console and its self-update helper"):
+            dataclasses.replace(settings, compose_env_passthrough=[name, "TZ"])

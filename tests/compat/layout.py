@@ -225,6 +225,12 @@ class HelperDocker:
     def own_image(self):
         return "sha256:" + "9" * 64
 
+    def image_config(self, image):
+        """The console's image sets the HOME and PATH the console runs with,
+        so the self-update helper gets the same (a mismatch's refusal:
+        tests/test_review_fixes_s3a_r5.py)."""
+        return {"Env": [f"{n}={os.environ[n]}" for n in ("HOME", "PATH") if n in os.environ], "User": ""}
+
     def run_detached(self, args, log):
         self.detached.append(list(args))
         return 0

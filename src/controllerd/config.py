@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Mapping, Optional, Tuple
 
-from .composeenv import ISOLATED_NAMES
 from .fsutil import read_text
 from .helperenv import CONTAINER_ENV, HELPER_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
@@ -288,10 +287,11 @@ COMPOSE_ENV_MODES = ("isolated", "inherit")
 # Names the isolated policy sets itself (composeenv.FORCED): never passed through.
 COMPOSE_ENV_FORCED = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
 # Names whose value differs between the console and its self-update helper
-# (helperenv.py): never passed through. Allowlisted ones (PATH, HOME) are
-# accepted: the isolated environment has them anyway, so naming them changes
-# nothing.
-COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted((CONTAINER_ENV | HELPER_SET) - set(ISOLATED_NAMES)))
+# (helperenv.py): never passed through. PATH and HOME included: the isolated
+# environment has them anyway (naming them adds nothing), and the console
+# checks before a self-update that the helper's equal its own
+# (ops.Ops._verify_helper_env).
+COMPOSE_ENV_HELPER_DIFFERS = tuple(sorted(CONTAINER_ENV | HELPER_SET))
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 

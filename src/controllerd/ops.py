@@ -13,6 +13,7 @@ from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
 from .gitrepo import MUTATE_TIMEOUT, Git, GitError
 from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
+from .helperenv import HELPER_DEFAULTED, helper_value
 from .helperenv import HELPER_SET as _HELPER_SET
 from .procs import CancelToken, LogFn
 from .store import Store
@@ -52,7 +53,9 @@ class ActionError(Exception):
 
 
 # Kinds of change an Ops records (Ops._done), for the refusal's wording.
-GIT, PULL, BUILD, UP = "git", "pull", "build", "up"
+# CHECK: a check or status fetch (remote-tracking refs, the status snapshot,
+# assumed build records): no checkout moved, no container touched.
+GIT, PULL, BUILD, UP, CHECK = "git", "pull", "build", "up", "check"
 
 
 def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
@@ -65,6 +68,8 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
         rest = "nothing further was pulled, built or recreated"
     elif kinds & {PULL, BUILD}:
         rest = "no container was recreated"
+    elif kinds <= {CHECK}:
+        rest = "no checkout moved; nothing was pulled, built or recreated"
     else:
         rest = "no container was pulled, built or recreated"
     return f"{reason}. Changed before this refusal: {'; '.join(text for _, text in done)}; {rest}"
@@ -72,7 +77,8 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
 
 class TargetRefusal(ActionError):
     """The Compose selection may not act, or doesn't match the live stack.
-    changed: whether this run had already changed something (a merge or
+    changed: whether this run had already changed something (a fetch, the
+    status snapshot or assumed build records a check saved, a merge or
     switch, a compose command) when it was refused; if not, nothing was
     written either, and callers skip their after-action refresh. done: those
     changes, (kind, text) each; the message names them (refusal_message)."""
@@ -127,8 +133,9 @@ class Ops:
         # rebuild off last, so its helper doesn't wait out the rest of the run.
         self.defer_self_update = False
         self._pending_self_update: Optional[tuple] = None  # (repo, require_clean)
-        self._changed = False  # a merge/switch or compose command ran (see TargetRefusal)
+        self._changed = False  # a fetch, check, merge/switch or compose command ran (see TargetRefusal)
         self._done: List[tuple] = []  # what changed, (kind, text) each: refusals name it
+        self._fetched: set = set()  # repo paths this Ops fetched (named once in _done)
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
@@ -292,6 +299,11 @@ class Ops:
             self._remote_defaults[repo.path] = st.default_branch
         if fetch:
             self._note_fetch(repo.path, st.error)
+            if repo.path not in self._fetched:
+                # Remote-tracking refs may have moved: a later refusal says so,
+                # and callers refresh the dashboard after it.
+                self._fetched.add(repo.path)
+                self._note_change(CHECK, f"{repo.name}: fetched from {self.settings.remote}")
         self.cancel.check()
         return st
 
@@ -308,12 +320,23 @@ class Ops:
     def check(self, fetch: bool = True) -> dict:
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
+        built_before = self.store.built()
         snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel)
+        # What the check wrote, for a later refusal's message (and so callers
+        # refresh after it): fetches, the snapshot, assumed build records.
+        assumed = sorted(s for s, rec in self.store.built().items()
+                         if rec.get("assumed") and rec != built_before.get(s))
         if fetch:
             for r in snap["repos"]:
                 if r.get("default_branch") and not r.get("error"):
                     self._remote_defaults[r["path"]] = r["default_branch"]
                 self._note_fetch(r["path"], r.get("error"))
+                self._fetched.add(r["path"])
+        what = (f"fetched {len(snap['repos'])} repo(s) from {self.settings.remote} and saved the status snapshot"
+                if fetch else "saved the status snapshot")
+        self._note_change(CHECK, what)
+        if assumed:
+            self._note_change(CHECK, "recorded assumed builds for " + ", ".join(assumed))
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -964,6 +987,9 @@ class Ops:
         # below) and checks again before its compose up; refused here,
         # nothing is launched or written.
         self._verify_target(self._closure([self.settings.self_service]))
+        # Compose interpolates ${HOME}/${PATH} from its environment: the
+        # helper's must be the console's, or a self-update builds otherwise.
+        self._verify_helper_env(image)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         logs = self.settings.data_dir / "logs"
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
@@ -1027,6 +1053,34 @@ class Ops:
             self.cancel.check()
         self.log(f"The console rebuilds itself in a helper container once this job ends; it will restart in a minute or two. Log: {logfile}")
         return True
+
+    def _verify_helper_env(self, image: str) -> None:
+        """The self-update helper (a `docker run` of image that passes no
+        HOME/PATH, helperenv.CONTAINER_ENV) gets the image's HOME and PATH,
+        else Docker's defaults (helperenv.helper_value). Compose gets them in
+        both modes, so they must equal the console's; refused (names only,
+        never values) before anything is launched or written, and when the
+        image can't be read."""
+        target = ComposeTarget.from_settings(self.settings)
+        names = [n for n in HELPER_DEFAULTED if target.hands(n)]
+        if not names:
+            return
+        self.cancel.check()
+        try:
+            config = self.docker.image_config(image)
+            differ = [n for n in names if os.environ.get(n) != helper_value(n, config)]
+        except (DockerError, LookupError, ValueError) as exc:
+            raise self._refusal(
+                f"can't verify the self-update helper's {' and '.join(names)} (they must equal the console's, which "
+                f"Compose interpolates): {exc}; not launching the self-update") from None
+        if differ:
+            which = " and ".join(differ)
+            raise self._refusal(
+                f"the console's {which} differ{'s' if len(differ) == 1 else ''} from what its self-update helper "
+                f"would get (the image's own, else Docker's default), so a self-update build would interpolate "
+                f"another ${{{differ[0]}}} than a console build; not launching the self-update. Don't override "
+                f"{which} in the console's environment (its compose `environment:` or `docker run -e`), or set "
+                f"{'them' if len(differ) > 1 else 'it'} in the image (ENV), so both match")
 
     # -- actions ----------------------------------------------------------------
     def _remote_ref(self, branch: str) -> str:

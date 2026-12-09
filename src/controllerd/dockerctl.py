@@ -617,6 +617,23 @@ class Docker:
         image = res.stdout.strip()
         return image if res.returncode == 0 and image else None
 
+    def image_config(self, image: str) -> dict:
+        """The Config of `docker image inspect` of one image (Env, User, ...);
+        DockerError when it can't be read."""
+        res = self._run(["docker", "image", "inspect", "--", image], timeout=30, cancel=self.cancel)
+        if res.returncode != 0:
+            raise DockerError("docker image inspect failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+        try:
+            items = json.loads(res.stdout or "")
+        except ValueError:
+            raise DockerError("docker image inspect printed unparsable output") from None
+        if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+            raise DockerError("docker image inspect didn't report exactly that image")
+        config = items[0].get("Config") or {}
+        if not isinstance(config, dict):
+            raise DockerError("docker image inspect reported no Config object")
+        return config
+
     def launch_env(self, args: Sequence[str]) -> dict:
         """The environment of a `docker run` whose args pass variables by
         name (`-e NAME`: docker takes the value from its own environment, so

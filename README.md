@@ -368,7 +368,7 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
-| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper); `PATH` and `HOME` are accepted (allowlisted anyway) |
+| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper), and `PATH` and `HOME` (allowlisted anyway, so naming them adds nothing; the self-update checks them, see "Compose target and environment") |
 | `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
 | `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode** |
 
@@ -434,7 +434,17 @@ process environment). Values are never logged or stored.
 
 The self-update helper gets the console's variables by name (`docker run -e
 NAME`, no value on the command line), these settings included, and applies
-the same policy to its own build.
+the same policy to its own build. It doesn't get the console's `HOME` and
+`PATH`: Docker gives it the image's (`ENV`), else its defaults (`PATH`
+`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME` the
+home of the image's user, `/root` for root). Compose gets both in either
+mode and interpolates them (`${HOME}`), so before launching the helper the
+console compares its own with those of its image (`docker image inspect`):
+if one differs, or the image can't be read, the self-update is refused
+before anything is launched or written, naming the variable (never its
+value). Don't override `HOME`/`PATH` in the console's environment (its
+compose `environment:` or `docker run -e`), or set them in the image, so
+both match.
 
 **Project and files.** With `CONTROLLERD_COMPOSE_PROJECT` set, every compose
 command gets `-p <project>`; with `CONTROLLERD_COMPOSE_FILES`, one `-f <file>`
@@ -554,12 +564,18 @@ changed"):
   put back as they were (likewise when the job is cancelled before `up`
   started: `build --no-cache` alone recreates no container).
 
-  A refusal after the action already changed something (an update's
-  fast-forward, a switch, a compose pull or a `build --no-cache` before the
-  `up` was refused) says what: "Changed before this refusal: \<repo>: the
-  checkout was fast-forwarded to \<commit>; no container was pulled, built or
-  recreated" (or "no container was recreated" after a pull or build). The
-  CLI and the console show the same text, and the dashboard is refreshed.
+  A refusal after the action already changed something (a check's fetches
+  and the status snapshot it saved, with any assumed build records, say
+  before `controllerd pull`'s first check was followed by a refused pull; a
+  repo's fetch before an update or switch; an update's fast-forward, a
+  switch, a compose pull or a `build --no-cache` before the `up` was
+  refused) says what: "Changed before this refusal: \<repo>: the checkout
+  was fast-forwarded to \<commit>; no container was pulled, built or
+  recreated" (or "no container was recreated" after a pull or build;
+  "fetched \<n> repo(s) from origin and saved the status snapshot; no
+  checkout moved; nothing was pulled, built or recreated" after a check).
+  The CLI and the console show the same text, and the dashboard is
+  refreshed.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the
