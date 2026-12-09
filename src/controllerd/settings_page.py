@@ -43,10 +43,12 @@ LABELS = {
 # puts the provider, base URL and a suggested model in the form (nothing is
 # saved until Save, through the same checks as any other value). Models are
 # the services' small, fast ones, picked to answer within the request's token
-# cap: no model that thinks at length by default (DeepSeek, Groq's gpt-oss),
+# cap: over the OpenAI-compatible API (800 tokens) no model that thinks at
+# length by default (DeepSeek, Groq's gpt-oss, Claude 5.5 through OpenRouter),
 # whose thinking would eat the cap and cut the answer short. OpenAI's
 # reasoning models are fine: the 400 they answer the first request with
-# switches to the reasoning form (summary.ask_model).
+# switches to the reasoning form (summary.ask_model). Anthropic requests
+# leave room for Haiku 5.5's adaptive thinking (summary._request_for).
 PRESETS = (
     {"id": "openai", "label": "OpenAI", "provider": "openai", "base_url": "",
      "model": "gpt-6-luna", "keys": "https://platform.openai.com/api-keys"},
@@ -61,7 +63,7 @@ PRESETS = (
      "model": "grok-4.20-0309-non-reasoning", "keys": "https://console.x.ai"},
     {"id": "openrouter", "label": "OpenRouter (many models, one key)", "provider": "openai",
      "base_url": "https://openrouter.ai/api/v1",
-     "model": "anthropic/claude-haiku-5.5", "keys": "https://openrouter.ai/settings/keys"},
+     "model": "google/gemini-3.5-flash-lite", "keys": "https://openrouter.ai/settings/keys"},
 )
 
 

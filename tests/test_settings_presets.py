@@ -218,6 +218,37 @@ def test_fill_in_without_a_usable_key_asks_for_one():
     assert out["openai"]["action"] == "set" and out["openai"]["keyHidden"] is False
 
 
+def test_r1_a_key_typed_for_one_service_isnt_carried_to_another():
+    """(r1) Fill in Gemini, type its key, then Fill in OpenAI: the Gemini key
+    is cleared, not saved as the OpenAI one."""
+    out = run_js("""
+      els.ai_preset.value = "gemini"; els["preset-fill"].dispatchEvent(new Event("click"));
+      els.ai_api_key.value = "gemini-key";
+      els.ai_preset.value = "openai"; els["preset-fill"].dispatchEvent(new Event("click"));
+      snap("openai");
+      out.key = els.ai_api_key.value;
+      els.ai_preset.value = "mistral"; els["preset-fill"].dispatchEvent(new Event("click"));
+      els.ai_api_key.value = "mistral-key";
+      els.ai_preset.value = "xai"; els["preset-fill"].dispatchEvent(new Event("click"));
+      snap("xai");
+      out.key2 = els.ai_api_key.value;
+    """)
+    assert out["key"] == "" and out["openai"]["action"] == "keep"
+    assert out["key2"] == "" and out["xai"]["action"] == "set" and out["xai"]["focused"] == "ai_api_key"
+
+
+def test_r1_the_note_doesnt_promise_a_key_the_form_drops():
+    """(r1) "No key" chosen, then Fill in for the key's own server: the note
+    mustn't say the current key stays."""
+    out = run_js("""
+      check(radios[2]);
+      els.ai_preset.value = "openai"; els["preset-fill"].dispatchEvent(new Event("click"));
+      snap("none");
+    """)
+    assert out["none"]["action"] == "none"
+    assert "key stays" not in out["none"]["note"] and "Check the API key choice" in out["none"]["note"]
+
+
 def test_fill_in_keeps_a_key_typed_already():
     out = run_js("""
       check(radios[1]); els.ai_api_key.value = "typed";

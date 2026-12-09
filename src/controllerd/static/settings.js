@@ -57,6 +57,10 @@
     presetFill.addEventListener("click", () => {
       const p = presets.find((x) => x.id === presetSelect.value);
       if (!p) return;
+      // A key typed for the old provider or base URL isn't for this one:
+      // it's cleared, never carried to the new server.
+      const moved = provider.value !== p.provider || baseUrl.value.trim().replace(/\/+$/, "") !== p.base_url;
+      if (moved) keyInput.value = "";
       provider.value = p.provider;
       provider.dispatchEvent(new Event("change"));
       baseUrl.value = p.base_url;
@@ -68,6 +72,8 @@
       if (newKey && setRadio && !setRadio.checked) {
         setRadio.checked = true;
         syncKey();
+      } else if (newKey && setRadio) {
+        keyInput.focus();
       } else if (!newKey && setRadio && setRadio.checked && !keyInput.value && keepRadio) {
         // Back on the key's own server (after filling in another one): keep it.
         keepRadio.checked = true;
@@ -82,8 +88,10 @@
           a.rel = "noopener noreferrer";
           a.textContent = p.keys.replace(/^https:\/\//, "");
           presetNote.append("Enter its API key below (get one at ", a, "), then Save.");
-        } else {
+        } else if (keyAction() === "keep") {
           presetNote.append("The current key stays. Save to use it.");
+        } else {
+          presetNote.append("Check the API key choice below, then Save.");
         }
       }
     });

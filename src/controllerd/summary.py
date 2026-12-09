@@ -246,7 +246,10 @@ def _request_for(settings: Settings, text: str, reasoning: bool = False) -> Tupl
         headers["anthropic-version"] = ANTHROPIC_VERSION
         # No temperature: Claude 4.7 and later refuse any non-default one
         # (400), and API version 2026-10-21 removes it for every model.
-        body = {"model": settings.ai_model, "max_tokens": MAX_TOKENS, "system": SYSTEM,
+        # The reasoning cap: Claude Haiku 5.5 and later think adaptively by
+        # default, and thinking counts against max_tokens (at 800 it can stop
+        # before any text). Only the tokens generated are billed.
+        body = {"model": settings.ai_model, "max_tokens": MAX_REASONING_TOKENS, "system": SYSTEM,
                 "messages": [{"role": "user", "content": user}]}
         return base + "/messages", headers, json.dumps(body).encode()
     if settings.ai_api_key:

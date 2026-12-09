@@ -236,11 +236,14 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   (`claude-haiku-5-5`), Google Gemini (`gemini-3.5-flash-lite` through its
   OpenAI-compatible API), Mistral (`mistral-small-latest`), xAI
   (`grok-4.20-0309-non-reasoning`) and OpenRouter
-  (`anthropic/claude-haiku-5.5`), and links to the service's API key page.
+  (`google/gemini-3.5-flash-lite`), and links to the service's API key page.
   It only fills the form: check the model, enter the key, then Save. Going to
-  another server asks for its key, as above. Models that think at length by
-  default (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts
-  against the answer's token cap and can cut the summary short. Any other
+  another server asks for its key (and clears one typed for the old server),
+  as above. Models that think at length by default over the OpenAI-compatible
+  API (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts against
+  the answer's 800-token cap there and can cut the summary short. Anthropic
+  requests allow 4,000 tokens, since Claude Haiku 5.5 and later think
+  adaptively by default (only the tokens generated are billed). Any other
   OpenAI-compatible service still works with its base URL and model typed in.
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
