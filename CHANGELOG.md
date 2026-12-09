@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/zarmstrong/controllerd/compare/v0.3.0...v0.4.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* the default isolated mode refuses pull/build/recreate until CONTROLLERD_COMPOSE_FILES is set; set CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep the previous behaviour.
+
+### Features
+
+* **console:** fill in the Settings page for popular AI services ([#21](https://github.com/zarmstrong/controllerd/issues/21)) ([b725218](https://github.com/zarmstrong/controllerd/commit/b725218962145e111be61533b59471d7e4955c3a))
+
+
+### Bug Fixes
+
+* bind the Compose target and environment ([#20](https://github.com/zarmstrong/controllerd/issues/20)) ([06efef6](https://github.com/zarmstrong/controllerd/commit/06efef6a208b8e41868f95eb4d602dd68288d620))
+
 ## [0.3.0](https://github.com/zarmstrong/controllerd/compare/v0.2.0...v0.3.0) (2026-12-09)
 
 
