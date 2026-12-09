@@ -186,6 +186,29 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
     missing = [LABELS[n] for n in EDITABLE if n != "ai_api_key" and n not in form]
     if missing or "ai_api_key_action" not in form:
         raise Invalid("Send every setting (missing: " + ", ".join(missing + ["API key choice"] * ("ai_api_key_action" not in form)) + ")")
+    wanted, store_key, key_for, candidate = _resolve(settings, form)
+    # A key goes only where it was entered for. Anywhere else needs it
+    # entered again (in steps too: no key and a new URL, then "use the .env
+    # key", is refused as well).
+    new = endpoint(candidate)
+    if wanted["ai_api_key"] and key_for != new:
+        raise Invalid(f"Requests would go to {new}, but the API key is for {key_for or 'another server'}: "
+                      "enter the API key for it again (a key isn't sent to a server it wasn't entered for), "
+                      "or choose no key")
+
+    # Saved: what differs from .env; the key (and the server it's for)
+    # whenever it was entered here, even if it's the .env one. The rest
+    # follows .env.
+    env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
+    values = {name: value for name, value in wanted.items() if name != "ai_api_key" and value != env.get(name)}
+    if store_key:
+        values["ai_api_key"] = wanted["ai_api_key"]
+    return values, (key_for if values.get("ai_api_key") else "")
+
+
+def _resolve(settings: Settings, form: dict) -> Tuple[Dict[str, object], bool, str, Settings]:
+    """The form's values (checked), whether the key is to be saved, the
+    endpoint the key is for and the settings they make. Raises Invalid."""
     env = settings.env_values or {name: getattr(settings, name) for name in EDITABLE}
     env_settings = copy.copy(settings)
     env_settings.__dict__.update(env)
@@ -232,24 +255,36 @@ def parse(settings: Settings, form: dict) -> Tuple[Dict[str, object], str]:
         if bad:
             raise Invalid(bad.replace("CONTROLLERD_AI_BASE_URL", "The base URL")
                           .replace("CONTROLLERD_AI_API_KEY", "the API key field"))
-    # A key goes only where it was entered for. Anywhere else needs it
-    # entered again (in steps too: no key and a new URL, then "use the .env
-    # key", is refused as well).
-    new = endpoint(candidate)
     if action == "set":
-        key_for = new
-    if wanted["ai_api_key"] and key_for != new:
-        raise Invalid(f"Requests would go to {new}, but the API key is for {key_for or 'another server'}: "
-                      "enter the API key for it again (a key isn't sent to a server it wasn't entered for), "
-                      "or choose no key")
+        key_for = endpoint(candidate)  # a key entered now is for where the form points
+    return wanted, store_key, key_for, candidate
 
-    # Saved: what differs from .env; the key (and the server it's for)
-    # whenever it was entered here, even if it's the .env one. The rest
-    # follows .env.
-    values = {name: value for name, value in wanted.items() if name != "ai_api_key" and value != env.get(name)}
-    if store_key:
-        values["ai_api_key"] = wanted["ai_api_key"]
-    return values, (key_for if values.get("ai_api_key") else "")
+
+# What "Load models" takes from the form; the rest of the settings don't
+# change which models a server lists.
+LISTING_FIELDS = ("ai_provider", "ai_base_url", "ai_api_key_action", "ai_api_key")
+
+
+def for_listing(settings: Settings, form: dict) -> Tuple[Settings, bool]:
+    """The settings to ask for the model list with, from the page's form as
+    it stands (nothing is saved), and whether a key was left out. The key
+    follows Save's rule: it's sent only to the server it was entered for,
+    so a key entered for another server is left out (the list is asked for
+    with no key) instead of refused. Raises Invalid."""
+    if not isinstance(form, dict):
+        raise Invalid("Send the settings as a JSON object")
+    if "ai_api_key_action" not in form:
+        raise Invalid("Send the API key choice")
+    now = summary.current(settings)
+    # The fields a list doesn't depend on: as they are now (only checked by
+    # Save), so an unfinished Model or per-check field can't block the list.
+    full = {"ai_model": "", "ai_auto": False, "ai_summarize_repos": False, "ai_max_per_check": 0}
+    full.update({name: form.get(name, "") for name in LISTING_FIELDS if name in form or name != "ai_api_key"})
+    _wanted, _store_key, key_for, candidate = _resolve(now, full)
+    dropped = False
+    if candidate.ai_api_key and key_for != endpoint(candidate):
+        candidate.ai_api_key, dropped = "", True
+    return candidate, dropped
 
 
 def save(settings: Settings, store, form: dict, user: str) -> List[str]:

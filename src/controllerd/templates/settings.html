@@ -83,8 +83,13 @@
 
       <div class="set-field">
         <label for="ai_model">Model</label>
-        <input id="ai_model" name="ai_model" value="{{ F.ai_model.value }}" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4o-mini">
-        <p class="hint">Empty turns AI summaries off.</p>
+        <div class="set-preset-row">
+          <input id="ai_model" name="ai_model" value="{{ F.ai_model.value }}" autocomplete="off" spellcheck="false" placeholder="e.g. gpt-4o-mini">
+          <button type="button" class="btn btn-sm" id="models-load"
+                  title="Ask the server the fields above point at which models it offers (with the key, if it's for that server). Nothing is saved.">{{ icon("download") }}<span>Load models</span></button>
+        </div>
+        <select id="ai_model_pick" aria-label="Models the server offers" hidden></select>
+        <p class="hint" id="models-note" role="status">Empty turns AI summaries off. Load models lists the ones the server offers.</p>
         {{ origin(dict(F.ai_model, name="ai_model", env_text=F.ai_model.env), F.ai_model.env or "empty") }}
       </div>
 

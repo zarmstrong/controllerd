@@ -248,6 +248,15 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   requests allow 4,000 tokens, since Claude Haiku 5.5 and later think
   adaptively by default (only the tokens generated are billed). Any other
   OpenAI-compatible service still works with its base URL and model typed in.
+- **Load models:** next to the Model field, it asks the server the form
+  points at now (provider, base URL and key choice, saved or not) for the
+  models it offers (`GET <base URL>/models`, paged for Anthropic) and lists
+  them in a picker; picking one puts it in the Model field, which stays free
+  text. Nothing is saved, and only that request is sent. The key follows
+  Save's rule: a key typed now goes to the form's server, and a saved or
+  `.env` key only to the server it was entered for. For any other server the
+  list is asked for with no key, and the page says so (the server's 401 shows
+  if it needs one). At most 1,000 models are listed.
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);

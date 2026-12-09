@@ -26,7 +26,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from . import engine, images
-from .config import PROVIDERS, Settings, saved_state  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
+from .config import MAX_TEXT, PROVIDERS, Settings, clean_text, saved_state  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
 from .procs import Cancelled, CancelToken
 from .store import Busy
 from . import registry
@@ -377,10 +377,113 @@ def ask_model(settings: Settings, text: str, cancel: Optional[CancelToken] = Non
     return parse_answer(_answer_text(settings.ai_provider, data))
 
 
+# -- the models an API offers (the Settings page's "Load models") ---------------------
+MODELS_DEADLINE = 20.0  # seconds for the whole list, every page included
+MAX_MODELS = 1000  # models listed; the rest are left out (and said to be)
+MAX_MODEL_PAGES = 5  # Anthropic pages of up to 1000 each
+MAX_MODELS_ANSWER = 8 * 1024 * 1024  # bytes per page (OpenRouter's list is large)
+
+
+def _model_entries(data) -> list:
+    if isinstance(data, list):
+        return data  # a bare list (some local servers)
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) and isinstance(data, dict) and isinstance(data.get("models"), list):
+        items = data["models"]  # a few compatible servers answer {"models": [...]}
+    return items if isinstance(items, list) else []
+
+
+def _model_name(value) -> str:
+    """A model id or display name as the page may show it, or ""."""
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if not value or len(value) > MAX_TEXT or re.search(r"[\x00-\x1f\x7f]", value) or not clean_text(value):
+        return ""  # what the Settings page couldn't save as the model anyway
+    return value
+
+
+def list_models(settings: Settings, cancel: Optional[CancelToken] = None,
+                deadline: float = MODELS_DEADLINE) -> dict:
+    """The models the configured API offers: {"models": [{"id", "name"}],
+    "more": bool}, sorted by id, "more" when some were left out. Only the
+    API's own list is asked for (GET <base>/models), with the key (if any)
+    in its headers: nothing else is sent. Raises SummaryError (a message
+    that never holds the key or the URL's path), or Cancelled."""
+    settings = copy.copy(settings)
+    if problem(settings):
+        raise SummaryError(problem(settings))
+    base = base_url(settings)
+    host = urllib.parse.urlsplit(base).hostname or "?"
+    headers = {"Accept": "application/json"}
+    anthropic = settings.ai_provider == "anthropic"
+    if anthropic:
+        headers["anthropic-version"] = ANTHROPIC_VERSION
+        if settings.ai_api_key:
+            headers["x-api-key"] = settings.ai_api_key
+    elif settings.ai_api_key:
+        headers["Authorization"] = f"Bearer {settings.ai_api_key}"
+    give_up = time.monotonic() + deadline
+    found: Dict[str, str] = {}
+    more = False
+    after = ""
+    for page in range(MAX_MODEL_PAGES if anthropic else 1):
+        url = base + "/models"
+        if anthropic:
+            url += "?limit=1000" + ("&after_id=" + urllib.parse.quote(after, safe="") if after else "")
+        left = give_up - time.monotonic()
+        if left < 1:
+            raise SummaryError(f"{host}: no complete list within {deadline:.0f}s")
+        try:
+            resp = registry._request(url, headers=headers, cancel=cancel, max_body=MAX_MODELS_ANSWER,
+                                     deadline=left, timeout=left)
+        except RegistryError as exc:
+            raise SummaryError(_scrub(str(exc), settings)) from None
+        if resp.status != 200:
+            raise SummaryError(f"{host}: HTTP {resp.status}{_api_error(resp.body, settings)}")
+        try:
+            data = json.loads(resp.body.decode("utf-8", "replace"))
+        except ValueError:
+            raise SummaryError(f"{host}: the answer isn't JSON") from None
+        if not isinstance(data, (dict, list)):
+            raise SummaryError(f"{host}: unexpected answer")
+        entries = _model_entries(data)
+        for item in entries:
+            if isinstance(item, str):
+                item = {"id": item}
+            if not isinstance(item, dict):
+                continue
+            model_id = _model_name(item.get("id"))
+            if not model_id or model_id in found:
+                continue
+            if len(found) >= MAX_MODELS:
+                more = True
+                break
+            name = _model_name(item.get("display_name") or item.get("name"))
+            found[model_id] = name if name and name != model_id else ""
+        after = data.get("last_id") if isinstance(data, dict) else None
+        if more or not anthropic or not (isinstance(data, dict) and data.get("has_more")):
+            break
+        if not isinstance(after, str) or not after:
+            break
+        if page == MAX_MODEL_PAGES - 1:
+            more = True
+    models = [{"id": k, "name": v} for k, v in sorted(found.items(), key=lambda kv: kv[0].lower())]
+    return {"models": models, "more": more}
+
+
 def _scrub(text: str, settings: Settings) -> str:
-    if settings.ai_api_key:
-        text = text.replace(settings.ai_api_key, "<key>")
-    return text
+    """text without the key, nor the base URL or its path (which may hold
+    a token): a server may echo any of them back in its error message. One
+    pass, longest first, so a key inside the path can't hide the rest of it."""
+    base = base_url(settings)
+    secrets = {settings.ai_api_key: "<key>", base: "<base URL>",
+               urllib.parse.urlsplit(base).path.rstrip("/"): "<path>"}
+    secrets = {k: v for k, v in secrets.items() if k and k != "/"}
+    if not secrets:
+        return text
+    pattern = "|".join(re.escape(k) for k in sorted(secrets, key=len, reverse=True))
+    return re.sub(pattern, lambda m: secrets[m.group(0)], text)
 
 
 def _api_error(body: bytes, settings: Settings) -> str:
