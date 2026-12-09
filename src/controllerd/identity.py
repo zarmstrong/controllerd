@@ -17,7 +17,11 @@ How it is found:
 2. Without one, in a container (CONTROLLERD_IN_CONTAINER=1 or /.dockerenv):
    the hostname as a candidate, corroborated by the inspected container's
    hostname, its endpoint addresses (all of them this process's own) and its
-   mounts (all of them mount points here).
+   mounts (all of them mount points here). Only when the policy's Docker
+   endpoint is this host's unix socket (local_endpoint): a daemon elsewhere
+   (a tcp:// or ssh:// DOCKER_HOST, another context) can run a clone of this
+   deployment with the same hostname, addresses and mounts. Otherwise an
+   identity without a runtime ID is unverified.
 3. Outside a container (the host CLI): identity "none". Not an error; what
    needs an identity (a compose selector) is then simply not verified.
 
@@ -46,7 +50,7 @@ import os
 import re
 import socket
 from dataclasses import dataclass, field
-from typing import Callable, FrozenSet, List, Optional, Sequence, Tuple
+from typing import Callable, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 MOUNTINFO = "/proc/self/mountinfo"
 FIB_TRIE = "/proc/net/fib_trie"
@@ -293,6 +297,74 @@ def _real(local: Local, path: str) -> str:
         return path
 
 
+_CONFIG_MAX = 4 * 1024 * 1024  # bytes of the docker config file read
+
+
+def local_endpoint(env: Mapping[str, str], cwd: str) -> str:
+    """Why the docker CLI, run in cwd with env, may talk to a daemon other
+    than this host's over a unix socket; '' when it doesn't. The CLI's own
+    precedence: DOCKER_HOST (when set, the context is ignored), then
+    DOCKER_CONTEXT, then the docker config's currentContext
+    ($DOCKER_CONFIG/config.json, relative to cwd; default ~/.docker); no
+    context, or "default", is the unix socket. Anything it can't tell is
+    not local. Reads one small file."""
+    host = env.get("DOCKER_HOST") or ""
+    if host:
+        return "" if host.startswith("unix://") else "DOCKER_HOST is not a unix socket"
+    context = env.get("DOCKER_CONTEXT") or ""
+    if context:
+        return "" if context == "default" else "DOCKER_CONTEXT selects another Docker context"
+    config_dir = env.get("DOCKER_CONFIG") or ""
+    if config_dir:
+        path = os.path.join(cwd, config_dir, "config.json")  # an absolute one replaces cwd
+    else:
+        home = env.get("HOME") or ""
+        if not home:  # the CLI then asks the user database
+            try:
+                import pwd
+
+                home = pwd.getpwuid(os.getuid()).pw_dir
+            except (ImportError, KeyError, OSError):
+                return "the docker config directory is unknown (no HOME)"
+        path = os.path.join(home, ".docker", "config.json")
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(_CONFIG_MAX + 1)
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return "the docker config file can't be read"
+    try:
+        data = json.loads(raw) if len(raw) <= _CONFIG_MAX else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return "the docker config file isn't a JSON object"
+    if data.get("currentContext") in (None, "", "default"):
+        return ""
+    return "the docker config selects another Docker context"
+
+
+def policy_endpoint(settings) -> str:
+    """local_endpoint() for the Compose policy's environment and directory
+    (dockerctl.Docker.from_settings, as every docker command runs)."""
+    if settings is None:
+        return "the Docker endpoint is unknown"
+    try:
+        from .dockerctl import Docker
+
+        docker = Docker.from_settings(settings)
+        return local_endpoint(docker.env(), docker.compose_dir)
+    except Exception as exc:  # noqa: BLE001 - unknown: treated as not local
+        return f"the Docker endpoint can't be determined ({type(exc).__name__})"
+
+
+def remote_reason(endpoint: Optional[str]) -> str:
+    """The reason an identity found by hostname is unverified (endpoint: as for verify)."""
+    return ("no runtime ID in /proc/self/mountinfo, and a container found by hostname is only trusted through "
+            f"this host's Docker socket: {endpoint or 'the Docker endpoint was not checked'}")
+
+
 def _pick(items: Sequence[dict], local: Local) -> Tuple[Optional[dict], str]:
     """The inspected item that is this process's container, or (None, why)."""
     if local.runtime_id:
@@ -307,9 +379,12 @@ def _pick(items: Sequence[dict], local: Local) -> Tuple[Optional[dict], str]:
     return found[0], ""
 
 
-def verify(items: Sequence[dict], local: Local) -> IdentityResult:
+def verify(items: Sequence[dict], local: Local, endpoint: Optional[str] = None) -> IdentityResult:
     """Verify this process's container from `docker inspect` items (which
-    may hold other containers too). Never raises on bad data."""
+    may hold other containers too). Never raises on bad data. endpoint:
+    local_endpoint()'s answer for the daemon the items came from ('' = this
+    host's unix socket); without a runtime ID only that one is accepted
+    (None: not checked, so refused)."""
     if local.outside:
         return IdentityResult(NONE, reason="not running in a container")
     if len(local.runtime_ids) > 1:
@@ -338,7 +413,10 @@ def verify(items: Sequence[dict], local: Local) -> IdentityResult:
     endpoints = endpoints_of(item)
     if not local.runtime_id:
         # Found by hostname only: corroborated by its addresses (all of them
-        # ours) and its mounts (checked above).
+        # ours) and its mounts (checked above), which a clone of this
+        # deployment on another daemon can match too.
+        if endpoint is None or endpoint:
+            return IdentityResult(UNVERIFIED, reason=remote_reason(endpoint))
         addresses = frozenset().union(*(e.addresses for e in endpoints)) if endpoints else frozenset()
         if not addresses or not addresses <= local.addresses:
             return IdentityResult(UNVERIFIED, reason="the container found by hostname has addresses this "
@@ -395,6 +473,9 @@ def resolve(settings, query: Optional[Query] = None, local: Optional[Local] = No
     ref = local.inspect_ref()
     if not ref:
         return verify([], local)  # the reason (ambiguous mounts)
+    endpoint = "" if local.runtime_id else policy_endpoint(settings)
+    if endpoint:
+        return IdentityResult(UNVERIFIED, reason=remote_reason(endpoint))
     if query is None:
         from .dockerctl import Docker
 
@@ -406,8 +487,8 @@ def resolve(settings, query: Optional[Query] = None, local: Optional[Local] = No
     items, why = parse_inspect(res)
     if items is None:
         return IdentityResult(UNVERIFIED, reason=why)
-    return verify(items, local)
+    return verify(items, local, endpoint)
 
 
 __all__ = ["CONSOLE", "HELPER", "IdentityResult", "Local", "NONE", "ONEOFF", "SelfIdentity", "UNVERIFIED",
-           "VERIFIED", "read_local", "resolve", "runtime_ids", "verify"]
+           "VERIFIED", "local_endpoint", "policy_endpoint", "read_local", "resolve", "runtime_ids", "verify"]

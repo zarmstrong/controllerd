@@ -280,6 +280,11 @@ class ProxyTrust:
         ref = local.inspect_ref()
         if not ref:
             return Verdict(False, reason=identity.verify([], local).reason or "the console's identity is unknown")
+        # Found by hostname only: trusted through this host's Docker socket alone.
+        endpoint = "" if local.runtime_id else identity.policy_endpoint(self._settings)
+        if endpoint:
+            return Verdict(False, reason=f"the console's identity is {identity.UNVERIFIED}: "
+                                         f"{identity.remote_reason(endpoint)}")
         res = self._docker(batch, self._ps_args())
         if res is None or res.returncode == 124:
             return Verdict(False, reason=f"docker ps took longer than {DEADLINE:g}s")
@@ -299,7 +304,7 @@ class ProxyTrust:
         items, why = identity.parse_inspect(res, asked_optional=candidates)
         if items is None:
             return Verdict(False, reason=why)
-        me = identity.verify(items, local)
+        me = identity.verify(items, local, endpoint)
         if not me.verified:
             return Verdict(False, reason=f"the console's identity is {me.state}: {me.reason}")
         trusted = set()

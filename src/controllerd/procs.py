@@ -55,6 +55,39 @@ def stop_group(proc: subprocess.Popen, grace: float = GRACE, unwinding: bool = F
         _stop_group(proc, grace)
 
 
+def _exited(proc: subprocess.Popen) -> bool:
+    """Whether proc's leader has exited, *without* reaping it: an unreaped
+    (zombie) leader keeps its pid, and the group id with it, from being
+    reused, so the group can still be signalled safely afterwards."""
+    if proc.returncode is not None:
+        return True
+    waitid = getattr(os, "waitid", None)
+    if waitid is None:  # no waitid: poll() reaps, the best there is
+        return proc.poll() is not None
+    try:
+        return waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:  # reaped meanwhile (another thread's wait)
+        return True
+
+
+def _kill_unreaped(proc: subprocess.Popen, sig: int) -> bool:
+    """Signal proc's group only if its leader hasn't been reaped (then its
+    pid, the group id, may belong to an unrelated process). Popen reaps only
+    under its _waitpid_lock, so holding it makes the check and the signal
+    one step; when another thread holds it (blocked in wait() on a leader
+    still running), the returncode check alone. True if signalled."""
+    lock = getattr(proc, "_waitpid_lock", None)
+    held = lock is not None and lock.acquire(timeout=0.2)
+    try:
+        if proc.returncode is not None:
+            return False
+        _signal_group(proc.pid, sig)
+        return True
+    finally:
+        if held:
+            lock.release()
+
+
 def _stop_group(proc: subprocess.Popen, grace: float) -> None:
     pgid = proc.pid  # start_new_session=True makes the leader's pid the group id
     _signal_group(pgid, signal.SIGTERM)
@@ -70,7 +103,9 @@ def _stop_group(proc: subprocess.Popen, grace: float) -> None:
     except subprocess.TimeoutExpired:
         pass
     # The leader may have exited first; descendants still holding the group
-    # get the same treatment.
+    # get the same treatment. Right after the reap, never later: while any of
+    # them lives the group id can't be reused, and once none does this finds
+    # nothing (wait_stopped and a later cancel skip reaped commands).
     if _group_alive(pgid):
         _signal_group(pgid, signal.SIGKILL)
 
@@ -114,30 +149,43 @@ class CancelToken:
     def _stop(self, proc: subprocess.Popen) -> None:
         # Escalates to SIGKILL in the background, so a command that ignores
         # SIGTERM still ends (and the reader loop with it).
-        t = threading.Thread(target=stop_group, args=(proc, self.grace), daemon=True)
+        t = threading.Thread(target=_stop_unreaped, args=(proc, self.grace), daemon=True)
         with self._lock:
             self._stops.append((t, proc))
         t.start()
 
     def wait_stopped(self, deadline: float) -> bool:
         """Wait (until the time.monotonic() deadline) for the stops cancel()
-        started, then SIGKILL any of their process groups still alive. The
-        stops run on daemon threads, which the interpreter doesn't wait for:
-        a caller about to exit calls this, or a command that ignores SIGTERM
-        outlives it. True when every group is gone."""
+        started, then SIGKILL the group of any of their commands still
+        running. The stops run on daemon threads, which the interpreter
+        doesn't wait for: a caller about to exit calls this, or a command
+        that ignores SIGTERM outlives it. A command already reaped (by its
+        stop or its runner, which also stopped what was left in its group)
+        is never signalled: its pid may belong to an unrelated process by
+        now. True when no command was left running."""
         with self._lock:
             stops = list(self._stops)
-        for t, _proc in stops:
+        gone = True
+        for t, proc in stops:
+            if proc.poll() is not None:
+                continue  # reaped
             try:
                 t.join(max(0.0, deadline - time.monotonic()))
             except RuntimeError:  # never started (no thread to be had): killed below
                 pass
-        gone = True
-        for _t, proc in stops:
-            if _group_alive(proc.pid):
-                _signal_group(proc.pid, signal.SIGKILL)
+            if proc.poll() is not None:
+                continue
+            if _kill_unreaped(proc, signal.SIGKILL):
                 gone = False
         return gone
+
+
+def _stop_unreaped(proc: subprocess.Popen, grace: float) -> None:
+    """A cancel's stop: only for a command not reaped yet. One its runner
+    already reaped is the runner's to finish (it stops what is left in the
+    group right after reaping); its pid may be reused by now."""
+    if proc.returncode is None:
+        stop_group(proc, grace)
 
 
 def base_env(source: Optional[Mapping[str, str]] = None) -> dict:
@@ -338,7 +386,9 @@ def _communicate(proc: subprocess.Popen, timeout: Optional[float], partial: dict
                 else:
                     open_fds.discard(fd)
             now = time.monotonic()
-            if exited_at is None and proc.poll() is not None:
+            # Not reaped until the drain is over: the caller's check for
+            # leftovers in the group then follows the reap at once.
+            if exited_at is None and _exited(proc):
                 exited_at = now
             if exited_at is not None and now - exited_at >= DRAIN:
                 stop_pipe_holders(open_fds)
@@ -386,16 +436,23 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
                 time.sleep(0.05)
                 continue
             attempt += 1
+            # Not our children: once one exits, its parent reaps it and the
+            # pid can be reused. Each is signalled only while it is the same
+            # process (pid and start time) the scan found.
+            seen = {pid: _incarnation(pid) for pid in holders}
+            seen = {pid: start for pid, start in seen.items() if start is not None}
             for sig in (signal.SIGTERM, signal.SIGKILL):
-                for pid in holders:
+                for pid, start in seen.items():
+                    if _incarnation(pid) != start:
+                        continue
                     try:
                         os.kill(pid, sig)
                     except ProcessLookupError:
                         pass
                 end = time.monotonic() + (grace if attempt == 1 else 1.0)
-                while time.monotonic() < end and any(_alive(pid) for pid in holders):
+                while time.monotonic() < end and any(_incarnation(pid) == start for pid, start in seen.items()):
                     time.sleep(0.05)
-                if not any(_alive(pid) for pid in holders):
+                if not any(_incarnation(pid) == start for pid, start in seen.items()):
                     break
 
 
@@ -471,6 +528,20 @@ def _alive(pid: int) -> bool:
         return False
 
 
+def _incarnation(pid: int) -> Optional[str]:
+    """The start time of the running (not zombie) process pid (proc(5)
+    field 22), which tells it apart from a later process given the same
+    pid; None when there is none."""
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            fields = fh.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return None
+    if len(fields) < 20 or fields[0] in ("Z", "X"):
+        return None
+    return fields[19]
+
+
 def _close_pipes(proc: subprocess.Popen) -> None:
     for pipe in (proc.stdout, proc.stderr):
         if pipe is not None and not pipe.closed:
@@ -517,7 +588,7 @@ def _stream_lines(proc: subprocess.Popen, log: LogFn) -> None:
             if not chunk:
                 break
             pending = emit(pending + decoder.decode(chunk), final=False)
-        if exited_at is None and proc.poll() is not None:
+        if exited_at is None and _exited(proc):  # not reaped yet: see _communicate
             exited_at = time.monotonic()
         if exited_at is not None and time.monotonic() - exited_at >= DRAIN:
             stop_pipe_holders([fd])

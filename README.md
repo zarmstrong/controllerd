@@ -406,7 +406,15 @@ Docker queries (`docker ps`, then one `docker inspect` of the candidates and
 the console's own container, in the Compose policy's environment and
 directory; see "Compose target and environment"): the console verifies its
 own container first (by the container ID in `/proc/self/mountinfo`:
-running, same hostname, same mounts) and then that exactly one eligible
+running, same hostname, same mounts; when mountinfo names no container, a
+container found by the console's hostname, with all of its addresses and
+mounts the console's own, is accepted only when that Docker endpoint is
+this host's unix socket: `DOCKER_HOST` unset or `unix://...`, and, with no
+`DOCKER_HOST`, `DOCKER_CONTEXT` unset or `default` and, with neither, no
+`currentContext` other than `default` in `$DOCKER_CONFIG/config.json`
+(`~/.docker/config.json`); with any other endpoint, which could be another
+daemon running a copy of this deployment, the console's identity is
+unverified) and then that exactly one eligible
 proxy container runs and that both share the named network. Nothing
 successful is cached: a recreated proxy is trusted at its new address on the
 next sign-in, and its old address isn't trusted any more, whoever has it

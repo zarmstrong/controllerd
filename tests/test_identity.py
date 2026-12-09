@@ -158,11 +158,11 @@ def test_outside_a_container_is_none_and_asks_nothing(settings):
 def test_found_by_hostname_needs_its_addresses_to_be_ours():
     local = fc.local(runtime_ids=frozenset(), in_container=True)
     assert local.inspect_ref() == fc.CONSOLE_HOST
-    result = identity.verify([fc.console()], local)
+    result = identity.verify([fc.console()], local, "")  # "": this host's Docker socket
     assert result.state == identity.VERIFIED and result.identity.id == fc.CONSOLE_ID
     elsewhere = fc.local(runtime_ids=frozenset(), in_container=True, addresses=frozenset({"172.18.0.9"}))
-    assert identity.verify([fc.console()], elsewhere).state == identity.UNVERIFIED
-    assert identity.verify([fc.console(networks={})], local).state == identity.UNVERIFIED
+    assert identity.verify([fc.console()], elsewhere, "").state == identity.UNVERIFIED
+    assert identity.verify([fc.console(networks={})], local, "").state == identity.UNVERIFIED
 
 
 def test_resolve_with_a_fake_daemon():
