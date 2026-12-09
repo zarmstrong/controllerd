@@ -221,7 +221,9 @@ def test_without_pidfds_pipe_holders_are_logged_not_signalled(monkeypatch):
         assert not log["kill"] and not log["pidfd"], log
         time.sleep(0.1)
         assert holder.poll() is None
-        assert lines and "not stopped" in lines[0], lines
+        # Round 8 rewording: says why (no pidfd) and what may happen, without
+        # claiming every holder left the group.
+        assert lines and "pidfd" in lines[0] and "outlive" in lines[0], lines
     finally:
         os.close(r)
         _kill(holder)

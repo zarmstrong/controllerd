@@ -64,8 +64,27 @@ def _exited(proc: subprocess.Popen) -> bool:
     if proc.returncode is not None:
         return True
     waitid = getattr(os, "waitid", None)
-    if waitid is None:  # no waitid (not Linux): poll() reaps; leftovers then aren't stopped
-        return proc.poll() is not None
+    if waitid is None:
+        # No waitid (macOS before Python 3.13): exit can't be seen without
+        # reaping. Hold the wait lock so the group is signalled in the same
+        # step as the reap, before anything else can reuse the ID: leftovers
+        # get one SIGKILL instead of a graceful stop, as main did, best effort.
+        with proc._waitpid_lock:
+            if proc.returncode is not None:
+                return True
+            try:
+                pid, status = os.waitpid(proc.pid, os.WNOHANG)
+            except ChildProcessError:
+                return True
+            if pid == 0:
+                return False
+            _signal_group(proc.pid, signal.SIGKILL)
+            handle_exitstatus = getattr(proc, "_handle_exitstatus", None)
+            if handle_exitstatus is not None:
+                handle_exitstatus(status)
+            else:
+                proc.returncode = os.waitstatus_to_exitcode(status)
+            return True
     try:
         return waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
     except ChildProcessError:  # reaped behind Popen's back: gone
@@ -224,11 +243,14 @@ def _leader(proc: subprocess.Popen) -> str:
 def _members_left(pgid: int) -> bool:
     """Whether a live process other than the leader is in group pgid. Only
     meaningful while the leader is unreaped (the ID is pinned). killpg(pgid,
-    0) can't tell: it counts a zombie leader. Without /proc it is all there is."""
+    0) can't tell: it counts a zombie leader. Without /proc: False."""
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return _group_alive(pgid)
+        # No /proc (macOS): killpg(pgid, 0) would count the zombie leader and
+        # make every command wait out the whole grace. Report none; the reap
+        # still SIGKILLs the group first, so leftovers don't outlive it.
+        return False
     for entry in entries:
         if not entry.isdigit() or int(entry) == pgid:
             continue
