@@ -3,7 +3,7 @@
 # compose and buildx plugins, git and ssh.
 FROM docker:29-cli AS dockercli
 
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git openssh-client ca-certificates \

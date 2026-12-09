@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.13"
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
       - name: CLI runs on a bare python3 (no third-party packages)
