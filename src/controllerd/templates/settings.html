@@ -34,6 +34,19 @@
     <div class="settings-body">
       <p class="muted">Only a compiled changelog is sent (release notes, commit subjects, versions and the project's name), never the compose file, <code>.env</code> or anything else from this host.</p>
 
+      <div class="set-field set-preset">
+        <label for="ai_preset">Fill in for a service</label>
+        <div class="set-preset-row">
+          <select id="ai_preset" data-presets='{{ s.presets|tojson }}' data-endpoint="{{ s.endpoint }}" data-has-key="{{ '1' if s.key_usable else '' }}">
+            <option value="">Choose a service…</option>
+            {% for p in s.presets %}<option value="{{ p.id }}"{% if s.preset == p.id %} selected{% endif %}>{{ p.label }}</option>{% endfor %}
+          </select>
+          <button type="button" class="btn btn-sm" id="preset-fill"
+                  title="Put the chosen service's provider, base URL and suggested model in the fields below. Nothing is saved until you click Save.">{{ icon("download") }}<span class="btn-text"><span>Fill in</span><small>provider, URL &amp; model</small></span></button>
+        </div>
+        <p class="hint" id="preset-note">Fills in the provider, base URL and a suggested model. Check them, enter the service's API key, then Save.</p>
+      </div>
+
       <div class="set-field">
         <label for="ai_provider">Provider</label>
         <select id="ai_provider" name="ai_provider" data-urls='{{ s.provider_urls|tojson }}'>

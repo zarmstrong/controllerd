@@ -38,7 +38,11 @@ PROMPT_VERSION = "4"  # part of the cache key: a new prompt summarizes again
 ANTHROPIC_VERSION = "2023-06-01"
 MAX_INPUT = 24000  # characters of changelog sent (about 6k tokens)
 MAX_TOKENS = 800  # of the answer
-MAX_REASONING_TOKENS = 4000  # the answer and a reasoning model's thinking
+# The answer and a reasoning model's thinking, for OpenAI's reasoning models:
+# OpenAI advises reserving at least 25,000 (thinking can use it up before any
+# visible output). Only the tokens generated are billed.
+MAX_REASONING_TOKENS = 25000
+ANTHROPIC_MAX_TOKENS = 4000  # the answer and Claude's adaptive thinking
 DEADLINE = 120.0  # seconds for one request, the answer included
 AUTO_BUDGET = 300.0  # seconds a check spends on summaries in all; the rest wait for the next
 MIN_REQUEST = 15.0  # a request with less time left than this isn't started
@@ -246,7 +250,10 @@ def _request_for(settings: Settings, text: str, reasoning: bool = False) -> Tupl
         headers["anthropic-version"] = ANTHROPIC_VERSION
         # No temperature: Claude 4.7 and later refuse any non-default one
         # (400), and API version 2026-10-21 removes it for every model.
-        body = {"model": settings.ai_model, "max_tokens": MAX_TOKENS, "system": SYSTEM,
+        # The reasoning cap: Claude Haiku 5.5 and later think adaptively by
+        # default, and thinking counts against max_tokens (at 800 it can stop
+        # before any text). Only the tokens generated are billed.
+        body = {"model": settings.ai_model, "max_tokens": ANTHROPIC_MAX_TOKENS, "system": SYSTEM,
                 "messages": [{"role": "user", "content": user}]}
         return base + "/messages", headers, json.dumps(body).encode()
     if settings.ai_api_key:

@@ -39,6 +39,49 @@ LABELS = {
 }
 
 
+# Ready-made settings for popular paid AI services: the page's "Fill in"
+# puts the provider, base URL and a suggested model in the form (nothing is
+# saved until Save, through the same checks as any other value). Models are
+# the services' small, fast ones, picked to answer within the request's token
+# cap: over the OpenAI-compatible API (800 tokens) no model that thinks at
+# length by default (DeepSeek, Groq's gpt-oss, Claude 5.5 through OpenRouter),
+# whose thinking would eat the cap and cut the answer short. OpenAI's
+# reasoning models are fine: the 400 they answer the first request with
+# switches to the reasoning form (summary.ask_model). Anthropic requests
+# leave room for Haiku 5.5's adaptive thinking (summary._request_for).
+PRESETS = (
+    {"id": "openai", "label": "OpenAI", "provider": "openai", "base_url": "",
+     "model": "gpt-6-luna", "keys": "https://platform.openai.com/api-keys"},
+    {"id": "anthropic", "label": "Anthropic (Claude)", "provider": "anthropic", "base_url": "",
+     "model": "claude-haiku-5-5", "keys": "https://platform.claude.com/settings/keys"},
+    {"id": "gemini", "label": "Google Gemini", "provider": "openai",
+     "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+     "model": "gemini-3.5-flash-lite", "keys": "https://aistudio.google.com/apikey"},
+    {"id": "mistral", "label": "Mistral", "provider": "openai", "base_url": "https://api.mistral.ai/v1",
+     "model": "mistral-small-latest", "keys": "https://console.mistral.ai/api-keys"},
+    {"id": "xai", "label": "xAI (Grok)", "provider": "openai", "base_url": "https://api.x.ai/v1",
+     "model": "grok-4.20-0309-non-reasoning", "keys": "https://console.x.ai"},
+    {"id": "openrouter", "label": "OpenRouter (many models, one key)", "provider": "openai",
+     "base_url": "https://openrouter.ai/api/v1",
+     "model": "google/gemini-3.5-flash-lite", "keys": "https://openrouter.ai/settings/keys"},
+)
+
+
+def presets() -> List[dict]:
+    """The presets as the page uses them: each with the server it sends to
+    (what a key is bound to), so the page knows when Fill in needs a new key."""
+    return [dict(p, endpoint=config_endpoint(p["provider"], p["base_url"])) for p in PRESETS]
+
+
+def matching_preset(settings: Settings) -> str:
+    """The preset the current provider and base URL are, or \"\"."""
+    for p in PRESETS:
+        if p["provider"] == settings.ai_provider and summary.base_url(settings) == \
+                (p["base_url"] or summary.PROVIDERS[p["provider"]]).rstrip("/"):
+            return p["id"]
+    return ""
+
+
 class Invalid(ValueError):
     """A value the page can't save; the message says which and why."""
 
@@ -70,6 +113,11 @@ def view(settings: Settings, store) -> dict:
                 "var": EDITABLE["ai_api_key"][0]},
         "providers": list(summary.PROVIDERS),
         "provider_urls": summary.PROVIDERS,
+        "presets": presets(),
+        # A key that works where requests go now: Fill in for the same
+        # server keeps it; anywhere else (or with none) asks for one.
+        "key_usable": bool(key_from) and not summary.problem(settings),
+        "preset": matching_preset(settings),
         "on": summary.configured(settings),
         # A broken file is shown even when .env alone configures nothing (the
         # page's own settings are what's lost).

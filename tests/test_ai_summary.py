@@ -210,7 +210,7 @@ def test_anthropic_messages_request_and_answer(ai, model):
     assert req["path"] == "/v1/messages"
     assert req["headers"]["x-api-key"] == SECRET and req["headers"]["anthropic-version"] == summary.ANTHROPIC_VERSION
     assert "authorization" not in req["headers"]
-    assert req["body"]["system"] == summary.SYSTEM and req["body"]["max_tokens"] == summary.MAX_TOKENS
+    assert req["body"]["system"] == summary.SYSTEM and req["body"]["max_tokens"] == 4000  # (PR 21 r1: room for adaptive thinking)
     assert req["body"]["messages"] == [{"role": "user", "content": req["body"]["messages"][0]["content"]}]
 
 

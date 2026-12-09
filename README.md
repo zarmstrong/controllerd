@@ -231,12 +231,27 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   page says why) rather than falling back to `.env`, which could turn back on
   something the page turned off; saving the page again repairs it. An older image
   ignores `data/settings.json` (after a rollback, `.env` applies again).
+- **Fill in for a service:** the Settings page can fill in the provider,
+  base URL and a suggested small model for OpenAI (`gpt-6-luna`), Anthropic
+  (`claude-haiku-5-5`), Google Gemini (`gemini-3.5-flash-lite` through its
+  OpenAI-compatible API), Mistral (`mistral-small-latest`), xAI
+  (`grok-4.20-0309-non-reasoning`) and OpenRouter
+  (`google/gemini-3.5-flash-lite`), and links to the service's API key page.
+  It only fills the form: check the model, enter the key, then Save. Going to
+  another server asks for its key, as above, and Fill in clears any key
+  typed before it (type the key after filling in). Models that think at length by default over the OpenAI-compatible
+  API (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts against
+  the answer's 800-token cap there and can cut the summary short. Anthropic
+  requests allow 4,000 tokens, since Claude Haiku 5.5 and later think
+  adaptively by default (only the tokens generated are billed). Any other
+  OpenAI-compatible service still works with its base URL and model typed in.
 - **Providers:** `CONTROLLERD_AI_PROVIDER=openai` speaks the OpenAI Chat
   Completions API, which OpenAI, OpenRouter, Groq, Gemini and local
   Ollama/vLLM/LM Studio servers all serve (set `CONTROLLERD_AI_BASE_URL`);
   `anthropic` speaks Anthropic's Messages API. A reasoning model that refuses
-  `max_tokens`/`temperature` (OpenAI's o-series, GPT-5) is asked again once
-  in the form it takes.
+  `max_tokens`/`temperature` (OpenAI's o-series, GPT-5 and later) is asked
+  again once in the form it takes, with 25,000 tokens for its thinking and
+  the answer (OpenAI's advice; only the tokens generated are billed).
 - **What's sent:** only the compiled changelog (release notes, commit
   subjects, the two versions and the source repo's name), cut to about 24,000
   characters. Never the compose file, `.env` or anything else from the host.
