@@ -117,8 +117,11 @@ Limitations:
   twice the kill grace, which is 10 seconds by default). That relies on a group ID not being reusable
   while any member of the group is alive; it can be hit only if the last
   member exits and an unrelated process takes the ID as a new group within
-  that window. Without pidfd support (an old kernel) the command is
-  signalled with its group, by ID, while it hasn't been reaped.
+  that window. Once one stop has reaped the command and finished with its
+  group, no later stop (its runner coming back late, say) signals the group
+  ID again. Without pidfd support (an old kernel, or a policy that refuses
+  pidfd signals) the command is signalled with its group, by ID, while it
+  hasn't been reaped.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.

@@ -103,8 +103,14 @@ def _pidfd_supported() -> bool:
         ok = getattr(os, "pidfd_open", None) is not None and getattr(signal, "pidfd_send_signal", None) is not None
         if ok:
             try:
-                os.close(os.pidfd_open(os.getpid()))
-            except OSError:  # ENOSYS: a kernel before 5.3
+                fd = os.pidfd_open(os.getpid())
+                try:
+                    # Signal 0 to ourselves: a seccomp policy may allow
+                    # pidfd_open but deny pidfd_send_signal.
+                    signal.pidfd_send_signal(fd, 0)
+                finally:
+                    os.close(fd)
+            except OSError:  # ENOSYS (a kernel before 5.3), EPERM (seccomp)
                 ok = False
         _pidfd_ok = ok
     return _pidfd_ok
@@ -121,15 +127,19 @@ def _open_pidfd(pid: int) -> Optional[int]:
         return None
 
 
-def _pidfd_signal(fd: int, sig: int) -> bool:
-    """Send sig through a pidfd. False when the process is gone (exited and
-    reaped: ProcessLookupError) or isn't ours to signal; never retried by
-    pid."""
+def _pidfd_signal(fd: int, sig: int) -> Optional[bool]:
+    """Send sig through a pidfd. True: sent. False: the process is gone
+    (exited and reaped: ProcessLookupError); never retried by pid. None:
+    the send was refused (PermissionError, e.g. a seccomp policy): that says
+    nothing about the process, so the caller falls back to the poll()-guarded
+    path instead of taking it for gone."""
     try:
         signal.pidfd_send_signal(fd, sig)
         return True
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return None
 
 
 class _Pidfd:
@@ -170,6 +180,9 @@ def _release_pidfd(proc: subprocess.Popen) -> None:
 
 
 _REAPED, _SENT, _PARTIAL = "reaped", "sent", "partial"
+# Set on a Popen once a stop has reaped it and finished with its group: a
+# later stop (its runner, back late) then never signals the group by id.
+_FINISHED_ATTR = "_controllerd_stop_finished"
 
 
 def _signal(proc: subprocess.Popen, sig: int) -> str:
@@ -178,16 +191,19 @@ def _signal(proc: subprocess.Popen, sig: int) -> str:
     _SENT: the leader and its group; _PARTIAL: the leader at most, the group
     skipped (Popen's wait lock busy: fail safe)."""
     handle = getattr(proc, _PIDFD_ATTR, None)
-    if handle is None:
-        # No pidfd: the leader is signalled with its group, under the lock,
-        # while poll() (which reaps an exited leader) shows it unreaped.
-        if proc.poll() is not None:
-            return _REAPED
-        return _group_if_unreaped(proc, sig, None)
-    with handle.lock:
-        if handle.fd is None or not _pidfd_signal(handle.fd, sig):
-            return _REAPED  # gone: never a reason to signal by pid instead
-        return _group_if_unreaped(proc, sig, handle.fd)
+    if handle is not None:
+        with handle.lock:
+            sent = None if handle.fd is None else _pidfd_signal(handle.fd, sig)
+            if sent is False or (sent is None and handle.fd is None):
+                return _REAPED  # gone: never a reason to signal by pid instead
+            if sent:
+                return _group_if_unreaped(proc, sig, handle.fd)
+        # The pidfd send was refused: that proves nothing about the process.
+    # No usable pidfd: the leader is signalled with its group, under the
+    # lock, while poll() (which reaps an exited leader) shows it unreaped.
+    if proc.poll() is not None:
+        return _REAPED
+    return _group_if_unreaped(proc, sig, None)
 
 
 def _group_if_unreaped(proc: subprocess.Popen, sig: int, fd: Optional[int]) -> str:
@@ -224,6 +240,12 @@ def _stop_group(proc: subprocess.Popen, grace: float, runner: bool = True) -> No
             return True
         if not runner and sig == signal.SIGTERM:
             return False
+        if getattr(proc, _FINISHED_ATTR, False):
+            # Another stop (a cancel's, or wait_stopped) already reaped the
+            # leader and finished with its group: a runner that comes back
+            # to this late (say, blocked in its log callback meanwhile) must
+            # not signal a group id that may have been reused since.
+            return False
         # Residual window (see above): the leader was reaped just before
         # this stop or during it, and what is left of its group is
         # signalled by its id, within this stop only.
@@ -248,8 +270,10 @@ def _stop_group(proc: subprocess.Popen, grace: float, runner: bool = True) -> No
     # get the same treatment, right after the reap and within this stop's
     # window (the residual above). Later, wait_stopped and a cancel skip
     # reaped commands.
-    if _group_alive(pgid):
+    if not getattr(proc, _FINISHED_ATTR, False) and _group_alive(pgid):
         _signal_group(pgid, signal.SIGKILL)
+    if proc.returncode is not None:
+        setattr(proc, _FINISHED_ATTR, True)
     _release_pidfd(proc)
 
 
@@ -318,6 +342,8 @@ class CancelToken:
                     pass
                 if proc.poll() is None and _signal(proc, signal.SIGKILL) != _REAPED:
                     gone = False
+            if proc.returncode is not None:
+                setattr(proc, _FINISHED_ATTR, True)  # see _stop_group's stop()
             _release_pidfd(proc)
         return gone
 
