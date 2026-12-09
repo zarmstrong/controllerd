@@ -441,10 +441,10 @@ def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = N
       os.pathsep), are the files; acceptComposeFile makes a local entry
       absolute against the process's working directory (filepath.Abs).
       GetWorkingDir then takes the directory of the first entry that is not
-      "-" (stdin); none means the working directory. A remote one there
-      (_remote) answers None: GetWorkingDir stops at it, and the remote
-      loader then makes the downloaded copy's directory (a cache
-      directory) the project's working directory, which can't be predicted.
+      "-" (stdin); none means the working directory. Any remote entry
+      (_remote), first or later, answers None: the remote loader makes the
+      downloaded copy's directory (a cache directory) the project's working
+      directory, which can't be predicted.
     - Otherwise WithDefaultConfigPath: from the working directory upwards to
       the root, the first directory where findFiles finds one of
       DEFAULT_FILE_NAMES; GetWorkingDir is that file's directory. Nothing
@@ -457,8 +457,10 @@ def compose_file_dir(compose_dir: str, process_env: Optional[Dict[str, str]] = N
     if "COMPOSE_FILE" in first:  # WithConfigFileEnv
         sep = first.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
         entries = first["COMPOSE_FILE"].split(sep)
-        lead = next((e for e in entries if e != "-"), None)
-        if lead is not None and _remote(lead):
+        if any(_remote(e) for e in entries if e != "-"):
+            # compose-go's loader takes the project's working directory from
+            # a remote file's downloaded copy wherever it sits in the list
+            # (a remote override after a local file too): unpredictable.
             return None  # the remote loader's download directory
         return _first_config_dir(entries, cwd)  # GetWorkingDir
     pwd = cwd  # WithDefaultConfigPath

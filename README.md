@@ -559,8 +559,8 @@ changed"):
     them. controllerd reads these files with a port of compose-go's own
     env-file parser (quotes, escapes such as `"\0163"` for `s`, inline
     comments, `export`, multi-line values, `${VAR:-default}` and the other
-    `${...}` forms), so they mean what they mean to Compose. When that
-    first entry is remote (`oci://...`, or a git address
+    `${...}` forms), so they mean what they mean to Compose. When any
+    entry is remote, first or later (`oci://...`, or a git address
     Compose's git loader takes: `github.com/...`, `ssh://`, `git://`,
     `user@host:path`, or `http(s)://` ending in `.git`), Compose works in
     the directory of its downloaded copy, which controllerd can't predict:
