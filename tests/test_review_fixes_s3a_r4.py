@@ -5,15 +5,13 @@ under review (1e03426) by its behaviour:
    before Ops wrote its change down, keeps the incomplete markers: the
    change is recorded the moment the process exists (Docker's
    on_command_start, inside procs.stream's deferred-signal window), once;
-2. compose's root command runs setEnvWithDotEnv before it loads any
-   project: the .env's COMPOSE_* names are copied into its environment,
-   expanded without the PWD toProjectOptions synthesizes later, so a
-   COMPOSE_FILE of ${PWD:-<dir>}/compose.yaml means <dir> when the process
-   has no PWD;
+2. (setEnvWithDotEnv's expansion of the .env's COMPOSE_FILE: removed when
+   controllerd stopped predicting Compose's file selection);
 3. a remote first COMPOSE_FILE entry (oci://...) makes compose work in its
-   downloaded copy's directory: no working directory is predicted, the
-   project's containers must share one working_dir label instead, and the
-   wrong-project rule looks for the compose directory and that label.
+   downloaded copy's directory. Without CONTROLLERD_COMPOSE_FILES no
+   working directory is predicted at all now: the project's containers
+   must share one working_dir label, and the wrong-project rule looks for
+   the compose directory and that label.
 
 Fake-backed only (a fake daemon behind procs.run / procs.stream, FakeDocker,
 and the real procs.stream with the compose Popen swapped for a harmless
@@ -139,33 +137,6 @@ def test_an_interrupt_once_up_started_keeps_the_markers(when, settings, checkout
         assert ups[0] == "started `docker compose up --build` for app (its outcome is unknown)", ups
 
 
-# -- 2. setEnvWithDotEnv expands the .env's COMPOSE_* names without a synthesized PWD -----------
-
-def test_dotenv_compose_file_expands_without_pwd(tmp_path, monkeypatch):
-    compose = tmp_path / "docker"
-    compose.mkdir()
-    live = tmp_path / "live"
-    live.mkdir()
-    (live / "compose.yaml").write_text("services: {}\n")
-    (compose / ".env").write_text("COMPOSE_FILE=${PWD:-%s}/compose.yaml\n" % live)
-    monkeypatch.delenv("PWD", raising=False)
-    monkeypatch.delenv("COMPOSE_FILE", raising=False)
-    # A Compose process with no PWD (the port, as compose-go reads it).
-    no_pwd = {k: v for k, v in procs.base_env().items() if k != "PWD"}
-    target = ComposeTarget("inherit")
-    assert composeenv.expected_working_dir(target, str(compose), no_pwd) == str(live.resolve())
-    # controllerd always gives Compose a PWD (the compose directory,
-    # composeenv.compose_pwd), so there the .env's ${PWD} is the compose
-    # directory, whatever controllerd's own process has.
-    d = Docker(compose, target)
-    assert d.env()["PWD"] == str(compose.resolve())
-    assert composeenv.expected_working_dir(target, str(compose), d.env()) == str(compose.resolve())
-    Daemon(containers=[container("stack-app-1", "app", working_dir=compose)]).install(monkeypatch)
-    assert refusal(d, ["app"]) == ""
-    Daemon(containers=[container("stack-app-1", "app", working_dir=live)]).install(monkeypatch)
-    assert "label com.docker.compose.project.working_dir" in refusal(d, ["app"])
-
-
 # -- 3. a remote first compose file: one shared working_dir label --------------------------------
 
 def test_remote_first_compose_file_wants_one_shared_working_dir(tmp_path, monkeypatch):
@@ -183,8 +154,7 @@ def test_remote_first_compose_file_wants_one_shared_working_dir(tmp_path, monkey
                        container("stack-app-run-1", "app", working_dir="/elsewhere", oneoff="True")],
            services=services).install(monkeypatch)
     assert refusal(d, ["app", "web"]) == ""
-    # (no directory is predicted: the loader's download directory can't be)
-    assert composeenv.expected_working_dir(d.target, str(compose), d.env()) is None
+    assert composeenv.expected_working_dir(d.target) is None  # no FILES: nothing predicted
 
     Daemon(containers=[container("stack-app-1", "app", working_dir=cache),
                        container("stack-web-1", "web", working_dir="/root/.cache/docker-compose/ffff")],
@@ -204,21 +174,3 @@ def test_remote_first_compose_file_wants_one_shared_working_dir(tmp_path, monkey
                        container("other-web-1", "web", project="other", working_dir="/srv/unrelated")],
            services=services).install(monkeypatch)
     assert refusal(d, ["app", "web"]) == ""
-
-
-@pytest.mark.parametrize("entry, remote", [
-    ("oci://registry.example/stack:1", True),
-    ("github.com/acme/stack", True),
-    ("https://github.com/acme/stack.git", True),
-    ("HTTPS://example.com/acme/stack.git#main:deploy", True),
-    ("git://example.com/acme/stack", True),
-    ("ssh://git@example.com/acme/stack", True),
-    ("git@github.com:acme/stack.git", True),
-    ("https://example.com/compose.yaml", False),  # neither loader takes it: a local path
-    ("file:///srv/stack/compose.yaml", False),
-    ("./github.com/acme/stack", False),
-    ("/srv/stack/compose.yaml", False),
-    ("compose.yaml", False),
-])
-def test_remote_entries_follow_compose_loaders(entry, remote):
-    assert composeenv._remote(entry) is remote

@@ -7,8 +7,9 @@ finding (each fails on the code under review, 744138f, by its behaviour).
 2. every compose pull/build/up re-reads the labels right before it runs;
 3. public entry points check before they fetch or write (CLI update,
    switch, pull; the console's update-all);
-4. without files, the expected working directory follows compose-go's
-   discovery (parent directories, COMPOSE_FILE);
+4. (without files, the expected working directory followed compose-go's
+   discovery: removed when controllerd stopped predicting it,
+   test_compose_target_simple.py);
 5. `docker compose run` one-offs of another project are left out;
 6. a refusal after the checkout moved says what changed;
 7. pass-through names that differ between the console and its
@@ -273,54 +274,6 @@ def test_console_update_all_refuses_before_the_fetch(settings, checkout, upstrea
     assert refs(checkout) == before and data_files(settings.data_dir) == state
     assert "snapshot.json" not in state
     assert refreshed == [] and docker.builds == []
-
-
-# -- 4. compose-go's file discovery -----------------------------------------------------
-
-def test_without_files_the_working_dir_is_where_compose_finds_its_file(tmp_path, monkeypatch):
-    stack = tmp_path / "stack"
-    sub = stack / "sub"
-    sub.mkdir(parents=True)
-    (stack / "compose.yaml").write_text("services: {}\n")
-    d = Docker(sub, ComposeTarget("inherit"))
-    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=stack, config_files="x")])
-    daemon.install(monkeypatch)
-    d.verify_target(["app"])  # compose ran in sub found ../compose.yaml: the project lives in stack
-    assert d._verified == frozenset({"app"})
-    # A compose file in sub itself wins over the parent's.
-    (sub / "docker-compose.yaml").write_text("services: {}\n")
-    with pytest.raises(TargetRefused, match="expected " + str(sub.resolve())):
-        d.verify_target(["app"])
-    daemon.containers = [container("stack-app-1", "app", working_dir=sub, config_files="x")]
-    d.verify_target(["app"])
-
-
-def test_compose_file_entries_resolve_against_compose_dir_and_skip_stdin(tmp_path, monkeypatch):
-    stack = tmp_path / "stack"
-    sub = stack / "sub"
-    sub.mkdir(parents=True)
-    (stack / "other").mkdir()
-    d = Docker(sub, ComposeTarget("inherit"))
-    # "-" (stdin) is skipped; the next entry is relative to compose's working directory.
-    # (In sub/.env, which compose reads before choosing its files; round 2
-    # stopped taking COMPOSE_FILE from `config --environment`.)
-    (sub / ".env").write_text("COMPOSE_FILE=-:../other/c.yml:/elsewhere/d.yml\n")
-    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=stack / "other", config_files="x")])
-    daemon.install(monkeypatch)
-    d.verify_target(["app"])
-    daemon.containers = [container("stack-app-1", "app", working_dir=sub, config_files="x")]
-    with pytest.raises(TargetRefused, match="expected " + str((stack / "other").resolve())):
-        d.verify_target(["app"])
-
-
-def test_compose_file_dir_follows_compose_go():
-    """composeenv.compose_file_dir, case by case (no files on disk needed
-    for COMPOSE_FILE; compose-go's GetWorkingDir)."""
-    f = composeenv.compose_file_dir
-    assert f("/srv/a", {"COMPOSE_FILE": "x/c.yml"}).endswith("/a/x")
-    assert f("/srv/a", {"COMPOSE_FILE": "/abs/c.yml;b.yml", "COMPOSE_PATH_SEPARATOR": ";"}) == "/abs"
-    assert f("/srv/a", {"COMPOSE_FILE": "./x/../y/c.yml"}).endswith("/a/y")  # cleaned, as filepath.Abs
-    assert f("/srv/a", {"COMPOSE_FILE": "oci://registry.invalid/stack:1"}).endswith("/srv/a")  # remote: the cwd
 
 
 # -- 5. one-offs of any project ------------------------------------------------------------

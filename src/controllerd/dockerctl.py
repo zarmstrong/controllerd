@@ -151,8 +151,8 @@ def _json_lines(text: str) -> List[dict]:
 
 class _Unverifiable:
     """Turns any failure while verifying the target (a docker command that
-    fails or times out, unparsable output, env files compose would fail on)
-    into a TargetRefused, so nothing runs after it. A cancel stays a cancel."""
+    fails or times out, unparsable output) into a TargetRefused, so nothing
+    runs after it. A cancel stays a cancel."""
 
     def __enter__(self):
         return self
@@ -279,8 +279,7 @@ class Docker:
         verified with them (another client may have recreated a container
         since, say during a long build). Fails closed: services nobody
         verified are refused, and so is anything it can't read (a docker
-        command that fails or times out, unparsable output, env files compose
-        would fail on): a TargetRefused, raised before the command starts."""
+        command that fails or times out, unparsable output): a TargetRefused, raised before the command starts."""
         if self.target is None:
             return
         refused = self.target.actions_refused()
@@ -343,10 +342,8 @@ class Docker:
         return {"name": project, "services": services}
 
     def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict) -> None:
-        """target_problems for services/also against the config read (data).
-        The working directory follows the env files compose reads before it
-        picks its compose files (composeenv), not `config --environment`."""
-        working_dir = composeenv.expected_working_dir(target, self.compose_dir, self.env())
+        """target_problems for services/also against the config read (data)."""
+        working_dir = composeenv.expected_working_dir(target)
         problems = composeenv.target_problems(target, data["name"], working_dir, services,
                                               self._labelled_containers(), also=also, compose_dir=self.compose_dir)
         if problems:

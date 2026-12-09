@@ -370,7 +370,7 @@ cp .env.example .env && chmod 600 .env   # then fill in the webhook URL
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
 | `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, the variables the helper's `sh -c` (dash) sets or resets before it runs controllerd (`IFS`, `OPTIND`, `PPID`, `PS1`, `PS2`, `PS4`, `LINENO`) or its script assigns (`log`), and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper), and `PATH` and `HOME` (allowlisted anyway, so naming them adds nothing; the self-update checks them, see "Compose target and environment"). controllerd's own `CONTROLLERD_COMPOSE_ENV_MODE`, `_ENV_PASSTHROUGH`, `_PROJECT`, `_FILES` and the `CONTROLLERD_HELPER_COMPOSE_*` names the helper gets them under are refused too: they describe controllerd's selection, not the stack. So is every other `CONTROLLERD_*` name: that prefix belongs to controllerd's own settings |
 | `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
-| `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode** |
+| `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode**; optional in inherit mode, but recommended there too: it is the strongest check that the live stack is the one controllerd's Compose selects (see "Known limitations" under "Compose target and environment") |
 
 `CONTROLLERD_PUBLIC_URL` must be a root URL (`https://controllerd.example`,
 optionally with a port and a trailing `/`; no path, query or credentials).
@@ -508,9 +508,10 @@ changed"):
     the console's "update all" fetch anything, and before `controllerd
     pull`'s first check when there is no snapshot yet: every service
     `docker compose config` reports. A selection that names a project with
-    no containers, next to the stack's own from the same directory, refuses
-    here rather than finding nothing to update (a new stack with no
-    containers at all is fine). `config_files` (below) is compared there for
+    no containers, next to the stack's own started from the compose
+    directory or one of its parents (with files set: from the first file's
+    directory), refuses here rather than finding nothing to update (a new
+    stack with no containers at all is fine). `config_files` (below) is compared there for
     the services an update could act on: the discovered repos' services and
     what compose starts or builds along;
   - for a repo's services and what compose starts or builds along, before
@@ -541,72 +542,50 @@ changed"):
   never acts on it, and no rule looks at it. The rules apply against the
   project `docker compose config` reports with the same arguments and
   environment:
-  - each of the project's containers must have
-    `com.docker.compose.project.working_dir` equal to the directory Compose
-    works in. With files set: the first file's directory. Without, as
-    compose-go resolves it, with the compose directory as its working
-    directory: when `COMPOSE_FILE` is set where Compose looks before it has
-    chosen its files (the environment controllerd gives it, which wins,
-    else the compose directory's own `.env`, or the files
-    `COMPOSE_ENV_FILES` names instead, or no file with
-    `COMPOSE_DISABLE_ENV_FILE` true), the directory of its first entry that
-    isn't `-` (split on `COMPOSE_PATH_SEPARATOR`, `:` by default; relative
-    entries against the compose directory). Compose reads that `.env` twice,
-    as controllerd does: first, before anything else, it copies the
-    `COMPOSE_*` names the environment doesn't set into its own environment,
-    expanding `${...}` against that environment as it is (controllerd
-    always gives it `PWD`, the compose directory, so
-    `COMPOSE_FILE=${PWD:-/srv/live}/compose.yaml` means `compose.yaml` in
-    the compose directory); only then does it read the files again to choose
-    them. controllerd reads these files with a port of compose-go's own
-    env-file parser (quotes, escapes such as `"\0163"` for `s`, inline
-    comments, `export`, multi-line values, `${VAR:-default}` and the other
-    `${...}` forms), so they mean what they mean to Compose. When any
-    entry is remote, first or later (`oci://...`, or a git address
-    Compose's git loader takes: `github.com/...`, `ssh://`, `git://`,
-    `user@host:path`, or `http(s)://` ending in `.git`), Compose works in
-    the directory of its downloaded copy, which controllerd can't predict:
-    instead, the project's containers of the checked services must all carry
-    one and the same `working_dir` label (different ones refuse), and the
-    wrong-project rule below looks for the compose directory and that
-    label; when the project has no container Compose manages at all, a
-    Compose container of another project with one of the checked services
-    refuses, naming that project (set `CONTROLLERD_COMPOSE_PROJECT` to it if
-    that is the stack), while a fresh stack whose services no other project
-    has passes. Otherwise the first directory,
-    from the compose directory up to `/`, holding `compose.yaml`,
-    `compose.yml`, `docker-compose.yml` or `docker-compose.yaml` (none
-    anywhere: the compose directory). A `COMPOSE_FILE` in the `.env` of a
-    parent directory found that way doesn't select files (Compose reads that
-    `.env` only afterwards), whatever `docker compose config --environment`
-    reports. Paths compare canonically (symlinks resolved);
-  - with files set, `com.docker.compose.project.config_files` must name
+  - with files set, each of the project's containers must have
+    `com.docker.compose.project.working_dir` equal to the first file's
+    directory, and `com.docker.compose.project.config_files` must name
     exactly those files, in order, as Compose joins them (`a.yml,b.yml`),
     for the services acted on: compared as written, then canonically on
     both sides (a stack started through a symlinked directory matches files
     named by their real path, and the other way round). Compose joins the
     paths with `,`, so a path containing a comma only matches when spelled
-    the same on both sides. Without files it isn't compared (a container
-    started straight from an included file, like one started with `docker
-    compose -f /opt/docker/tfd.yml up`, is fine);
-  - a container of another project with the same service and the same
-    working directory means the selection points at the wrong project;
+    the same on both sides. A container of another project with one of the
+    checked services and that working directory means the selection points
+    at the wrong project;
+  - without files, controllerd doesn't predict which files (and so which
+    working directory) Compose's own selection would pick (`COMPOSE_FILE`,
+    `.env` files, parent directories, remote files); it checks that the live
+    containers are consistent instead:
+    1. same project, same directory: every container of the project (of the
+       checked services) carries a `working_dir` label, and all of them carry
+       the same one (different ones refuse). `config_files` isn't compared
+       (a container started straight from an included file, like one
+       started with `docker compose -f /opt/docker/tfd.yml up`, is fine);
+    2. wrong project: a container of another project with one of the
+       checked services refuses, naming that project and
+       `CONTROLLERD_COMPOSE_PROJECT`, when its `working_dir` is the directory
+       the project's containers share, or the compose directory or one of
+       its parents (Compose's default file discovery searches upwards from
+       the compose directory, so that is where a stack controllerd's
+       Compose would pick up can live);
+    3. a project with no containers of the checked services passes (Compose
+       creates them), unless rule 2 applies.
   - a service with no container at all is fine (Compose creates it);
   - containers of other services, those of services no longer in the
     compose files included, aren't checked: `up` leaves them alone (see
-    "Orphans" above).
+    "Orphans" above). Paths compare canonically (symlinks resolved).
 
   The refusal names the container, the label, what it expected and found,
   and the setting to fix (`CONTROLLERD_COMPOSE_FILES`,
-  `CONTROLLERD_COMPOSE_PROJECT=<the project found>`,
-  `CONTROLLERD_COMPOSE_DIR`). Anything that can't be read (`docker compose
-  config` or `docker ps` fails or times out, `docker inspect` fails for a
-  reason other than a container that just went away, unparsable output, an
-  env file Compose itself would fail on) refuses too ("can't verify the
-  Compose target"), right before a compose command as well: the command
-  doesn't start, and the build records a build had marked incomplete are
-  put back as they were (likewise when the job is cancelled before `up`
-  started: `build --no-cache` alone recreates no container).
+  `CONTROLLERD_COMPOSE_PROJECT=<the project found>`). Anything that can't be
+  read (`docker compose config` or `docker ps` fails or times out, `docker
+  inspect` fails for a reason other than a container that just went away,
+  unparsable output) refuses too ("can't verify the Compose target"),
+  right before a compose command as well: the command doesn't start, and
+  the build records a build had marked incomplete are put back as they were
+  (likewise when the job is cancelled before `up` started: `build
+  --no-cache` alone recreates no container).
 
   A refusal after the action already attempted a step that may have changed
   something lists each step with its known outcome: "Steps taken before
@@ -629,6 +608,19 @@ changed"):
   an action (a refusal, a Docker error during discovery, Ctrl-C, a
   cancelled job): with no step attempted, the CLI and the console neither
   refresh the dashboard nor write the notification state.
+
+**Known limitations.** Without `CONTROLLERD_COMPOSE_FILES`:
+
+- controllerd can't tell whether Compose would now pick a different file
+  than the one the running stack was started from (a changed `COMPOSE_FILE`
+  or `.env`, a compose file added in the compose directory or a parent):
+  the containers only have to agree with each other;
+- a wrong project name with no containers, whose real stack lives outside
+  the compose directory and its parents (remote compose files, say), isn't
+  caught.
+
+Setting `CONTROLLERD_COMPOSE_FILES` closes both: the files and their
+directory are then compared exactly.
 
 `data/` (git-ignored) holds users, the session key, build records, the last
 snapshot, AI summaries and job logs. It must be the same path on the host and in the

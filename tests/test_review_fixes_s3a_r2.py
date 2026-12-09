@@ -7,9 +7,8 @@ each failing on the code under review (42ab4f3) by its behaviour.
 2. (orphan removal: dropped in review round 3, when controllerd's `up`
    started passing --remove-orphans=false; see test_review_fixes_s3a_r3.py);
 3. config_files labels compare canonically in both directions;
-4. COMPOSE_FILE selects files only from the environment compose reads
-   before it has chosen them (process environment, compose_dir/.env or
-   explicit env files), never from a parent project directory's .env;
+4. (which env files' COMPOSE_FILE selects compose's files: removed when
+   controllerd stopped predicting Compose's file selection);
 5. a failed read in the last-line check refuses before the command
    starts, and the build records come back.
 
@@ -23,7 +22,7 @@ import pytest
 from conftest import FakeDocker
 from test_compose_target_env import Daemon, container
 
-from controllerd import composeenv, procs
+from controllerd import procs
 from controllerd.composeenv import ComposeTarget
 from controllerd.dockerctl import Docker, TargetRefused
 from controllerd.ops import Ops
@@ -107,41 +106,6 @@ def test_config_files_label_through_a_symlink_matches_real_files(tmp_path, monke
                                  config_files=link / "docker-compose.yml")]).install(monkeypatch)
     assert refusal(d, ["app"]) == ""  # started via /opt/stack-link, FILES names /opt/stack
     assert d._verified == frozenset({"app"})
-
-
-# -- 4. which env files can select the compose files -----------------------------------------
-
-def test_compose_file_is_taken_only_from_what_compose_reads_first(tmp_path, monkeypatch):
-    stack = tmp_path / "stack"
-    sub = stack / "sub"
-    sub.mkdir(parents=True)
-    (stack / "compose.yaml").write_text("services: {}\n")
-    # The project directory's .env (read only after the parent search found
-    # stack/compose.yaml): `config --environment` reports it, yet it never
-    # selected the files.
-    (stack / ".env").write_text("COMPOSE_FILE=compose.yaml\n")
-    d = Docker(sub, ComposeTarget("inherit"))
-    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=stack, config_files="x")],
-                    environment="COMPOSE_FILE=compose.yaml\n").install(monkeypatch)
-    assert refusal(d, ["app"]) == ""
-    assert d._verified == frozenset({"app"})
-    # compose_dir's own .env is read first: it selects.
-    (stack / "other").mkdir()
-    (sub / ".env").write_text("COMPOSE_FILE=../other/c.yml\n")
-    daemon.environment = "COMPOSE_FILE=../other/c.yml\n"
-    with pytest.raises(TargetRefused, match="expected " + str((stack / "other").resolve())):
-        d.verify_target(["app"])
-    # ... unless COMPOSE_DISABLE_ENV_FILE (in compose's environment) turns it off.
-    monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
-    assert refusal(d, ["app"]) == ""
-    # Explicit env files (COMPOSE_ENV_FILES) are read instead of .env.
-    monkeypatch.delenv("COMPOSE_DISABLE_ENV_FILE")
-    (sub / "alt.env").write_text("COMPOSE_FILE=/srv/alt/c.yml\n")
-    monkeypatch.setenv("COMPOSE_ENV_FILES", "alt.env")
-    files = getattr(composeenv, "env_files", lambda *_a: None)(str(sub), {"COMPOSE_ENV_FILES": "alt.env,"})
-    assert files == [str(sub / "alt.env")]
-    with pytest.raises(TargetRefused, match="expected /srv/alt"):
-        d.verify_target(["app"])
 
 
 # -- 5. a failed read in the last-line check -------------------------------------------------

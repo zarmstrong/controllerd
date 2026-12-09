@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import subprocess
 import sys
 from unittest import mock
@@ -34,7 +35,7 @@ from test_compose_target_env import FILES, MODE, PASSTHROUGH, PROJECT
 from test_review_fixes_s3a_helper import _stack
 from test_review_fixes_s3a_r9 import SHELL_NAMES, _launched_script
 
-from controllerd import composedotenv, composeenv, config, engine, helperenv, procs
+from controllerd import composeenv, config, engine, helperenv, procs
 from controllerd.composeenv import ComposeTarget
 from controllerd.config import ConfigError, Settings
 from controllerd.ops import HELPER_SCRIPT, Ops
@@ -131,7 +132,8 @@ INTERPOLATED = "services:\n  app:\n    image: x/app:${CONTROLLERD_COMPOSE_PROJEC
 
 
 def _interpolate(env):
-    return composedotenv.substitute(INTERPOLATED, lambda k: (env.get(k, ""), k in env))
+    """${NAME:-default}, as Compose interpolates it (the only form used here)."""
+    return re.sub(r"\$\{(\w+):-([^}]*)\}", lambda m: env.get(m.group(1)) or m.group(2), INTERPOLATED)
 
 
 def _container_env(argv, launch_env, image_env):

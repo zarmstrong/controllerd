@@ -699,7 +699,7 @@ def _target_dirs(tmp_path):
     compose = tmp_path / "docker"
     compose.mkdir()
     top = compose / "docker-compose.yml"
-    top.write_text("services: {}\n")  # compose's file discovery stops here
+    top.write_text("services: {}\n")
     return compose, top
 
 
@@ -820,23 +820,6 @@ def test_a_service_without_a_container_is_fine(tmp_path, monkeypatch):
     d, _ = _verify(tmp_path, monkeypatch, ComposeTarget("isolated", (), "", (str(top),)),
                    [container("stack-db-1", "db", working_dir=compose, config_files=top)], services=("app", "new"))
     assert d._verified == frozenset({"app", "new"})
-
-
-def test_compose_file_in_compose_environment_sets_the_working_dir(tmp_path, monkeypatch):
-    """COMPOSE_FILE from the .env compose reads in its working directory
-    before choosing files (compose_dir/.env), as compose itself takes it."""
-    compose, _ = _target_dirs(tmp_path)
-    (compose / "sub").mkdir()
-    (compose / ".env").write_text("COMPOSE_FILE=sub/docker-compose.yml:other.yml\nFLAVOR=x\n")
-    _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-            [container("stack-app-1", "app", working_dir=compose / "sub", config_files=compose / "sub" / "x.yml")])
-    with pytest.raises(TargetRefused, match="expected " + os.path.realpath(compose / "sub")):
-        _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-                [container("stack-app-1", "app", working_dir=compose, config_files=compose / "x.yml")])
-    # COMPOSE_PATH_SEPARATOR as compose reads it; an absolute first entry.
-    (compose / ".env").write_text(f"COMPOSE_PATH_SEPARATOR=;\nCOMPOSE_FILE={tmp_path}/abs/a.yml;b.yml\n")
-    _verify(tmp_path, monkeypatch, ComposeTarget("inherit"),
-            [container("stack-app-1", "app", working_dir=tmp_path / "abs", config_files="x")])
 
 
 def test_what_cannot_be_read_refuses(tmp_path, monkeypatch):

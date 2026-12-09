@@ -11,11 +11,13 @@ under review (9f24179) by its behaviour:
    would get (one parity check, which replaced round 5's HOME/PATH one) and
    refuses when they differ, naming the names only; equal environments
    launch;
-2. with a remote first COMPOSE_FILE (inherit, files unset) and a project
-   name that matches no Compose-managed container, Compose containers of
-   another project with the configured services refuse, naming that project
-   and the setting to fix; a fresh stack whose services exist in no other
-   project still passes.
+2. a project with no containers passes beside other projects' containers
+   that don't count (another service, a one-off, a non-Compose container,
+   one started elsewhere). (Round 11 also refused, with a remote first
+   COMPOSE_FILE, any other project running the configured services;
+   without CONTROLLERD_COMPOSE_FILES controllerd no longer predicts
+   Compose's file selection, and only the directories of target_problems'
+   wrong-project rule count: test_compose_target_simple.py.)
 
 Fake-backed only (FakeDocker; the fake daemon behind procs.run)."""
 
@@ -72,33 +74,17 @@ def test_self_update_refuses_a_name_only_the_image_sets(mode, passthrough, name,
     assert len(docker.detached) == 1
 
 
-# -- 2. a remote first compose file and another project's containers ----------------------------
+# -- 2. a fresh project beside containers that don't count -----------------------------------
 
-def test_remote_first_file_refuses_another_projects_services(tmp_path, monkeypatch):
+def test_a_fresh_project_passes_beside_containers_that_dont_count(tmp_path, monkeypatch):
     compose = tmp_path / "docker"
     compose.mkdir()
-    monkeypatch.setenv("COMPOSE_FILE", "oci://registry.example/stack:1")
-    monkeypatch.setenv("COMPOSE_PATH_SEPARATOR", ";")  # the reference holds a ":"
     d = Docker(compose, ComposeTarget("inherit"))
-    assert d.target.files == () and d.target.mode == "inherit"
-    cache = "/root/.cache/docker-compose/0123abcd"  # the real stack's working_dir: the download cache
     services = {"app": {"image": "x/app:1"}, "web": {"image": "x/web:1"}}
-
-    # The selection resolves to project "fresh", which has no containers;
-    # project "stack" runs the configured services.
+    # The selection resolves to project "fresh", which has no containers.
     Daemon(project="fresh", services=services,
-           containers=[container("stack-app-1", "app", working_dir=cache),
-                       container("stack-web-1", "web", working_dir=cache)]).install(monkeypatch)
-    text = refusal(d, ["app", "web"])
-    assert "project 'fresh' has no containers Compose manages" in text, text
-    assert "Compose project 'stack'" in text and "stack-app-1 (service app)" in text
-    assert "CONTROLLERD_COMPOSE_PROJECT=stack" in text
-
-    # A fresh stack whose services no other project has passes (another
-    # project's unrelated service, a one-off and a non-Compose container
-    # of these services don't count).
-    Daemon(project="fresh", services=services,
-           containers=[container("other-db-1", "db", project="other", working_dir=cache),
-                       container("stack-app-run-1", "app", working_dir=cache, oneoff="True"),
-                       container("plain-web", "web", working_dir=cache, config_hash=None)]).install(monkeypatch)
+           containers=[container("other-db-1", "db", project="other", working_dir=compose),
+                       container("stack-app-run-1", "app", working_dir=compose, oneoff="True"),
+                       container("plain-web", "web", working_dir=compose, config_hash=None),
+                       container("stack-web-1", "web", working_dir="/srv/elsewhere")]).install(monkeypatch)
     assert refusal(d, ["app", "web"]) == ""

@@ -4,19 +4,15 @@ under review (d8060da) by its behaviour:
 1. a cancel or interrupt in the last git checks of a build (git.rev,
    git.changes), after the incomplete markers are written and before any
    compose process starts, puts the previous build records back;
-2. compose's env files are read the way compose reads them (compose-go's
-   dotenv parser and variable substitution, ported in composedotenv):
-   escapes in double quotes (\\0163 is "s"), inline comments, export,
-   multi-line values, ${VAR:-x} against earlier keys and the lookup
-   environment, and errors that make compose fail (the check then can't
-   verify the target);
+2. (compose's env files, parsed as compose parses them: removed with the
+   ported parser when controllerd stopped predicting Compose's file
+   selection);
 3. a check or status fetch that failed isn't reported as a fetch. (Round 7
    changed this: a fetch that failed may still have moved some refs, so it
    is named as tried, with its failure, and counts as a step: see the tests
    of part 3 and test_review_fixes_s3a_r7.py.)
 
-Fake-backed only (FakeDocker, temporary git repos; composeenv reads env
-files from the pytest temp directory)."""
+Fake-backed only (FakeDocker, temporary git repos)."""
 
 from __future__ import annotations
 
@@ -27,7 +23,7 @@ import pytest
 from conftest import git
 from test_review_fixes_s3a_r5 import LateRefusal
 
-from controllerd import cli, composeenv, engine
+from controllerd import cli, engine
 from controllerd import ops as ops_module
 from controllerd.gitrepo import Git
 from controllerd.ops import Ops, TargetRefusal
@@ -65,97 +61,6 @@ def test_a_cancel_after_the_markers_in_the_last_git_checks_restores_the_records(
     assert fired == [where]
     assert docker.builds == [] and docker.no_cache_builds == []  # compose never ran
     assert store.built() == before  # the valid record is back, not "build incomplete"
-
-
-# -- 2. compose's env files, parsed as compose parses them ------------------------------------
-
-def _read(tmp_path, files, environ=None):
-    """composeenv's GetEnvFromFile over files (contents, in order)."""
-    paths = []
-    for i, text in enumerate(files):
-        p = tmp_path / f"e{i}.env"
-        p.write_text(text)
-        paths.append(str(p))
-    return composeenv._read_env_files(paths, dict(environ or {}))
-
-
-# (env file(s), lookup environment, expected values or EnvUnreadable), from
-# compose-go's dotenv/parser.go, godotenv.go, env.go and template/template.go.
-CASES = [
-    # single quotes: literal, \' is a quote, no expansion, no escapes
-    (["A='x $B ${B} \\n'\n"], {"B": "b"}, {"A": "x $B ${B} \\n"}),
-    (["A='it\\'s'\n"], {}, {"A": "it's"}),
-    # double quotes: \n \t \\ \" \$ and \0-octal; \0 then up to 3 digits,
-    # rewritten to \ddd (UnquoteChar): \0163 is "s"; one it refuses stays as
-    # rewritten (\01 -> \1, \0 -> \); \163 isn't an escape compose knows
-    (['A="x\\ny\\tz"\n'], {}, {"A": "x\ny\tz"}),
-    (['A="q\\"q \\\\ \\$B $B"\n'], {"B": "b"}, {"A": 'q"q \\ $B b'}),
-    (['A="\\0163\\0101"\n'], {}, {"A": "sA"}),
-    (['A="\\01|\\0|\\0400|\\163|\\c"\n'], {}, {"A": "\\1|\\|\\400|\\163|\\c"}),
-    (['A="\\a\\b\\f\\r\\v"\n'], {}, {"A": "\a\b\f\r\v"}),
-    # unquoted: " #" starts a comment ("#" alone doesn't), trailing space trimmed
-    (["A=x # c\nB=y#z\nC=w   \n# D=1\n"], {}, {"A": "x", "B": "y#z", "C": "w"}),
-    # after a closing quote, the rest of the line is a comment
-    (['A="v" # c\nB=2\n'], {}, {"A": "v", "B": "2"}),
-    # export prefix; "KEY: value" (yaml style)
-    (["export A=1\nexport\tB=2\nC: 3\n"], {}, {"A": "1", "B": "2", "C": "3"}),
-    # multi-line quoted values
-    (['A="l1\nl2"\nB=\'m1\nm2\'\n'], {}, {"A": "l1\nl2", "B": "m1\nm2"}),
-    # ${VAR:-x} and friends against earlier keys (this file, earlier files)
-    # and the lookup environment, which wins over what was read
-    (["A=1\nB=${A:-x}\nC=${NOPE:-d}\nD=${E-u}\nF=${A:+alt}\nG=${NOPE+no}\n"], {},
-     {"A": "1", "B": "1", "C": "d", "D": "u", "F": "alt", "G": ""}),
-    (["A=file\n", "B=${A}/${HOME_X:-h}\n"], {"HOME_X": "env"}, {"A": "file", "B": "file/env"}),
-    (["A=file\nB=$A\n"], {"A": "env"}, {"A": "file", "B": "env"}),
-    (["E=\nA=${E:-d}\nB=${E-d}\n"], {}, {"E": "", "A": "d", "B": ""}),
-    (["A=${X:-${Y:-n}}\nB=$${X}\n"], {"Y": "y"}, {"A": "y", "B": "${X}"}),
-    # a name alone takes the lookup's value (or nothing)
-    (["A\nB\n"], {"A": "a"}, {"A": "a"}),
-    # a later file wins; a UTF-8 BOM is dropped
-    (["\ufeffA=1\n", "A=2\n"], {}, {"A": "2"}),
-    # errors: compose fails, so the check can't verify
-    (["A=${B:?boom}\n"], {}, composeenv.EnvUnreadable),
-    (["A=${B?boom}\n"], {}, composeenv.EnvUnreadable),
-    (["A='x\n"], {}, composeenv.EnvUnreadable),
-    (["A B=1\n"], {}, composeenv.EnvUnreadable),
-    (["A$=1\n"], {}, composeenv.EnvUnreadable),
-    (["=1\n"], {}, composeenv.EnvUnreadable),
-    (["A=${\n"], {}, composeenv.EnvUnreadable),
-]
-
-
-def test_compose_env_files_are_parsed_as_compose_parses_them(tmp_path):
-    wrong = []
-    for n, (files, environ, expected) in enumerate(CASES):
-        case_dir = tmp_path / f"case{n}"
-        case_dir.mkdir()
-        try:
-            got = _read(case_dir, files, environ)
-        except composeenv.EnvUnreadable as exc:
-            got = composeenv.EnvUnreadable
-            assert "boom" not in str(exc)  # never a value or the file's text
-        if got != expected:
-            wrong.append((files, environ, expected, got))
-    assert wrong == []
-
-
-def test_compose_file_with_an_octal_escape_selects_its_directory(tmp_path):
-    compose = tmp_path / "compose"
-    compose.mkdir()
-    (compose / ".env").write_text('COMPOSE_FILE="/srv/\\0163tack/compose.yaml"\n')
-    assert composeenv.compose_file_dir(str(compose), {}) == "/srv/stack"
-    # \163 is no escape compose knows: the backslash stays
-    (compose / ".env").write_text('COMPOSE_FILE="/srv/\\163tack/compose.yaml"\n')
-    assert composeenv.compose_file_dir(str(compose), {}) == "/srv/\\163tack"
-
-
-def test_an_env_file_compose_cant_parse_refuses_the_check(tmp_path):
-    compose = tmp_path / "compose"
-    compose.mkdir()
-    (compose / ".env").write_text("COMPOSE_FILE=/srv/stack/compose.yaml\nSECRET=${NEEDED:?hunter2}\n")
-    with pytest.raises(composeenv.EnvUnreadable) as exc:
-        composeenv.compose_file_dir(str(compose), {})
-    assert "hunter2" not in str(exc.value)
 
 
 # -- 3. a failed fetch isn't reported as a successful one ------------------------------------

@@ -127,10 +127,10 @@ def test_a_container_without_config_hash_is_not_composes():
     helper = _image_run(HELPER_PREFIX + "1", **{"com.docker.compose.version": "5.8.0"})
     assert set(helper["Config"]["Labels"]) == set(IMAGE_LABELS)
     assert _problems([helper]) == []
-    assert _problems([helper], working_dir=None) == []  # remote first file
+    assert _problems([helper], working_dir=None) == []  # without FILES
     # Not even with a working_dir that would break a rule: the wrong-project
     # rule (another project, the same directory), a wrong directory, and
-    # the remote rule's one shared directory.
+    # the one shared directory without FILES.
     other = container("other-controllerd-1", "controllerd", project="other", working_dir=WD, config_hash=None)
     wrong_dir = container("stray-1", "controllerd", working_dir="/elsewhere", config_hash=None)
     stray_app = container("stray-app", "app", working_dir="/elsewhere", config_hash=None)
@@ -160,12 +160,14 @@ def test_composes_containers_still_refuse():
 
 def test_the_helper_still_refuses_a_stack_that_disagrees(settings, tmp_path, monkeypatch):
     """With the helper present, a console container Compose created from
-    another directory still refuses the helper's check."""
+    another directory than the rest of the stack still refuses the helper's
+    (whole-stack) check."""
     s, daemon = _stack(settings, tmp_path, monkeypatch, "inherit")
     daemon.containers[0] = container(f"{STACK}-controllerd-1", "controllerd", working_dir="/elsewhere")
     daemon.containers.append({"Id": "h-id", "Name": f"/{HELPER_PREFIX}x", "Image": OWN_IMAGE, "HostConfig": {},
                               "Config": {"Labels": dict(IMAGE_LABELS)}, "State": {"Status": "running"}})
     with pytest.raises(TargetRefused) as exc:
-        Docker.from_settings(dataclasses.replace(s, in_container=False)).verify_target(["controllerd"])
-    assert f"container {STACK}-controllerd-1 (service controllerd): label {composeenv.WORKING_DIR_LABEL}" in str(exc.value)
+        Docker.from_settings(dataclasses.replace(s, in_container=False)).verify_target(["controllerd"], also=["app"])
+    assert f"carry different {composeenv.WORKING_DIR_LABEL} labels" in str(exc.value)
+    assert f"/elsewhere ({STACK}-controllerd-1)" in str(exc.value)
     assert HELPER_PREFIX not in str(exc.value)
