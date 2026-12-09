@@ -842,8 +842,9 @@ def test_what_cannot_be_read_refuses(tmp_path, monkeypatch):
     with pytest.raises(TargetRefused, match="docker inspect failed"):
         d.verify_target(["app"])
     assert d._verified is None
-    # A container removed between ps and inspect: just gone.
-    daemon.inspect_error = "Error: No such container: abc"
+    # A container removed between ps and inspect: just gone. (Round 14: the
+    # docker CLI names the ID it was asked for; the error must name a listed one.)
+    daemon.inspect_error = "Error: No such container: stack-app-1-id"
     d.verify_target(["app"])
     assert d._verified == frozenset({"app"})
 

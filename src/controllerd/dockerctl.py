@@ -24,6 +24,9 @@ ALL_PROFILES = ("--profile", "*")
 # finding out what the daemon did. With procs.GRACE for stopping a timed-out
 # client, all of it fits in the console's shutdown wait (jobs.SHUTDOWN_WAIT).
 DETACHED_TIMEOUT = 30
+# The docker CLI's error for a container that doesn't exist (any more):
+# "Error: No such container: <id>" / "Error response from daemon: No such container: <id>".
+_NO_SUCH_CONTAINER = re.compile(r"\bNo such container: (\S+)\s*$", re.IGNORECASE)
 RECONCILE_TIMEOUT = 20
 
 def _secret_envs(build: dict, top: dict) -> List[str]:
@@ -254,6 +257,13 @@ class Docker:
         return ["docker", "compose", *selection, *ALL_PROFILES]
 
     def _run(self, cmd: Sequence[str], **kw):
+        # Every docker command runs where compose runs (compose_dir): a
+        # relative DOCKER_CONFIG / DOCKER_CERT_PATH then names the same
+        # directory for `docker inspect` as for `docker compose`, so the
+        # label checks read the daemon compose will act on. (A bare
+        # Docker(compose_dir), used by tests only, keeps the caller's cwd.)
+        if self.target is not None:
+            kw.setdefault("cwd", str(self.compose_dir))
         return procs.run(cmd, env=self.env(), **kw)
 
     def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = ()) -> None:
@@ -363,7 +373,13 @@ class Docker:
         except (ValueError, RecursionError):
             items = None
         errors = [line for line in res.stderr.strip().splitlines() if line.strip()]
-        gone = bool(errors) and all("no such" in line.lower() for line in errors)
+        # Only the docker CLI's own "No such container: <id>" for one of the
+        # IDs just listed means it was removed in between; anything else
+        # ("no such file or directory" for a socket or certificate, ...)
+        # is a failed read and refuses.
+        asked = set(ids)
+        missing = [_NO_SUCH_CONTAINER.search(line) for line in errors]
+        gone = bool(errors) and all(m is not None and m.group(1) in asked for m in missing)
         if not isinstance(items, list) or (res.returncode != 0 and not gone):
             raise TargetRefused("can't verify the Compose target: docker inspect failed: " + (errors or ["?"])[-1])
         return [item for item in items if isinstance(item, dict)]
@@ -691,7 +707,8 @@ class Docker:
         # (jobs.SHUTDOWN_WAIT), so a stalled docker can't outlive shutdown.
         name = args[list(args).index("--name") + 1] if "--name" in args else ""
         try:
-            res = procs.run(cmd, timeout=DETACHED_TIMEOUT, env=self.launch_env(args))
+            res = procs.run(cmd, timeout=DETACHED_TIMEOUT, env=self.launch_env(args),
+                            cwd=str(self.compose_dir) if self.target is not None else None)
         except (KeyboardInterrupt, SystemExit):
             # Interrupted (CLI Ctrl-C/SIGTERM): the daemon may still start
             # it. It can't have built anything yet (it waits for the run
