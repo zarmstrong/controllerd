@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.0](https://github.com/zarmstrong/controllerd/compare/v0.2.0...v0.3.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* an unrecognised boolean (e.g. CONTROLLERD_COOKIE_SECURE=Y) or a malformed number now stops every command instead of being read as false. In enforce mode (the default), requests whose Host isn't the public URL's host (or listed in CONTROLLERD_ALLOWED_HOSTS) get 400. Set CONTROLLERD_HOST_CHECK_MODE=report first to see which names are in use.
+
+### Features
+
+* console Settings page for the AI summary settings ([#18](https://github.com/zarmstrong/controllerd/issues/18)) ([424196c](https://github.com/zarmstrong/controllerd/commit/424196ca0c8d859ba9a2107737759382ce5dd59a))
+* **console:** confirm actions in an in-page dialog instead of browser pop-ups ([#13](https://github.com/zarmstrong/controllerd/issues/13)) ([78a2d94](https://github.com/zarmstrong/controllerd/commit/78a2d947daa6286d7b796a9d013acd866285ae92))
+* **console:** show the running version in the top bar, linked to its release notes ([#10](https://github.com/zarmstrong/controllerd/issues/10)) ([986ec63](https://github.com/zarmstrong/controllerd/commit/986ec63e03dd2bb60e8151602ce67a3aa1f65710))
+* **images:** use the source repo's CHANGELOG file when it lists both versions ([#14](https://github.com/zarmstrong/controllerd/issues/14)) ([aed6433](https://github.com/zarmstrong/controllerd/commit/aed6433ef43b039154a236b4d894c7843547df97))
+* opt-in AI summaries of changelogs ([#16](https://github.com/zarmstrong/controllerd/issues/16)) ([dc7cea5](https://github.com/zarmstrong/controllerd/commit/dc7cea545add1eda99fef38984149a9787ad9d6d))
+
+
+### Bug Fixes
+
+* check Host, Origin and request bodies at the console's browser boundary ([#19](https://github.com/zarmstrong/controllerd/issues/19)) ([9785981](https://github.com/zarmstrong/controllerd/commit/97859817a99628d9d6f66f4c5109226a5084c318))
+
 ## [0.2.0](https://github.com/zarmstrong/controllerd/compare/v0.1.0...v0.2.0) (2026-12-07)
 
 
