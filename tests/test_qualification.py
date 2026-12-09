@@ -2069,10 +2069,15 @@ def test_results_file_is_created_exclusively(tmp_path):
 
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
-    assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "status", "update_service",
-                     "self_update_helper", "compose_target_env"]
+    assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "proxy_trust", "status",
+                     "update_service", "self_update_helper", "compose_target_env"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
+    # Stage 2b: right after browser_boundaries, needing only a healthy
+    # console and proxy (it runs on its own and restores both).
+    trust = next(s for s in scenarios.REGISTRY if s.name == "proxy_trust")
+    assert trust.requires == ("health",)
+    assert names.index("proxy_trust") == names.index("browser_boundaries") + 1
     # Stage 3a: after the scenarios it builds on (qapp up to date, the
     # console's status clean) and after the self-update, whose qapp
     # bystander check it would otherwise disturb.
@@ -2224,3 +2229,30 @@ def test_raw_http_requests_and_responses():
                       b"Set-Cookie: controllerd_session=v.x; httponly\r\n\r\n2\r\nok\r\n0\r\n\r\n")
     assert r.status == 200 and r.text == "ok" and r.cookie("controllerd_session") == "v.x"
     assert rawhttp.parse(b"HTTP/1.0 303 See Other\r\nContent-Length: 2\r\nLocation: /\r\n\r\nokEXTRA").text == "ok"
+
+
+def test_proxy_trust_restores_the_console_env_after_a_failure(tmp_path):
+    """proxy_trust edits the console's .env (the selector) and recreates the
+    console: a step that fails must still leave .env byte for byte as it
+    was, and report the original failure."""
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    env = ctx.layout.console / ".env"
+    env.parent.mkdir(parents=True)
+    original = b"CONTROLLERD_CHECK_INTERVAL=0\nCONTROLLERD_COMPOSE_ENV_MODE=inherit\n"
+    env.write_bytes(original)
+    seen = []
+
+    def compose_up(argv, _input):
+        seen.append(env.read_bytes())
+        return Result(argv, 1, "", "compose up failed")
+
+    d.handlers.append((lambda a: a[1:3] == ["compose", "up"], compose_up))
+    with pytest.raises(errors.ScenarioFailed, match="recreating controllerd"):
+        scenarios.proxy_trust(ctx)
+    assert env.read_bytes() == original
+    # The first recreation saw the selector; the restoring one the original.
+    selector = f"compose:{ctx.project}/qproxy@{ctx.project}_default"
+    assert f"CONTROLLERD_TRUSTED_PROXIES='[\"{selector}\"]'".encode() in seen[0]
+    assert seen[-1] == original
+    assert not any(a[1:2] == ["run"] for a in d.calls)  # no probe was started

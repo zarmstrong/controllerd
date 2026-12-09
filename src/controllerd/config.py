@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -10,7 +11,7 @@ import stat
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Mapping, Optional, Tuple
+from typing import List, Mapping, Optional, Tuple, Union
 
 from .fsutil import read_text
 from .helperenv import CONTAINER_ENV, HELPER_SET, HELPER_SETTING_NAMES, SCRIPT_SET, SETTING_NAMES, SHELL_SET
@@ -549,6 +550,108 @@ def parse_compose_files(entries, name: str = "CONTROLLERD_COMPOSE_FILES") -> Tup
     return tuple(out)
 
 
+# -- trusted proxies (proxytrust.py) ---------------------------------------------
+# Compose/Docker names: a project as Compose normalizes it, a service and a
+# Docker network as Docker accepts them (moby's restrictedNameChars). No
+# wildcards, spaces or separators: a selector names exactly one thing.
+_SERVICE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_NETWORK_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_SELECTOR = re.compile(r"compose:([^/@]*)/([^/@]*)@(.*)", re.S)
+_PREFIX_LENGTH = re.compile(r"[0-9]{1,3}")
+
+
+@dataclass(frozen=True)
+class ComposeSelector:
+    """`compose:<project>/<service>@<network>`: the one running, Compose-
+    managed container of that project and service, by its address on that
+    network (proxytrust.py)."""
+
+    project: str
+    service: str
+    network: str
+
+    def __str__(self) -> str:
+        return f"compose:{self.project}/{self.service}@{self.network}"
+
+
+def canonical_ip(text) -> Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]]:
+    """The address text names, IPv4-mapped IPv6 as IPv4; None unless it is
+    exactly one IP address (no port, brackets, zone, whitespace or list)."""
+    if not isinstance(text, str) or not text or "%" in text or not text.isascii():
+        return None
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _canonical_network(text: str):
+    """A strict CIDR (decimal prefix length, no host bits), IPv4-mapped IPv6
+    ranges as IPv4; ValueError otherwise."""
+    addr, sep, prefix = text.partition("/")
+    if not sep or not _PREFIX_LENGTH.fullmatch(prefix) or "%" in addr or not text.isascii():
+        raise ValueError("not a CIDR")
+    net = ipaddress.ip_network(text, strict=True)
+    if isinstance(net, ipaddress.IPv6Network) and net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+        net = ipaddress.IPv4Network((net.network_address.ipv4_mapped, net.prefixlen - 96))
+    return net
+
+
+def parse_trusted_proxies(entries, name: str = "CONTROLLERD_TRUSTED_PROXIES") -> tuple:
+    """IP addresses, CIDRs (ipaddress objects) and ComposeSelectors, in
+    order; ConfigError (naming the entry by index, never its value) on
+    anything else, an empty string, a wildcard or a duplicate (an address
+    and its own /32 or /128 are the same entry)."""
+    out: list = []
+    seen: set = set()
+    for i, entry in enumerate(entries):
+        if isinstance(entry, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
+            entry = str(entry)
+        elif isinstance(entry, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            entry = entry.with_prefixlen
+        elif isinstance(entry, ComposeSelector):
+            entry = str(entry)
+        if not isinstance(entry, str) or not entry:
+            raise ConfigError(f"{name}[{i}] must be a non-empty string")
+        if entry.startswith("compose:"):
+            m = _SELECTOR.fullmatch(entry)
+            if not m:
+                raise ConfigError(f"{name}[{i}] is not a compose:<project>/<service>@<network> selector")
+            project, service, network = m.groups()
+            if not _PROJECT_NAME.fullmatch(project):
+                raise ConfigError(f"{name}[{i}]: the project must be a Compose project name (lowercase letters, "
+                                  "digits, '-' and '_', starting with a letter or digit; no wildcards)")
+            if not _SERVICE_NAME.fullmatch(service):
+                raise ConfigError(f"{name}[{i}]: the service must be a Compose service name (letters, digits, "
+                                  "'.', '-' and '_', starting with a letter or digit; no wildcards)")
+            if not _NETWORK_NAME.fullmatch(network):
+                raise ConfigError(f"{name}[{i}]: the network must be a Docker network name as `docker network ls` "
+                                  "shows it (letters, digits, '.', '-' and '_', starting with a letter or digit; "
+                                  "no wildcards)")
+            value, key = ComposeSelector(project, service, network), ("compose", project, service, network)
+        elif "/" in entry:
+            try:
+                value = _canonical_network(entry)
+            except ValueError:
+                raise ConfigError(f"{name}[{i}] is not an IP address, a CIDR (network/prefix length, no host bits "
+                                  "set) or a compose:<project>/<service>@<network> selector") from None
+            key = ("ip", value)
+        else:
+            value = canonical_ip(entry)
+            if value is None:
+                raise ConfigError(f"{name}[{i}] is not an IP address, a CIDR or a "
+                                  "compose:<project>/<service>@<network> selector")
+            key = ("ip", ipaddress.ip_network(value))
+        if key in seen:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        seen.add(key)
+        out.append(value)
+    return tuple(out)
+
+
 @dataclass
 class Settings:
     # Directory holding the Compose project (docker-compose.yml and .env).
@@ -649,9 +752,13 @@ class Settings:
     compose_project: str = ""
     # `-f <file>` per file, in order; () = compose's own discovery.
     compose_files: Tuple[str, ...] = ()
+    # Peers whose X-Real-IP names the client (proxytrust.py): IP addresses,
+    # CIDRs and compose selectors. () trusts nobody.
+    trusted_proxies: tuple = ()
 
     def __post_init__(self) -> None:
         # Strict whichever way they arrive (tests construct Settings directly).
+        self.trusted_proxies = parse_trusted_proxies(self.trusted_proxies)
         self.compose_env_mode = parse_compose_env_mode(self.compose_env_mode)
         self.compose_env_passthrough = parse_compose_passthrough(self.compose_env_passthrough)
         self.compose_project = parse_compose_project(self.compose_project)
@@ -728,6 +835,7 @@ class Settings:
         # Unset, empty or [] all mean none.
         passthrough = _env_json_list("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") or []
         files = _env_json_list("CONTROLLERD_COMPOSE_FILES") or []
+        proxies = _env_json_list("CONTROLLERD_TRUSTED_PROXIES") or []
         settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
@@ -758,6 +866,7 @@ class Settings:
             compose_env_passthrough=parse_compose_passthrough(passthrough),
             compose_project=parse_compose_project(_get("CONTROLLERD_COMPOSE_PROJECT", "")),
             compose_files=parse_compose_files(files),
+            trusted_proxies=parse_trusted_proxies(proxies),
         )
         problem = settings._origin_problem()
         if problem:

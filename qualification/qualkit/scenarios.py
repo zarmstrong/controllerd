@@ -29,7 +29,7 @@ from . import rawhttp
 from .context import Context
 from .errors import CommandTimeout, RunAborted, ScenarioFailed
 from .fixture import push_change
-from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL
+from .layout import CONSOLE_CONTAINER, CONSOLE_IMAGE, HELPER_PREFIX, PROJECT_LABEL, RUN_LABEL
 
 USERNAME = "qualifier"
 HOST_HEADER = "controllerd.qualification.invalid"
@@ -482,6 +482,213 @@ def browser_boundaries(ctx: Context) -> str:
     expect_health("127.0.0.1", port, "proxy")
     return ("unlisted Host 400; cross-site and null Origin 403; declared 20000-byte body 413 unread; "
             "wrong logout token 403, session kept; same-origin POST passes (409); /healthz without Host 200")
+
+
+# -- stage 2b: proxy trust ---------------------------------------------------------
+
+TRUSTED_PROXIES = "CONTROLLERD_TRUSTED_PROXIES"
+LOGIN_LIMIT = 5  # failed sign-ins per client address before 429 (web.Console.ip_limiter)
+# The probe container that takes the proxy's former address if Docker hands
+# it out again: a public image with no Compose labels (not the console's or
+# a fixture service's image, which carry their project/service labels).
+PROBE_IMAGE = "python:3.12-slim"
+# Run inside the probe: LOGIN_LIMIT + 1 sign-ins straight to the console,
+# each with its own X-Real-IP (argv[4:]); prints the probe's own address and
+# the statuses as JSON.
+PROBE_PY = r"""
+import http.client, json, re, sys, urllib.parse
+host, header_host, user = sys.argv[1], sys.argv[2], sys.argv[3]
+statuses, me = [], ""
+for spoof in sys.argv[4:]:
+    c = http.client.HTTPConnection(host, 8080, timeout=15)
+    c.request("GET", "/login", headers={"Host": header_host, "X-Real-IP": spoof})
+    r = c.getresponse()
+    page = r.read().decode("utf-8", "replace")
+    me = c.sock.getsockname()[0] if c.sock else me
+    cookie = (r.getheader("Set-Cookie") or "").split(";", 1)[0]
+    m = re.search(r'name="csrf" value="([^"]+)"', page)
+    c.close()
+    if r.status != 200 or not cookie or not m:
+        statuses.append(-r.status)
+        continue
+    body = urllib.parse.urlencode({"username": user, "password": "wrong-password-probe", "csrf": m.group(1)})
+    c = http.client.HTTPConnection(host, 8080, timeout=15)
+    c.request("POST", "/login", body=body, headers={
+        "Host": header_host, "Cookie": cookie, "X-Real-IP": spoof,
+        "Content-Type": "application/x-www-form-urlencoded"})
+    r = c.getresponse()
+    r.read()
+    me = c.sock.getsockname()[0] if c.sock else me
+    c.close()
+    statuses.append(r.status)
+print(json.dumps({"ip": me, "statuses": statuses}))
+"""
+
+
+def _sign_in_attempt(ctx: Context, host: str, port: int, headers: List[Tuple[str, str]], username: str) -> int:
+    """One failed sign-in (a valid login token, a wrong password): its status."""
+    form_page = http(host, port, rawhttp.build("GET", "/login", host=HOST_HEADER, headers=headers))
+    cookie = form_page.cookie(COOKIE) or ""
+    m = re.search(r'name="csrf" value="([^"]+)"', form_page.text)
+    if form_page.status != 200 or not cookie or not m:
+        raise ScenarioFailed(f"GET /login ({host}): {form_page.status}, cookie {'set' if cookie else 'missing'}")
+    ctx.redact.add_all([cookie, m.group(1)])
+    body = rawhttp.form({"username": username, "password": "wrong-" + secrets.token_hex(8), "csrf": m.group(1)})
+    post = http(host, port, rawhttp.build(
+        "POST", "/login", host=HOST_HEADER, body=body,
+        headers=headers + [("Cookie", f"{COOKIE}={cookie}"), ("Content-Type", "application/x-www-form-urlencoded")]))
+    return post.status
+
+
+def _bucket(ctx: Context, host: str, port: int, header: str, first: str, second: str, what: str) -> List[int]:
+    """LOGIN_LIMIT failed sign-ins claiming `first` (in `header`), then one
+    more claiming `first` and one claiming `second`: the statuses. Keyed on
+    the header: 401 x LIMIT, 429, 401. Keyed on the connection: the last is
+    429 too. The first attempt is retried while the console answers 503 (a
+    proxy selector not verified yet, after a restart)."""
+    user = "qual-ptrust-" + secrets.token_hex(4)
+
+    def first_try() -> str:
+        status = _sign_in_attempt(ctx, host, port, [(header, first)], user)
+        if status == 503:
+            raise ScenarioFailed(f"{what}: sign-in answers 503 (proxy not verified)")
+        return str(status)
+
+    statuses = [int(retry(first_try, 90, ctx))]
+    statuses += [_sign_in_attempt(ctx, host, port, [(header, first)], user) for _ in range(LOGIN_LIMIT)]
+    statuses.append(_sign_in_attempt(ctx, host, port, [(header, second)], user))
+    return statuses
+
+
+def _ready(ctx: Context, what: str) -> str:
+    """The console answers /healthz directly and the sign-in page through the proxy."""
+    def check() -> str:
+        info = ctx.inspect(CONSOLE_CONTAINER) or {}
+        expect_health(ctx.container_ip(info, ctx.default_network()), 8080, "console")
+        page = proxy_get(ctx, "/login")
+        if page.status != 200:
+            raise ScenarioFailed(f"{what}: GET /login through the proxy: {page.status}")
+        return "ready"
+
+    return retry(check, 180, ctx)
+
+
+def _recreate(ctx: Context, service: str) -> None:
+    ctx.must(ctx.compose("up", "-d", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", service,
+                         timeout=300), f"recreating {service}")
+
+
+@scenario("proxy_trust", requires=("health",))
+def proxy_trust(ctx: Context) -> str:
+    """CONTROLLERD_TRUSTED_PROXIES with the fixture's compose selector
+    (compose:<project>/qproxy@<project>_default, the owner's recipe), set in
+    the console's .env and the console recreated: (1) sign-ins through
+    qproxy count against the address qproxy forwards (it replaces X-Real-IP
+    from CF-Connecting-IP, as the owner's HAProxy does): five failures
+    claiming one address lock out that address, not another; (2) direct
+    sign-ins to the console with a spoofed X-Real-IP count against the
+    connection's own address (the spoofed one changes nothing); (3) with
+    qproxy stopped, every sign-in answers 503 with Retry-After while
+    /healthz stays 200; (4) qproxy recreated on a new address (a probe
+    container started meanwhile may take the old one) is trusted at once
+    (as in (1)), and a probe holding the former address is keyed on it,
+    its X-Real-IP ignored (the detail says whether Docker handed the former
+    address out again, i.e. whether that case was exercised). Afterwards
+    the console's .env is restored byte for byte, the console recreated
+    without the setting and qproxy left running."""
+    env_file = ctx.layout.console / ".env"
+    original = env_file.read_bytes()
+    selector = f"compose:{ctx.project}/qproxy@{ctx.default_network()}"
+    probe = f"qual-ptrust-probe-{ctx.run_id}"
+    probe_started = False
+    done: List[str] = []
+    failure = None
+    try:
+        line = f"\n{TRUSTED_PROXIES}='{json.dumps([selector])}'\n".encode()
+        env_file.write_bytes(original + line)  # in place: same inode and mode
+        _recreate(ctx, "controllerd")
+        _ready(ctx, "with the selector")
+        console_ip = ctx.container_ip(ctx.inspect(CONSOLE_CONTAINER) or {}, ctx.default_network())
+
+        # (1) Through the proxy: keyed on the address it forwards.
+        got = _bucket(ctx, "127.0.0.1", ctx.proxy_port, "CF-Connecting-IP", "198.51.100.21", "198.51.100.22",
+                      "through qproxy")
+        if got != [401] * LOGIN_LIMIT + [429, 401]:
+            raise ScenarioFailed(f"sign-ins through qproxy are not keyed on the forwarded address: {got}")
+        done.append("through qproxy keyed on the forwarded address")
+
+        # (2) Direct, spoofing X-Real-IP: keyed on the connection.
+        got = _bucket(ctx, console_ip, 8080, "X-Real-IP", "198.51.100.31", "198.51.100.32", "direct")
+        if got != [401] * LOGIN_LIMIT + [429, 429]:
+            raise ScenarioFailed(f"direct sign-ins with a spoofed X-Real-IP are not keyed on the peer: {got}")
+        done.append("direct spoofed X-Real-IP ignored (keyed on the peer)")
+
+        # (3) The proxy stopped: no verified endpoint, 503 for everyone.
+        old = ctx.service_container("qproxy")
+        old_ip = ctx.container_ip(old, ctx.default_network())
+        ctx.must(ctx.docker("stop", old["Id"], timeout=60), "docker stop qproxy")
+        body = rawhttp.form({"username": "x", "password": "y", "csrf": "z"})
+        stopped = http(console_ip, 8080, rawhttp.build(
+            "POST", "/login", host=HOST_HEADER, body=body,
+            headers=[("Content-Type", "application/x-www-form-urlencoded"), ("X-Real-IP", "198.51.100.41")]))
+        if stopped.status != 503 or not (stopped.header("retry-after") or "").isdigit():
+            raise ScenarioFailed(f"sign-in with qproxy stopped: {stopped.status}, Retry-After "
+                                 f"{stopped.header('retry-after')!r} (expected 503 with Retry-After)")
+        expect_health(console_ip, 8080, "console (proxy stopped)")
+        done.append("proxy stopped: sign-in 503 + Retry-After, /healthz 200")
+
+        # (4) A probe on the network (it may get the former address), then
+        # the proxy recreated.
+        ctx.must(ctx.docker("run", "-d", "--rm", "--pull", "missing", "--name", probe,
+                            "--label", f"{RUN_LABEL}={ctx.run_id}", "--network", ctx.default_network(),
+                            "--entrypoint", "sleep", PROBE_IMAGE, "600", timeout=300), "starting the probe")
+        probe_started = True
+        _recreate(ctx, "qproxy")
+        new = ctx.service_container("qproxy")
+        new_ip = ctx.container_ip(new, ctx.default_network())
+        if new["Id"] == old["Id"]:
+            raise ScenarioFailed("qproxy was not recreated")
+        _ready(ctx, "after qproxy was recreated")
+        got = _bucket(ctx, "127.0.0.1", ctx.proxy_port, "CF-Connecting-IP", "198.51.100.51", "198.51.100.52",
+                      "through the recreated qproxy")
+        if got != [401] * LOGIN_LIMIT + [429, 401]:
+            raise ScenarioFailed(f"the recreated qproxy ({'new' if new_ip != old_ip else 'same'} address) is not "
+                                 f"trusted: {got}")
+        res = ctx.docker("exec", probe, "python", "-I", "-c", PROBE_PY, console_ip, HOST_HEADER,
+                         "qual-ptrust-" + secrets.token_hex(4), *(["198.51.100.61"] * (LOGIN_LIMIT + 1)),
+                         "198.51.100.62", timeout=120)
+        try:
+            seen = json.loads(ctx.must(res, "the probe's sign-ins").out)
+        except ValueError:
+            raise ScenarioFailed("the probe printed no JSON") from None
+        if seen.get("statuses") != [401] * LOGIN_LIMIT + [429, 429]:
+            raise ScenarioFailed(f"the probe's spoofed X-Real-IP was not ignored: {seen.get('statuses')}")
+        reused = new_ip != old_ip and seen.get("ip") == old_ip
+        ctx.facts["proxy_old_address_reused"] = reused
+        done.append(f"qproxy recreated ({'address changed' if new_ip != old_ip else 'same address'}) and trusted")
+        done.append("the probe holding qproxy's former address is keyed on it, X-Real-IP ignored" if reused else
+                    "the probe did not get qproxy's former address (former-address reuse not exercised; its "
+                    "spoofed X-Real-IP was ignored)")
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        problems = []
+        if probe_started:
+            res = ctx.docker("rm", "-f", probe, timeout=60, quiet=True)
+            if not res.ok and "no such container" not in (res.err + res.out).lower():
+                problems.append(f"removing the probe (exit {res.code})")
+        try:
+            env_file.write_bytes(original)
+            _recreate(ctx, "controllerd")
+            if container_running(ctx, ctx.service_container("qproxy")["Id"]) is not True:
+                _recreate(ctx, "qproxy")
+            _ready(ctx, "after restoring")
+        except (ScenarioFailed, OSError) as exc:
+            problems.append(f"restoring the console and proxy: {exc}")
+        if problems and failure is None:
+            raise ScenarioFailed("; ".join(problems))
+    return "; ".join(done) + "; .env restored, console recreated without the setting"
 
 
 def _stat_sig(path: Path) -> Tuple[int, int, int]:

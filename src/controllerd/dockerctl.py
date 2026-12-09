@@ -270,6 +270,20 @@ class Docker:
             kw.setdefault("cwd", str(self.compose_dir))
         return procs.run(cmd, env=self.env(), **kw)
 
+    # The read-only commands query() runs (identity.py, proxytrust.py).
+    QUERIES = ("ps", "inspect")
+
+    def query(self, args: Sequence[str], timeout: float, cancel: Optional[procs.CancelToken] = None,
+              grace: float = procs.GRACE):
+        """`docker <args>` for a read-only query (`ps` or `inspect` only),
+        in the policy's environment and directory like every other docker
+        command; bounded by timeout (the process group is stopped then,
+        SIGTERM and SIGKILL after grace seconds; procs.run returns 124)."""
+        args = list(args)
+        if not args or args[0] not in self.QUERIES:
+            raise ValueError(f"not a read-only docker query: {args[:1]}")
+        return self._run(["docker", *args], timeout=timeout, cancel=cancel, grace=grace)
+
     def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = ()) -> None:
         """Right before compose pulls, builds or recreates: the selection may
         act, verify_target() covered these services (callers verify before

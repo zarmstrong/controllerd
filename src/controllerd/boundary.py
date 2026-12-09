@@ -98,8 +98,8 @@ class ReportLog:
         if now - self._window_start < self.window:
             return
         if self._suppressed:
-            self._queue_line(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) "
-                             f"not logged in the last {int(self.window // 60)} min", summary=self._suppressed)
+            self._queue_line(self._summary_line(self._suppressed, f" in the last {int(self.window // 60)} min"),
+                             summary=self._suppressed)
         self._window_start, self._lines = now, 0
         self._seen = {k: t for k, t in self._seen.items() if now - t < self.per_key}
 
@@ -120,14 +120,20 @@ class ReportLog:
             else:
                 self._seen[key] = now
                 self._lines += 1
-                self._queue_line(f"controllerd: report mode: would refuse {kind} '{escape_for_log(authority)}' {message}")
+                self._queue_line(self._event_line(kind, authority, message))
+
+    # The lines' wording (a subclass logs other events the same bounded way).
+    def _event_line(self, kind: str, key: str, message: str) -> str:
+        return f"controllerd: report mode: would refuse {kind} '{escape_for_log(key)}' {message}"
+
+    def _summary_line(self, count: int, when: str) -> str:
+        return f"controllerd: report mode: {count} more would-refuse event(s) not logged{when}"
 
     def flush(self) -> None:
         """Report what is still suppressed (at shutdown)."""
         with self._lock:
             if self._suppressed:
-                self._queue_line(f"controllerd: report mode: {self._suppressed} more would-refuse event(s) not logged",
-                                 summary=self._suppressed)
+                self._queue_line(self._summary_line(self._suppressed, ""), summary=self._suppressed)
         self.drain()
 
     def _queue_line(self, line: str, summary: int = 0) -> None:

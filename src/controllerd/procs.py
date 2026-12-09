@@ -201,6 +201,7 @@ def run(
     protect: bool = False,
     binary: bool = False,
     env: Optional[Mapping[str, str]] = None,
+    grace: float = GRACE,
 ) -> subprocess.CompletedProcess:
     """Run a command and capture its output. Never raises on a non-zero exit,
     but raises Cancelled when cancel fires before or during the run.
@@ -212,6 +213,8 @@ def run(
     env: the command's whole environment; None = base_env() (git and
     everything else). Docker/compose commands pass their policy's
     (composeenv.py).
+    grace: seconds between SIGTERM and SIGKILL when the group is stopped
+    (a timeout, an interrupt, leftovers).
     """
     if cancel is not None:
         cancel.check()
@@ -247,16 +250,16 @@ def run(
             if cancel is not None:
                 cancel.detach(proc)
             if _group_alive(proc.pid):
-                stop_group(proc)  # leftovers that detached from the pipes
+                stop_group(proc, grace)  # leftovers that detached from the pipes
     except subprocess.TimeoutExpired:
         # Not unwinding: the run returns normally, so a signal that arrives
         # during this cleanup is raised once it is done.
         # One shield for the whole cleanup: a signal arriving meanwhile is
         # raised once everything is stopped, not between the two steps.
         with _Shield():
-            stop_group(proc)
+            stop_group(proc, grace)
             # A child that left the group (setsid) may still hold the pipes.
-            stop_pipe_holders(_open_fds(proc))
+            stop_pipe_holders(_open_fds(proc), grace=min(grace, 5.0))
             _close_pipes(proc)
             proc.wait()
         if cancel is not None:
@@ -275,8 +278,8 @@ def run(
                 pass
             # Hooks may leave background children: stop them too (the leader
             # has exited, so the checkout change itself is complete).
-        stop_group(proc, unwinding=True)
-        stop_pipe_holders(_open_fds(proc), unwinding=True)  # detached (setsid) ones too
+        stop_group(proc, grace, unwinding=True)
+        stop_pipe_holders(_open_fds(proc), grace=min(grace, 5.0), unwinding=True)  # detached (setsid) ones too
         raise
     finally:
         if cancel is not None and proc is not None:

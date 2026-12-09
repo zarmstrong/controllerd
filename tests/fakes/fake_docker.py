@@ -14,6 +14,8 @@ Read-only commands it answers:
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
   docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
                                               Ids of the <dir>/inspect.json items carrying all those labels
+  docker ps --no-trunc --filter label=... [...] --format PS_FORMAT
+                                              the same, running ones only: "ID project service"
   docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
   docker inspect --format/-f TEMPLATE NAME            {{.Image}} / {{.State.Status}} only
   docker image inspect [--] ID|TAG...                 matching items of <dir>/images.json
@@ -151,12 +153,23 @@ def _inspect(args) -> int:
     return 0
 
 
+# The one `docker ps --format` template it answers (controllerd.proxytrust.PS_FORMAT).
+PS_FORMAT = '{{.ID}} {{.Label "com.docker.compose.project"}} {{.Label "com.docker.compose.service"}}'
+
+
 def _ps(args, argv) -> int:
     """Only `ps -a -q --no-trunc (--filter label=KEY[=VALUE])...` (the IDs
     of the items carrying every one of those labels: the daemon ANDs label
-    filters)."""
-    rest = args[3:]
-    if args[:3] != ["-a", "-q", "--no-trunc"] or not rest or len(rest) % 2:
+    filters), and `ps --no-trunc (--filter label=...)... --format PS_FORMAT`
+    (the running ones only, as `docker ps` without -a: ID, project and
+    service labels)."""
+    if args[:3] == ["-a", "-q", "--no-trunc"]:
+        rest, fmt, running_only = args[3:], None, False
+    elif args[:1] == ["--no-trunc"] and args[-2:-1] == ["--format"] and args[-1] == PS_FORMAT:
+        rest, fmt, running_only = args[1:-2], PS_FORMAT, True
+    else:
+        return _refuse(argv)
+    if not rest or len(rest) % 2:
         return _refuse(argv)
     wanted = []
     for opt, value in zip(rest[::2], rest[1::2]):
@@ -166,8 +179,15 @@ def _ps(args, argv) -> int:
         wanted.append((key, eq, val))
     for it in json.loads(_read("inspect.json", "[]")):
         labels = (it.get("Config") or {}).get("Labels") or {}
+        if running_only and not (it.get("State") or {}).get("Running"):
+            continue
         if all(key in labels and (not eq or labels[key] == val) for key, eq, val in wanted):
-            print(it.get("Id", ""))
+            if fmt is None:
+                print(it.get("Id", ""))
+            else:
+                project = labels.get("com.docker.compose.project", "")
+                service = labels.get("com.docker.compose.service", "")
+                print(f"{it.get('Id', '')} {project} {service}")
     return 0
 
 
