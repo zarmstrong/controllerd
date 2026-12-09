@@ -209,13 +209,11 @@ def _leader(proc: subprocess.Popen) -> str:
     if getattr(os, "waitid", None) is None:
         return _RUNNING  # can't tell without reaping (see _exited)
     flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
-    handle = getattr(proc, _PIDFD_ATTR, None)
-    p_pidfd = getattr(os, "P_PIDFD", None)
+    # By pid, not P_PIDFD (that needs Linux 5.4, a pidfd only 5.3): under
+    # the wait lock with returncode unset, proc.pid is still our unreaped
+    # child, so it can't name anything else.
     try:
-        if handle is not None and handle.fd is not None and p_pidfd is not None:
-            got = os.waitid(p_pidfd, handle.fd, flags)
-        else:
-            got = os.waitid(os.P_PID, proc.pid, flags)
+        got = os.waitid(os.P_PID, proc.pid, flags)
     except ChildProcessError:
         return _GONE
     return _RUNNING if got is None else _EXITED
@@ -241,11 +239,12 @@ def _members_left(pgid: int) -> bool:
 
 
 def _signal(proc: subprocess.Popen, sig: int) -> str:
-    """Signal proc's leader and group, never through an ID that may have been
-    reused. _REAPED: the leader is reaped, nothing was sent; _SENT: the group
-    (and a running leader through its pidfd); _PARTIAL: Popen's wait lock
-    stayed busy, so the reap can't be ruled out: the leader got it through
-    its pidfd at most, the group nothing."""
+    """Signal proc's group (its leader included: a session leader can't
+    leave its group, so one killpg reaches it exactly once), never through
+    an ID that may have been reused. _REAPED: the leader is reaped, nothing
+    was sent; _SENT: the group; _PARTIAL: Popen's wait lock stayed busy, so
+    the reap can't be ruled out: the leader got it through its pidfd at
+    most, the group nothing."""
     handle = getattr(proc, _PIDFD_ATTR, None)
     lock = proc._waitpid_lock
     if not lock.acquire(timeout=LOCK_WAIT):
@@ -255,22 +254,9 @@ def _signal(proc: subprocess.Popen, sig: int) -> str:
                     return _REAPED
         return _PARTIAL
     try:
-        state = _leader(proc)
-        if state == _GONE:
+        if _leader(proc) == _GONE:
             return _REAPED
-        if state == _RUNNING:
-            sent = None
-            if handle is not None:
-                with handle.lock:
-                    sent = None if handle.fd is None else _pidfd_signal(handle.fd, sig)
-            if sent is False:
-                return _REAPED  # reaped behind Popen's back just now: the ID is free
-            if sent is None:  # no pidfd, or the send was refused: by pid, unreaped under the lock
-                try:
-                    os.kill(proc.pid, sig)
-                except (ProcessLookupError, PermissionError):
-                    pass
-        _signal_group(proc.pid, sig)
+        _signal_group(proc.pid, sig)  # the leader is unreaped: the ID is still its group's
         return _SENT
     finally:
         lock.release()
@@ -294,6 +280,14 @@ def _reap(proc: subprocess.Popen, force: bool = False) -> Optional[bool]:
         left = state == _EXITED and _members_left(proc.pid)  # _GONE: the ID may be anyone's now
         if left and not force:
             return None
+        if state == _EXITED:
+            # The /proc scan is a snapshot: a member can fork a child after
+            # it and exit before being looked at. One SIGKILL to the group,
+            # while the zombie leader still pins its ID, reaches every
+            # member there is at that instant (the kernel restarts a fork
+            # that races with a group signal), so nothing in the group
+            # outlives the reap.
+            _signal_group(proc.pid, signal.SIGKILL)
         try:
             pid, status = os.waitpid(proc.pid, os.WNOHANG)
         except ChildProcessError:  # reaped behind Popen's back: as Popen does

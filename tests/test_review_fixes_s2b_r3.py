@@ -105,7 +105,10 @@ def _kill(*popens):
 
 # 2a. A command's leader is signalled through the pidfd opened right after
 # Popen, never by pid; the group (killpg) while the leader is unreaped.
-def test_leader_signals_go_through_its_pidfd(monkeypatch):
+def test_leader_signals_go_through_its_group_while_unreaped(monkeypatch):
+    # Round 6: the leader is signalled once, through its group (a session
+    # leader can't leave it), while unreaped under the wait lock; no separate
+    # pidfd send that would deliver a second SIGTERM.
     started = []
     real_popen = procs.subprocess.Popen
 
@@ -119,8 +122,8 @@ def test_leader_signals_go_through_its_pidfd(monkeypatch):
         got = procs.run(SLEEPER, timeout=0.3, grace=2)
         assert got.returncode == 124
         pid = started[0].pid
-        assert (pid, signal.SIGTERM, "sent") in log["pidfd"], log
-        assert (pid, signal.SIGTERM) in log["killpg"], log  # unreaped then: the group too
+        assert not [e for e in log["pidfd"] if e[0] == pid], log
+        assert (pid, signal.SIGTERM) in log["killpg"], log  # unreaped then: the group, leader included
         assert not log["kill"], log
         assert started[0].returncode == -signal.SIGTERM
         assert getattr(started[0], "_controllerd_pidfd").fd is None  # closed once reaped
