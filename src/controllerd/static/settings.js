@@ -57,12 +57,10 @@
     presetFill.addEventListener("click", () => {
       const p = presets.find((x) => x.id === presetSelect.value);
       if (!p) return;
-      // A key typed for the old provider or base URL isn't for this one:
-      // it's cleared, never carried to the new server.
-      // Compared as where requests go (empty = the provider's own API).
-      const target = (prov, base) => (base.trim() || urls[prov] || "").replace(/\/+$/, "");
-      const moved = provider.value !== p.provider || target(provider.value, baseUrl.value) !== target(p.provider, p.base_url);
-      if (moved) keyInput.value = "";
+      // A key typed before Fill in was typed for whatever the form said
+      // then (another service, or a URL edited by hand): it's always
+      // cleared, never carried to the preset's server. Type it after.
+      keyInput.value = "";
       provider.value = p.provider;
       provider.dispatchEvent(new Event("change"));
       baseUrl.value = p.base_url;

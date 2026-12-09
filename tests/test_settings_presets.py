@@ -249,17 +249,23 @@ def test_r1_the_note_doesnt_promise_a_key_the_form_drops():
     assert "key stays" not in out["none"]["note"] and "Check the API key choice" in out["none"]["note"]
 
 
-def test_r2_a_new_key_for_the_same_api_written_out_is_kept():
-    """(r2) The base URL spells out the provider's own API: Fill in for that
-    provider goes to the same place, so a replacement key typed is kept."""
+def test_r3_fill_in_always_clears_a_key_typed_before_it():
+    """(r3) Whatever the form said when the key was typed (another preset,
+    a base URL edited by hand, the same API spelled another way), Fill in
+    clears it: a key goes only to a server it was typed for after Fill in."""
     out = run_js("""
-      els.ai_base_url.value = "https://api.openai.com/v1/";
-      check(radios[1]); els.ai_api_key.value = "replacement";
-      els.ai_preset.value = "openai"; els["preset-fill"].dispatchEvent(new Event("click"));
-      snap("same");
+      els.ai_preset.value = "gemini"; els["preset-fill"].dispatchEvent(new Event("click"));
+      els.ai_api_key.value = "gemini-key";
+      els.ai_base_url.value = "https://api.mistral.ai/v1";
+      els.ai_preset.value = "mistral"; els["preset-fill"].dispatchEvent(new Event("click"));
+      snap("edited");
       out.key = els.ai_api_key.value;
+      els.ai_api_key.value = "mistral-key";
+      els.ai_preset.value = "mistral"; els["preset-fill"].dispatchEvent(new Event("click"));
+      out.key2 = els.ai_api_key.value;
     """)
-    assert out["key"] == "replacement" and out["same"]["action"] == "set"
+    assert out["key"] == "" and out["edited"]["action"] == "set" and out["edited"]["focused"] == "ai_api_key"
+    assert out["key2"] == ""
 
 
 def test_r2_openai_reasoning_models_get_the_room_openai_advises(ai_settings):  # noqa: F811
@@ -269,10 +275,14 @@ def test_r2_openai_reasoning_models_get_the_room_openai_advises(ai_settings):  #
     assert json.loads(body)["max_completion_tokens"] >= 25000
 
 
-def test_fill_in_keeps_a_key_typed_already():
+def test_fill_in_for_the_keys_own_server_drops_an_empty_new_key_choice():
+    """A replacement typed, then Fill in for the current key's own server:
+    the typed text is cleared (r3), and with nothing typed the choice goes
+    back to keeping the working key rather than an empty "new key"."""
     out = run_js("""
       check(radios[1]); els.ai_api_key.value = "typed";
       els.ai_preset.value = "openai"; els["preset-fill"].dispatchEvent(new Event("click"));
       snap("typed");
+      out.key = els.ai_api_key.value;
     """)
-    assert out["typed"]["action"] == "set" and out["typed"]["keyHidden"] is False
+    assert out["key"] == "" and out["typed"]["action"] == "keep" and out["typed"]["keyHidden"] is True

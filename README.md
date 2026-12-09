@@ -238,8 +238,8 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   (`grok-4.20-0309-non-reasoning`) and OpenRouter
   (`google/gemini-3.5-flash-lite`), and links to the service's API key page.
   It only fills the form: check the model, enter the key, then Save. Going to
-  another server asks for its key (and clears one typed for the old server),
-  as above. Models that think at length by default over the OpenAI-compatible
+  another server asks for its key, as above, and Fill in clears any key
+  typed before it (type the key after filling in). Models that think at length by default over the OpenAI-compatible
   API (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts against
   the answer's 800-token cap there and can cut the summary short. Anthropic
   requests allow 4,000 tokens, since Claude Haiku 5.5 and later think
