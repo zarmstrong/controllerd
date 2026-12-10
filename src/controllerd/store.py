@@ -120,8 +120,18 @@ class Store:
         # refused, never recreated empty. A Store built directly (tests,
         # tools) still gets the last component, never its parents (stage 3b).
         if not create:
-            if not os.path.isdir(self.dir):
-                raise storage.StorageError(storage.missing_message(str(self.dir)))
+            # lstat, not isdir: the checked (resolved) path replaced since by
+            # a link, or by a directory that isn't this user's private one,
+            # is refused, never followed (stage 3b). Whoever can replace it
+            # controls its parent; this narrows the window to the open below.
+            try:
+                st = os.lstat(self.dir)
+            except FileNotFoundError:
+                raise storage.StorageError(storage.missing_message(str(self.dir))) from None
+            storage.check_stat(st, f"the data directory {self.dir}", storage.DIR)
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise storage.StorageError(f"the data directory {self.dir} is no longer private "
+                                           f"(mode {stat.S_IMODE(st.st_mode):04o}) since it was checked")
         else:
             try:
                 os.mkdir(self.dir, storage.DIR_MODE)

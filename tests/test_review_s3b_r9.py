@@ -169,3 +169,42 @@ def test_r12_2_a_persistent_host_submount_carried_by_a_bind_qualifies():
                                  [identity.Mount("volume", "v", "/opt")], realpath=lambda p: p) != ""
     assert storage.mount_problem("/opt2/data", base + [storage.MountEntry("/opt2", "xfs")],
                                  docker, realpath=lambda p: p) != ""
+
+
+def test_r13_1_a_stop_taken_before_the_restart_handlers_prevents_the_exec(monkeypatch):
+    # serve's provisional handlers record a stop (server.stop_signal) that,
+    # for PID 1 without an init, the previous disposition then ignores:
+    # _restart must see it and never exec.
+    import os
+    import signal
+
+    calls = []
+    monkeypatch.setattr(os, "execv", lambda *a: calls.append(a))
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)  # PID 1 without an init
+    try:
+        cli._restart(lambda line: None, stopped=lambda: signal.SIGTERM)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert calls == []
+
+
+def test_r13_2_the_checked_data_dir_replaced_by_a_link_is_refused(tmp_path):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+    from controllerd.store import Store
+
+    real = tmp_path / "elsewhere"
+    real.mkdir(mode=0o700)
+    data = tmp_path / "data"
+    data.symlink_to(real)  # the checked path, replaced by a link since
+    with pytest.raises(storage.StorageError, match="symbolic link"):
+        Store(data, create=False)
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    os.chmod(loose, 0o755)  # a directory, but not the private one checked
+    with pytest.raises(storage.StorageError):
+        Store(loose, create=False)
+    assert os.listdir(real) == [] and os.listdir(loose) == []

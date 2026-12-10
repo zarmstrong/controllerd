@@ -654,7 +654,7 @@ def _flush_streams(timeout: float) -> None:
     thread.join(timeout)
 
 
-def _restart(log) -> int:
+def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None) -> int:
     """Cold mode's check passed and the server has stopped with no stop
     requested: exec this same command line (sys.orig_argv, run by
     sys.executable). The same PID, a fresh interpreter, which starts the
@@ -688,6 +688,11 @@ def _restart(log) -> int:
         if main:
             for sig in signals:
                 previous[sig] = signal.signal(sig, record)
+        # A stop the previous (serve's provisional) handlers took just before
+        # these were in: recorded there (stopped()), it is one here too.
+        earlier = stopped()
+        if earlier is not None:
+            stops.append(earlier)
         # Everything logged so far reaches stderr first (bounded), then the
         # restart line, unless a stop came meanwhile.
         if flush is not None:
@@ -758,6 +763,7 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
         # them) is pending: delivered now, to the handlers above.
         signal.pthread_sigmask(signal.SIG_UNBLOCK, _EarlyStop.SIGNALS)
     checker = readiness.Checker(lambda cancel: readiness.check_storage(settings, cancel), token=early.token)
+    server = None
     try:
         checker.start()
         first = checker.first(readiness.FIRST_CHECK_WAIT, stopped=lambda: early.requested)
@@ -795,14 +801,26 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
         if not early.requested:
             server.run()
     finally:
-        early.restore()
+        # Kept through the restart: put back before _restart installs its
+        # own, a stop in between would meet the previous disposition, which
+        # for PID 1 without an init ignores it, unrecorded (then re-exec).
+        if not _restart_pending(server, early):
+            early.restore()
     if early.requested:  # arrived before uvicorn's handlers were in
         return _stopped_before_start(checker, early)
     # Explicit, although uvicorn re-raised any stop it caught (normally
     # ending the process above): after a stop, never an exec.
-    if server.restart_requested and server.stop_signal is None:
-        return _restart(checker.log)
+    if _restart_pending(server, early):
+        try:
+            return _restart(checker.log, stopped=lambda: server.stop_signal)
+        finally:
+            early.restore()
     return 0
+
+
+def _restart_pending(server, early: "_EarlyStop") -> bool:
+    return (server is not None and server.restart_requested and server.stop_signal is None
+            and not early.requested)
 
 
 def build_parser() -> argparse.ArgumentParser:
