@@ -10,7 +10,7 @@ import signal
 import sys
 from typing import Callable, List, Optional
 
-from . import __version__, engine, images, procs, notify, summary
+from . import __version__, engine, images, procs, notify, storage, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -436,7 +436,9 @@ def console_server(config):
     return Server(config)
 
 
-def cmd_serve(settings: Settings, store: Store, args) -> int:
+def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
+    """store: unused (None): the console checks and opens the data
+    directory itself, and answers 503 until it can (readiness.py)."""
     import uvicorn
 
     from .web import create_app
@@ -530,21 +532,44 @@ def _config_error(exc: ConfigError) -> int:
     return 2
 
 
+def _storage_error(exc: storage.StorageError) -> int:
+    """75: the data directory's mount couldn't be verified now (Docker
+    didn't answer; try again later). 2: it, or an entry in it, refuses to
+    be used (named, with the fix)."""
+    print(f"controllerd: {exc}", file=sys.stderr, flush=True)
+    return 75 if isinstance(exc, storage.Unverified) else 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         settings = Settings.from_env()
     except ConfigError as exc:
         return _config_error(exc)
-    store = Store(settings.data_dir)
-    if args.cmd != "serve":  # uvicorn installs its own handlers
-        signal.signal(signal.SIGTERM, _on_sigterm)
-        signal.signal(signal.SIGHUP, _on_sigterm)
-        signal.signal(signal.SIGINT, _on_sigint)
+    if args.cmd == "serve":
+        # uvicorn installs its own handlers; serve checks the data directory
+        # itself, answering 503 until it passes (readiness.py).
+        try:
+            return cmd_serve(settings, None, args)
+        except ConfigError as exc:
+            return _config_error(exc)
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGHUP, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigint)
     try:
+        # Before anything is written (stage 3b): the data directory exists,
+        # is this user's and private, its entries are safe, and in a
+        # container it is on a persistent mount (storage.py).
+        try:
+            data_dir = storage.preflight(settings)
+        except storage.StorageError as exc:
+            return _storage_error(exc)
+        store = Store(data_dir)
         return args.fn(settings, store, args)
     except ConfigError as exc:
         return _config_error(exc)
+    except storage.StorageError as exc:  # an entry refused when it was opened
+        return _storage_error(exc)
     except Busy as exc:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75

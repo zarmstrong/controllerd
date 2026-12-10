@@ -1137,7 +1137,7 @@ class Ops:
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
         self._verify_helper_env(image, env_args, name)
-        logs = self.settings.data_dir / "logs"
+        logs = self.store.logs  # the data directory as checked (resolved once)
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
             old.unlink(missing_ok=True)
         logfile = f"{logs}/self-update-{stamp}.log"

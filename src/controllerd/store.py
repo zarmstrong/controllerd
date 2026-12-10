@@ -1,4 +1,10 @@
-"""On-disk state shared by the CLI and the web console (data_dir)."""
+"""On-disk state shared by the CLI and the web console (data_dir).
+
+Every entry point checks the directory first (storage.preflight, or
+serve's startup) and builds a Store only once it passed. Each file is
+checked again as it is opened (storage.open_file: no links, this user's,
+not group- or world-writable), so a swap after the check is refused too.
+"""
 
 from __future__ import annotations
 
@@ -7,11 +13,12 @@ import errno
 import fcntl
 import json
 import os
-import secrets
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
+
+from . import storage
 
 
 class Busy(Exception):
@@ -19,12 +26,16 @@ class Busy(Exception):
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace path with text (a temp file in the same directory, renamed
+    over it). The directory must exist; what path holds now must be a
+    regular file of this user's (storage.replaceable), never a link."""
+    path = Path(path)
+    storage.replaceable(path, f"{path.name} in the data directory")
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
     try:
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w") as fh:
             fh.write(text)
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
         with contextlib.suppress(FileNotFoundError):
@@ -36,22 +47,37 @@ class Store:
     def __init__(self, data_dir: Path) -> None:
         self.dir = Path(data_dir)
         self.logs = self.dir / "logs"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.logs.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(PermissionError):
-            os.chmod(self.dir, 0o700)
+        # The entry points refuse a missing data directory before a Store
+        # exists (storage.preflight). A Store built directly (tests, tools)
+        # still gets the last component, never its parents (stage 3b).
+        try:
+            os.mkdir(self.dir, storage.DIR_MODE)
+            os.chmod(self.dir, storage.DIR_MODE)
+        except FileExistsError:
+            pass
+        except FileNotFoundError:
+            raise storage.StorageError(storage.missing_message(str(self.dir))) from None
+        os.close(storage.ensure_dir(self.dir, "logs", "logs/ in the data directory"))
+
+    def _path(self, name: str) -> str:
+        return os.path.join(str(self.dir), name)
+
+    @staticmethod
+    def _label(name: str) -> str:
+        return f"{name} in the data directory"
 
     # -- locks --------------------------------------------------------------
     @contextlib.contextmanager
     def _flock(self, name: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
         """timeout None = wait forever, 0 = fail at once. cancel (a CancelToken)
-        ends the wait with Cancelled."""
-        fh = open(self.dir / name, "a+")
+        ends the wait with Cancelled. The lock file is opened in place (made
+        0600 if missing), never replaced or removed."""
+        fd = storage.open_file(self._path(name), os.O_RDWR, self._label(name), create=True)
         try:
             deadline = None if timeout is None else time.monotonic() + timeout
             while True:
                 try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError as exc:
                     if exc.errno not in (errno.EAGAIN, errno.EACCES):
@@ -63,27 +89,55 @@ class Store:
                     time.sleep(0.25)
             yield
         finally:
-            fh.close()
+            os.close(fd)
 
     def lock(self, name: str, timeout: Optional[float] = None, cancel=None):
         """A named cross-process lock (waits by default; cancel ends the wait)."""
         return self._flock(f"{name}.lock", timeout, cancel)
 
+    # -- logs --------------------------------------------------------------------
+    def open_log(self, name: str, flags: int, create: bool = False) -> int:
+        """A descriptor of logs/<name> (checked as every entry; made 0600 if
+        create and missing). FileNotFoundError if missing and not created."""
+        dfd = storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+        try:
+            return storage.open_file(os.path.basename(name), flags, f"logs/{os.path.basename(name)} in the data directory",
+                                     create=create, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
     # -- self-update helpers -----------------------------------------------------
     def cancel_helper(self, name: str) -> None:
         """Mark a self-update helper as called off (see helper_cancelled)."""
-        path = self.dir / "cancelled-helpers"
-        path.mkdir(parents=True, exist_ok=True)
-        (path / os.path.basename(name)).touch()
+        dfd = storage.ensure_dir(self.dir, "cancelled-helpers", "cancelled-helpers/ in the data directory")
+        try:
+            marker = os.path.basename(name)
+            fd = storage.open_file(marker, os.O_WRONLY, f"cancelled-helpers/{marker} in the data directory",
+                                   create=True, dir_fd=dfd)
+            os.close(fd)
+        finally:
+            os.close(dfd)
 
     def helper_cancelled(self, name: str) -> bool:
         """Whether the console called this helper off (checked, and the
         marker cleared, once the helper holds the run lock)."""
-        path = self.dir / "cancelled-helpers" / os.path.basename(name)
-        if path.exists():
-            path.unlink(missing_ok=True)
+        label = "cancelled-helpers/ in the data directory"
+        try:
+            dfd = storage.open_dir(self._path("cancelled-helpers"), label)
+        except FileNotFoundError:
+            return False  # never one called off (a legacy directory has none)
+        try:
+            marker = os.path.basename(name)
+            try:
+                st = os.lstat(marker, dir_fd=dfd)
+            except FileNotFoundError:
+                return False
+            storage.check_stat(st, f"cancelled-helpers/{marker} in the data directory", storage.FILE)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(marker, dir_fd=dfd)
             return True
-        return False
+        finally:
+            os.close(dfd)
 
     def run_lock(self, timeout: Optional[float] = 0):
         """Serializes every git/compose operation across the CLI and the console."""
@@ -92,10 +146,14 @@ class Store:
     # -- JSON documents -------------------------------------------------------
     def _read(self, name: str, default: Any) -> Any:
         try:
-            return json.loads((self.dir / name).read_text())
+            fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
         except FileNotFoundError:
             return default
-        except json.JSONDecodeError:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:  # not JSON (or not UTF-8): as if missing
             return default
 
     def _write(self, name: str, data: Any) -> None:
@@ -166,10 +224,13 @@ class Store:
 
     # -- secrets ---------------------------------------------------------------
     def session_secret(self) -> str:
-        path = self.dir / "session.key"
+        """The session signing key. An existing session.key is used as it is
+        (never replaced or regenerated), and refused (StorageError, with the
+        repair) when it is a link, not this user's, unreadable or shorter
+        than storage.SESSION_KEY_MIN characters. Only a missing one is
+        generated, created exclusively (storage.create_session_key)."""
         with self._flock("session.key.lock", None):
-            if path.exists():
-                return path.read_text().strip()
-            key = secrets.token_urlsafe(48)
-            atomic_write(path, key + "\n")
-            return key
+            key = storage.read_session_key(self.dir)
+            if key is not None:
+                return key
+            return storage.create_session_key(self.dir)

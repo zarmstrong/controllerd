@@ -29,8 +29,13 @@ ENV PYTHONUNBUFFERED=1 \
     GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
 
 EXPOSE 8080
+# Readiness, not liveness: /readyz answers 503 until the console has verified
+# its data directory (on a persistent mount, safe to use) and started, so a
+# console stuck in that state shows as unhealthy. (A reverse proxy's health
+# check uses /healthz, which always answers 200.) The start period covers the
+# startup check (at most identity.TIMEOUT, 5 s).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4)"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=4)"
 
 ENTRYPOINT ["controllerd"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8080"]

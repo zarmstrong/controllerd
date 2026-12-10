@@ -34,6 +34,9 @@ class Sandbox:
         self.gitconfig = self.home / ".gitconfig"
         self.gitconfig.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
         self.data = self.tmp / "data"
+        # Stage 3b: the CLI refuses a missing data directory (created once at
+        # install, `install -d -m 700`).
+        self.data.mkdir(mode=0o700)
         self.compose = self.tmp / "compose"
         self.compose.mkdir()
         self.opt = self.tmp / "opt"

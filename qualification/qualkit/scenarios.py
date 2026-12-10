@@ -882,7 +882,10 @@ def self_update_helper(ctx: Context) -> str:
     changed, i.e. whether the proxy's DNS re-resolution was exercised), its
     build record naming the commit, and the other services (qjob, qtfd,
     qproxy, and qapp once update_service passed) untouched. A
-    tar of data/ from before the update is kept as the rollback archive."""
+    tar of data/ from before the update is kept as the rollback archive.
+    (Stage 3b: the helper runs the revision's image, whose `controllerd
+    build` checks the data directory first, verifying the helper by its
+    runtime ID and its /opt bind: a refusal there means no rebuild.)"""
     data = ctx.layout.data
     kept = {name: file_state(data / name) for name in ("users.json", "session.key")}
     lock = data / "run.lock"
@@ -1103,3 +1106,299 @@ def compose_target_env(ctx: Context) -> str:
     return (f"refused with the checkout unmoved and nothing touched: {'; '.join(done)}; isolated update with "
             f"project and file deployed {new[:12]}: qapp recreated ({served}), pass-through variable reached "
             "interpolation, process-only one did not; qjob, qtfd, qproxy, console untouched")
+
+
+# -- stage 3b: storage checks, cold outage and readiness ----------------------------
+
+STORAGE_PROBE = "qual-storage-"  # + case + run id: run-labelled console containers
+DATA_ENV = "CONTROLLERD_DATA_DIR"
+NOT_ON_MOUNT = "/var/lib/qual-data"  # in the probe's own filesystem: no bind or volume holds it
+COLD_DATA, COLD_SOCK = "/qualdata", "/qualsock"  # the cold probe's bind mounts
+READY_WAIT = 120.0  # seconds: the retry backs off to 30 s between attempts
+LEGACY_LOCK_MODE, LEGACY_LOGS_MODE, LEGACY_LOG_MODE = 0o644, 0o755, 0o644
+
+
+def tree_state(root: Path, skip: Tuple[str, ...] = ()) -> Dict[str, Tuple[int, ...]]:
+    """Everything under root (root included, links not followed): kind,
+    permission bits, inode, size, mtime and ctime per relative name. Equal
+    before and after means nothing was written, chmod'ed (even to the same
+    mode), replaced or added. skip: names (relative) left out."""
+    out = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        rel = str(path.relative_to(root))
+        if rel in skip:
+            continue
+        st = os.lstat(path)
+        out[rel] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), st.st_ino, st.st_size, st.st_mtime_ns,
+                    st.st_ctime_ns)
+    return out
+
+
+def tree_changes(before: dict, after: dict) -> List[str]:
+    """What differs between two tree_state()s, by name only."""
+    names = sorted(set(before) | set(after))
+    return [n for n in names if before.get(n) != after.get(n)]
+
+
+def expect_not_ready(host: str, port: int, where: str) -> str:
+    """/healthz 200 (with and without Host), GET /readyz 503 "not ready" with
+    no Host at all (as a health check sends it), and pages 503 with a valid
+    Retry-After and no session cookie."""
+    expect_health(host, port, where)
+    ready = http(host, port, rawhttp.build("GET", "/readyz", version="HTTP/1.0"))
+    if ready.status != 503 or ready.text.strip() != "not ready" or not valid_retry_after(ready.header("retry-after")):
+        raise ScenarioFailed(f"{where} /readyz: {ready.status} {ready.text.strip()[:40]!r} (expected 503 not ready "
+                             "with Retry-After)")
+    for path in ("/", "/login"):
+        page = http(host, port, rawhttp.build("GET", path, host=HOST_HEADER))
+        cookie = "set" if page.cookie(COOKIE) else "none"
+        if page.status != 503 or not valid_retry_after(page.header("retry-after")) or cookie == "set":
+            raise ScenarioFailed(f"{where} GET {path}: {page.status}, Retry-After {page.header('retry-after')!r}, "
+                                 f"cookie {cookie} (expected 503 with Retry-After, no cookie)")
+    return f"{where}: /healthz 200, /readyz 503, pages 503 with Retry-After"
+
+
+def expect_ready(host: str, port: int, where: str) -> str:
+    ready = http(host, port, rawhttp.build("GET", "/readyz", version="HTTP/1.0"))
+    if ready.status != 200 or ready.text.strip() != "ready":
+        raise ScenarioFailed(f"{where} /readyz: {ready.status} {ready.text.strip()[:40]!r}")
+    return f"{where} ready"
+
+
+def sign_in(ctx: Context, host: str, port: int, password: str) -> str:
+    """A browser-style sign-in as USERNAME directly against host:port; the
+    dashboard must then answer 200. Returns the session cookie (redacted)."""
+    form = http(host, port, rawhttp.build("GET", "/login", host=HOST_HEADER))
+    first = form.cookie(COOKIE) or ""
+    m = re.search(r'name="csrf" value="([^"]+)"', form.text)
+    if form.status != 200 or not first or not m:
+        raise ScenarioFailed(f"GET /login: {form.status}, csrf {'found' if m else 'missing'}")
+    ctx.redact.add_all([first, m.group(1)])
+    fields = rawhttp.form({"username": USERNAME, "password": password, "csrf": m.group(1)})
+    post = http(host, port, rawhttp.build(
+        "POST", "/login", host=HOST_HEADER, body=fields,
+        headers=[("Cookie", f"{COOKIE}={first}"), ("Content-Type", "application/x-www-form-urlencoded")]))
+    session = post.cookie(COOKIE) or ""
+    ctx.redact.add(session)
+    if post.status != 303 or not session:
+        raise ScenarioFailed(f"POST /login: {post.status}, cookie {'set' if session else 'missing'}")
+    page = http(host, port, rawhttp.build("GET", "/", host=HOST_HEADER, headers=[("Cookie", f"{COOKIE}={session}")]))
+    if page.status != 200 or USERNAME not in page.text:
+        raise ScenarioFailed(f"the dashboard after signing in: {page.status}")
+    return session
+
+
+def _probe_logs(ctx: Context, name: str) -> str:
+    res = ctx.docker("logs", name, timeout=60, quiet=True)
+    return ctx.redact(res.out + "\n" + res.err)
+
+
+def _start_probe(ctx: Context, name: str, *args: str) -> dict:
+    """A console container from the run's console image (`docker run`, run
+    label, the fixture's network and .env; args: more options, then the
+    image and its command); returns its inspect."""
+    ctx.must(ctx.docker("run", "-d", "--name", name, "--label", f"{RUN_LABEL}={ctx.run_id}",
+                        "--network", ctx.default_network(), "--env-file", str(ctx.layout.console / ".env"),
+                        # Docker is only queried read-only (identity's inspect); compose
+                        # never runs in a probe, so its directory needn't exist there.
+                        "-e", "CONTROLLERD_COMPOSE_DIR=/tmp", *args, timeout=120), f"starting {name}")
+    info = ctx.inspect(name)
+    if not info:
+        raise ScenarioFailed(f"cannot inspect {name}")
+    return info
+
+
+def _storage_wrong_mount(ctx: Context, image: str, probes: List[str]) -> str:
+    name = f"{STORAGE_PROBE}mount-{ctx.run_id}"
+    probes.append(name)
+    # The image's own HEALTHCHECK command, run often so docker shows the result soon.
+    info = _start_probe(ctx, name, "-e", f"{DATA_ENV}={NOT_ON_MOUNT}",
+                        "-v", "/var/run/docker.sock:/var/run/docker.sock",
+                        "--health-interval", "2s", "--health-start-period", "1s", "--health-retries", "1",
+                        "--entrypoint", "sh", image, "-c",
+                        f"install -d -m 700 {NOT_ON_MOUNT} && exec controllerd serve --host 0.0.0.0 --port 8080")
+    ip = ctx.container_ip(info, ctx.default_network())
+    detail = retry(lambda: expect_not_ready(ip, 8080, "wrong-mount console"), 60, ctx)
+
+    def refused() -> str:
+        logs = _probe_logs(ctx, name)
+        if "is in the container's own filesystem" not in logs:
+            raise ScenarioFailed(f"the wrong-mount console's log doesn't name the mount: {logs.strip()[-300:]!r}")
+        return "refusal logged"
+
+    retry(refused, 30, ctx)
+    listed = ctx.must(ctx.docker("exec", name, "python", "-I", "-c",
+                                 "import os, stat, sys; p = sys.argv[1]; "
+                                 "print(oct(stat.S_IMODE(os.stat(p).st_mode)), sorted(os.listdir(p)))",
+                                 NOT_ON_MOUNT, timeout=60), "listing the wrong-mount data directory").out.strip()
+    if listed != "0o700 []":
+        raise ScenarioFailed(f"the wrong-mount console wrote to its data directory: {listed}")
+
+    def unhealthy() -> str:
+        health = ((ctx.inspect(name) or {}).get("State") or {}).get("Health") or {}
+        if health.get("Status") != "unhealthy":
+            raise ScenarioFailed(f"docker shows the wrong-mount console as {health.get('Status')!r}, not unhealthy")
+        return "unhealthy"
+
+    retry(unhealthy, 60, ctx)
+    return f"{detail}; the refusal names the mount; nothing written (no session.key, state.json or logs/); unhealthy"
+
+
+def _storage_cold_outage(ctx: Context, image: str, probes: List[str], forwarders: list) -> str:
+    from .sockfwd import UnixForwarder
+
+    name = f"{STORAGE_PROBE}cold-{ctx.run_id}"
+    scratch = ctx.layout.work / f"storage-{ctx.run_id}"
+    data, sockdir = scratch / "data", scratch / "sock"
+    for path in (scratch, data, sockdir):
+        path.mkdir(mode=0o700)
+        os.chmod(path, 0o700)
+    probes.append(name)
+    info = _start_probe(ctx, name, "-e", f"{DATA_ENV}={COLD_DATA}", "-e", f"DOCKER_HOST=unix://{COLD_SOCK}/docker.sock",
+                        "-v", f"{data}:{COLD_DATA}", "-v", f"{sockdir}:{COLD_SOCK}", image)
+    ip = ctx.container_ip(info, ctx.default_network())
+    before = tree_state(data)
+    detail = retry(lambda: expect_not_ready(ip, 8080, "console without Docker"), 60, ctx)
+
+    def unverified() -> str:
+        if "could not verify the data directory's mount" not in _probe_logs(ctx, name):
+            raise ScenarioFailed("the console without Docker doesn't log the unverified mount")
+        return "logged"
+
+    retry(unverified, 30, ctx)
+    ctx.deadline.sleep(5)  # a few more retries
+    expect_not_ready(ip, 8080, "console without Docker (later)")
+    changed = tree_changes(before, tree_state(data))
+    if changed:
+        raise ScenarioFailed(f"the console without Docker wrote to its data directory: {', '.join(changed)}")
+    # Docker comes back: its socket appears where the console's DOCKER_HOST points.
+    forwarders.append(UnixForwarder(str(sockdir / "docker.sock"), "/var/run/docker.sock").start())
+    retry(lambda: expect_ready(ip, 8080, "console after Docker came back"), READY_WAIT, ctx, every=3)
+    password = secrets.token_urlsafe(24)
+    ctx.redact.add(password)
+    res = ctx.docker("exec", "-i", name, "controllerd", "set-password", "--username", USERNAME,
+                     input=f"{password}\n{password}\n", timeout=120)
+    ctx.must(res, "controllerd set-password (recovered console)")
+    sign_in(ctx, ip, 8080, password)
+    key = data / "session.key"
+    if not key.is_file() or stat.S_IMODE(key.stat().st_mode) != 0o600:
+        raise ScenarioFailed("the recovered console's session.key is missing or not 0600")
+    ctx.redact.add_all(secret_values(key))
+    return f"{detail}; nothing written while Docker was away; Docker back: /readyz 200, set-password and sign-in work"
+
+
+def _storage_legacy_modes(ctx: Context) -> str:
+    data = ctx.layout.data
+    for path in data.glob("*.lock"):
+        os.chmod(path, LEGACY_LOCK_MODE)
+    logs = data / "logs"
+    os.chmod(logs, LEGACY_LOGS_MODE)
+    for path in logs.iterdir():
+        if path.is_file() and not path.is_symlink():
+            os.chmod(path, LEGACY_LOG_MODE)
+    helpers = data / "cancelled-helpers"
+    if helpers.is_dir() and not any(helpers.iterdir()):
+        helpers.rmdir()  # the owner's has none
+    key = data / "session.key"
+    kept = file_state(key)
+    # jobs.json: rewritten by every console start (interrupted jobs marked),
+    # which also changes the directory's own times: it is compared by kind,
+    # mode and inode.
+    skip = (".", "jobs.json")
+    before, top = tree_state(data, skip=skip), tree_state(data)["."][:3]
+    _recreate(ctx, "controllerd")
+    ip = ctx.container_ip(ctx.inspect(CONSOLE_CONTAINER) or {}, ctx.default_network())
+    retry(lambda: expect_ready(ip, 8080, "console on legacy modes"), READY_WAIT, ctx)
+    changed = tree_changes(before, tree_state(data, skip=skip))
+    if tree_state(data)["."][:3] != top:
+        changed.insert(0, "data/ itself")
+    if changed:
+        raise ScenarioFailed(f"the console changed legacy entries on startup: {', '.join(changed)}")
+    if file_state(key) != kept:
+        raise ScenarioFailed("session.key changed across the restart")
+    jobs = data / "jobs.json"
+    if jobs.exists() and stat.S_IMODE(jobs.stat().st_mode) != 0o600:
+        raise ScenarioFailed(f"jobs.json was written with mode {oct(stat.S_IMODE(jobs.stat().st_mode))}")
+    page = retry(lambda: _expect_dashboard(ctx), 60, ctx)
+    locks = len(list(data.glob("*.lock")))
+    return (f"legacy modes ({locks} locks 0644, logs/ 0755, logs 0644, no cancelled-helpers/): console ready, "
+            f"inodes, modes and session.key unchanged; {page}")
+
+
+@scenario("storage_readiness", requires=("health", "bootstrap_login"))
+def storage_readiness(ctx: Context) -> str:
+    """Stage 3b (storage checks, cold outage, readiness), with console
+    containers started from the run's console image (`docker run`,
+    run-labelled, on the fixture network, the console's .env): (1) a data
+    directory in the container's own filesystem (no bind or volume):
+    /healthz 200 with and without Host, /readyz 503, pages 503 with
+    Retry-After and no cookie, the log names the mount, nothing is written
+    there (no session.key, state.json or logs/), and docker shows it
+    unhealthy (the image's HEALTHCHECK checks /readyz); (2) a data directory
+    on a bind mount but Docker unreachable (DOCKER_HOST names a socket in a
+    bind-mounted scratch directory where nothing listens): the same 503s,
+    the log says the mount couldn't be verified, nothing written; then a
+    unix-socket forwarder to the daemon starts there and within 120 s
+    /readyz is 200, set-password works and a sign-in reaches the dashboard;
+    (3) the fixture console's own data directory set to the owner's legacy
+    modes (locks and logs 0644, logs/ 0755, no cancelled-helpers/) and the
+    console recreated: ready, every entry's inode and mode and the session
+    key unchanged (jobs.json aside: every start rewrites it, 0600), the
+    earlier session still signed in. The probes and the forwarder are
+    removed afterwards (the teardown removes run-labelled leftovers)."""
+    image = (ctx.inspect(CONSOLE_CONTAINER) or {}).get("Image") or ""
+    if not image:
+        raise ScenarioFailed("cannot tell the console's image")
+    check = ((ctx.inspect(image, "image") or {}).get("Config") or {}).get("Healthcheck")
+    if "/readyz" not in json.dumps(check):
+        raise ScenarioFailed("the console image's HEALTHCHECK does not check /readyz")
+    probes: List[str] = []
+    forwarders: list = []
+    done: List[str] = []
+    failure = None
+    try:
+        done.append(_storage_wrong_mount(ctx, image, probes))
+        done.append(_storage_cold_outage(ctx, image, probes, forwarders))
+        done.append(_storage_legacy_modes(ctx))
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _storage_cleanup(ctx, probes, forwarders, failure)
+    return "; ".join(done)
+
+
+def _storage_cleanup(ctx: Context, probes: List[str], forwarders: list, failure) -> None:
+    """The forwarders stopped first (local: can't hang on Docker), then the
+    probes removed; failures become notes, as in proxy_trust's cleanup."""
+    problems: List[str] = []
+    for fwd in forwarders:
+        try:
+            fwd.stop()
+            if fwd.alive():
+                problems.append("the socket forwarder's threads did not stop")
+        except Exception as exc:  # noqa: BLE001 - a note
+            problems.append(f"stopping the socket forwarder: {_describe(exc)}")
+    stop = None
+    for name in probes:
+        try:
+            res = ctx.docker("rm", "-f", name, timeout=60, quiet=True)
+            if not res.ok and "no such container" not in (res.err + res.out).lower():
+                problems.append(f"removing {name}: exit {res.code} (the teardown removes it by its run label)")
+        except (DeadlineExceeded, RunAborted) as exc:
+            problems.append(f"removing {name}: {exc}")
+            stop = exc
+            break
+        except Exception as exc:  # noqa: BLE001 - a note; the next one still runs
+            problems.append(f"removing {name}: {_describe(exc)}")
+        except BaseException as exc:  # Interrupted
+            stop = exc
+            break
+    if problems:
+        ctx.runner.log("storage_readiness cleanup: " + "; ".join(problems))
+    if failure is not None:
+        _add_cleanup_notes(failure, problems)
+    if stop is not None and (failure is None or not isinstance(stop, Exception)):
+        raise stop
+    if failure is None and problems:
+        raise ScenarioFailed("cleanup failed: " + "; ".join(problems))

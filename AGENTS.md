@@ -57,6 +57,16 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   inspect` through the Compose policy; without a runtime ID, found by
   hostname only through this host's unix socket (`local_endpoint`); roles
   console/helper/oneoff; "none" outside a container; stdlib only)
+- `src/controllerd/storage.py`: the data directory's checks before any
+  write, shared by every CLI command and `serve` (it must exist, be the
+  euid's and private; known entries no links, opened with O_NOFOLLOW and
+  checked on the descriptor; legacy 0644/0755 modes kept; new files 0600,
+  dirs 0700; locks opened in place; in a container on a bind/volume mount,
+  through the verified identity; the session key's rules; stdlib only).
+  `store.py` opens every data file through it
+- `src/controllerd/readiness.py`: `serve`'s startup check, cold outage
+  (503 + Retry-After for all but `/healthz`/`/readyz`, nothing written, a
+  bounded background retry) and readiness (serve only)
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings
   saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client

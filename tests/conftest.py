@@ -149,7 +149,19 @@ def git_env(tmp_path_factory, monkeypatch, request):
     # Never /opt or the repo's data/: Settings.from_env() resolves only temp dirs.
     env_root = home / "controllerd"
     (env_root / "opt").mkdir(parents=True)
+    # Stage 3b: every entry point refuses a missing data directory (it is
+    # created once at install, `install -d -m 700`), so the CLI's is made here.
+    (env_root / "data").mkdir(mode=0o700)
     monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(env_root / "data"))
+    # Stage 3b: in a container the data directory must be on a bind/volume
+    # mount, checked through the verified self identity (a docker inspect).
+    # Tests see "outside a container" by default (the filesystem checks
+    # only), whatever the host or Settings.in_container say; the in-container
+    # check has its own tests (tests/test_storage.py) with fake views.
+    from controllerd import identity, storage
+
+    monkeypatch.setattr(storage, "read_local",
+                        lambda in_container=False: identity.Local(frozenset(), "controllerd-tests", frozenset()))
     monkeypatch.setenv("CONTROLLERD_COMPOSE_DIR", str(env_root / "compose"))
     monkeypatch.setenv("CONTROLLERD_REPO_ROOT", str(env_root / "opt"))
     # Compose gets controllerd's whole environment and finds its own files,
@@ -335,6 +347,8 @@ def upstream(tmp_path):
 
 @pytest.fixture
 def settings(tmp_path):
+    # Stage 3b: the data directory exists before anything uses it.
+    (tmp_path / "data").mkdir(mode=0o700, exist_ok=True)
     return Settings(
         compose_dir=tmp_path / "compose",
         data_dir=tmp_path / "data",

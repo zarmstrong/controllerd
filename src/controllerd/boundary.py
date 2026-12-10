@@ -2,7 +2,8 @@
 receive passed through untouched except for the body limits):
 
 - Host: one well-formed Host header, listed in the allowed hosts (enforce
-  mode) or logged (report mode). Exactly `GET /healthz` is exempt.
+  mode) or logged (report mode). Exactly `GET /healthz` and `GET /readyz`
+  are exempt (health and readiness checks send no, or any, Host).
 - Origin, on state-changing methods: a cross-site or opaque origin is
   refused; an unlisted alias of the request's own host is logged in report
   mode. A request without Origin goes on to the endpoint's CSRF check.
@@ -33,6 +34,7 @@ BODY_LIMIT = 16 * 1024  # bytes
 BODY_TIMEOUT = 5.0  # seconds to receive a whole body, from the first read
 BODY_READERS = 8  # requests reading a body at once
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+READY_RETRY_AFTER = "5"  # /readyz's Retry-After while not ready
 
 CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
@@ -296,8 +298,12 @@ async def refuse(scope, send, status: int, text: str, headers: Optional[dict] = 
 
 
 class BrowserBoundary:
-    def __init__(self, app, settings: Settings, gate: BodyGate, report: ReportLog) -> None:
+    def __init__(self, app, settings: Settings, gate: BodyGate, report: ReportLog,
+                 ready: Optional[Callable[[], bool]] = None) -> None:
         self.app = app
+        # Whether the console has verified its data directory and started
+        # (readiness.Startup.ready); None: always.
+        self.ready = ready or (lambda: True)
         self.gate = gate
         self.report = report
         self.enforce = settings.host_check_mode == "enforce"
@@ -327,6 +333,14 @@ class BrowserBoundary:
             # Health checks send no (or any) Host: a constant answer that
             # touches no session, store, Docker or lock.
             await respond(scope, send, 200, "ok")
+            return
+        if method == "GET" and scope.get("path") == "/readyz":
+            # Readiness, exempt the same way: fixed answers, no details, and
+            # nothing but a flag read (no session, store, Docker or lock).
+            if self.ready():
+                await respond(scope, send, 200, "ready")
+            else:
+                await respond(scope, send, 503, "not ready", {"Retry-After": READY_RETRY_AFTER})
             return
 
         hosts = _headers(scope, b"host")
