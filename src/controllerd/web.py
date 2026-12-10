@@ -512,7 +512,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         username, password = form.get("username", ""), form.get("password", "")
         shown = username[:MAX_USERNAME]
         if not tokens_match(form.get("csrf", ""), request.session.pop("login_csrf", "")):
-            return await asyncio.to_thread(login_page, request, "Your session expired. Try again.", 400, shown)
+            return refusal_page(request, "Your session expired. Try again.", 400, shown)
         # One reservation for the client and the username, before the hash:
         # if either is over its limit nothing is counted, and concurrent
         # sign-ins can't all slip under the limits.
@@ -526,13 +526,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             fingerprint = await console.hash_gate.run(client.key, console.users.authenticate, username, password,
                                                       refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
-            # Rendered on the event loop without reading users.json: the
-            # hash workers may be busy precisely because that storage is
-            # stalled, and this answer must not wait on it (nor leave work
-            # in the default executor that shutdown would wait for). The
-            # bootstrap hint is left out of this page.
-            response = login_page(request, "The server is busy. Try again in a few seconds.", 429, shown,
-                                  configured=True)
+            response = refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
             return response
         if not fingerprint:
@@ -542,10 +536,18 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     async def too_many(request: Request, wait: float, username: str = ""):
         """429 for a client or username over its limit, with Retry-After."""
-        response = await asyncio.to_thread(
-            login_page, request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
+        response = refusal_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
         response.headers["Retry-After"] = str(max(1, math.ceil(wait)))
         return response
+
+    def refusal_page(request: Request, error: str, status: int, username: str):
+        """The login page for a sign-in refused before its password check
+        (expired token 400, limit or busy 429). Rendered on the event loop
+        without reading users.json: these answers must come at once even when
+        that storage is stalled (it may be what keeps the hash workers busy),
+        and must leave no default-executor work for shutdown to wait on. The
+        page leaves out the first-user bootstrap hint."""
+        return login_page(request, error, status, username, configured=True)
 
     def signed_in(request: Request, username: str, fingerprint: str):
         request.session.clear()

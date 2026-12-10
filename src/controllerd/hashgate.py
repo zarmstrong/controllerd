@@ -192,6 +192,9 @@ class HashGate:
         with self._lock:
             # A waiter granted a worker just before close() is no longer in
             # the queue close() empties: it must not start a hash either.
+            # This locked check is where a sign-in counts as started: a
+            # close() after it finds a check already running, which (like
+            # any running check) finishes on its own thread.
             if self._closed:
                 self._release_locked()
                 raise Refused(CLOSED)

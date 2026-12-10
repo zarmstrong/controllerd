@@ -720,3 +720,23 @@ def test_a_waiter_granted_a_worker_just_before_close_does_not_hash():
     assert reason == hashgate.CLOSED
     assert ran == [] and refunds == ["b"]
     assert gate.running == 0 and gate.pending == 0
+
+
+def test_limit_and_token_refusals_do_not_read_the_users_file(gated):
+    # Review round 3: every refusal before the password check (a locked
+    # client's 429, an expired token's 400) answers without users.json.
+    app, console, cookie, token, slow = gated
+    reads = []
+    console.users.configured = lambda: reads.append(1) or True
+    for _ in range(5):
+        console.limits.reserve(console.limits.client("198.51.100.20"), None)
+
+    async def scenario():
+        locked = await post(app, cookie, token, "198.51.100.20")
+        expired = await post(app, cookie, "not-the-token", "198.51.100.21")
+        return locked, expired
+
+    (s1, h1, b1), (s2, _h2, b2) = run(scenario())
+    assert s1 == 429 and "Too many attempts" in b1 and retry_after(h1) >= 1
+    assert s2 == 400 and "session expired" in b2
+    assert reads == [] and slow.order == []
