@@ -23,7 +23,9 @@ check failing, a damaged session.key), the console is in a cold outage:
 
 Shutdown during a cold outage stops the retry promptly (its wait is an
 Event, its docker inspect is cancelled) and stops nothing that was never
-built.
+built. Building the console (and publishing ready) and the start of
+shutdown are mutually exclusive (Startup.shutdown): a check that passes as
+shutdown begins builds nothing, and a console built just before is closed.
 """
 
 from __future__ import annotations
@@ -108,6 +110,9 @@ class Startup:
         self._clock = clock
         self._ready = threading.Event()
         self._attempt_lock = threading.Lock()
+        # Held while the console is built and ready published, and while
+        # shutdown sets the stop flag: one of them happens first, entirely.
+        self._build_lock = threading.Lock()
         self._cancel = procs.CancelToken()
         self._thread: Optional[threading.Thread] = None
         self.secret: Optional[str] = None
@@ -132,8 +137,15 @@ class Startup:
                 return False
             self.attempts += 1
             try:
-                path = self._check(self._cancel)
-                secret = self._build(path)
+                path = self._check(self._cancel)  # not under _build_lock: shutdown never waits for Docker
+                # Build and publish, or shutdown: never both (shutdown()).
+                with self._build_lock:
+                    if self._stop.is_set():
+                        return False  # shutdown began while the check finished: build nothing
+                    secret = self._build(path)
+                    self.secret = secret
+                    self.reason = ""
+                    self._ready.set()
             except procs.Cancelled:
                 return False
             except Exception as exc:  # noqa: BLE001 - never fatal: retried
@@ -142,9 +154,6 @@ class Startup:
                 self._failed(str(exc) if isinstance(exc, storage.StorageError)
                              else f"the data directory's check failed ({type(exc).__name__})")
                 return False
-            self.secret = secret
-            self.reason = ""
-            self._ready.set()
         if self.failures:
             self.log("controllerd: the data directory is verified; the console is ready")
         return True
@@ -182,6 +191,15 @@ class Startup:
         """Shutdown began: stop retrying and cancel a check in progress
         (its docker inspect is stopped). Never waits."""
         self._cancel.cancel()
+
+    def shutdown(self) -> None:
+        """cancel(), then set the stop flag under the build lock: when this
+        returns, the console was either built and published first (the
+        caller closes what was built) or is never built. Waits at most for
+        a build in progress (never for the Docker check)."""
+        self.cancel()
+        with self._build_lock:
+            self._stop.set()
 
     def join(self, timeout: float = JOIN_WAIT) -> None:
         """Wait (bounded) for the retry thread after cancel()."""

@@ -47,9 +47,11 @@ class UnixForwarder:
 
     def _spawn(self, fn, name: str, *args) -> None:
         thread = threading.Thread(target=fn, args=args, name=name, daemon=True)
+        # Started before it is published (under the lock, so stop() can't
+        # snapshot the list in between): stop() never sees an unstarted one.
         with self._lock:
+            thread.start()
             self._threads.append(thread)
-        thread.start()
 
     def _track(self, sock: socket.socket) -> bool:
         with self._lock:
@@ -104,6 +106,8 @@ class UnixForwarder:
         except FileNotFoundError:
             pass
         for thread in threads:
+            if thread.ident is None:
+                continue  # never started: nothing to wait for (join() would raise)
             thread.join(timeout)
 
     def alive(self) -> int:

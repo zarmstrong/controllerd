@@ -564,6 +564,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             data_dir = storage.preflight(settings)
         except storage.StorageError as exc:
             return _storage_error(exc)
+        # The resolved directory for everything from now on (Store, the
+        # settings' readers, the self-update helper's CONTROLLERD_DATA_DIR):
+        # a configured link retargeted later can't split the state.
+        settings.data_dir = data_dir
         store = Store(data_dir)
         return args.fn(settings, store, args)
     except ConfigError as exc:

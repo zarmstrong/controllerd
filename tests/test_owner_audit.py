@@ -494,19 +494,33 @@ def test_unreadable_submodule_directory_blocks(deploy, monkeypatch):
 
 # -- finding 2: partial clones ------------------------------------------------------------------
 
-@pytest.mark.parametrize("detected_by", ["config", "promisor-pack"])
-def test_partial_clone_blocks_without_fetching(deploy, detected_by):
+# The test's own clone and fetch run no automatic maintenance: newer git runs
+# `git maintenance run --auto` detached after a fetch, which takes
+# objects/maintenance.lock (and may gc) after the snapshot below, moving
+# objects/'s mtime as if the audit had written there (a CI flake).
+NO_MAINTENANCE = ("-c", "maintenance.auto=false", "-c", "gc.auto=0")
+
+
+def make_partial_clone(deploy):
+    """A blob-filtered clone of the upstream under deploy.opt, fetched once
+    after upstream gained a .gitmodules whose blob it lacks."""
     bare = deploy.up.bare
     git(bare, "config", "uploadpack.allowFilter", "true")
     deploy.up.push("app/old.txt", "an old blob\n")
     deploy.up.push("app/old.txt", "a newer blob\n")  # the filtered clone lacks the old one
     pc = deploy.opt / "partial"
-    subprocess.run(["git", "clone", "-q", "--filter=blob:none", f"file://{bare}", str(pc)], check=True,
-                   capture_output=True)
+    subprocess.run(["git", *NO_MAINTENANCE, "clone", "-q", "--filter=blob:none", f"file://{bare}", str(pc)],
+                   check=True, capture_output=True)
     # Upstream gains a .gitmodules; the filtered fetch leaves its blob out, and
     # inspection asks `git cat-file -e origin/main:.gitmodules` (a lazy fetch).
     deploy.up.push(".gitmodules", "# no submodules yet\n")
-    git(pc, "fetch", "-q", "origin")
+    git(pc, *NO_MAINTENANCE, "fetch", "-q", "origin")
+    return pc
+
+
+@pytest.mark.parametrize("detected_by", ["config", "promisor-pack"])
+def test_partial_clone_blocks_without_fetching(deploy, detected_by):
+    pc = make_partial_clone(deploy)
     if detected_by == "promisor-pack":
         for key in ("remote.origin.promisor", "remote.origin.partialclonefilter", "extensions.partialclone"):
             subprocess.run(["git", "-C", str(pc), "config", "--unset", key], capture_output=True)

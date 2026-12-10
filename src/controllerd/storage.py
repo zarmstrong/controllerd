@@ -201,7 +201,7 @@ def open_file(path: PathLike, flags: int, label: str, create: bool = False, dir_
                 raise _open_failed(exc, label, FILE) from None
         try:
             if created:
-                os.fchmod(fd, FILE_MODE)  # the umask may have taken bits off
+                _make_private(fd, label)  # the umask may have taken bits off
             check_stat(os.fstat(fd), label, FILE)
             os.set_blocking(fd, True)
         except StorageError:
@@ -212,6 +212,44 @@ def open_file(path: PathLike, flags: int, label: str, create: bool = False, dir_
             raise StorageError(f"{label} can't be used ({_errname(exc)})") from None
         return fd
     raise StorageError(f"{label} keeps disappearing while it is opened")
+
+
+def _make_private(fd: int, label: str) -> None:
+    """A file just created on fd gets FILE_MODE exactly (the umask may have
+    taken bits off: 0o477 leaves 0200), verified on the descriptor."""
+    os.fchmod(fd, FILE_MODE)
+    mode = stat.S_IMODE(os.fstat(fd).st_mode)
+    if mode != FILE_MODE:
+        raise StorageError(f"{label} was created with mode {mode:04o}, not {FILE_MODE:04o}")
+
+
+def create_file(name: str, label: str, dir_fd: int) -> int:
+    """A new, empty regular file `name` in dir_fd, mode FILE_MODE whatever
+    the umask, opened for writing; created exclusively (O_EXCL, never
+    through a link): FileExistsError if the name holds anything at all."""
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, FILE_MODE, dir_fd=dir_fd)
+    try:
+        _make_private(fd, label)
+        check_stat(os.fstat(fd), label, FILE)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _chmod_entry(name: str, dir_fd: int, mode: int) -> None:
+    """chmod name in dir_fd, not following a link where the platform can
+    (Linux's fchmodat may not support that: then a plain chmod, for an
+    entry this process just made in a checked directory)."""
+    try:
+        os.chmod(name, mode, dir_fd=dir_fd, follow_symlinks=False)
+        return
+    except NotImplementedError:
+        pass
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP)):
+            raise
+    os.chmod(name, mode, dir_fd=dir_fd)
 
 
 def ensure_dir(parent: PathLike, name: str, label: str) -> int:
@@ -228,13 +266,17 @@ def ensure_dir(parent: PathLike, name: str, label: str) -> int:
             pass
         except OSError as exc:
             raise StorageError(f"{label} can't be created ({_errname(exc)})") from None
-        fd = open_dir(name, label, dir_fd=pfd)
         if created:
+            # Before it is opened: a umask such as 0o477 leaves it without
+            # the owner's read/search bits, and opening it would fail.
             try:
-                os.fchmod(fd, DIR_MODE)
+                _chmod_entry(name, pfd, DIR_MODE)
             except OSError as exc:
-                os.close(fd)
                 raise StorageError(f"{label} can't be made private ({_errname(exc)})") from None
+        fd = open_dir(name, label, dir_fd=pfd)
+        if created and stat.S_IMODE(os.fstat(fd).st_mode) != DIR_MODE:
+            os.close(fd)
+            raise StorageError(f"{label} was created, but its mode isn't {DIR_MODE:04o}")
         return fd
     finally:
         os.close(pfd)
@@ -301,11 +343,33 @@ def inspect_dir(configured: PathLike) -> Checked:
                 except FileNotFoundError:
                     continue  # removed meanwhile
                 check_stat(est, f"{entry.name} in the data directory", kind)
+                if kind == DIR:
+                    _inspect_files(os.path.join(resolved, entry.name), entry.name)
     except StorageError:
         raise
     except OSError as exc:
         raise StorageError(f"{label} can't be read ({_errname(exc)})") from None
     return Checked(Path(resolved), bool(stat.S_IMODE(st.st_mode) & 0o077))
+
+
+def _inspect_files(path: str, name: str) -> None:
+    """What is in logs/ or cancelled-helpers/ (one level, read-only: one
+    lstat per entry): regular files, as check_stat wants them (legacy 0644
+    logs and markers pass)."""
+    try:
+        fd = open_dir(path, f"{name}/ in the data directory")
+    except FileNotFoundError:
+        return  # removed meanwhile
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    est = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # removed meanwhile
+                check_stat(est, f"{name}/{entry.name} in the data directory", FILE)
+    finally:
+        os.close(fd)
 
 
 def prepare(checked: Checked) -> Path:
@@ -457,7 +521,9 @@ def read_session_key(directory: PathLike) -> Optional[str]:
     """The key in directory/session.key (stripped), None if there is none.
     Refused (StorageError, with the repair) unless it is a regular file of
     this user's, not a link, readable, holding at least SESSION_KEY_MIN
-    characters. Never rewritten. Call it under session.key.lock."""
+    characters. Never rewritten, and read-only: safe without
+    session.key.lock (an existing key is never replaced), so the startup
+    check refuses a damaged one before anything is written."""
     label = "session.key in the data directory"
     try:
         fd = open_file(os.path.join(os.fspath(directory), SESSION_KEY), os.O_RDONLY, label)
@@ -519,6 +585,6 @@ def create_session_key(directory: PathLike) -> str:
 
 
 __all__ = ["Checked", "DIR_MODE", "FILE_MODE", "KNOWN_DIRS", "KNOWN_FILES", "MountEntry", "SESSION_KEY_MIN",
-           "StorageError", "Unverified", "check", "check_stat", "create_session_key", "ensure_dir", "inspect_dir",
+           "StorageError", "Unverified", "check", "check_stat", "create_file", "create_session_key", "ensure_dir", "inspect_dir",
            "known_kind", "mount_problem", "open_dir", "open_file", "parse_mounts", "preflight", "prepare",
            "read_session_key", "replaceable", "under"]

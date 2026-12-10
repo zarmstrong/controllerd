@@ -34,10 +34,15 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w") as fh:
+        fh = os.fdopen(fd, "w")
+        fd = -1  # fh owns (and closes) it now
+        with fh:
             fh.write(text)
         os.replace(tmp, path)
     except BaseException:
+        if fd >= 0:  # failed before fh owned it: never leak the descriptor
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
@@ -103,6 +108,17 @@ class Store:
         try:
             return storage.open_file(os.path.basename(name), flags, f"logs/{os.path.basename(name)} in the data directory",
                                      create=create, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
+    def create_log(self, name: str) -> None:
+        """Create logs/<name> empty, mode 0600 whatever the umask, exclusively:
+        FileExistsError if the name holds anything (a file, a link), which is
+        left as it is."""
+        dfd = storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+        try:
+            name = os.path.basename(name)
+            os.close(storage.create_file(name, f"logs/{name} in the data directory", dfd))
         finally:
             os.close(dfd)
 
@@ -228,7 +244,12 @@ class Store:
         (never replaced or regenerated), and refused (StorageError, with the
         repair) when it is a link, not this user's, unreadable or shorter
         than storage.SESSION_KEY_MIN characters. Only a missing one is
-        generated, created exclusively (storage.create_session_key)."""
+        generated, created exclusively (storage.create_session_key). An
+        existing key is read without the lock (it is never replaced), so a
+        refused one writes nothing, not even session.key.lock."""
+        key = storage.read_session_key(self.dir)
+        if key is not None:
+            return key
         with self._flock("session.key.lock", None):
             key = storage.read_session_key(self.dir)
             if key is not None:

@@ -1131,8 +1131,9 @@ class Ops:
         self._verify_target(self._closure([self.settings.self_service]))
         stamp = time.strftime("%Y%m%d-%H%M%S")
         # Unique: a retry within the same second must not inherit the
-        # called-off marker of the launch before it.
-        name = f"{HELPER_PREFIX}{stamp}-{os.urandom(3).hex()}"
+        # called-off marker (or the log) of the launch before it.
+        suffix = os.urandom(3).hex()
+        name = f"{HELPER_PREFIX}{stamp}-{suffix}"
         # Compose interpolates ${NAME} from its environment: the helper's
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
@@ -1140,7 +1141,7 @@ class Ops:
         logs = self.store.logs  # the data directory as checked (resolved once)
         for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
             old.unlink(missing_ok=True)
-        logfile = f"{logs}/self-update-{stamp}.log"
+        logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
         # The commit the automatic action validated (passed in: by now, say
         # after update-all built the other repos, HEAD may have moved).
         expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
@@ -1149,6 +1150,18 @@ class Ops:
             if not expected or now != expected:
                 self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
                 return False
+        # The helper's shell opens its log with `>` (HELPER_SCRIPT), which
+        # follows a link and uses the umask: the console creates it first,
+        # empty, 0600 and exclusively, so `>` only truncates that file.
+        try:
+            self.store.create_log(os.path.basename(logfile))
+        except FileExistsError:
+            self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
+                     "Remove it and try again")
+            return False
+        except OSError as exc:
+            self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
+            return False
         args = [
             *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",

@@ -354,12 +354,19 @@ class Console:
             if self._stop.wait(interval):
                 return
 
+    def _set_stop(self) -> None:
+        """The stop flag, set under the startup's build lock (cold outage):
+        once this returns, the console's storage side is either built (and
+        closed by the caller) or never will be."""
+        if self.startup is not None:
+            self.startup.shutdown()  # also cancels a storage check in progress
+        else:
+            self._stop.set()
+
     def begin_shutdown(self) -> None:
         """Stop scheduling, end log streams, refuse sign-ins waiting for a
         hash worker and cancel the running job, without waiting."""
-        self._stop.set()
-        if self.startup is not None:
-            self.startup.cancel()  # a storage check in progress (cold outage)
+        self._set_stop()
         self.hash_gate.close()
         if self.jobs is not None:  # None: never verified, nothing runs
             self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
@@ -369,11 +376,10 @@ class Console:
         return self._stop.is_set()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._set_stop()
         if self.startup is not None:
             # A cold outage's retry: its docker inspect is stopped, and the
             # console's storage side is never built after this.
-            self.startup.cancel()
             self.startup.join()
         # Waiting sign-ins are answered; a running hash finishes on its own
         # daemon thread (scrypt can't be interrupted) and nothing waits for it.
@@ -415,12 +421,20 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     console = Console(settings, ops_factory, proxy_trust, open_storage=False)
 
     def check(cancel: CancelToken) -> Path:
-        return storage.preflight(settings, cancel=cancel)
+        checked = storage.check(settings, cancel=cancel)
+        # An existing session.key, read-only (no lock, no write), before
+        # prepare() writes anything: a damaged one refuses with the
+        # directory untouched. A missing one is made by build() below.
+        storage.read_session_key(checked.path)
+        return storage.prepare(checked)
 
     def build(path: Path) -> str:
         # Only once the directory passed: the session key (an existing one
         # as it is, a missing one generated), the Settings page's values,
-        # users and jobs.
+        # users and jobs. Everything uses the resolved directory from now
+        # on (the settings are shared by the routes, Ops and the Settings
+        # page): a configured link retargeted later can't split the state.
+        settings.data_dir = path
         store = Store(path)
         secret = store.session_secret()
         settings.apply_saved()  # the Settings page's values (from_env applied them already)
