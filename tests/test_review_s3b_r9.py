@@ -40,3 +40,34 @@ def test_r9_2_early_stop_waits_for_the_check_thread_to_register_its_child():
         stopper.join(30)
     assert result == [0]
     assert events == ["attached", "returned"]
+
+
+def test_r10_1_a_stop_before_uvicorn_listens_stops_the_cold_check(settings):
+    # A stop caught by uvicorn's own handlers during its setup sets
+    # should_exit, so startup() never listens and the lifespan never runs:
+    # the cold app's check thread (and its docker inspect) must still stop.
+    import asyncio
+
+    import uvicorn
+
+    from controllerd.web import create_cold_app
+
+    started = threading.Event()
+
+    def check(cancel):
+        started.set()
+        cancel.wait(30)  # stands in for a docker inspect, stopped by the cancel
+        raise procs.Cancelled()
+
+    checker = readiness.Checker(check)
+    checker.start()
+    assert started.wait(10)
+    app = create_cold_app(settings, checker)
+    server = cli.console_server(uvicorn.Config(app, host="127.0.0.1", port=0))
+    server.should_exit = True  # the stop uvicorn's handler recorded during setup
+    try:
+        asyncio.run(server.startup())
+        assert not checker._thread.is_alive(), "the check thread outlived a stop before listening"
+    finally:
+        checker.stop()
+        checker.join(10)

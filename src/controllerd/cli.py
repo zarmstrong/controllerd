@@ -453,7 +453,16 @@ def console_server(config, early: Optional["_EarlyStop"] = None):
             if early is not None:
                 early.handoff()
             if self.should_exit:
-                return  # stopped (or a restart requested) before the handoff: never listen
+                # Stopped (or a restart requested) before the handoff: never
+                # listen. The lifespan never runs either, so the cold app's
+                # shutdown (stopping the check thread and its docker inspect)
+                # is done here, bounded, before uvicorn re-raises the stop.
+                checker = getattr(self.config.app.state, "checker", None)
+                if checker is not None:
+                    import asyncio
+
+                    await asyncio.to_thread(_stop_checker, checker, early.token if early is not None else None)
+                return
             await super().startup(sockets=sockets)
 
         def handle_exit(self, sig, frame) -> None:
@@ -582,6 +591,21 @@ class _EarlyStop:
 STOP_LOG_WAIT = 1.0
 
 
+def _stop_checker(checker, token: Optional[procs.CancelToken]) -> None:
+    """Stop the check thread and the docker inspect it may be running,
+    waited for at most procs.GRACE + 1 s. The thread is joined first: a
+    docker inspect it spawned just before the cancel is registered (and
+    stopped) only when that thread reaches cancel.attach(); waiting on the
+    token alone could return before then and leave the client running. Past
+    the bound serve goes on regardless (a bounded stop comes first; the
+    client is a read-only inspect that ends on its own)."""
+    checker.stop()
+    deadline = time.monotonic() + procs.GRACE + 1.0
+    checker.join(max(0.0, deadline - time.monotonic()))
+    if token is not None:
+        token.wait_stopped(deadline)
+
+
 def _stopped_before_start(checker, early: _EarlyStop) -> int:
     """A stop requested before the server ran: the check thread is stopped
     (its docker inspect cancelled, and waited for, bounded), nothing more
@@ -590,14 +614,7 @@ def _stopped_before_start(checker, early: _EarlyStop) -> int:
     bounded queue, after its earlier lines), never a synchronous write to
     stderr, and is waited for at most STOP_LOG_WAIT: a stuck stderr can't
     hold the exit."""
-    checker.stop()
-    deadline = time.monotonic() + procs.GRACE + 1.0
-    # Join the check thread first (bounded): a docker inspect it spawned
-    # just before the cancel is registered (and stopped) only when that
-    # thread reaches cancel.attach(); waiting on the token alone could
-    # return before then and leave the client running.
-    checker.join(max(0.0, deadline - time.monotonic()))
-    early.token.wait_stopped(deadline)
+    _stop_checker(checker, early.token)
     try:
         checker.log("controllerd: stopped before start (a stop was requested during the startup check)")
     except Exception:  # noqa: BLE001 - logging never fails the stop
