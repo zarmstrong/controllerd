@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections import deque
 from typing import Any, Callable, Deque, Hashable, Optional, Set
 
@@ -49,12 +50,16 @@ class Refused(Exception):
 
 
 class _Waiter:
-    __slots__ = ("loop", "future", "granted")
+    __slots__ = ("loop", "future", "granted", "deadline", "refused")
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, deadline: float) -> None:
         self.loop = loop
         self.future: "asyncio.Future[bool]" = loop.create_future()
         self.granted = False
+        # time.monotonic() after which no worker is granted to this waiter,
+        # even if its own timeout hasn't run yet (a busy event loop).
+        self.deadline = deadline
+        self.refused: Optional[str] = None
 
 
 def _settle(future: "asyncio.Future", ok: bool, value: Any) -> None:
@@ -115,6 +120,7 @@ class HashGate:
             waiters = list(self._queue)
             self._queue.clear()
             for w in waiters:
+                w.refused = CLOSED
                 self._wake(w, False)
 
     # -- the gate -----------------------------------------------------------------------
@@ -158,7 +164,7 @@ class HashGate:
             elif len(self._queue) >= self.max_waiters:
                 raise Refused(FULL)
             else:
-                waiter = _Waiter(loop)
+                waiter = _Waiter(loop, time.monotonic() + self.wait_timeout)
                 self._queue.append(waiter)
             self._pending.add(key)
             return waiter
@@ -175,11 +181,11 @@ class HashGate:
                     self._unqueue_locked(waiter)
             raise
         with self._lock:
-            if waiter.granted:  # also when the grant came right at the timeout
+            if waiter.granted:  # granted before its deadline (_release_locked checks it)
                 return
             self._unqueue_locked(waiter)
-            closed = waiter.future.done() and waiter.future.result() is False
-        raise Refused(CLOSED if closed else TIMEOUT)
+            reason = waiter.refused or TIMEOUT
+        raise Refused(reason)
 
     def _start(self, key: Hashable, fn: Callable[..., Any], args: tuple, loop: asyncio.AbstractEventLoop,
                result: "asyncio.Future[Any]") -> None:
@@ -221,6 +227,12 @@ class HashGate:
         self._running -= 1
         while not self._closed and self._running < self.workers and self._queue:
             w = self._queue.popleft()
+            if time.monotonic() >= w.deadline:
+                # Its wait is over even if its timeout hasn't run yet (the
+                # event loop was busy): refuse it, never hand it a worker.
+                w.refused = TIMEOUT
+                self._wake(w, False)
+                continue
             w.granted = True
             self._running += 1
             if not self._wake(w, True):

@@ -203,7 +203,13 @@ def test_a_fallback_reservation_is_refunded_and_cleared_in_the_fallback():
     lim.refund(mine)
     assert list(lim.clients._fallback[slot]) == [0.0]
     now[0] += 1
-    _, mine = lim.reserve(me, None)  # exact now (there is room)
+    # There is room in the exact table now, but the bucket still holds live
+    # attempts, so its identities keep counting there (review round 1).
+    _, mine = lim.reserve(me, None)
+    assert mine.client == ("fallback", slot)
+    lim.refund(mine)
+    now[0] += 901  # the bucket's attempts expire: exact again
+    _, mine = lim.reserve(me, None)
     assert mine.client == ("exact", me.key)
     # A success in a shared bucket takes back only its own attempt.
     lim, now = full_limiter()
@@ -467,7 +473,11 @@ def test_a_second_pending_sign_in_from_the_same_client_gets_429_at_once(gated, f
     assert "user:other" not in console.user_limiter._hits
 
 
-def test_one_pending_sign_in_per_fallback_bucket_too(gated):
+def test_one_pending_sign_in_per_client_even_when_counted_in_a_fallback_bucket(gated):
+    # Review round 1: the gate's "one pending" key is the client's own key,
+    # not the storage slot it was counted in, so it can't change under a
+    # pending sign-in, and clients sharing a fallback bucket don't block
+    # each other's pending sign-in.
     app, console, cookie, token, slow = gated
     console.limits = LoginLimiter(max_keys=1)
     console.limits.reserve(console.limits.client("192.0.2.1"), None)
@@ -475,13 +485,16 @@ def test_one_pending_sign_in_per_fallback_bucket_too(gated):
     async def scenario():
         first = asyncio.create_task(post(app, cookie, token, "203.0.113.1"))
         await until(lambda: slow.active == 1, "the first hashing")
-        second = await post(app, cookie, token, "203.0.113.2", username="other")  # same /24 bucket
+        again = await post(app, cookie, token, "203.0.113.1", username="again")  # same client
+        # Same /24 bucket, another client: may hash alongside.
+        other = asyncio.create_task(post(app, cookie, token, "203.0.113.2", username="other"))
+        await until(lambda: slow.active == 2, "the other client hashing")
         slow.release.set()
-        return await first, second
+        return await first, again, await other
 
-    first, second = run(scenario())
-    assert first[0] == 401 and second[0] == 429
-    assert sum(len(q) for q in console.limits.clients._fallback.values()) == 1
+    first, again, other = run(scenario())
+    assert first[0] == 401 and again[0] == 429 and other[0] == 401
+    assert sum(len(q) for q in console.limits.clients._fallback.values()) == 2
 
 
 def test_a_waiter_cancelled_before_its_hash_is_refunded():
@@ -608,3 +621,71 @@ def test_shutdown_answers_the_waiter_and_does_not_wait_for_running_hashes(settin
         assert time.monotonic() < end
         time.sleep(0.01)
     assert console.hash_gate.running == 0 and console.hash_gate.pending == 0
+
+
+# -- review round 1 regressions ---------------------------------------------------------------------
+
+def test_fallback_attempts_still_count_once_the_exact_table_has_room():
+    # The exact table fills at t=0; a client uses up its 5 attempts in its
+    # fallback bucket at t=100; at t=901 the exact entries expire. Its
+    # attempts are still inside the window, so it stays blocked.
+    lim, now = full_limiter()
+    me = lim.client("203.0.113.50")
+    now[0] = 100.0
+    for _ in range(5):
+        assert lim.reserve(me, None)[0] == 0
+    now[0] = 901.0
+    wait, held = lim.reserve(me, None)
+    assert held is None and wait > 0
+    assert lim.blocked(me) > 0
+    # Usernames too.
+    now = [0.0]
+    lim = LoginLimiter(max_keys=1, clock=lambda: now[0])
+    lim.reserve(lim.client("192.0.2.1"), lim.user("first"))
+    now[0] = 100.0
+    for i in range(10):
+        assert lim.reserve(lim.client(f"10.{i}.0.1"), lim.user("victim"))[0] == 0
+    now[0] = 901.0
+    wait, held = lim.reserve(lim.client("10.99.0.1"), lim.user("victim"))
+    assert held is None and wait > 0
+
+
+def test_a_waiter_whose_deadline_passed_while_the_loop_was_busy_gets_no_worker():
+    gate = HashGate(workers=1, waiters=2, wait_timeout=0.2)
+    release = threading.Event()
+    refunds, ran = [], []
+
+    async def scenario():
+        first = asyncio.create_task(gate.run("a", release.wait, 10))
+        await until(lambda: gate.running == 1, "a hashing")
+        second = asyncio.create_task(gate.run("b", lambda: ran.append("b"), refund=lambda: refunds.append("b")))
+        await until(lambda: gate.waiting == 1, "b waiting")
+        # The worker frees up after b's deadline, while the event loop is
+        # blocked, so b's own timeout can't have run yet.
+        threading.Timer(0.35, release.set).start()
+        time.sleep(0.6)
+        assert await first is True
+        with pytest.raises(hashgate.Refused) as refused:
+            await second
+        return refused.value.reason
+
+    reason = run(scenario())
+    assert reason == hashgate.TIMEOUT
+    assert ran == [] and refunds == ["b"]
+    assert gate.running == 0 and gate.waiting == 0 and gate.pending == 0
+
+
+def test_a_busy_answer_does_not_read_the_users_file(gated):
+    # Review round 1: the hash workers may be busy because users.json is
+    # stalled; the gate's 429 must not wait on that storage itself.
+    app, console, cookie, token, slow = gated
+    reads = []
+    console.users.configured = lambda: reads.append(1) or True
+    console.hash_gate.close()
+
+    async def scenario():
+        return await post(app, cookie, token, "198.51.100.9")
+
+    status, headers, body = run(scenario())
+    assert status == 429 and "server is busy" in body and retry_after(headers) == hashgate.RETRY_AFTER
+    assert reads == [] and slow.order == []

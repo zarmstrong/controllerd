@@ -461,8 +461,10 @@ and nobody outside can aim at a slot. The price: **while a table is full,
 unrelated clients in one /24 (or /48), or ones that hash to the same slot,
 share one count**, and five failures there lock all of them out until those
 attempts expire. A success in a shared bucket takes back only its own
-attempt. A key that already has an entry keeps it, and once expired
-entries make room, new keys get their own entries again.
+attempt. A key that already has an entry keeps it. Once expired entries
+make room, new keys get their own entries again, except that a key whose
+fallback bucket still holds live attempts keeps counting there until they
+expire (otherwise moving to a fresh entry would forget them).
 
 **Limits of the limits:**
 

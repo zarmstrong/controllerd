@@ -198,14 +198,22 @@ class RateLimiter:
     def _resolve(self, key: str, label: Optional[str], now: float) -> Slot:
         """Where an attempt by `key` counts now: its exact entry if it has
         one or the table has room (after pruning), else its fallback bucket
-        (`label`'s, or the key's own when no label is given)."""
+        (`label`'s, or the key's own when no label is given).
+
+        A fallback bucket that still holds live attempts keeps its identities
+        even once the exact table has room again: moving to a fresh exact
+        entry would forget attempts that are still inside the window (5 used
+        in the bucket, then 5 more in a new exact entry)."""
         if self._queue(("exact", key), now) is not None:
             return ("exact", key)
+        fallback: Slot = ("fallback", self.fallback_slot(label if label is not None else key))
+        if self._queue(fallback, now) is not None:
+            return fallback
         if len(self._hits) >= self.max_keys:
             self._prune(now)
         if len(self._hits) < self.max_keys:
             return ("exact", key)
-        return ("fallback", self.fallback_slot(label if label is not None else key))
+        return fallback
 
     def _wait(self, slot: Slot, now: float) -> float:
         q = self._queue(slot, now)

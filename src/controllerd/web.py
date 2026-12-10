@@ -464,13 +464,15 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # The boundary bounds the body (size, time, concurrent readers).
         return parse_json_object(await request.body())
 
-    def login_page(request: Request, error: str = "", status: int = 200, username: str = ""):
+    def login_page(request: Request, error: str = "", status: int = 200, username: str = "",
+                   configured: Optional[bool] = None):
         request.session["login_csrf"] = secrets.token_urlsafe(24)
         request.session["t"] = int(time.time())  # the cookie is re-signed now
         return templates.TemplateResponse(
             request,
             "login.html",
-            {"error": error, "csrf": request.session["login_csrf"], "configured": console.users.configured(), "username": username},
+            {"error": error, "csrf": request.session["login_csrf"], "configured": console.users.configured() if configured is None else configured,
+             "username": username},
             status_code=status,
         )
 
@@ -521,11 +523,16 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # one pending sign-in per client key). A refusal hashed nothing: the
         # attempt is given back (refund) and the answer is 429.
         try:
-            fingerprint = await console.hash_gate.run(held.client, console.users.authenticate, username, password,
+            fingerprint = await console.hash_gate.run(client.key, console.users.authenticate, username, password,
                                                       refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
-            response = await asyncio.to_thread(
-                login_page, request, "The server is busy. Try again in a few seconds.", 429, shown)
+            # Rendered on the event loop without reading users.json: the
+            # hash workers may be busy precisely because that storage is
+            # stalled, and this answer must not wait on it (nor leave work
+            # in the default executor that shutdown would wait for). The
+            # bootstrap hint is left out of this page.
+            response = login_page(request, "The server is busy. Try again in a few seconds.", 429, shown,
+                                  configured=True)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
             return response
         if not fingerprint:
