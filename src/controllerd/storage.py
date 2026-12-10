@@ -430,6 +430,7 @@ PERSISTENT_TYPES = frozenset({"bind", "volume"})
 class MountEntry:
     point: str
     fstype: str
+    dev: str = ""  # major:minor of the filesystem (mountinfo's third field)
 
 
 def parse_mounts(text: str) -> List[MountEntry]:
@@ -444,7 +445,7 @@ def parse_mounts(text: str) -> List[MountEntry]:
         sep = fields.index("-", 6)
         if sep + 1 >= len(fields):
             continue
-        out.append(MountEntry(identity._unescape(fields[4]), identity._unescape(fields[sep + 1])))
+        out.append(MountEntry(identity._unescape(fields[4]), identity._unescape(fields[sep + 1]), fields[2]))
     return out
 
 
@@ -484,10 +485,12 @@ def mount_problem(data_dir: str, mounts: Sequence[MountEntry], docker: Sequence[
         # binds are recursive): the innermost mount is then that submount,
         # under the destination of a bind Docker reports. It isn't a tmpfs
         # (checked above), so it is the host's persistent filesystem.
-        # Not the container's own filesystem bound there from inside (its
-        # root's type, overlay as a rule): that is lost with the container.
-        root = [m.fstype for m in mounts if m.point == "/"]
-        if root and top.fstype == root[-1]:
+        # Not the container's own filesystem bound there from inside: the
+        # same filesystem (device) as the container's root, which is lost
+        # with the container. Compared by device, not by type: a host disk
+        # may well have the root's type (ext4 under Docker's vfs driver).
+        root = [m.dev for m in mounts if m.point == "/"]
+        if root and root[-1] and top.dev == root[-1]:
             return (f"the data directory {data_dir} is on {point}, a mount of the container's own filesystem "
                     f"({top.fstype}), which is lost when the container is recreated: mount a host directory "
                     "or a volume that holds it")

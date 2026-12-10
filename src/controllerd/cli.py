@@ -804,7 +804,17 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
         server = console_server(config, early)
         early.attach(server)  # a stop from now on also keeps the server from listening
         if cold:
-            checker.go_cold(server.request_restart, retry)
+            def on_pass() -> None:
+                if readiness.restart_would_loop(checker.passed_in):
+                    # The restarted process would time out on the same check:
+                    # stay cold (no endless restarts) and say why.
+                    checker.log(f"controllerd: the storage check passed but took {checker.passed_in:.0f} s, "
+                                f"longer than a restart can wait for it ({readiness.FIRST_CHECK_WAIT_MAX:.0f} s "
+                                "at most): staying not ready; fix the storage's speed, then restart the console")
+                    return
+                server.request_restart()
+
+            checker.go_cold(on_pass, retry)
         if not early.requested:
             server.run()
     finally:

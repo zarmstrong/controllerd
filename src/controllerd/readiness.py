@@ -92,6 +92,12 @@ def first_check_wait(given: Optional[float]) -> float:
     return min(float(given), FIRST_CHECK_WAIT_MAX)
 
 
+def restart_would_loop(passed_in: Optional[float]) -> bool:
+    """A passing check this slow wouldn't fit even the longest wait after a
+    restart: restarting would time out, go cold and restart again forever."""
+    return passed_in is not None and 2 * passed_in + 2.0 > FIRST_CHECK_WAIT_MAX
+
+
 def restart_argv(argv: List[str], passed_in: Optional[float]) -> List[str]:
     """argv for the re-exec: the same command line, with any earlier
     --first-check-wait replaced by one covering the check that just passed
@@ -191,12 +197,14 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
     cancel.check()
     storage.still_checked(checked)  # replaced since the check: not even a lock file written there
     if storage.read_session_key(checked.path) is not None:
+        cancel.check()  # a stop during that read: nothing written
         path = storage.prepare(checked)
     else:
         with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
             cancel.check()  # a stop requested while it waited for the lock: write nothing
             storage.still_checked(checked)
             path = storage.prepare(checked)
+            cancel.check()  # a stop while prepare() ran (a slow filesystem): no key made after it
             if storage.read_session_key(path) is None:
                 storage.create_session_key(path)
     cancel.check()

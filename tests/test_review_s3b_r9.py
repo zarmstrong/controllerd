@@ -308,8 +308,52 @@ def test_r15_2_the_cli_refuses_a_data_dir_replaced_during_its_check(settings, tm
 def test_r15_3_the_containers_own_filesystem_bound_below_a_bind_is_refused():
     from controllerd import identity, storage
 
-    mounts = [storage.MountEntry("/", "overlay"), storage.MountEntry("/opt", "ext4"),
-              storage.MountEntry("/opt/controllerd/data", "overlay")]  # mount --bind /tmp/state ...
+    mounts = [storage.MountEntry("/", "overlay", "0:52"), storage.MountEntry("/opt", "ext4", "8:2"),
+              storage.MountEntry("/opt/controllerd/data", "overlay", "0:52")]  # mount --bind /tmp/state ...
     problem = storage.mount_problem("/opt/controllerd/data", mounts, [identity.Mount("bind", "/opt", "/opt")],
                                     realpath=lambda p: p)
     assert "own filesystem" in problem
+
+
+def test_r16_1_a_host_disk_of_the_roots_type_is_not_the_containers_own_filesystem():
+    from controllerd import identity, storage
+
+    text = ("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"          # vfs driver: an ext4 root
+            "2 1 8:2 /opt /opt rw - ext4 /dev/sda2 rw\n"
+            "3 2 8:17 / /opt/controllerd/data rw - ext4 /dev/sdb1 rw\n")
+    mounts = storage.parse_mounts(text)
+    assert mounts[2].dev == "8:17"
+    docker = [identity.Mount("bind", "/opt", "/opt")]
+    assert storage.mount_problem("/opt/controllerd/data", mounts, docker, realpath=lambda p: p) == ""
+    local = mounts[:2] + [storage.MountEntry("/opt/controllerd/data", "ext4", "8:1")]  # the root, bound there
+    assert "own filesystem" in storage.mount_problem("/opt/controllerd/data", local, docker, realpath=lambda p: p)
+
+
+def test_r16_2_a_check_too_slow_for_any_restart_wait_doesnt_restart():
+    assert not readiness.restart_would_loop(None)
+    assert not readiness.restart_would_loop(50.0)
+    assert readiness.restart_would_loop(readiness.FIRST_CHECK_WAIT_MAX)
+
+
+def test_r16_3_a_stop_during_prepare_makes_no_session_key(settings, tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+
+    data = tmp_path / "d16"
+    data.mkdir(mode=0o700)
+    checked = storage.inspect_dir(data)
+    token = procs.CancelToken()
+    real_prepare = storage.prepare
+
+    def prepare(c):
+        path = real_prepare(c)
+        token.cancel()  # SIGTERM while prepare() was stuck on a slow filesystem
+        return path
+
+    monkeypatch.setattr(storage, "prepare", prepare)
+    with pytest.raises(procs.Cancelled):
+        readiness.open_storage(settings, checked, token)
+    assert not (data / "session.key").exists()
