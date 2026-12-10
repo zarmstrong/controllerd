@@ -109,14 +109,21 @@ def test_concurrent_set_password_keeps_every_user(settings):
 
 # 6. the limiter can't grow without bound
 def test_limiter_forgets_expired_keys_and_caps_size():
-    rl = RateLimiter(limit=1, window=0.05, max_keys=50)
+    # Stage 2c: a full table no longer evicts its oldest live keys; keys
+    # beyond max_keys are counted in the fallback buckets (bounded too).
+    # The intent stays: the exact table never exceeds its cap, and expired
+    # keys are forgotten so new ones get exact entries again.
+    now = [0.0]
+    rl = RateLimiter(limit=1, window=60, max_keys=50, fallback_slots=8, clock=lambda: now[0])
     for i in range(500):
         rl.reserve(f"k{i}")
-        assert len(rl) <= 50
-    time.sleep(0.1)
+        assert len(rl) <= 50 and rl.fallback_count() <= 8
+    assert rl.blocked("k0") > 0 and rl.blocked("k49") > 0  # live entries kept
+    now[0] += 61
     assert rl.blocked("k499") == 0
-    assert all(rl.reserve(f"new{i}") == 0 for i in range(60))
-    assert len(rl) <= 50
+    assert all(rl.reserve(f"new{i}") == 0 for i in range(50))
+    assert len(rl) == 50 and set(rl._hits) == {f"new{i}" for i in range(50)}
+    assert rl.fallback_count() <= 8
 
 
 def test_blocked_ip_records_no_usernames(client_factory):

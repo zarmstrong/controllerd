@@ -23,7 +23,7 @@ import tarfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from . import rawhttp
 from .context import Context
@@ -494,11 +494,11 @@ LOGIN_LIMIT = 5  # failed sign-ins per client address before 429 (web.Console.ip
 PROBE_IMAGE = "python:3.12-slim"
 # Run inside the probe: LOGIN_LIMIT + 1 sign-ins straight to the console,
 # each with its own X-Real-IP (argv[4:]); prints the probe's own address and
-# the statuses as JSON.
+# the statuses (and each 429's Retry-After) as JSON.
 PROBE_PY = r"""
 import http.client, json, re, sys, urllib.parse
 host, header_host, user = sys.argv[1], sys.argv[2], sys.argv[3]
-statuses, me = [], ""
+statuses, retry_after, me = [], [], ""
 for spoof in sys.argv[4:]:
     c = http.client.HTTPConnection(host, 8080, timeout=15)
     c.request("GET", "/login", headers={"Host": header_host, "X-Real-IP": spoof})
@@ -521,12 +521,20 @@ for spoof in sys.argv[4:]:
     me = c.sock.getsockname()[0] if c.sock else me
     c.close()
     statuses.append(r.status)
-print(json.dumps({"ip": me, "statuses": statuses}))
+    if r.status == 429:
+        retry_after.append(r.getheader("Retry-After"))
+print(json.dumps({"ip": me, "statuses": statuses, "retry_after": retry_after}))
 """
 
 
+def valid_retry_after(value: Optional[str]) -> bool:
+    """A Retry-After of whole seconds, at least 1 (what every sign-in 429 carries)."""
+    return value is not None and re.fullmatch(r"[1-9][0-9]{0,5}", value) is not None
+
+
 def _sign_in_attempt(ctx: Context, host: str, port: int, headers: List[Tuple[str, str]], username: str) -> int:
-    """One failed sign-in (a valid login token, a wrong password): its status."""
+    """One failed sign-in (a valid login token, a wrong password): its
+    status. A 429 must carry a valid Retry-After (stage 2c)."""
     form_page = http(host, port, rawhttp.build("GET", "/login", host=HOST_HEADER, headers=headers))
     cookie = form_page.cookie(COOKIE) or ""
     m = re.search(r'name="csrf" value="([^"]+)"', form_page.text)
@@ -537,6 +545,8 @@ def _sign_in_attempt(ctx: Context, host: str, port: int, headers: List[Tuple[str
     post = http(host, port, rawhttp.build(
         "POST", "/login", host=HOST_HEADER, body=body,
         headers=headers + [("Cookie", f"{COOKIE}={cookie}"), ("Content-Type", "application/x-www-form-urlencoded")]))
+    if post.status == 429 and not valid_retry_after(post.header("retry-after")):
+        raise ScenarioFailed(f"a sign-in 429 ({host}) without a valid Retry-After: {post.header('retry-after')!r}")
     return post.status
 
 
@@ -544,8 +554,15 @@ def _bucket(ctx: Context, host: str, port: int, header: str, first: str, second:
     """LOGIN_LIMIT failed sign-ins claiming `first` (in `header`), then one
     more claiming `first` and one claiming `second`: the statuses. Keyed on
     the header: 401 x LIMIT, 429, 401. Keyed on the connection: the last is
-    429 too. The first attempt is retried while the console answers 503 (a
-    proxy selector not verified yet, after a restart)."""
+    429 too. Every 429 must carry a valid Retry-After (_sign_in_attempt).
+    The first attempt is retried while the console answers 503 (a proxy
+    selector not verified yet, after a restart).
+
+    Stage 2c's atomic reservation leaves these sequences as they were: all
+    seven attempts use one fresh username (10 allowed), so the username
+    limit never answers; the sixth is refused by the client check before
+    the body is read; the seventh, from another client, reserves both keys
+    (username count 6)."""
     user = "qual-ptrust-" + secrets.token_hex(4)
 
     def first_try() -> str:
@@ -593,7 +610,8 @@ def proxy_trust(ctx: Context) -> str:
     container started meanwhile may take the old one) is trusted at once
     (as in (1)), and a probe holding the former address is keyed on it,
     its X-Real-IP ignored (the detail says whether Docker handed the former
-    address out again, i.e. whether that case was exercised). Afterwards
+    address out again, i.e. whether that case was exercised). Every sign-in
+    429 in (1), (2) and (4) must carry a valid Retry-After. Afterwards
     the console's .env is restored byte for byte, the console recreated
     without the setting and qproxy left running."""
     env_file = ctx.layout.console / ".env"
@@ -663,6 +681,10 @@ def proxy_trust(ctx: Context) -> str:
             raise ScenarioFailed("the probe printed no JSON") from None
         if seen.get("statuses") != [401] * LOGIN_LIMIT + [429, 429]:
             raise ScenarioFailed(f"the probe's spoofed X-Real-IP was not ignored: {seen.get('statuses')}")
+        probe_retry = seen.get("retry_after")
+        if not isinstance(probe_retry, list) or len(probe_retry) != 2 or not all(
+                isinstance(v, str) and valid_retry_after(v) for v in probe_retry):
+            raise ScenarioFailed(f"the probe's 429s without a valid Retry-After: {probe_retry!r}")
         reused = new_ip != old_ip and seen.get("ip") == old_ip
         ctx.facts["proxy_old_address_reused"] = reused
         done.append(f"qproxy recreated ({'address changed' if new_ip != old_ip else 'same address'}) and trusted")
@@ -674,6 +696,7 @@ def proxy_trust(ctx: Context) -> str:
         raise
     finally:
         _proxy_trust_cleanup(ctx, env_file, original, probe if probe_started else "", failure)
+    done.append("every sign-in 429 carried a valid Retry-After")
     return "; ".join(done) + "; .env restored, console recreated without the setting"
 
 

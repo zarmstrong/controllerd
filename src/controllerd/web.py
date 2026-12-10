@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import sys
@@ -23,8 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, images, notify, settings_page, summary
-from .auth import MAX_USERNAME, RateLimiter, Users
+from . import __version__, engine, hashgate, images, notify, settings_page, summary
+from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
@@ -110,8 +111,13 @@ class Console:
         self.store = Store(settings.data_dir)
         self.users = Users(self.store)
         self.jobs = JobManager(self.store)
-        self.ip_limiter = RateLimiter(limit=5, window=900)
-        self.user_limiter = RateLimiter(limit=10, window=900)
+        # Sign-in limits (auth.py): 5 attempts per client key, 10 per
+        # username, per 15 minutes, both reserved at once before the hash.
+        self.limits = LoginLimiter(ipv6_prefix=settings.login_ipv6_prefix)
+        self.ip_limiter = self.limits.clients
+        self.user_limiter = self.limits.users
+        # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
+        self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
@@ -330,8 +336,10 @@ class Console:
                 return
 
     def begin_shutdown(self) -> None:
-        """Stop scheduling, end log streams and cancel the running job, without waiting."""
+        """Stop scheduling, end log streams, refuse sign-ins waiting for a
+        hash worker and cancel the running job, without waiting."""
         self._stop.set()
+        self.hash_gate.close()
         self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
 
     @property
@@ -340,6 +348,9 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
+        # Waiting sign-ins are answered; a running hash finishes on its own
+        # daemon thread (scrypt can't be interrupted) and nothing waits for it.
+        self.hash_gate.close()
         # The proxy lookup's docker process is stopped while the job winds
         # down; close() then waits out what is left of that (at most
         # proxytrust.CLOSE_WAIT after jobs.SHUTDOWN_WAIT, both inside
@@ -392,6 +403,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         console.proxy.open()
+        console.hash_gate.open()
         if start_scheduler and settings.check_interval > 0:
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
@@ -487,34 +499,48 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         who = await console.proxy.decide(request.scope)
         if who.status:
             return PlainTextResponse(who.text, status_code=who.status, headers=who.headers)
-        ip_key = "ip:" + who.client
+        # IPv4: the address; IPv6: its /64 (CONTROLLERD_LOGIN_IPV6_PREFIX).
+        client = console.limits.client(who.client)
         # A blocked client gets its answer before its body is read (blocked()
         # records nothing; the attempt itself is reserved further down).
-        blocked = console.ip_limiter.blocked(ip_key)
+        blocked = console.limits.blocked(client)
         if blocked:
-            return await asyncio.to_thread(
-                login_page, request, f"Too many attempts. Try again in {int(blocked // 60) + 1} min.", 429)
+            return await too_many(request, blocked)
         form = parse_form(request, await request.body())
-        # Password hashing and users.json reads: off the event loop.
-        return await asyncio.to_thread(finish_login, request, ip_key, form.get("username", ""),
-                                       form.get("password", ""), form.get("csrf", ""))
-
-    def finish_login(request: Request, ip_key: str, username: str, password: str, csrf: str):
-        expected = request.session.pop("login_csrf", "")
-        if not tokens_match(csrf, expected):
-            return login_page(request, "Your session expired. Try again.", 400, username[:MAX_USERNAME])
-        # Reserve the attempt before checking the password: concurrent requests
-        # can't all pass the limit, and a blocked IP adds no per-user entries.
-        wait = console.ip_limiter.reserve(ip_key)
-        if not wait and len(username) <= MAX_USERNAME:
-            wait = console.user_limiter.reserve("user:" + username.lower())
-        if wait:
-            return login_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username[:MAX_USERNAME])
-        fingerprint = console.users.authenticate(username, password)
+        username, password = form.get("username", ""), form.get("password", "")
+        shown = username[:MAX_USERNAME]
+        if not tokens_match(form.get("csrf", ""), request.session.pop("login_csrf", "")):
+            return await asyncio.to_thread(login_page, request, "Your session expired. Try again.", 400, shown)
+        # One reservation for the client and the username, before the hash:
+        # if either is over its limit nothing is counted, and concurrent
+        # sign-ins can't all slip under the limits.
+        wait, held = console.limits.reserve(client, console.limits.user(username))
+        if wait or held is None:
+            return await too_many(request, wait, shown)
+        # users.json and scrypt on a hash worker (at most 2 at once, 8 waiting,
+        # one pending sign-in per client key). A refusal hashed nothing: the
+        # attempt is given back (refund) and the answer is 429.
+        try:
+            fingerprint = await console.hash_gate.run(held.client, console.users.authenticate, username, password,
+                                                      refund=lambda: console.limits.refund(held))
+        except hashgate.Refused:
+            response = await asyncio.to_thread(
+                login_page, request, "The server is busy. Try again in a few seconds.", 429, shown)
+            response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
+            return response
         if not fingerprint:
-            return login_page(request, "Wrong username or password.", 401, username[:MAX_USERNAME])
-        console.ip_limiter.reset(ip_key)
-        console.user_limiter.reset("user:" + username.lower())
+            return await asyncio.to_thread(login_page, request, "Wrong username or password.", 401, shown)
+        console.limits.succeeded(held)
+        return signed_in(request, username, fingerprint)
+
+    async def too_many(request: Request, wait: float, username: str = ""):
+        """429 for a client or username over its limit, with Retry-After."""
+        response = await asyncio.to_thread(
+            login_page, request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
+        response.headers["Retry-After"] = str(max(1, math.ceil(wait)))
+        return response
+
+    def signed_in(request: Request, username: str, fingerprint: str):
         request.session.clear()
         request.session.update({
             "u": username,

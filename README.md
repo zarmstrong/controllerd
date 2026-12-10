@@ -347,11 +347,12 @@ Inside the container the same commands are available as
 allowed from the LAN/VPN ranges only. The container has no published port.
 
 - Sign-in uses a scrypt password hash, a signed `Secure`/`SameSite=Strict`
-  session cookie, CSRF tokens on every action, and a lockout after 5 failed
-  attempts per client address (10 per username) in 15 minutes; behind a
-  proxy, the client address comes from it only when it is listed in
-  `CONTROLLERD_TRUSTED_PROXIES` (see "Proxy trust and client addresses").
-  Changing a password signs out that user's sessions.
+  session cookie, CSRF tokens on every action, and a lockout after 5
+  attempts per client (an IPv4 address or an IPv6 /64) or 10 per username
+  in 15 minutes (see "Sign-in limits"); behind a proxy, the client address
+  comes from it only when it is listed in `CONTROLLERD_TRUSTED_PROXIES`
+  (see "Proxy trust and client addresses"). Changing a password signs out
+  that user's sessions.
 - Create or change a user:
   `docker exec -it controllerd controllerd set-password --username zach`
   (or `bin/controllerd set-password` on the host).
@@ -410,10 +411,78 @@ Before a request reaches the session or any page, the console checks:
 - **Sign-out** needs the page's token: a wrong or missing one gets `403` and
   the session stays signed in.
 
+### Sign-in limits
+
+Each sign-in counts against two keys, in a sliding 15-minute window:
+
+- **the client**: 5 attempts. An IPv4 client is keyed by its address (an
+  IPv4-mapped IPv6 address such as `::ffff:198.51.100.7` counts as that
+  IPv4 address); an IPv6 client by its /64 network, since one subscriber
+  usually holds a whole /64 (`CONTROLLERD_LOGIN_IPV6_PREFIX`, 32-128,
+  default 64; 128 keys each address on its own). The address is the
+  connection's, or a trusted proxy's `X-Real-IP` (next section).
+- **the username**, lowercased: 10 attempts (signing in itself stays
+  case-sensitive). A username longer than 64 characters is never counted
+  and never signs in.
+
+Order of a `POST /login`: the proxy decision (`503`/`400`, before anything
+below), then a client that is already locked out gets `429` before its
+form is read, then the form (bounded, see "Browser boundaries"), the
+sign-in token (`400`), and then **one reservation of both keys at once**:
+if either is over its limit, nothing is counted (a username refusal uses up
+no client attempt, and the other way round) and the answer is `429`;
+otherwise both attempts are recorded before the password is checked, so
+concurrent sign-ins can't slip past the limits. A successful sign-in clears
+both keys; a failed one keeps both attempts. An unknown username is checked
+against a dummy hash, so it takes as long as a known one.
+
+**Bounded hashing.** Each password check (scrypt, 64 MiB) runs on one of 2
+dedicated hash threads, never on the event loop. Up to 8 more sign-ins wait
+in line, first come first served, holding no thread while they wait. A
+sign-in answers `429` at once (*The server is busy*) when the line is full
+or the same client (the same key as above) already has a sign-in waiting or
+being checked, and after 5 seconds without a hash thread. These refusals
+check no password and give the reserved attempts back.
+
+**Every sign-in `429` carries `Retry-After`** in whole seconds: the time
+until the client's or username's oldest counted attempt expires, or `5`
+for a busy server. On shutdown, sign-ins waiting for a hash thread are
+answered (`429`) at once; a check already running finishes on its own
+thread, and the console doesn't wait for it.
+
+**Full tables.** Each key kind keeps at most 10,000 live keys, and only
+expired ones are ever dropped: filling the table can't wipe anybody's
+count. While a table is full, a client or username that has no entry yet is
+counted in a fallback bucket with the same limits: an IPv4 client's /24, an
+IPv6 client's /48 (or its configured network, if that is wider), a
+username's keyed hash. The buckets are 4,096 slots per kind, chosen by a
+keyed hash with a random per-process key, so the fallback never fills up
+and nobody outside can aim at a slot. The price: **while a table is full,
+unrelated clients in one /24 (or /48), or ones that hash to the same slot,
+share one count**, and five failures there lock all of them out until those
+attempts expire. A success in a shared bucket takes back only its own
+attempt. A key that already has an entry keeps it, and once expired
+entries make room, new keys get their own entries again.
+
+**Limits of the limits:**
+
+- The counters are in memory: a restart resets them. They hold per console
+  process; run one console (one uvicorn worker) per data directory, never
+  several workers.
+- Anyone can lock a username for 15 minutes by failing 10 times with it,
+  from anywhere. That is the accepted cost of a per-username limit (it is
+  what stops a distributed guess at one account).
+- An attacker with many addresses gets 5 tries per address (per /64 for
+  IPv6) and 10 per username; overall request volume belongs to the ingress
+  proxy (rate limits, connection limits), which sees every request.
+- Persistent throttling (counters that survive a restart) is a later item.
+
+The owner's deployment (IPv4 clients behind HAProxy) needs no new setting.
+
 ### Proxy trust and client addresses
 
-The sign-in limits (5 failed attempts per client address, 10 per username,
-in 15 minutes) key on the client's address. The console reads it from the
+The sign-in limits (5 attempts per client, 10 per username, in 15 minutes;
+see "Sign-in limits") key on the client's address. The console reads it from the
 TCP connection (Uvicorn runs with `proxy_headers=False`), and from an
 `X-Real-IP` header only when the connection comes from a proxy listed in
 `CONTROLLERD_TRUSTED_PROXIES`. That is a JSON array (single-quoted in
@@ -545,6 +614,7 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
 | `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`; `[]` trusts nobody. See "Proxy trust and client addresses" |
+| `CONTROLLERD_LOGIN_IPV6_PREFIX` | `64` | the network (`/32` to `/128`) an IPv6 client's sign-in attempts count against; `128` = each address on its own. See "Sign-in limits" |
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
@@ -566,7 +636,7 @@ Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
 `CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
 `CONTROLLERD_AI_MAX_PER_CHECK` 0-1000, `CONTROLLERD_AI_MAX_ITEMS` 1-25,
 `CONTROLLERD_AI_MAX_RELEASE_CHARS` 1000-20000, `CONTROLLERD_AI_MAX_INPUT`
-4000-200000. The host and origin checks are only
+4000-200000, `CONTROLLERD_LOGIN_IPV6_PREFIX` 32-128. The host and origin checks are only
 needed by `serve`: the CLI's other commands run without them.
 
 **Trusted proxies (breaking change).** The console used to take `X-Real-IP`
