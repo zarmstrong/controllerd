@@ -37,8 +37,8 @@ settings = Settings.from_env()
 Users(Store(settings.data_dir)).set_password("zach", "a long enough test password")
 orig = web.create_app
 
-def create_app(s):
-    app = orig(s)
+def create_app(s, **kw):
+    app = orig(s, **kw)
     console = app.state.console
     def fn(ctx):
         procs.stream(["sh", "-c", f"echo $$ > {PIDFILE}; exec sleep 120"], ctx.log, cancel=ctx.cancel)

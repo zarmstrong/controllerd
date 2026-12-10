@@ -546,13 +546,46 @@ def read_session_key(directory: PathLike) -> Optional[str]:
     return key
 
 
+# What os.link raises on storage that has no hard links (some FUSE, SMB/CIFS
+# and vfat-style mounts): session.key is then created in place instead.
+_NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EMLINK,
+                       errno.EXDEV, errno.ENOSYS})
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    while data:
+        data = data[os.write(fd, data):]
+
+
+def _sync_dir(dfd: int) -> None:
+    """The new name made durable (best effort: some filesystems refuse an
+    fsync on a directory; the key itself is already on disk)."""
+    try:
+        os.fsync(dfd)
+    except OSError:
+        pass
+
+
+def _winner(directory: str) -> str:
+    winner = read_session_key(directory)
+    if winner is None:
+        raise StorageError("session.key appeared and disappeared while a new one was made: try again") from None
+    return winner
+
+
 def create_session_key(directory: PathLike) -> str:
     """A new key in directory/session.key (secrets.token_urlsafe(48) and a
     newline), linked into place so it is never half-written and never
     replaces a key another process put there first (then that one is
-    returned). Call it under session.key.lock."""
+    returned). Call it under session.key.lock.
+
+    Where the filesystem has no hard links (os.link fails with EPERM,
+    ENOTSUP, EXDEV, EMLINK...), session.key is created in place instead,
+    exclusively (O_EXCL, never through a link), mode FILE_MODE, written
+    in full and fsynced before it is closed."""
     directory = os.fspath(directory)
     key = secrets.token_urlsafe(48)
+    data = (key + "\n").encode("ascii")
     tmp = f".{SESSION_KEY}.{secrets.token_hex(6)}"
     dfd = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
     try:
@@ -560,20 +593,19 @@ def create_session_key(directory: PathLike) -> str:
         try:
             try:
                 os.fchmod(fd, FILE_MODE)
-                data = (key + "\n").encode("ascii")
-                while data:
-                    data = data[os.write(fd, data):]
+                _write_all(fd, data)
                 os.fsync(fd)
             finally:
                 os.close(fd)
             try:
                 os.link(tmp, SESSION_KEY, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
             except FileExistsError:
-                winner = read_session_key(directory)
-                if winner is None:
-                    raise StorageError("session.key appeared and disappeared while a new one was made: "
-                                       "try again") from None
-                return winner
+                return _winner(directory)
+            except OSError as exc:
+                if exc.errno not in _NO_LINKS:
+                    raise
+                return _create_in_place(directory, dfd, key, data)
+            _sync_dir(dfd)
         finally:
             try:
                 os.unlink(tmp, dir_fd=dfd)
@@ -581,6 +613,36 @@ def create_session_key(directory: PathLike) -> str:
                 pass
     finally:
         os.close(dfd)
+    return key
+
+
+def _create_in_place(directory: str, dfd: int, key: str, data: bytes) -> str:
+    """create_session_key without a link (the caller holds session.key.lock,
+    so no other controllerd writes it meanwhile). A reader that doesn't take
+    the lock (read_session_key on an existing key) may see it half-written:
+    then it reads a key shorter than SESSION_KEY_MIN and refuses (the startup
+    retries later), and it never replaces a key that exists, so it can't
+    clobber this one. A write that fails removes the partial key, still
+    under the lock."""
+    try:
+        fd = os.open(SESSION_KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, FILE_MODE,
+                     dir_fd=dfd)
+    except FileExistsError:
+        return _winner(directory)
+    try:
+        try:
+            _make_private(fd, "session.key in the data directory")
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except BaseException:
+        try:
+            os.unlink(SESSION_KEY, dir_fd=dfd)  # ours (O_EXCL), under the lock
+        except OSError:
+            pass
+        raise
+    _sync_dir(dfd)
     return key
 
 

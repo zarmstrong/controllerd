@@ -26,10 +26,12 @@ Event, its docker inspect is cancelled) and stops nothing that was never
 built. Building the console (and publishing ready) and the start of
 shutdown are mutually exclusive (Startup.shutdown): a check that passes as
 shutdown begins builds nothing, and a console built just before is closed.
-Building waits for session.key.lock (a missing key being made) at most
-KEY_LOCK_WAIT seconds and stops at once on shutdown's cancel (Startup.token),
-so neither the first attempt in create_app nor shutdown can hang on another
-process holding it.
+Making a missing session key waits for session.key.lock (taken before the
+check writes anything: web.create_app) at most KEY_LOCK_WAIT seconds and
+stops at once on shutdown's cancel (Startup.token), so neither the first
+attempt in create_app nor shutdown can hang on another process holding it.
+serve's provisional signal handlers (cli.cmd_serve) cancel the same token
+when a stop is requested before the server runs.
 """
 
 from __future__ import annotations
@@ -113,7 +115,8 @@ class Startup:
     bounded (KEY_LOCK_WAIT for session.key.lock)."""
 
     def __init__(self, check: Check, build: Callable[[Path], str], stop: threading.Event,
-                 log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic) -> None:
+                 log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic,
+                 token: Optional[procs.CancelToken] = None) -> None:
         self._check = check
         self._build = build
         self._stop = stop  # the console's: set when shutdown begins
@@ -124,7 +127,9 @@ class Startup:
         # Held while the console is built and ready published, and while
         # shutdown sets the stop flag: one of them happens first, entirely.
         self._build_lock = threading.Lock()
-        self._cancel = procs.CancelToken()
+        # token: one the caller already holds (serve's provisional signal
+        # handlers cancel it before the server runs); default: a new one.
+        self._cancel = token if token is not None else procs.CancelToken()
         self._thread: Optional[threading.Thread] = None
         self.secret: Optional[str] = None
         self.reason = ""

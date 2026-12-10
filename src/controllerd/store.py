@@ -50,6 +50,53 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
         raise
 
 
+@contextlib.contextmanager
+def _flock_at(path: str, label: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
+    """Store._flock's lock (path: the lock file), without a Store."""
+    fd = storage.open_file(path, os.O_RDWR, label, create=True)
+    try:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise Busy("another controllerd run is in progress") from None
+                if cancel is not None:
+                    cancel.check()
+                pause = 0.25 if deadline is None else max(0.0, min(0.25, deadline - time.monotonic()))
+                wait = getattr(cancel, "wait", None)
+                if wait is not None:
+                    wait(pause)  # a cancel ends the pause at once (checked above next round)
+                else:
+                    time.sleep(pause)
+        yield
+    finally:
+        os.close(fd)
+
+
+KEY_LOCK_BUSY = "session.key.lock is held by another process; the session key can't be created yet"
+
+
+@contextlib.contextmanager
+def session_key_lock(data_dir, timeout: Optional[float] = None, cancel=None) -> Iterator[None]:
+    """session.key.lock in data_dir, held (no Store, so nothing else is
+    created: serve's startup takes it before storage.prepare() writes
+    anything). Opening it creates the file only when it is missing, and
+    then nobody holds it. Past timeout: StorageError (KEY_LOCK_BUSY);
+    cancel ends the wait with procs.Cancelled."""
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_flock_at(os.path.join(os.fspath(data_dir), "session.key.lock"),
+                                         "session.key.lock in the data directory", timeout, cancel))
+        except Busy:
+            raise storage.StorageError(KEY_LOCK_BUSY) from None
+        yield
+
+
 class Store:
     def __init__(self, data_dir: Path) -> None:
         self.dir = Path(data_dir)
@@ -74,34 +121,11 @@ class Store:
         return f"{name} in the data directory"
 
     # -- locks --------------------------------------------------------------
-    @contextlib.contextmanager
-    def _flock(self, name: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
+    def _flock(self, name: str, timeout: Optional[float], cancel=None):
         """timeout None = wait forever, 0 = fail at once. cancel (a CancelToken)
         ends the wait with Cancelled. The lock file is opened in place (made
         0600 if missing), never replaced or removed."""
-        fd = storage.open_file(self._path(name), os.O_RDWR, self._label(name), create=True)
-        try:
-            deadline = None if timeout is None else time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EAGAIN, errno.EACCES):
-                        raise
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise Busy("another controllerd run is in progress") from None
-                    if cancel is not None:
-                        cancel.check()
-                    pause = 0.25 if deadline is None else max(0.0, min(0.25, deadline - time.monotonic()))
-                    wait = getattr(cancel, "wait", None)
-                    if wait is not None:
-                        wait(pause)  # a cancel ends the pause at once (checked above next round)
-                    else:
-                        time.sleep(pause)
-            yield
-        finally:
-            os.close(fd)
+        return _flock_at(self._path(name), self._label(name), timeout, cancel)
 
     def lock(self, name: str, timeout: Optional[float] = None, cancel=None):
         """A named cross-process lock (waits by default; cancel ends the wait)."""
@@ -290,8 +314,7 @@ class Store:
             try:
                 held.enter_context(self._flock("session.key.lock", timeout, cancel))
             except Busy:
-                raise storage.StorageError("session.key.lock is held by another process; "
-                                           "the session key can't be created yet") from None
+                raise storage.StorageError(KEY_LOCK_BUSY) from None
             key = storage.read_session_key(self.dir)
             if key is not None:
                 return key

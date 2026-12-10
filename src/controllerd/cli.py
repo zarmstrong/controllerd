@@ -8,6 +8,8 @@ import json
 import os
 import signal
 import sys
+import threading
+import time
 from typing import Callable, List, Optional
 
 from . import __version__, engine, images, procs, notify, storage, summary
@@ -436,6 +438,87 @@ def console_server(config):
     return Server(config)
 
 
+class _EarlyStop:
+    """serve's SIGTERM/SIGINT before uvicorn installs its own handlers: the
+    first storage check runs in create_app (a docker inspect, up to
+    identity.TIMEOUT plus the kill grace). Without these, SIGTERM is lost
+    when serve is PID 1 with no init (the kernel drops signals PID 1 has no
+    handler for) and kills the process mid-check otherwise. A signal is
+    recorded (`requested`) and cancels `token` (the startup's: its docker
+    inspect is stopped) from a watcher thread: the handler itself takes no
+    locks, it only sets a flag and writes a byte to a pipe."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+    def __init__(self) -> None:
+        self.token = procs.CancelToken()
+        self.requested = False
+        self._previous: dict = {}
+        self._r = self._w = -1
+        self._thread: Optional[threading.Thread] = None
+
+    def install(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return  # handlers can only be set there (a test calling serve off it)
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._w, False)
+        self._thread = threading.Thread(target=self._watch, args=(self._r,), name="serve-early-stop", daemon=True)
+        self._thread.start()
+        for sig in self.SIGNALS:
+            self._previous[sig] = signal.signal(sig, self._handle)
+
+    def _handle(self, _signum, _frame) -> None:
+        self.requested = True
+        if self._w >= 0:
+            try:
+                os.write(self._w, b"x")
+            except OSError:
+                pass
+
+    def _watch(self, r: int) -> None:
+        try:
+            got = os.read(r, 1)
+        except OSError:
+            return
+        if got:  # b"": restore() closed the pipe, no signal came
+            self.token.cancel()
+
+    def restore(self) -> None:
+        """The previous handlers back (uvicorn installs its own next); the
+        pipe and its watcher closed. `requested` stays as it is."""
+        for sig, previous in self._previous.items():
+            signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
+        self._previous = {}
+        if self._w >= 0:
+            os.close(self._w)  # the watcher reads the byte a signal wrote, or EOF
+            self._w = -1
+        if self._thread is not None:
+            self._thread.join(1.0)
+            self._thread = None
+        if self._r >= 0:
+            os.close(self._r)
+            self._r = -1
+
+
+def _stopped_before_start(app, early: _EarlyStop) -> int:
+    """A stop requested before the server ran: nothing more is built (the
+    startup's shutdown: cancelled, and its stop flag set under the build
+    lock), the cancelled check's docker inspect is waited for (bounded),
+    and serve exits 0 without starting the server."""
+    startup = app.state.startup
+    startup.shutdown()
+    early.token.wait_stopped(time.monotonic() + procs.GRACE + 1.0)
+    flush = getattr(startup.log, "flush", None)
+    if flush is not None:
+        flush()
+    try:
+        print("controllerd: stopped before start (a stop was requested during the startup check)",
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
     """store: unused (None): the console checks and opens the data
     directory itself, and answers 503 until it can (readiness.py)."""
@@ -446,13 +529,25 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
     problems = settings.serve_problems()
     if problems:
         raise ConfigError("; ".join(problems))
-    app = create_app(settings)
-    app.state.console.install_shutdown_watcher()
-    config = uvicorn.Config(
-        app, host=args.host, port=args.port, proxy_headers=False, access_log=False,
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN,
-    )
-    console_server(config).run()
+    # Provisional SIGTERM/SIGINT handlers for the first storage check (in
+    # create_app), until uvicorn installs its own right before it listens.
+    early = _EarlyStop()
+    early.install()
+    try:
+        app = create_app(settings, cancel=early.token)
+        if early.requested:
+            return _stopped_before_start(app, early)
+        app.state.console.install_shutdown_watcher()
+        config = uvicorn.Config(
+            app, host=args.host, port=args.port, proxy_headers=False, access_log=False,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN,
+        )
+        server = console_server(config)
+    finally:
+        early.restore()
+    if early.requested:  # arrived after create_app, before the handlers were restored
+        return _stopped_before_start(app, early)
+    server.run()
     return 0
 
 

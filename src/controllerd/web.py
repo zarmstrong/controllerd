@@ -33,7 +33,7 @@ from .ops import Ops
 from .procs import Cancelled, CancelToken
 from .proxytrust import ProxyTrust
 from .readiness import Startup, StorageGate
-from .store import Busy, Store
+from .store import Busy, Store, session_key_lock
 from .urlpolicy import commit_href, safe_href
 
 HERE = Path(__file__).resolve().parent
@@ -410,10 +410,13 @@ def asset_version() -> str:
 
 def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True,
                report_log: Optional[ReportLog] = None, proxy_trust: Optional[ProxyTrust] = None,
-               storage_check=None, startup_log=None) -> FastAPI:
+               storage_check=None, startup_log=None, cancel: Optional[CancelToken] = None) -> FastAPI:
     """storage_check(cancel) -> the resolved data directory, raising
     storage.StorageError (default: storage.preflight); startup_log(line):
-    where the cold outage's lines go (default: stderr, never blocking)."""
+    where the cold outage's lines go (default: stderr, never blocking).
+    cancel: the startup's token (Startup.token), so that a stop requested
+    before the server runs (cli.cmd_serve's provisional signal handlers)
+    ends the first check here; default: a new one."""
     settings = settings or Settings.from_env()
     problems = settings.serve_problems()
     if problems:
@@ -421,12 +424,27 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     console = Console(settings, ops_factory, proxy_trust, open_storage=False)
 
     def check(cancel: CancelToken) -> Path:
-        checked = storage.check(settings, cancel=cancel)
+        try:
+            checked = storage.check(settings, cancel=cancel)
+        except storage.StorageError:
+            cancel.check()  # stopped meanwhile (its docker inspect cancelled): not a reason to log
+            raise
+        cancel.check()  # a stop requested during the check: write nothing
         # An existing session.key, read-only (no lock, no write), before
         # prepare() writes anything: a damaged one refuses with the
-        # directory untouched. A missing one is made by build() below.
-        storage.read_session_key(checked.path)
-        return storage.prepare(checked)
+        # directory untouched.
+        if storage.read_session_key(checked.path) is not None:
+            return storage.prepare(checked)
+        # A missing one: session.key.lock first (bounded, cancellable; no
+        # Store, so nothing else is made), and only once it is held does
+        # prepare() write (tighten the directory, logs/); the key is then
+        # created under the same hold. Another process holding the lock
+        # refuses this attempt with nothing written (retried later).
+        with session_key_lock(checked.path, timeout=readiness.KEY_LOCK_WAIT, cancel=cancel):
+            path = storage.prepare(checked)
+            if storage.read_session_key(path) is None:
+                storage.create_session_key(path)
+        return path
 
     def build(path: Path) -> str:
         # Only once the directory passed: the session key (an existing one
@@ -434,16 +452,19 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # users and jobs. Everything uses the resolved directory from now
         # on (the settings are shared by the routes, Ops and the Settings
         # page): a configured link retargeted later can't split the state.
+        startup.token.check()  # a stop requested since the check passed: build nothing
         settings.data_dir = path
         store = Store(path)
-        # Bounded and cancellable (another process holding session.key.lock
-        # fails this attempt, retried later; shutdown's cancel ends the wait).
+        # check() above made a missing key already; with another
+        # storage_check, it is made here. Bounded and cancellable (another
+        # process holding session.key.lock fails this attempt, retried
+        # later; shutdown's cancel ends the wait).
         secret = store.session_secret(timeout=readiness.KEY_LOCK_WAIT, cancel=startup.token)
         settings.apply_saved()  # the Settings page's values (from_env applied them already)
         console.attach(store)
         return secret
 
-    startup = Startup(storage_check or check, build, console._stop, log=startup_log)
+    startup = Startup(storage_check or check, build, console._stop, log=startup_log, token=cancel)
     console.startup = startup
     # The first check runs now, before the server listens (bounded by
     # identity.TIMEOUT): normally the console is ready from its first request.
