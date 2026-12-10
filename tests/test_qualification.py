@@ -2231,10 +2231,17 @@ def test_raw_http_requests_and_responses():
     assert rawhttp.parse(b"HTTP/1.0 303 See Other\r\nContent-Length: 2\r\nLocation: /\r\n\r\nokEXTRA").text == "ok"
 
 
-def test_proxy_trust_restores_the_console_env_after_a_failure(tmp_path):
+def test_proxy_trust_restores_the_console_env_after_a_failure(tmp_path, monkeypatch):
     """proxy_trust edits the console's .env (the selector) and recreates the
     console: a step that fails must still leave .env byte for byte as it
     was, and report the original failure."""
+    # The fake daemon runs no console, so the cleanup's readiness wait would
+    # retry for its full 180 s (and pin a parallel run's wall time): fail it
+    # at once, as it would end once that time ran out.
+    def not_ready(_ctx, what):
+        raise errors.ScenarioFailed(f"{what}: console not answering (still after 180s)")
+
+    monkeypatch.setattr(scenarios, "_ready", not_ready)
     d = FakeDaemon()
     ctx = make_ctx(tmp_path, d)
     env = ctx.layout.console / ".env"
