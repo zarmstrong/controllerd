@@ -249,3 +249,67 @@ def test_r14_3_a_log_thread_that_cant_start_doesnt_kill_the_caller(monkeypatch):
     monkeypatch.undo()
     log("the next line")  # a thread can be had again: the writer starts
     assert log._writer is not None
+
+
+def test_r15_1_a_slow_but_passing_check_gets_a_longer_wait_after_the_restart():
+    # Valid storage whose check takes longer than FIRST_CHECK_WAIT went cold,
+    # passed, re-exec'd and timed out again forever: the restart now passes
+    # on how long the passing check took.
+    import time
+
+    argv = ["/usr/bin/python3", "/usr/local/bin/controllerd", "serve", "--port", "8080"]
+    slow = readiness.FIRST_CHECK_WAIT + 10
+    out = readiness.restart_argv(argv + ["--first-check-wait=40.0"], slow)
+    assert out == argv + [f"--first-check-wait={2 * slow + 2:.1f}"]
+    assert readiness.restart_argv(argv, 0.5) == argv  # a fast check: the command line as it was
+    assert readiness.first_check_wait(2 * slow + 2) == 2 * slow + 2
+    assert readiness.first_check_wait(None) == readiness.FIRST_CHECK_WAIT
+    assert readiness.first_check_wait(10_000) == readiness.FIRST_CHECK_WAIT_MAX
+    # Taken off before parsing: the CLI parser's contract (tests/compat) is unchanged.
+    assert cli._take_first_check_wait(["serve", "--port", "1", "--first-check-wait=62.0"]) == (
+        ["serve", "--port", "1"], 62.0)
+    assert cli.FIRST_CHECK_WAIT_ARG == readiness.WAIT_OPTION + "="
+
+    def check(cancel):
+        time.sleep(0.05)
+        return "ok"
+
+    checker = readiness.Checker(check, log=lambda line: None)
+    assert checker.attempt().passed and checker.passed_in >= 0.05
+
+
+def test_r15_2_the_cli_refuses_a_data_dir_replaced_during_its_check(settings, tmp_path, monkeypatch):
+    import os
+    import stat as stat_mod
+
+    import pytest
+
+    from controllerd import storage
+
+    data = tmp_path / "d15"
+    data.mkdir(mode=0o700)
+    real_check = storage.check
+
+    def check(s, **kw):
+        checked = real_check(s, **kw)
+        os.rename(data, tmp_path / "moved15")  # a restore, while Docker was asked
+        data.mkdir()
+        os.chmod(data, 0o755)
+        return checked
+
+    monkeypatch.setattr(storage, "check", check)
+    s = settings
+    s.data_dir = data
+    with pytest.raises(storage.StorageError, match="replaced"):
+        storage.preflight(s)
+    assert stat_mod.S_IMODE(os.stat(data).st_mode) == 0o755 and os.listdir(data) == []
+
+
+def test_r15_3_the_containers_own_filesystem_bound_below_a_bind_is_refused():
+    from controllerd import identity, storage
+
+    mounts = [storage.MountEntry("/", "overlay"), storage.MountEntry("/opt", "ext4"),
+              storage.MountEntry("/opt/controllerd/data", "overlay")]  # mount --bind /tmp/state ...
+    problem = storage.mount_problem("/opt/controllerd/data", mounts, [identity.Mount("bind", "/opt", "/opt")],
+                                    realpath=lambda p: p)
+    assert "own filesystem" in problem

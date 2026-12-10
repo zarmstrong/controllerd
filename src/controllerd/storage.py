@@ -484,6 +484,13 @@ def mount_problem(data_dir: str, mounts: Sequence[MountEntry], docker: Sequence[
         # binds are recursive): the innermost mount is then that submount,
         # under the destination of a bind Docker reports. It isn't a tmpfs
         # (checked above), so it is the host's persistent filesystem.
+        # Not the container's own filesystem bound there from inside (its
+        # root's type, overlay as a rule): that is lost with the container.
+        root = [m.fstype for m in mounts if m.point == "/"]
+        if root and top.fstype == root[-1]:
+            return (f"the data directory {data_dir} is on {point}, a mount of the container's own filesystem "
+                    f"({top.fstype}), which is lost when the container is recreated: mount a host directory "
+                    "or a volume that holds it")
         carried = [m for m in docker if (m.type or "") == "bind"
                    and any(under(point, d) and point != d for d in {m.destination, real(m.destination)})
                    and any(e.point in (m.destination, real(m.destination)) for e in mounts)]
@@ -546,7 +553,9 @@ def check(settings, local: Optional[identity.Local] = None, resolve: Optional[Re
 def preflight(settings, **kw) -> Path:
     """check(), then prepare(): the resolved data directory, ready for a
     Store. Raises Unverified or StorageError before anything is written."""
-    return prepare(check(settings, **kw))
+    checked = check(settings, **kw)
+    still_checked(checked)  # replaced during the check (a restore): nothing written there
+    return prepare(checked)
 
 
 # -- the session key -------------------------------------------------------------

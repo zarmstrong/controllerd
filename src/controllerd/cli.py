@@ -654,7 +654,7 @@ def _flush_streams(timeout: float) -> None:
     thread.join(timeout)
 
 
-def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None) -> int:
+def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None, argv: Optional[List[str]] = None) -> int:
     """Cold mode's check passed and the server has stopped with no stop
     requested: exec this same command line (sys.orig_argv, run by
     sys.executable). The same PID, a fresh interpreter, which starts the
@@ -712,7 +712,7 @@ def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None) -> int:
             pending = set(signal.sigpending()) & set(signals)
         if not stops and not pending:
             try:
-                os.execv(sys.executable, list(sys.orig_argv))
+                os.execv(sys.executable, list(sys.orig_argv) if argv is None else argv)
             except OSError as exc:  # not found, not executable, E2BIG...
                 failure = exc
     finally:
@@ -772,7 +772,8 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
     server = None
     try:
         checker.start()
-        first = checker.first(readiness.FIRST_CHECK_WAIT, stopped=lambda: early.requested)
+        wait = readiness.first_check_wait(getattr(args, "first_check_wait", None))
+        first = checker.first(wait, stopped=lambda: early.requested)
         if early.requested:
             return _stopped_before_start(checker, early)
         app, retry = None, readiness.RETRY_FIRST
@@ -818,7 +819,8 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
     # ending the process above): after a stop, never an exec.
     if _restart_pending(server, early):
         try:
-            return _restart(checker.log, stopped=lambda: server.stop_signal)
+            return _restart(checker.log, stopped=lambda: server.stop_signal,
+                            argv=readiness.restart_argv(list(sys.orig_argv), checker.passed_in))
         finally:
             early.restore()
     return 0
@@ -913,8 +915,34 @@ def _storage_error(exc: storage.StorageError) -> int:
     return 75 if isinstance(exc, storage.Unverified) else 2
 
 
+# Added by serve's own re-exec only (readiness.restart_argv): how long the
+# restarted process waits for its first storage check. Taken off before
+# parsing, so the CLI's parser (a frozen contract) doesn't change.
+FIRST_CHECK_WAIT_ARG = "--first-check-wait="
+
+
+def _take_first_check_wait(argv: List[str]):
+    """argv without serve's re-exec argument, and its value (None if absent
+    or not a number)."""
+    if "serve" not in argv:
+        return argv, None
+    value = None
+    kept = []
+    for item in argv:
+        if item.startswith(FIRST_CHECK_WAIT_ARG):
+            try:
+                value = float(item[len(FIRST_CHECK_WAIT_ARG):])
+            except ValueError:
+                value = None
+            continue
+        kept.append(item)
+    return kept, value
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    argv, first_check_wait = _take_first_check_wait(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
+    args.first_check_wait = first_check_wait
     try:
         settings = Settings.from_env()
     except ConfigError as exc:

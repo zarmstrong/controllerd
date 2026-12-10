@@ -51,7 +51,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional
 
 from . import identity, procs, storage
 from .boundary import _stderr, respond
@@ -76,6 +76,32 @@ JOIN_WAIT = procs.GRACE + 2.0
 # (cold mode), and a stop's cancel ends the wait at once.
 KEY_LOCK_WAIT = 5.0
 RESTART_LINE = "controllerd: storage verified; restarting the console to start normally"
+# The restarted process waits for its first check at least twice as long as
+# the check that passed took (plus a little), up to this: storage that is
+# valid but slow to check (above FIRST_CHECK_WAIT) still starts, instead of
+# going cold, passing and restarting forever.
+FIRST_CHECK_WAIT_MAX = 120.0
+WAIT_OPTION = "--first-check-wait"
+
+
+def first_check_wait(given: Optional[float]) -> float:
+    """How long serve waits for its first check: FIRST_CHECK_WAIT, or what
+    the restart passed on (--first-check-wait), never more than the cap."""
+    if not given or given <= FIRST_CHECK_WAIT:
+        return FIRST_CHECK_WAIT
+    return min(float(given), FIRST_CHECK_WAIT_MAX)
+
+
+def restart_argv(argv: List[str], passed_in: Optional[float]) -> List[str]:
+    """argv for the re-exec: the same command line, with any earlier
+    --first-check-wait replaced by one covering the check that just passed
+    (twice its time plus 2 s; none when it fit FIRST_CHECK_WAIT anyway)."""
+    kept = [a for a in argv if not a.startswith(WAIT_OPTION + "=")]
+    if passed_in is not None:
+        wait = min(2 * passed_in + 2.0, FIRST_CHECK_WAIT_MAX)
+        if wait > FIRST_CHECK_WAIT:
+            kept.append(f"{WAIT_OPTION}={wait:.1f}")
+    return kept
 
 Check = Callable[[procs.CancelToken], Any]
 
@@ -219,6 +245,7 @@ class Checker:
     def __init__(self, check: Check, token: Optional[procs.CancelToken] = None,
                  log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._check = check
+        self.passed_in: Optional[float] = None  # seconds the last passing check took
         self._cancel = token if token is not None else procs.CancelToken()
         self._stop = threading.Event()
         self.log = log or LineLog()
@@ -250,6 +277,7 @@ class Checker:
     def attempt(self) -> First:
         """One check; a failure is logged (rate-limited), a cancelled one not."""
         self.attempts += 1
+        began = time.monotonic()
         try:
             value = self._check(self._cancel)
         except procs.Cancelled:
@@ -259,6 +287,7 @@ class Checker:
                 self.failed(failure_reason(exc))
             return First(False)
         self.reason = ""
+        self.passed_in = time.monotonic() - began
         return First(True, value)
 
     def failed(self, reason: str) -> None:
