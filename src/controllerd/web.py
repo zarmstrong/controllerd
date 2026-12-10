@@ -455,7 +455,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # page): a configured link retargeted later can't split the state.
         startup.token.check()  # a stop requested since the check passed: build nothing
         settings.data_dir = path
-        store = Store(path)
+        store = Store(path, create=False)  # gone since the check: refused, not recreated
         # check() above made a missing key already; with another
         # storage_check, it is made here. Bounded and cancellable (another
         # process holding session.key.lock fails this attempt, retried

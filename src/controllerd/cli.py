@@ -721,7 +721,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         # settings' readers, the self-update helper's CONTROLLERD_DATA_DIR):
         # a configured link retargeted later can't split the state.
         settings.data_dir = data_dir
-        store = Store(data_dir)
+        store = Store(data_dir, create=False)  # gone since the check: refused, not recreated
         return args.fn(settings, store, args)
     except ConfigError as exc:
         return _config_error(exc)

@@ -111,19 +111,25 @@ def session_key_lock(data_dir, timeout: Optional[float] = None, cancel=None) -> 
 
 
 class Store:
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, create: bool = True) -> None:
         self.dir = Path(data_dir)
         self.logs = self.dir / "logs"
         # The entry points refuse a missing data directory before a Store
-        # exists (storage.preflight). A Store built directly (tests, tools)
-        # still gets the last component, never its parents (stage 3b).
-        try:
-            os.mkdir(self.dir, storage.DIR_MODE)
-            os.chmod(self.dir, storage.DIR_MODE)
-        except FileExistsError:
-            pass
-        except FileNotFoundError:
-            raise storage.StorageError(storage.missing_message(str(self.dir))) from None
+        # exists (storage.preflight), and build theirs with create=False: a
+        # directory gone since the check (renamed during a restore) is
+        # refused, never recreated empty. A Store built directly (tests,
+        # tools) still gets the last component, never its parents (stage 3b).
+        if not create:
+            if not os.path.isdir(self.dir):
+                raise storage.StorageError(storage.missing_message(str(self.dir)))
+        else:
+            try:
+                os.mkdir(self.dir, storage.DIR_MODE)
+                os.chmod(self.dir, storage.DIR_MODE)
+            except FileExistsError:
+                pass
+            except FileNotFoundError:
+                raise storage.StorageError(storage.missing_message(str(self.dir))) from None
         os.close(storage.ensure_dir(self.dir, "logs", "logs/ in the data directory"))
 
     def _path(self, name: str) -> str:
