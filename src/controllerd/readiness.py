@@ -93,8 +93,12 @@ class LineLog:
     def __call__(self, line: str) -> None:
         with self._lock:
             if self._writer is None:
-                self._writer = threading.Thread(target=self._run, name="startup-log", daemon=True)
-                self._writer.start()
+                writer = threading.Thread(target=self._run, name="startup-log", daemon=True)
+                try:
+                    writer.start()
+                except RuntimeError:  # no thread to be had (a PID/thread limit): drop the line,
+                    return            # try again with the next; logging never stops the caller
+                self._writer = writer
         try:
             self._queue.put_nowait(line)
         except queue.Full:
@@ -159,11 +163,13 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
     session key. settings.data_dir becomes the resolved directory: a
     configured link retargeted later can't split the state."""
     cancel.check()
+    storage.still_checked(checked)  # replaced since the check: not even a lock file written there
     if storage.read_session_key(checked.path) is not None:
         path = storage.prepare(checked)
     else:
         with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
             cancel.check()  # a stop requested while it waited for the lock: write nothing
+            storage.still_checked(checked)
             path = storage.prepare(checked)
             if storage.read_session_key(path) is None:
                 storage.create_session_key(path)

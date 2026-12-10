@@ -208,3 +208,44 @@ def test_r13_2_the_checked_data_dir_replaced_by_a_link_is_refused(tmp_path):
     with pytest.raises(storage.StorageError):
         Store(loose, create=False)
     assert os.listdir(real) == [] and os.listdir(loose) == []
+
+
+def test_r14_1_a_data_dir_replaced_after_the_check_gets_no_lock_file(settings, tmp_path):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+
+    data = tmp_path / "d14"
+    data.mkdir(mode=0o700)
+    checked = storage.inspect_dir(data)
+    os.rename(data, tmp_path / "moved14")
+    target = tmp_path / "target14"
+    target.mkdir(mode=0o700)
+    data.symlink_to(target)  # swapped in after the read-only check
+    with pytest.raises(storage.StorageError, match="replaced"):
+        readiness.open_storage(settings, checked, procs.CancelToken())
+    assert os.listdir(target) == []  # no session.key.lock (nor anything) written through the link
+
+
+def test_r14_2_a_failed_exec_exits_without_interpreter_shutdown(monkeypatch):
+    import os
+
+    exits = []
+    monkeypatch.setattr(os, "execv", lambda *a: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    monkeypatch.setattr(cli, "_hard_exit", exits.append, raising=False)
+    cli._restart(lambda line: None)
+    assert exits == [cli.RESTART_FAILED]
+
+
+def test_r14_3_a_log_thread_that_cant_start_doesnt_kill_the_caller(monkeypatch):
+    def no_threads(self):
+        raise RuntimeError("can't start new thread")
+
+    log = readiness.LineLog(write=lambda line: None)
+    monkeypatch.setattr(threading.Thread, "start", no_threads)
+    log("a failed check")  # must not raise: the check thread would die with it
+    monkeypatch.undo()
+    log("the next line")  # a thread can be had again: the writer starts
+    assert log._writer is not None

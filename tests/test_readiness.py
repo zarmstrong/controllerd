@@ -326,6 +326,10 @@ def test_a_failed_exec_is_logged_and_exits_non_zero(settings, monkeypatch, fast_
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(os, "execv", execv)
+    exits = []
+    # Round 14: a failed exec leaves with os._exit (no interpreter shutdown
+    # waiting on a stuck stream's lock); recorded here instead.
+    monkeypatch.setattr(cli, "_hard_exit", exits.append)
 
     def drive(serve):
         serve.port()
@@ -334,6 +338,7 @@ def test_a_failed_exec_is_logged_and_exits_non_zero(settings, monkeypatch, fast_
 
     serve.run(settings, drive)
     assert serve.rc == cli.RESTART_FAILED != 0
+    assert exits == [cli.RESTART_FAILED]
     assert any("the restart failed (EACCES)" in line for line in lines), lines
 
 

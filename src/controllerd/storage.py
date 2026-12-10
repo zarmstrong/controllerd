@@ -54,7 +54,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Callable, List, Optional, Sequence, Tuple, Union
 
 from . import identity
 
@@ -308,6 +308,26 @@ class Checked:
 
     path: Path
     tighten: bool
+    ident: Tuple[int, int] = (0, 0)  # (st_dev, st_ino) as checked; (0, 0): not recorded
+
+
+def still_checked(checked: Checked) -> None:
+    """Refuse (StorageError) unless checked.path is still the directory the
+    check saw: not a link swapped in, the same device and inode. Before the
+    first write in it (a lock file, prepare()): a replacement since the
+    check gets no write at all. Whoever can swap it controls its parent, so
+    this narrows the window to the open that follows; it doesn't close it."""
+    label = f"the data directory {checked.path}"
+    try:
+        st = os.lstat(checked.path)
+    except FileNotFoundError:
+        raise StorageError(missing_message(str(checked.path))) from None
+    except OSError as exc:
+        raise StorageError(f"{label} can't be checked ({_errname(exc)})") from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise StorageError(f"{label} was replaced since it was checked (it is no longer that directory)")
+    if checked.ident != (0, 0) and (st.st_dev, st.st_ino) != checked.ident:
+        raise StorageError(f"{label} was replaced since it was checked (another directory is there now)")
 
 
 def inspect_dir(configured: PathLike) -> Checked:
@@ -349,7 +369,7 @@ def inspect_dir(configured: PathLike) -> Checked:
         raise
     except OSError as exc:
         raise StorageError(f"{label} can't be read ({_errname(exc)})") from None
-    return Checked(Path(resolved), bool(stat.S_IMODE(st.st_mode) & 0o077))
+    return Checked(Path(resolved), bool(stat.S_IMODE(st.st_mode) & 0o077), (st.st_dev, st.st_ino))
 
 
 def _inspect_files(path: str, name: str) -> None:

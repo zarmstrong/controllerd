@@ -732,7 +732,13 @@ def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None) -> int:
         pass
     if flush is not None:
         flush(RESTART_FLUSH_WAIT)
-    return RESTART_FAILED
+    # Straight out: a flush thread stuck in a write holds its stream's lock,
+    # which interpreter shutdown would wait for forever.
+    _hard_exit(RESTART_FAILED)
+    return RESTART_FAILED  # reached only where _hard_exit is replaced (tests)
+
+
+_hard_exit = os._exit
 
 
 def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
