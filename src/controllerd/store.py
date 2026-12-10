@@ -166,6 +166,24 @@ class Store:
         link, this user's and private, as every entry). The caller closes it."""
         return storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
 
+    def remove_log(self, name: str) -> None:
+        """Remove logs/<name> if it is a regular file, through the checked
+        logs/ descriptor (open_logs): a logs/ replaced by a link is refused,
+        and nothing is removed through it; anything but a regular file under
+        that name is left alone."""
+        dfd = self.open_logs()
+        try:
+            name = os.path.basename(name)
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISREG(st.st_mode):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
     def create_log(self, name: str, dir_fd: Optional[int] = None) -> None:
         """Create logs/<name> empty, mode 0600 whatever the umask, exclusively:
         FileExistsError if the name holds anything (a file, a link), which is

@@ -381,6 +381,37 @@ def _await_reap(proc: subprocess.Popen) -> None:
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
+class _stops_unblocked:
+    """Around a Popen in a thread that blocked SIGTERM/SIGINT
+    (block_stop_signals): the child inherits the spawning thread's signal
+    mask, so a wrapper `docker` (a shell or Python script) would ignore the
+    cancel's SIGTERM until the SIGKILL after the grace. The stops are
+    unblocked for the fork and blocked again after; a stop arriving in
+    between goes to the main thread's handler as usual. The re-exec never
+    overlaps this: it happens only after the check thread has finished."""
+
+    def __enter__(self):
+        self._blocked = ()
+        if threading.current_thread() is threading.main_thread():
+            return self
+        try:
+            current = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            self._blocked = tuple(s for s in STOP_SIGNALS if s in current)
+            if self._blocked:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, self._blocked)
+        except (AttributeError, OSError, ValueError):
+            self._blocked = ()
+        return self
+
+    def __exit__(self, *exc):
+        if self._blocked:
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, self._blocked)
+            except (AttributeError, OSError, ValueError):
+                pass
+        return False
+
+
 def block_stop_signals() -> None:
     """In a helper thread, at its start: SIGTERM/SIGINT are never delivered
     to it. Python runs signal handlers on the main thread anyway, so this
@@ -595,7 +626,7 @@ def run(
     try:
         # Signals are deferred until proc is set, so cleanup below always
         # knows the child; the try covers every instruction after Popen.
-        with _Starting():
+        with _Starting(), _stops_unblocked():
             try:
                 proc = subprocess.Popen(
                     list(cmd),
@@ -974,7 +1005,7 @@ def stream(
         cancel.check()
     proc: Optional[subprocess.Popen] = None
     try:
-        with _Starting():  # see run()
+        with _Starting(), _stops_unblocked():  # see run()
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=cwd,

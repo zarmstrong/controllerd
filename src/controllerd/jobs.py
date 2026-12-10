@@ -109,7 +109,9 @@ class JobManager:
         self.store.write("jobs.json", [j.to_dict() for j in jobs])
         for job in dropped:
             try:
-                self.log_path(job.id).unlink(missing_ok=True)
+                # Through the checked logs/ descriptor, never a link
+                # swapped in for logs/ (stage 3b).
+                self.store.remove_log(f"job-{job.id}.log")
             except OSError:
                 pass
 
