@@ -544,6 +544,11 @@ class _EarlyStop:
         if self._handed_off:
             # uvicorn restored us after serving and re-raises what it caught
             # (or a signal came after that): what the previous handler does.
+            # Recorded first: where that is to ignore it (PID 1 without an
+            # init), serve goes on, and must still know a stop came (no re-exec).
+            server = self._server
+            if server is not None:
+                server.stop_signal = signum
             self._put_back()
             signal.raise_signal(signum)
             return

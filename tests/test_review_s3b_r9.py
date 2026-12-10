@@ -124,3 +124,48 @@ def test_r11_2_job_history_pruning_never_deletes_through_a_swapped_logs_dir(sett
     assert (elsewhere / "job-old.log").read_text() == "not controllerd's\n"
     assert "old" not in manager._jobs
     assert os.path.islink(logs)
+
+
+def test_r12_1_a_stop_re_raised_after_the_handoff_is_recorded_where_it_is_ignored():
+    # PID 1 without an init ignores a default-disposition SIGTERM: modelled
+    # by SIG_IGN as the previous handler. serve must still see the stop, or
+    # a restart requested just before would re-exec despite it.
+    import os
+    import signal
+
+    class FakeServer:
+        should_exit = False
+        stop_signal = None
+
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    early = cli._EarlyStop()
+    try:
+        early.install()
+        server = FakeServer()
+        early.attach(server)
+        early.handoff()  # uvicorn's run() is over and gave the handlers back
+        os.kill(os.getpid(), signal.SIGTERM)  # handled on the main thread
+        assert server.stop_signal == signal.SIGTERM
+    finally:
+        early.restore()
+        signal.signal(signal.SIGTERM, previous)
+
+
+def test_r12_2_a_persistent_host_submount_carried_by_a_bind_qualifies():
+    from controllerd import identity, storage
+
+    docker = [identity.Mount("bind", "/opt", "/opt")]
+    base = [storage.MountEntry("/", "overlay"), storage.MountEntry("/opt", "ext4")]
+    assert storage.mount_problem("/opt/controllerd/data",
+                                 base + [storage.MountEntry("/opt/controllerd/data", "xfs")],
+                                 docker, realpath=lambda p: p) == ""
+    # A tmpfs there is still lost with the container.
+    assert "tmpfs" in storage.mount_problem("/opt/controllerd/data",
+                                            base + [storage.MountEntry("/opt/controllerd/data", "tmpfs")],
+                                            docker, realpath=lambda p: p)
+    # Only a bind carries submounts; /opt2 is not under /opt.
+    assert storage.mount_problem("/opt/controllerd/data",
+                                 base + [storage.MountEntry("/opt/controllerd/data", "xfs")],
+                                 [identity.Mount("volume", "v", "/opt")], realpath=lambda p: p) != ""
+    assert storage.mount_problem("/opt2/data", base + [storage.MountEntry("/opt2", "xfs")],
+                                 docker, realpath=lambda p: p) != ""

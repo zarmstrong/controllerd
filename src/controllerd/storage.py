@@ -441,7 +441,8 @@ def mount_problem(data_dir: str, mounts: Sequence[MountEntry], docker: Sequence[
     when it is: the innermost mount point holding it (the longest one, the
     last mounted there if several) is not a tmpfs/ramfs, and is where
     Docker reports a bind or volume mount for this container (its
-    destination, or the destination's real path)."""
+    destination, or the destination's real path), or a host submount that
+    a reported bind carried along (binds are recursive)."""
     holding = [m for m in mounts if under(data_dir, m.point)]
     if not holding:
         return "/proc/self/mountinfo shows no mount holding the data directory"
@@ -458,6 +459,16 @@ def mount_problem(data_dir: str, mounts: Sequence[MountEntry], docker: Sequence[
             return path
 
     matching = [m for m in docker if m.destination == point or real(m.destination) == point]
+    if not matching and point != "/":
+        # A host mount below a bind's source comes along with it (Docker's
+        # binds are recursive): the innermost mount is then that submount,
+        # under the destination of a bind Docker reports. It isn't a tmpfs
+        # (checked above), so it is the host's persistent filesystem.
+        carried = [m for m in docker if (m.type or "") == "bind"
+                   and any(under(point, d) and point != d for d in {m.destination, real(m.destination)})
+                   and any(e.point in (m.destination, real(m.destination)) for e in mounts)]
+        if carried:
+            return ""
     if not matching:
         if point == "/":
             return (f"the data directory {data_dir} is in the container's own filesystem, which is lost when the "

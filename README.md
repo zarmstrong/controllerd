@@ -933,7 +933,9 @@ and `serve`. `--help` and `--version` need nothing.
   holding it (`/proc/self/mountinfo`) must be a bind or volume mount Docker
   reports for this container: the image's `/opt:/opt` bind qualifies for
   `/opt/controllerd/data`; a tmpfs or the container's own filesystem
-  doesn't. Docker's view comes from one bounded, read-only `docker inspect`
+  doesn't. A host mount below a bind's source (say a separate disk mounted
+  at `/opt/controllerd/data` on the host) comes along with the bind and
+  qualifies too, unless it is a tmpfs. Docker's view comes from one bounded, read-only `docker inspect`
   of the container (the verified self identity, through the Compose
   policy's Docker settings). The self-update helper, a plain `docker run`
   container, is verified the same way by its runtime ID and mounts. On the
