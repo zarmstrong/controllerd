@@ -512,7 +512,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         username, password = form.get("username", ""), form.get("password", "")
         shown = username[:MAX_USERNAME]
         if not tokens_match(form.get("csrf", ""), request.session.pop("login_csrf", "")):
-            return refusal_page(request, "Your session expired. Try again.", 400, shown)
+            return await refusal_page(request, "Your session expired. Try again.", 400, shown)
         # One reservation for the client and the username, before the hash:
         # if either is over its limit nothing is counted, and concurrent
         # sign-ins can't all slip under the limits.
@@ -523,31 +523,41 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # one pending sign-in per client key). A refusal hashed nothing: the
         # attempt is given back (refund) and the answer is 429.
         try:
-            fingerprint = await console.hash_gate.run(client.key, console.users.authenticate, username, password,
+            fingerprint, configured = await console.hash_gate.run(client.key, check_password, username, password,
                                                       refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
-            response = refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
+            response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
             return response
         if not fingerprint:
-            return await asyncio.to_thread(login_page, request, "Wrong username or password.", 401, shown)
+            return await asyncio.to_thread(login_page, request, "Wrong username or password.", 401, shown,
+                                           configured)
         console.limits.succeeded(held)
         return signed_in(request, username, fingerprint)
 
     async def too_many(request: Request, wait: float, username: str = ""):
         """429 for a client or username over its limit, with Retry-After."""
-        response = refusal_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429, username)
+        response = await refusal_page(request, f"Too many attempts. Try again in {int(wait // 60) + 1} min.", 429,
+                                      username)
         response.headers["Retry-After"] = str(max(1, math.ceil(wait)))
         return response
 
-    def refusal_page(request: Request, error: str, status: int, username: str):
+    async def refusal_page(request: Request, error: str, status: int, username: str):
         """The login page for a sign-in refused before its password check
-        (expired token 400, limit or busy 429). Rendered on the event loop
-        without reading users.json: these answers must come at once even when
-        that storage is stalled (it may be what keeps the hash workers busy),
-        and must leave no default-executor work for shutdown to wait on. The
-        page leaves out the first-user bootstrap hint."""
-        return login_page(request, error, status, username, configured=True)
+        (expired token 400, limit or busy 429), rendered without reading
+        users.json. The sign-in route reads users.json only on a hash worker
+        (check_password), so a stalled data directory holds at most the 2
+        hash workers and never piles up readers elsewhere. The page leaves
+        out the first-user bootstrap hint. (Rendering itself reads only the
+        templates shipped with the code, off the event loop as elsewhere.)"""
+        return await asyncio.to_thread(login_page, request, error, status, username, True)
+
+    def check_password(username: str, password: str):
+        """On a hash worker: (fingerprint or None, whether users exist). The
+        failure page needs the second, and reading it here keeps every
+        users.json read of the sign-in route inside the hash gate."""
+        fingerprint = console.users.authenticate(username, password)
+        return fingerprint, (True if fingerprint else console.users.configured())
 
     def signed_in(request: Request, username: str, fingerprint: str):
         request.session.clear()

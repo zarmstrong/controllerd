@@ -740,3 +740,30 @@ def test_limit_and_token_refusals_do_not_read_the_users_file(gated):
     assert s1 == 429 and "Too many attempts" in b1 and retry_after(h1) >= 1
     assert s2 == 400 and "session expired" in b2
     assert reads == [] and slow.order == []
+
+
+def test_the_sign_in_route_reads_users_json_only_on_hash_workers(settings, counters):
+    # Review round 4: the failure page's "are there users?" read happened in
+    # asyncio's default pool, outside the 2-worker bound (an overlong
+    # username even skips the users.json read in authenticate). Every read
+    # now happens on a hash worker.
+    app = make_app(settings, allowed_hosts=None)
+    console = app.state.console
+    real = console.users.configured
+    where = []
+
+    def configured():
+        where.append(threading.current_thread().name)
+        return real()
+
+    console.users.configured = configured
+    cookie, token = session_of(app)
+    where.clear()  # (the session's GET /login page reads it, as on main)
+
+    async def scenario():
+        return [await post(app, cookie, token, "198.51.100.30", username=name)
+                for name in ("x" * 65, "nobody", "zach")]
+
+    done = run(scenario())
+    assert [d[0] for d in done] == [401, 401, 401]
+    assert where and set(where) == {"login-hash"}
