@@ -36,6 +36,12 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
     try:
         os.fchmod(fd, mode)
+        # A chmod some filesystems report as done but ignore (CIFS without
+        # Unix extensions): never write a file looser than asked.
+        got = stat.S_IMODE(os.fstat(fd).st_mode)
+        if got != mode:
+            raise storage.StorageError(f"{path.name} in the data directory would be mode {got:04o}, not "
+                                       f"{mode:04o} (the filesystem ignored chmod)")
         fh = os.fdopen(fd, "w")
         fd = -1  # fh owns (and closes) it now
         with fh:

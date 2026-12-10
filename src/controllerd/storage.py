@@ -388,6 +388,12 @@ def prepare(checked: Checked) -> Path:
             except OSError as exc:
                 raise StorageError(f"{label} can't be made private (chmod 700: {_errname(exc)}): "
                                    "make it 0700 yourself") from None
+            # Some filesystems (CIFS without Unix extensions, noperm mounts)
+            # report a chmod as done and change nothing: check the result.
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            if mode & 0o077:
+                raise StorageError(f"{label} is still mode {mode:04o} after chmod 700 (the filesystem "
+                                   "ignored it): use storage that keeps Unix permissions")
     finally:
         os.close(fd)
     os.close(ensure_dir(checked.path, "logs", "logs/ in the data directory"))
