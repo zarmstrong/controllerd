@@ -368,3 +368,34 @@ def test_r16_3_a_stop_during_prepare_makes_no_session_key(settings, tmp_path, mo
     with pytest.raises(procs.Cancelled):
         readiness.open_storage(settings, checked, token)
     assert not (data / "session.key").exists()
+
+
+def test_r18_2_a_stop_during_the_key_lookups_writes_nothing(settings, tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+
+    for when in ("first", "second"):
+        data = tmp_path / f"d18{when}"
+        data.mkdir(mode=0o700)
+        checked = storage.inspect_dir(data)
+        token = procs.CancelToken()
+        real_read = storage.read_session_key
+        calls = []
+
+        def read(path, _when=when, _token=token, _calls=calls):
+            _calls.append(1)
+            value = real_read(path)
+            if (_when == "first" and len(_calls) == 1) or (_when == "second" and len(_calls) == 2):
+                _token.cancel()  # SIGTERM while the lookup was stuck on the filesystem
+            return value
+
+        monkeypatch.setattr(storage, "read_session_key", read)
+        with pytest.raises(procs.Cancelled):
+            readiness.open_storage(settings, checked, token)
+        monkeypatch.undo()
+        assert not (data / "session.key").exists(), when
+        if when == "first":
+            assert os.listdir(data) == []  # not even session.key.lock

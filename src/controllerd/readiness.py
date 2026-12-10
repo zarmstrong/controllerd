@@ -196,16 +196,21 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
     configured link retargeted later can't split the state."""
     cancel.check()
     storage.still_checked(checked)  # replaced since the check: not even a lock file written there
-    if storage.read_session_key(checked.path) is not None:
-        cancel.check()  # a stop during that read: nothing written
+    # A stop is looked for after every step that can be slow (a stalled
+    # filesystem) and before every write: none is made once it came.
+    existing = storage.read_session_key(checked.path)
+    cancel.check()
+    if existing is not None:
         path = storage.prepare(checked)
     else:
         with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
             cancel.check()  # a stop requested while it waited for the lock: write nothing
             storage.still_checked(checked)
             path = storage.prepare(checked)
-            cancel.check()  # a stop while prepare() ran (a slow filesystem): no key made after it
-            if storage.read_session_key(path) is None:
+            cancel.check()  # a stop while prepare() ran: no key made after it
+            missing = storage.read_session_key(path) is None
+            cancel.check()  # a stop during that read: no key either
+            if missing:
                 storage.create_session_key(path)
     cancel.check()
     settings.data_dir = path

@@ -1002,9 +1002,12 @@ restarts itself: it stops listening (an ordinary graceful shutdown), logs
 `controllerd: storage verified; restarting the console to start normally`
 and re-executes the same command (same container, same PID, a fresh
 interpreter), which then starts the normal way. Nothing is built inside the
-cold process. The restart takes a second or two, during which nothing
-listens on the port, `/healthz` included; HAProxy's default health check
-(`fall 3` every 2 s) rides it out, and Docker sees no restart. A
+cold process. The restart takes about as long as one storage check (a
+second or two normally), during which nothing listens on the port,
+`/healthz` included; HAProxy's default health check (`fall 3` every 2 s)
+rides that out, and Docker sees no restart. On storage that takes many
+seconds to check, the gap is that long too, and a proxy may mark the
+console down for it: the restarted process must check before it listens. A
 `SIGTERM`/`SIGINT` always wins: a stop at any point of a cold outage, the
 restart included, ends `serve` as it would without the restart, and the
 console never re-executes after a stop. If the check fails again in the
