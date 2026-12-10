@@ -975,7 +975,10 @@ differs from a console without these checks, and nothing re-checks later: a
 Docker outage after a normal start changes nothing. `serve` waits for that
 first check at most 17 s (the `docker inspect`'s 5 s, its 10 s kill grace
 and a little more); a check that takes longer (a stalled filesystem) goes
-on in the background while `serve` starts in a cold outage.
+on in the background while `serve` starts in a cold outage. Only that
+check is bounded: reading the settings at startup (`.env`,
+`data/settings.json`) and the writes after a passed check run on the main
+thread as before, so a filesystem that stalls there still delays `serve`.
 
 **Cold outage.** When the first check fails (Docker not answering, the
 identity unverified, the wrong mount, a failing filesystem check or a

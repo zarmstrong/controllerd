@@ -591,7 +591,13 @@ def _stopped_before_start(checker, early: _EarlyStop) -> int:
     stderr, and is waited for at most STOP_LOG_WAIT: a stuck stderr can't
     hold the exit."""
     checker.stop()
-    early.token.wait_stopped(time.monotonic() + procs.GRACE + 1.0)
+    deadline = time.monotonic() + procs.GRACE + 1.0
+    # Join the check thread first (bounded): a docker inspect it spawned
+    # just before the cancel is registered (and stopped) only when that
+    # thread reaches cancel.attach(); waiting on the token alone could
+    # return before then and leave the client running.
+    checker.join(max(0.0, deadline - time.monotonic()))
+    early.token.wait_stopped(deadline)
     try:
         checker.log("controllerd: stopped before start (a stop was requested during the startup check)")
     except Exception:  # noqa: BLE001 - logging never fails the stop
