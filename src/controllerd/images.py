@@ -58,7 +58,10 @@ REVISION_LABELS = ("org.opencontainers.image.revision", "org.label-schema.vcs-re
 SOURCE_LABELS = ("org.opencontainers.image.source", "org.label-schema.vcs-url", "org.opencontainers.image.url")
 
 MAX_RELEASES = 12
-MAX_BODY = 6000  # characters of one release's notes
+# Characters of one release's notes kept (shown in the console). An AI
+# summary sends up to the Settings page's ai_release_chars of them, at most
+# this (config.AI_LIMITS).
+MAX_BODY = 20000
 MAX_SECTION = MAX_BODY * 3 // 2  # characters of a changelog file's section made plain text (then cut to MAX_BODY)
 
 # Where well-known images keep their releases when their labels don't say.
@@ -78,7 +81,7 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
-CHANGELOG_FORMAT = "file1"  # part of the cache key: a new way of compiling recompiles every changelog once
+CHANGELOG_FORMAT = "file2"  # part of the cache key: a new way of compiling recompiles every changelog once
 # A source repo's own changelog, looked for in this order at the new version's tag.
 CHANGELOG_FILES = ("CHANGELOG.md", "CHANGELOG", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md")
 MAX_RELEASE_PAGES = 3

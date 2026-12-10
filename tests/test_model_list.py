@@ -361,3 +361,14 @@ def test_a_redirect_to_a_bad_url_is_a_clean_error(client, api):
     assert r.status_code == 502 and SECRET not in r.text and "bad URL" in r.json()["error"]
     with pytest.raises(registry.RegistryError, match="^bad URL$"):
         registry._request(api.url + "/models")
+
+
+def test_limits_pr_the_list_ignores_the_summary_limits(ai):
+    # (Limits PR, CI after #26 merged: the limits were required, so every list was refused.)
+    ai.env_values = None
+    form = {"ai_provider": "openai", "ai_base_url": ai.ai_base_url, "ai_api_key_action": "keep",
+            "ai_max_items": "oops", "ai_max_input": -1}
+    candidate, dropped = settings_page.for_listing(ai, form)
+    assert candidate.ai_api_key == SECRET and not dropped
+    ai.ai_max_items = 25
+    assert settings_page.for_listing(ai, form)[0].ai_max_items == 25  # as they are now

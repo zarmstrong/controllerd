@@ -41,7 +41,8 @@ def client(ai_settings):
 
 def form(**over):
     base = {"ai_provider": "openai", "ai_base_url": "", "ai_model": "gpt-4o-mini", "ai_auto": False,
-            "ai_summarize_repos": False, "ai_max_per_check": 10, "ai_api_key_action": "keep"}
+            "ai_summarize_repos": False, "ai_max_per_check": 10, "ai_max_items": 10, "ai_max_input": 60000,
+            "ai_release_chars": 15000, "ai_api_key_action": "keep"}
     base.update(over)
     return base
 
@@ -797,3 +798,51 @@ def test_r24_another_process_saving_meanwhile_isnt_reported_as_this_save(ai_sett
 def test_r24_a_huge_number_is_a_validation_error(client):
     r = save(client, ai_max_per_check="9" * 5000)
     assert r.status_code == 400 and "whole number" in r.json()["error"]
+
+
+
+# -- summary length limits -----------------------------------------------------------------------------------
+def test_limits_are_saved_and_apply(client, ai_settings):
+    page = client.get("/settings").text
+    for name in ("ai_max_items", "ai_release_chars", "ai_max_input"):
+        assert f'id="{name}"' in page
+    assert 'id="ai_max_items" name="ai_max_items" type="number" min="1" max="25"' in page
+    r = save(client, ai_max_items="4", ai_release_chars=3000, ai_max_input=9000)
+    assert r.status_code == 200, r.json()
+    assert (ai_settings.ai_max_items, ai_settings.ai_release_chars, ai_settings.ai_max_input) == (4, 3000, 9000)
+    assert saved_file(ai_settings)["values"] == {"ai_max_items": 4, "ai_release_chars": 3000, "ai_max_input": 9000}
+    assert set(r.json()["changed"]) >= {"bullets per list", "characters of changelog sent",
+                                         "characters of one release's notes sent"}
+    # Back to the .env values: nothing saved for them.
+    assert save(client).status_code == 200 and saved_file(ai_settings)["values"] == {}
+    assert ai_settings.ai_max_items == 10
+
+
+@pytest.mark.parametrize("over, message", [
+    ({"ai_max_items": 0}, "bullets per list must be a whole number from 1 to 25"),
+    ({"ai_max_items": 26}, "from 1 to 25"),
+    ({"ai_release_chars": 999}, "from 1000 to 20000"),
+    ({"ai_max_input": 200001}, "from 4000 to 200000"),
+    ({"ai_max_input": True}, "whole number"),
+])
+def test_limits_out_of_range_are_refused(client, ai_settings, over, message):
+    r = save(client, **over)
+    assert r.status_code == 400 and message in r.json()["error"]
+    assert ai_settings.ai_max_items == 10 and not (ai_settings.data_dir / SETTINGS_FILE).exists()
+
+
+def test_limits_missing_from_the_form_are_refused(client):
+    body = form()
+    del body["ai_max_input"]
+    r = client.post("/api/settings", json=body, headers={"X-CSRF-Token": client.csrf})
+    assert r.status_code == 400 and "characters of changelog sent" in r.json()["error"]
+
+
+@pytest.mark.parametrize("values", ['{"ai_max_items": 0}', '{"ai_max_items": 99}', '{"ai_release_chars": 50000}',
+                                    '{"ai_max_input": "60000"}', '{"ai_max_items": true}'])
+def test_limits_the_page_never_writes_are_broken(ai_settings, values):
+    path = ai_settings.data_dir / SETTINGS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"values": %s}' % values)
+    ai_settings.apply_saved()
+    assert summary.problem(ai_settings) == config.BROKEN
