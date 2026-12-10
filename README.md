@@ -296,8 +296,10 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   whole to `CONTROLLERD_AI_MAX_INPUT` (60,000, about 15k tokens); the model is
   told where anything was cut. Lower them for a local model with a small
   context window. A summary lists at most `CONTROLLERD_AI_MAX_ITEMS` (10)
-  notable changes, breaking changes and security fixes each; changing any of
-  these asks for the summaries again. Never the compose file, `.env` or anything else from the host.
+  notable changes, breaking changes and security fixes each. Changing the
+  bullets asks for every summary again; changing the two input limits asks
+  again only for the changelogs whose sent text they change (one that already
+  fits whole keeps its summary). Never the compose file, `.env` or anything else from the host.
   Source repos' incoming commit subjects are sent only with
   `CONTROLLERD_AI_SUMMARIZE_REPOS=1`, since some repos are private.
 - **When:** by default only on demand, with a **Summarize** button on each

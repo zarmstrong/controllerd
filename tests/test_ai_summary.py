@@ -1177,3 +1177,12 @@ def test_a_limit_changed_on_the_page_after_compiling_isnt_sent(ai, model):
     with pytest.raises(summary.SummaryError, match="settings changed"):
         summary.summarize(ai, Store(ai.data_dir), row, summary.CHANGELOG, text)
     assert model.requests == []
+
+
+
+# -- limits PR, review round 1 ----------------------------------------------------------------------------------
+def test_limits_r1_the_new_settings_are_controllerds_own_names():
+    # The self-update's environment parity check leaves out exactly the names
+    # controllerd defines, read from Settings.from_env's code.
+    for name in ("CONTROLLERD_AI_MAX_ITEMS", "CONTROLLERD_AI_MAX_INPUT", "CONTROLLERD_AI_MAX_RELEASE_CHARS"):
+        assert name in config.CONTROLLERD_NAMES

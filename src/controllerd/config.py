@@ -887,7 +887,10 @@ class Settings:
             ai_auto=_env_bool("CONTROLLERD_AI_AUTO_SUMMARIZE", False),
             ai_summarize_repos=_env_bool("CONTROLLERD_AI_SUMMARIZE_REPOS", False),
             ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10, 0, 1000),
-            **{name: _env_int(EDITABLE[name][0], *limits) for name, limits in AI_LIMITS.items()},
+            # Named here as literals: CONTROLLERD_NAMES is read from this code.
+            ai_max_items=_env_int("CONTROLLERD_AI_MAX_ITEMS", *AI_LIMITS["ai_max_items"]),
+            ai_max_input=_env_int("CONTROLLERD_AI_MAX_INPUT", *AI_LIMITS["ai_max_input"]),
+            ai_release_chars=_env_int("CONTROLLERD_AI_MAX_RELEASE_CHARS", *AI_LIMITS["ai_release_chars"]),
             allowed_hosts=parse_allowed_hosts(hosts) if hosts is not None else None,
             allowed_origins=parse_allowed_origins(origins) if origins is not None else None,
             host_check_mode=_env_choice("CONTROLLERD_HOST_CHECK_MODE", "enforce", HOST_CHECK_MODES),
