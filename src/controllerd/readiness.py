@@ -202,11 +202,13 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
     cancel.check()
     if existing is not None:
         storage.still_checked(checked)  # replaced while the key was read (through its open file)
+        cancel.check()  # a stop while that ran: prepare() writes
         path = storage.prepare(checked)
     else:
         with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
             cancel.check()  # a stop requested while it waited for the lock: write nothing
             storage.still_checked(checked)
+            cancel.check()  # a stop while that ran: prepare() writes
             path = storage.prepare(checked)
             cancel.check()  # a stop while prepare() ran: no key made after it
             missing = storage.read_session_key(path) is None

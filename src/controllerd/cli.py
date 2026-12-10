@@ -975,14 +975,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         # is this user's and private, its entries are safe, and in a
         # container it is on a persistent mount (storage.py).
         try:
-            data_dir = storage.preflight(settings)
+            checked = storage.preflight_checked(settings)
         except storage.StorageError as exc:
             return _storage_error(exc)
+        data_dir = checked.path
         # The resolved directory for everything from now on (Store, the
         # settings' readers, the self-update helper's CONTROLLERD_DATA_DIR):
         # a configured link retargeted later can't split the state.
         settings.data_dir = data_dir
-        store = Store(data_dir, create=False)  # gone since the check: refused, not recreated
+        # Gone or replaced since the check (another directory there now):
+        # refused, never recreated or used.
+        store = Store(data_dir, create=False, ident=checked.ident)
         return args.fn(settings, store, args)
     except ConfigError as exc:
         return _config_error(exc)

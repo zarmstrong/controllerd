@@ -453,3 +453,60 @@ def test_r19_2_a_stop_during_the_settings_read_builds_no_console(settings, tmp_p
     with pytest.raises(procs.Cancelled):
         create_app(settings, opened=opened, cancel=token)
     assert "jobs.json" not in os.listdir(data)
+
+
+def test_r20_1_the_cli_refuses_a_dir_replaced_after_its_preflight(tmp_path, monkeypatch):
+    import os
+
+    from controllerd import storage
+
+    data = tmp_path / "d20"
+    data.mkdir(mode=0o700)
+    monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(data))
+    real = storage.prepare
+
+    def prepare(checked):
+        path = real(checked)
+        os.rename(data, tmp_path / "moved20")  # a restore, right after the preflight
+        data.mkdir(mode=0o700)  # another valid directory there now
+        return path
+
+    monkeypatch.setattr(storage, "prepare", prepare)
+    ran = []
+    monkeypatch.setattr(cli, "cmd_status", lambda settings, store, args: ran.append(1) or 0)
+    assert cli.main(["status", "--no-fetch"]) == 2
+    assert ran == [] and os.listdir(data) == []
+
+
+def test_r20_2_a_stop_during_the_dir_recheck_prevents_prepare(settings, tmp_path, monkeypatch):
+    import os
+    import stat as stat_mod
+
+    import pytest
+
+    from controllerd import storage
+
+    for keyed in (True, False):
+        data = tmp_path / f"d20{keyed}"
+        data.mkdir()
+        os.chmod(data, 0o755)  # prepare() would tighten it and make logs/
+        if keyed:
+            (data / "session.key").write_text("k" * 64 + "\n")
+            os.chmod(data / "session.key", 0o600)
+        checked = storage.inspect_dir(data)
+        token = procs.CancelToken()
+        real = storage.still_checked
+        calls = []
+
+        def still(c, _token=token, _calls=calls):
+            real(c)
+            _calls.append(1)
+            if len(_calls) == 2:
+                _token.cancel()  # SIGTERM while the re-check's lstat was stuck
+
+        monkeypatch.setattr(storage, "still_checked", still)
+        with pytest.raises(procs.Cancelled):
+            readiness.open_storage(settings, checked, token)
+        monkeypatch.undo()
+        assert stat_mod.S_IMODE(os.stat(data).st_mode) == 0o755, keyed
+        assert not (data / "logs").exists(), keyed

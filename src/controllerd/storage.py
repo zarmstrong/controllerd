@@ -547,12 +547,19 @@ def check(settings, local: Optional[identity.Local] = None, resolve: Optional[Re
     return checked
 
 
-def preflight(settings, **kw) -> Path:
-    """check(), then prepare(): the resolved data directory, ready for a
-    Store. Raises Unverified or StorageError before anything is written."""
+def preflight_checked(settings, **kw) -> Checked:
+    """check(), then prepare(): what was checked (the resolved directory and
+    its device/inode, for Store(ident=...)), ready for a Store. Raises
+    Unverified or StorageError before anything is written."""
     checked = check(settings, **kw)
     still_checked(checked)  # replaced during the check (a restore): nothing written there
-    return prepare(checked)
+    prepare(checked)
+    return checked
+
+
+def preflight(settings, **kw) -> Path:
+    """preflight_checked(), its resolved directory only."""
+    return preflight_checked(settings, **kw).path
 
 
 # -- the session key -------------------------------------------------------------
