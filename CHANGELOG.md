@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.0](https://github.com/zarmstrong/controllerd/compare/v0.4.0...v0.5.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* IPv6 clients in the same /64 now share one sign-in limit (set CONTROLLERD_LOGIN_IPV6_PREFIX to change it), and sign-ins beyond the hash capacity (2 running, 8 waiting, one pending per client) get 429 with Retry-After instead of hashing.
+* X-Real-IP is no longer taken from any peer. Behind a proxy, set CONTROLLERD_TRUSTED_PROXIES, or login limits key on the proxy's own address.
+
+### Features
+
+* **ai:** configurable summary length limits, with more room by default ([#28](https://github.com/zarmstrong/controllerd/issues/28)) ([52f4d5a](https://github.com/zarmstrong/controllerd/commit/52f4d5aea8025115532b3835d24f12d175b7edbf))
+* **console:** load the AI API's model list on the Settings page ([#26](https://github.com/zarmstrong/controllerd/issues/26)) ([00b34da](https://github.com/zarmstrong/controllerd/commit/00b34da7fbaa3897d4feb9525525d04177f4bfd7))
+
+
+### Bug Fixes
+
+* bound console sign-in attempts ([#30](https://github.com/zarmstrong/controllerd/issues/30)) ([31aa9fc](https://github.com/zarmstrong/controllerd/commit/31aa9fc86f3b113a324e033376ba0ce139065ac3))
+* trust X-Real-IP only from verified proxies ([#23](https://github.com/zarmstrong/controllerd/issues/23)) ([91edf1e](https://github.com/zarmstrong/controllerd/commit/91edf1e4d723700190017e1376c60708a577dca0))
+
 ## [0.4.0](https://github.com/zarmstrong/controllerd/compare/v0.3.0...v0.4.0) (2026-12-09)
 
 
