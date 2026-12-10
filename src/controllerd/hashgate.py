@@ -189,6 +189,12 @@ class HashGate:
 
     def _start(self, key: Hashable, fn: Callable[..., Any], args: tuple, loop: asyncio.AbstractEventLoop,
                result: "asyncio.Future[Any]") -> None:
+        with self._lock:
+            # A waiter granted a worker just before close() is no longer in
+            # the queue close() empties: it must not start a hash either.
+            if self._closed:
+                self._release_locked()
+                raise Refused(CLOSED)
         thread = threading.Thread(target=self._work, args=(key, fn, args, loop, result),
                                   name=self.thread_name, daemon=True)
         try:

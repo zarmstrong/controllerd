@@ -689,3 +689,34 @@ def test_a_busy_answer_does_not_read_the_users_file(gated):
     status, headers, body = run(scenario())
     assert status == 429 and "server is busy" in body and retry_after(headers) == hashgate.RETRY_AFTER
     assert reads == [] and slow.order == []
+
+
+def test_a_waiter_granted_a_worker_just_before_close_does_not_hash():
+    # Review round 2: a finishing worker hands its slot to the next waiter;
+    # close() runs before that waiter resumes. It must be refused (and
+    # refunded) like the waiters still in line, not start a hash.
+    gate = HashGate(workers=1, waiters=2, wait_timeout=10)
+    release = threading.Event()
+    refunds, ran = [], []
+
+    async def scenario():
+        first = asyncio.create_task(gate.run("a", release.wait, 10))
+        await until(lambda: gate.running == 1, "a hashing")
+        second = asyncio.create_task(gate.run("b", lambda: ran.append("b"), refund=lambda: refunds.append("b")))
+        await until(lambda: gate.waiting == 1, "b waiting")
+        # With the event loop blocked: a finishes and grants b, then close().
+        release.set()
+        end = time.monotonic() + 5
+        while gate.waiting:
+            assert time.monotonic() < end, "b never granted"
+            time.sleep(0.005)
+        gate.close()
+        assert await first is True
+        with pytest.raises(hashgate.Refused) as refused:
+            await second
+        return refused.value.reason
+
+    reason = run(scenario())
+    assert reason == hashgate.CLOSED
+    assert ran == [] and refunds == ["b"]
+    assert gate.running == 0 and gate.pending == 0
