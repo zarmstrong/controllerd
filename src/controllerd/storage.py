@@ -430,7 +430,6 @@ PERSISTENT_TYPES = frozenset({"bind", "volume"})
 class MountEntry:
     point: str
     fstype: str
-    dev: str = ""  # major:minor of the filesystem (mountinfo's third field)
 
 
 def parse_mounts(text: str) -> List[MountEntry]:
@@ -445,7 +444,7 @@ def parse_mounts(text: str) -> List[MountEntry]:
         sep = fields.index("-", 6)
         if sep + 1 >= len(fields):
             continue
-        out.append(MountEntry(identity._unescape(fields[4]), identity._unescape(fields[sep + 1]), fields[2]))
+        out.append(MountEntry(identity._unescape(fields[4]), identity._unescape(fields[sep + 1])))
     return out
 
 
@@ -485,15 +484,10 @@ def mount_problem(data_dir: str, mounts: Sequence[MountEntry], docker: Sequence[
         # binds are recursive): the innermost mount is then that submount,
         # under the destination of a bind Docker reports. It isn't a tmpfs
         # (checked above), so it is the host's persistent filesystem.
-        # Not the container's own filesystem bound there from inside: the
-        # same filesystem (device) as the container's root, which is lost
-        # with the container. Compared by device, not by type: a host disk
-        # may well have the root's type (ext4 under Docker's vfs driver).
-        root = [m.dev for m in mounts if m.point == "/"]
-        if root and root[-1] and top.dev == root[-1]:
-            return (f"the data directory {data_dir} is on {point}, a mount of the container's own filesystem "
-                    f"({top.fstype}), which is lost when the container is recreated: mount a host directory "
-                    "or a volume that holds it")
+        # Where that submount comes from isn't known from in here: a bind
+        # of the container's own filesystem made from inside (it needs
+        # mount privileges) would pass too. Neither the type nor the device
+        # tells them apart (Docker's vfs driver shares both with host disks).
         carried = [m for m in docker if (m.type or "") == "bind"
                    and any(under(point, d) and point != d for d in {m.destination, real(m.destination)})
                    and any(e.point in (m.destination, real(m.destination)) for e in mounts)]

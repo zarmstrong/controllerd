@@ -305,16 +305,6 @@ def test_r15_2_the_cli_refuses_a_data_dir_replaced_during_its_check(settings, tm
     assert stat_mod.S_IMODE(os.stat(data).st_mode) == 0o755 and os.listdir(data) == []
 
 
-def test_r15_3_the_containers_own_filesystem_bound_below_a_bind_is_refused():
-    from controllerd import identity, storage
-
-    mounts = [storage.MountEntry("/", "overlay", "0:52"), storage.MountEntry("/opt", "ext4", "8:2"),
-              storage.MountEntry("/opt/controllerd/data", "overlay", "0:52")]  # mount --bind /tmp/state ...
-    problem = storage.mount_problem("/opt/controllerd/data", mounts, [identity.Mount("bind", "/opt", "/opt")],
-                                    realpath=lambda p: p)
-    assert "own filesystem" in problem
-
-
 def test_r16_1_a_host_disk_of_the_roots_type_is_not_the_containers_own_filesystem():
     from controllerd import identity, storage
 
@@ -322,17 +312,38 @@ def test_r16_1_a_host_disk_of_the_roots_type_is_not_the_containers_own_filesyste
             "2 1 8:2 /opt /opt rw - ext4 /dev/sda2 rw\n"
             "3 2 8:17 / /opt/controllerd/data rw - ext4 /dev/sdb1 rw\n")
     mounts = storage.parse_mounts(text)
-    assert mounts[2].dev == "8:17"
     docker = [identity.Mount("bind", "/opt", "/opt")]
+    # Round 17: neither type nor device tells a host disk from the container's
+    # own filesystem bound there from inside, so neither refuses it.
     assert storage.mount_problem("/opt/controllerd/data", mounts, docker, realpath=lambda p: p) == ""
-    local = mounts[:2] + [storage.MountEntry("/opt/controllerd/data", "ext4", "8:1")]  # the root, bound there
-    assert "own filesystem" in storage.mount_problem("/opt/controllerd/data", local, docker, realpath=lambda p: p)
+    same_dev = mounts[:2] + [storage.MountEntry("/opt/controllerd/data", "ext4")]
+    assert storage.mount_problem("/opt/controllerd/data", same_dev, docker, realpath=lambda p: p) == ""
 
 
 def test_r16_2_a_check_too_slow_for_any_restart_wait_doesnt_restart():
     assert not readiness.restart_would_loop(None)
     assert not readiness.restart_would_loop(50.0)
+    # Round 17: a 60-110 s check fits the restarted process's 120 s wait.
+    assert not readiness.restart_would_loop(100.0)
     assert readiness.restart_would_loop(readiness.FIRST_CHECK_WAIT_MAX)
+
+
+def test_r17_1_a_declined_pass_keeps_checking_and_a_later_one_restarts(monkeypatch):
+    monkeypatch.setattr(readiness, "RETRY_FIRST", 0.01)
+    monkeypatch.setattr(readiness, "RETRY_MAX", 0.01)
+    answers = [False, True]  # too slow once, then fine
+    calls = []
+
+    def on_pass():
+        calls.append(1)
+        return answers.pop(0)
+
+    checker = readiness.Checker(lambda cancel: "ok", log=lambda line: None)
+    checker.start()
+    checker.first(10)
+    checker.go_cold(on_pass, 0.01)
+    checker._thread.join(10)
+    assert calls == [1, 1] and checker.passed
 
 
 def test_r16_3_a_stop_during_prepare_makes_no_session_key(settings, tmp_path, monkeypatch):

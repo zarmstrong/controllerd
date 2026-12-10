@@ -95,7 +95,7 @@ def first_check_wait(given: Optional[float]) -> float:
 def restart_would_loop(passed_in: Optional[float]) -> bool:
     """A passing check this slow wouldn't fit even the longest wait after a
     restart: restarting would time out, go cold and restart again forever."""
-    return passed_in is not None and 2 * passed_in + 2.0 > FIRST_CHECK_WAIT_MAX
+    return passed_in is not None and passed_in + 2.0 > FIRST_CHECK_WAIT_MAX
 
 
 def restart_argv(argv: List[str], passed_in: Optional[float]) -> List[str]:
@@ -372,23 +372,25 @@ class Checker:
             mode, on_pass, delay = self._mode, self._on_pass, self._delay
         if mode != _COLD or self._stop.is_set():
             return
-        if counts and outcome.passed:
-            self._pass(on_pass)
+        if counts and outcome.passed and self._pass(on_pass):
             return
         if counts:
             delay = RETRY_FIRST
         while not self._stop.wait(delay):
-            if self.attempt().passed:
-                self._pass(on_pass)
+            if self.attempt().passed and self._pass(on_pass):
                 return
             delay = min(delay * 2, RETRY_MAX)
 
-    def _pass(self, on_pass: Optional[Callable[[], None]]) -> None:
+    def _pass(self, on_pass: Optional[Callable[[], Optional[bool]]]) -> bool:
+        """A passing check: on_pass() (the restart request). True ends the
+        checking; on_pass() returning False declines this pass (a check too
+        slow for the restarted process to wait for) and checking goes on."""
         if self._stop.is_set():
-            return
+            return True
+        if on_pass is not None and on_pass() is False:
+            return False
         self.passed = True
-        if on_pass is not None:
-            on_pass()
+        return True
 
 
 class ColdGate:
