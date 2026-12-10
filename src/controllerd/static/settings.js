@@ -9,6 +9,7 @@
   const keyInput = document.getElementById("ai_api_key");
   const provider = document.getElementById("ai_provider");
   const baseUrl = document.getElementById("ai_base_url");
+  const modelInput = document.getElementById("ai_model");
   const FLASH = "controllerd-settings-saved";
   const saveButton = form.querySelector('button[type="submit"]');
   // Firefox may restore a button's disabled state across a reload (the
@@ -64,7 +65,7 @@
       provider.value = p.provider;
       provider.dispatchEvent(new Event("change"));
       baseUrl.value = p.base_url;
-      document.getElementById("ai_model").value = p.model;
+      modelInput.value = p.model;
       const newKey = p.endpoint !== presetSelect.dataset.endpoint || !presetSelect.dataset.hasKey;
       const pick = (value) => form.querySelector(`input[name="ai_api_key_action"][value="${value}"]`);
       const setRadio = pick("set");
@@ -114,7 +115,7 @@
     const body = {
       ai_provider: provider.value,
       ai_base_url: baseUrl.value,
-      ai_model: document.getElementById("ai_model").value,
+      ai_model: modelInput.value,
       ai_auto: document.getElementById("ai_auto").checked,
       ai_summarize_repos: document.getElementById("ai_summarize_repos").checked,
       ai_max_per_check: document.getElementById("ai_max_per_check").value,
@@ -150,6 +151,65 @@
       button.disabled = false;
     }
   });
+
+  // "Load models": asks the server the form points at now (provider, base
+  // URL, key choice: nothing is saved) which models it offers, and lists
+  // them in a picker under the Model field. The field stays free text.
+  const modelsLoad = document.getElementById("models-load");
+  const modelPick = document.getElementById("ai_model_pick");
+  const modelsNote = document.getElementById("models-note");
+  if (modelsLoad && modelPick && modelsNote) {
+    modelPick.addEventListener("change", () => {
+      if (!modelPick.value) return;
+      modelInput.value = modelPick.value;
+      modelInput.dispatchEvent(new Event("change"));
+    });
+    modelsLoad.addEventListener("click", async () => {
+      const body = { ai_provider: provider.value, ai_base_url: baseUrl.value, ai_api_key_action: keyAction() };
+      if (body.ai_api_key_action === "set") body.ai_api_key = keyInput.value;
+      modelsLoad.disabled = true;
+      modelsNote.textContent = "Loading the models…";
+      try {
+        const res = await fetch("/api/settings/models", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+          body: JSON.stringify(body),
+        });
+        if (res.status === 401) { location.href = "/login"; return; }
+        let data = {};
+        try { data = await res.json(); } catch (_) { /* empty body */ }
+        const why = data.key_left_out ? " (asked with no key: the key is for another server; enter it again for this one)"
+          : data.keyless ? " (asked with no key)" : "";
+        if (!res.ok) throw new Error((data.error || res.statusText) + why);
+        const models = Array.isArray(data.models) ? data.models : [];
+        modelPick.replaceChildren();
+        const first = document.createElement("option");
+        first.value = "";
+        first.textContent = models.length ? `Choose one of ${models.length} models…` : "No models listed";
+        modelPick.append(first);
+        for (const m of models) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.name ? `${m.id} (${m.name})` : m.id;
+          if (m.id === modelInput.value) opt.selected = true;
+          modelPick.append(opt);
+        }
+        modelPick.hidden = !models.length;
+        let note = `${models.length} model${models.length === 1 ? "" : "s"} at ${data.endpoint || "the server"}${data.more ? " (the list was cut short)" : ""}${why}.`;
+        if (models.length && modelInput.value && !models.some((m) => m.id === modelInput.value)) {
+          note += ` The model in the field (${modelInput.value}) isn't among them.`;
+        }
+        if (models.length) note += " Pick one to put it in the Model field, then Save.";
+        modelsNote.textContent = note;
+      } catch (err) {
+        modelPick.hidden = true;
+        modelsNote.textContent = "Couldn't load the models: " + err.message;
+      } finally {
+        modelsLoad.disabled = false;
+      }
+    });
+  }
 
   let flash = null;
   try {

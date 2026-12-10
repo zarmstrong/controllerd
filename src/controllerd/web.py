@@ -631,6 +631,34 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         return await asyncio.to_thread(act)
 
+    @app.post("/api/settings/models")
+    async def api_settings_models(request: Request):
+        # The Settings page's "Load models": the model list of the server the
+        # form points at now. Nothing is saved; the key follows Save's rule.
+        user = await require_action(request)
+        body = await json_body(request)
+
+        def act():
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
+            require_csrf(request)
+            try:
+                candidate, dropped = settings_page.for_listing(settings, body)
+            except settings_page.Invalid as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            except OSError as exc:  # the data directory: never the values
+                return JSONResponse({"error": f"Couldn't read the settings: {type(exc).__name__}"}, status_code=500)
+            try:
+                found = summary.list_models(candidate)
+            except summary.SummaryError as exc:
+                return JSONResponse({"error": str(exc), "keyless": not candidate.ai_api_key, "key_left_out": dropped},
+                                    status_code=502)
+            return JSONResponse({"models": found["models"], "more": found["more"],
+                                 "endpoint": settings_page.endpoint(candidate),
+                                 "keyless": not candidate.ai_api_key, "key_left_out": dropped})
+
+        return await asyncio.to_thread(act)
+
     @app.get("/partials/{name}", response_class=HTMLResponse)
     def partial(request: Request, name: str):
         user = require_user(request)

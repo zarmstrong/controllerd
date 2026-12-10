@@ -488,7 +488,7 @@ def test_mutating_routes_are_post_only(enforce_app):
     posts = {path for methods, path in routes if methods == ("POST",)}
     gets = {path for methods, path in routes if methods == ("GET",)}
     assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
-                     "/api/summarize", "/api/settings", "/api/jobs/{job_id}/cancel"}
+                     "/api/summarize", "/api/settings", "/api/settings/models", "/api/jobs/{job_id}/cancel"}
     assert gets == {"/healthz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}", "/api/jobs/{job_id}",
                     "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
     assert {path for methods, path in routes} == posts | gets  # no other methods anywhere
@@ -496,7 +496,7 @@ def test_mutating_routes_are_post_only(enforce_app):
 
 # -- request bodies --------------------------------------------------------------------------------
 
-API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings"]
+API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings", "/api/settings/models"]
 ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel"]
 
 
