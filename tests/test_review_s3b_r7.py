@@ -5,6 +5,8 @@ refused, never recreated empty."""
 import dataclasses
 import os
 
+import pytest
+
 from controllerd import cli, storage
 from controllerd.web import create_app
 
@@ -38,9 +40,8 @@ def test_r7_1_console_stays_not_ready_when_the_data_dir_goes(settings, tmp_path,
     (data / "session.key").write_text("k" * 64 + "\n")
     os.chmod(data / "session.key", 0o600)
     _vanishing_prepare(monkeypatch, moved)
-    app = create_app(dataclasses.replace(settings, data_dir=data), start_scheduler=False)
-    try:
-        assert not app.state.startup.ready
-        assert not data.exists()  # not recreated empty, so no new session.key either
-    finally:
-        app.state.startup.shutdown()
+    # stage 3b: recovery re-execs (owner decision): the normal start's Store
+    # refuses (serve would then run cold); nothing is built.
+    with pytest.raises(storage.StorageError):
+        create_app(dataclasses.replace(settings, data_dir=data), start_scheduler=False)
+    assert not data.exists()  # not recreated empty, so no new session.key either

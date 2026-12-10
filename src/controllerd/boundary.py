@@ -156,6 +156,9 @@ class ReportLog:
         self._suppressed -= summary
 
     def _run(self) -> None:
+        from .procs import block_stop_signals
+
+        block_stop_signals()  # stops go to the main thread (and survive serve's re-exec)
         while True:
             line = self._queue.get()
             try:
@@ -301,8 +304,8 @@ class BrowserBoundary:
     def __init__(self, app, settings: Settings, gate: BodyGate, report: ReportLog,
                  ready: Optional[Callable[[], bool]] = None) -> None:
         self.app = app
-        # Whether the console has verified its data directory and started
-        # (readiness.Startup.ready); None: always.
+        # Whether the console is ready: always for a console built at
+        # startup (None); never in serve's cold mode (web.create_cold_app).
         self.ready = ready or (lambda: True)
         self.gate = gate
         self.report = report

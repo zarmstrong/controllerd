@@ -33,7 +33,7 @@ EXPOSE 8080
 # its data directory (on a persistent mount, safe to use) and started, so a
 # console stuck in that state shows as unhealthy. (A reverse proxy's health
 # check uses /healthz, which always answers 200.) The start period covers the
-# startup check (at most identity.TIMEOUT, 5 s).
+# startup check (waited for at most readiness.FIRST_CHECK_WAIT, 17 s).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/readyz', timeout=4)"
 

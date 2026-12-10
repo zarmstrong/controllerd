@@ -1114,7 +1114,33 @@ STORAGE_PROBE = "qual-storage-"  # + case + run id: run-labelled console contain
 DATA_ENV = "CONTROLLERD_DATA_DIR"
 NOT_ON_MOUNT = "/var/lib/qual-data"  # in the probe's own filesystem: no bind or volume holds it
 COLD_DATA, COLD_SOCK = "/qualdata", "/qualsock"  # the cold probe's bind mounts
-READY_WAIT = 120.0  # seconds: the retry backs off to 30 s between attempts
+READY_WAIT = 120.0  # seconds: the retry backs off to 30 s between attempts, then the console re-execs
+# What the console logs when its cold-mode check passes and it re-execs
+# itself (controllerd.readiness.RESTART_LINE; tests keep them equal).
+RESTART_LINE = "controllerd: storage verified; restarting the console to start normally"
+
+
+def run_state(info: dict) -> Dict[str, object]:
+    """A container's run state from its inspect: what moves when it is
+    started, restarted or stopped (RUN_STATE, RestartCount), and its main
+    process's PID. A re-exec inside the container changes none of it."""
+    state = info.get("State") or {}
+    out: Dict[str, object] = {k: state.get(k) for k in RUN_STATE}
+    out["Pid"] = state.get("Pid")
+    out["RestartCount"] = info.get("RestartCount")
+    return out
+
+
+def run_state_changes(before: Dict[str, object], after: Dict[str, object]) -> List[str]:
+    """What differs between two run_state()s ("Key: old -> new"); [] when
+    the container ran on (no restart, no new process)."""
+    return [f"{key}: {before.get(key)!r} -> {after.get(key)!r}"
+            for key in sorted(set(before) | set(after)) if before.get(key) != after.get(key)]
+
+
+def count_lines(logs: str, text: str) -> int:
+    """How many log lines contain text."""
+    return sum(1 for line in logs.splitlines() if text in line)
 LEGACY_LOCK_MODE, LEGACY_LOGS_MODE, LEGACY_LOG_MODE = 0o644, 0o755, 0o644
 
 
@@ -1271,9 +1297,27 @@ def _storage_cold_outage(ctx: Context, image: str, probes: List[str], forwarders
     changed = tree_changes(before, tree_state(data))
     if changed:
         raise ScenarioFailed(f"the console without Docker wrote to its data directory: {', '.join(changed)}")
-    # Docker comes back: its socket appears where the console's DOCKER_HOST points.
+    if count_lines(_probe_logs(ctx, name), RESTART_LINE):
+        raise ScenarioFailed("the console without Docker logged a restart")
+    running = run_state(ctx.inspect(name) or {})
+    if running.get("Status") != "running" or not running.get("Pid"):
+        raise ScenarioFailed(f"the console without Docker isn't running: {running}")
+    # Docker comes back: its socket appears where the console's DOCKER_HOST
+    # points. The console re-execs itself (same container, same PID) and
+    # starts normally.
     forwarders.append(UnixForwarder(str(sockdir / "docker.sock"), "/var/run/docker.sock").start())
     retry(lambda: expect_ready(ip, 8080, "console after Docker came back"), READY_WAIT, ctx, every=3)
+    moved = run_state_changes(running, run_state(ctx.inspect(name) or {}))
+    if moved:
+        raise ScenarioFailed("the console was restarted instead of re-exec'ing itself: " + "; ".join(moved))
+
+    def restart_logged() -> str:
+        count = count_lines(_probe_logs(ctx, name), RESTART_LINE)
+        if count != 1:
+            raise ScenarioFailed(f"the console logged its restart {count} times, not once")
+        return "restart logged once"
+
+    retry(restart_logged, 30, ctx)
     password = secrets.token_urlsafe(24)
     ctx.redact.add(password)
     res = ctx.docker("exec", "-i", name, "controllerd", "set-password", "--username", USERNAME,
@@ -1284,7 +1328,8 @@ def _storage_cold_outage(ctx: Context, image: str, probes: List[str], forwarders
     if not key.is_file() or stat.S_IMODE(key.stat().st_mode) != 0o600:
         raise ScenarioFailed("the recovered console's session.key is missing or not 0600")
     ctx.redact.add_all(secret_values(key))
-    return f"{detail}; nothing written while Docker was away; Docker back: /readyz 200, set-password and sign-in work"
+    return (f"{detail}; nothing written while Docker was away; Docker back: re-exec'd in place (StartedAt, "
+            "RestartCount and PID unchanged, restart logged once), /readyz 200, set-password and sign-in work")
 
 
 def _storage_legacy_modes(ctx: Context) -> str:
@@ -1339,7 +1384,9 @@ def storage_readiness(ctx: Context) -> str:
     bind-mounted scratch directory where nothing listens): the same 503s,
     the log says the mount couldn't be verified, nothing written; then a
     unix-socket forwarder to the daemon starts there and within 120 s
-    /readyz is 200, set-password works and a sign-in reaches the dashboard;
+    /readyz is 200 after the console re-exec'd itself (the container's
+    StartedAt, RestartCount and PID unchanged; the restart line logged
+    once), set-password works and a sign-in reaches the dashboard;
     (3) the fixture console's own data directory set to the owner's legacy
     modes (locks and logs 0644, logs/ 0755, no cancelled-helpers/) and the
     console recreated: ready, every entry's inode and mode and the session

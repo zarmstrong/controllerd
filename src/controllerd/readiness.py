@@ -1,37 +1,47 @@
 """serve's startup: the data directory's checks, the cold outage and readiness.
 
-Before the console reads or writes anything in its data directory it runs
-storage.check()/prepare() (storage.py). When that passes at startup (the
-normal case) the console is built right away, before the server listens,
-and serves as it always did. When it doesn't (Docker not answering, the
-identity unverified, the directory not on a persistent mount, a filesystem
-check failing, a damaged session.key), the console is in a cold outage:
+Before the console reads or writes anything in its data directory, serve
+(cli.cmd_serve) runs the read-only storage check (check_storage:
+storage.check() and the session key's read-only validation) on the single
+check thread (Checker) and waits for it at most FIRST_CHECK_WAIT:
+
+- it passes in time (the normal case): on the main thread, before the
+  server listens, open_storage() does the writes the check allows
+  (session.key.lock, storage.prepare(), a missing session key) and
+  web.create_app builds the console (Store, users, jobs; the scheduler
+  starts in its lifespan), which then serves as it always did, "ready"
+  from its first request. Nothing re-checks: a later Docker outage
+  changes nothing;
+- it fails (Docker not answering, the identity unverified, the directory
+  not on a persistent mount, a filesystem check failing, a damaged
+  session.key), doesn't finish in time (a stalled filesystem), or the
+  writes after it fail: serve starts in cold mode (web.create_cold_app).
+
+In cold mode the process builds nothing and writes nothing in the data
+directory (no Store, session key, users, jobs or scheduler):
 
 - GET /healthz answers 200 "ok" as always (boundary.py; HAProxy checks it);
 - GET /readyz answers 503 "not ready" (boundary.py; the image's HEALTHCHECK);
-- every other request gets 503 with Retry-After, from StorageGate, before
-  the session cookie is decoded and before anything touches the data
-  directory;
-- nothing is written there: no Store, session key, users, jobs or
-  scheduler exist yet;
-- a background thread retries the check (every 2 s at first, backing off to
-  30 s; each attempt bounded by identity.TIMEOUT), logging why it failed to
-  stderr (the first time, when the reason changes, and at most every
-  LOG_EVERY seconds otherwise). Once it passes, the console is built (Store,
-  session key, users, jobs), the scheduler starts, and only then is
-  "ready" published. A later Docker outage never takes that back.
+- every other request gets 503 with Retry-After from ColdGate, before any
+  session cookie is decoded;
+- the check thread re-runs the read-only check (every 2 s at first,
+  backing off to 30 s; its docker inspect bounded by identity.TIMEOUT),
+  logging why it failed to stderr (the first time, when the reason
+  changes, and at most every LOG_EVERY seconds otherwise). It is the same
+  thread that ran the first check, so only one check ever runs at a time
+  (a stalled first check just delays the retries).
 
-Shutdown during a cold outage stops the retry promptly (its wait is an
-Event, its docker inspect is cancelled) and stops nothing that was never
-built. Building the console (and publishing ready) and the start of
-shutdown are mutually exclusive (Startup.shutdown): a check that passes as
-shutdown begins builds nothing, and a console built just before is closed.
-Making a missing session key waits for session.key.lock (taken before the
-check writes anything: web.create_app) at most KEY_LOCK_WAIT seconds and
-stops at once on shutdown's cancel (Startup.token), so neither the first
-attempt in create_app nor shutdown can hang on another process holding it.
-serve's provisional signal handlers (cli.cmd_serve) cancel the same token
-when a stop is requested before the server runs.
+When a cold-mode check passes, the console restarts itself: the check
+thread asks the uvicorn server to exit (cli.console_server's
+request_restart), uvicorn shuts down normally, and serve re-execs itself
+with the same command line (cli._restart: same PID, a fresh interpreter),
+which then starts the normal way. A stop requested at any point wins: no
+exec happens after a SIGTERM/SIGINT. If the check fails again in the new
+process, it goes back to cold mode with its own backoff.
+
+Shutdown during a cold outage stops the check promptly (its wait is an
+Event, its docker inspect is cancelled through the token) and stops nothing
+that was never built.
 """
 
 from __future__ import annotations
@@ -39,29 +49,35 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
-from starlette.middleware.sessions import SessionMiddleware
-
-from . import procs, storage
+from . import identity, procs, storage
 from .boundary import _stderr, respond
+from .store import Store, session_key_lock
 
 RETRY_FIRST = 2.0  # seconds before the first retry
 RETRY_MAX = 30.0  # the longest wait between retries
 LOG_EVERY = 300.0  # seconds between repeats of an unchanged failure in the log
 RETRY_AFTER = "5"  # the 503s' Retry-After
 NOT_READY_TEXT = "controllerd is starting: it can't use its data directory yet. Try again shortly."
-# How long shutdown waits for a retry in progress: its docker inspect is
+# How long serve waits for the first check before it starts in cold mode:
+# what the check itself can take (its docker inspect: identity.TIMEOUT, then
+# SIGTERM and SIGKILL after procs.GRACE), and a little more for the
+# filesystem checks. A check that takes longer (a stalled filesystem) goes on
+# in the background while cold mode serves /healthz.
+FIRST_CHECK_WAIT = identity.TIMEOUT + procs.GRACE + 2.0
+# How long shutdown waits for a check in progress: its docker inspect is
 # cancelled (SIGTERM, SIGKILL after procs.GRACE) and reaped.
 JOIN_WAIT = procs.GRACE + 2.0
-# How long building the console waits for session.key.lock (another process
-# creating the key): past it the attempt fails like any other (not ready,
-# retried later), and shutdown's cancel ends the wait at once, so neither
-# create_app nor shutdown (which takes the build lock) waits longer.
+# How long making a missing session key waits for session.key.lock (another
+# process creating the key): past it the start fails like a failed check
+# (cold mode), and a stop's cancel ends the wait at once.
 KEY_LOCK_WAIT = 5.0
+RESTART_LINE = "controllerd: storage verified; restarting the console to start normally"
 
-Check = Callable[[procs.CancelToken], Path]
+Check = Callable[[procs.CancelToken], Any]
 
 
 class LineLog:
@@ -85,6 +101,7 @@ class LineLog:
             pass
 
     def _run(self) -> None:
+        procs.block_stop_signals()  # stops go to the main thread (and survive a re-exec)
         while True:
             line = self._queue.get()
             try:
@@ -103,83 +120,144 @@ class LineLog:
         return True
 
 
-class Startup:
-    """Verifies the data directory and builds the console's storage side.
+# -- the check and the writes it allows -------------------------------------------------
 
-    check(cancel) -> the resolved data directory (raises storage.StorageError);
-    build(path) -> the session key, building the console's Store, users and
-    jobs (raises storage.StorageError for a refused key). Both run at most
-    one at a time (the first attempt in create_app, later ones on the retry
-    thread). Anything build() waits on must end on Startup.token (cancelled
-    when shutdown begins, before shutdown takes the build lock) and be
-    bounded (KEY_LOCK_WAIT for session.key.lock)."""
+def check_storage(settings, cancel: procs.CancelToken) -> storage.Checked:
+    """The read-only check (the check thread runs it): storage.check(), then
+    an existing session.key read and validated (no lock, no write), so a
+    damaged one refuses with the directory untouched. Raises
+    storage.StorageError, or procs.Cancelled once a stop was requested."""
+    try:
+        checked = storage.check(settings, cancel=cancel)
+    except storage.StorageError:
+        cancel.check()  # stopped meanwhile (its docker inspect cancelled): not a reason to log
+        raise
+    cancel.check()
+    storage.read_session_key(checked.path)
+    cancel.check()
+    return checked
 
-    def __init__(self, check: Check, build: Callable[[Path], str], stop: threading.Event,
-                 log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic,
-                 token: Optional[procs.CancelToken] = None) -> None:
+
+@dataclass
+class Opened:
+    """The data directory once serve's normal start wrote what it needed."""
+
+    path: Path  # the resolved directory
+    store: Store
+    secret: str  # the session key
+
+
+def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) -> Opened:
+    """The writes a passed check allows (serve's main thread, before the
+    server listens): storage.prepare() (tighten the directory, logs/) and,
+    for a missing key, session.key.lock first (bounded, cancellable; no
+    Store, so nothing else is made), prepare() and the key under the same
+    hold. Another process holding the lock refuses with nothing written. A
+    stop requested meanwhile (cancel) raises procs.Cancelled before any
+    write. Then the Store of the resolved directory (create=False: a
+    directory gone since the check is refused, never recreated) and its
+    session key. settings.data_dir becomes the resolved directory: a
+    configured link retargeted later can't split the state."""
+    cancel.check()
+    if storage.read_session_key(checked.path) is not None:
+        path = storage.prepare(checked)
+    else:
+        with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
+            cancel.check()  # a stop requested while it waited for the lock: write nothing
+            path = storage.prepare(checked)
+            if storage.read_session_key(path) is None:
+                storage.create_session_key(path)
+    cancel.check()
+    settings.data_dir = path
+    store = Store(path, create=False)  # gone since the check: refused, not recreated
+    secret = store.session_secret(timeout=KEY_LOCK_WAIT, cancel=cancel)
+    return Opened(path, store, secret)
+
+
+def failure_reason(exc: BaseException) -> str:
+    """What the log says about a failed check or start (an unexpected
+    error's text can hold paths or contents: only its type is shown)."""
+    if isinstance(exc, storage.StorageError):
+        return str(exc)
+    return f"the data directory's check failed ({type(exc).__name__})"
+
+
+# -- the check thread -----------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class First:
+    """The first check's outcome, as serve sees it."""
+
+    passed: bool
+    value: Any = None  # check()'s answer when it passed
+
+
+_FIRST, _NORMAL, _COLD = "first", "normal", "cold"
+
+
+class Checker:
+    """The single storage-check thread: it runs the first check, and in
+    cold mode carries on as the retry loop, so only one check runs at a time.
+
+    check(cancel) -> its answer (raises storage.StorageError; read-only).
+    serve: start(), then first(bound) for the outcome, then exactly one of
+    started() (normal start: the thread ends), go_cold(on_pass, delay)
+    (cold mode: retry after delay, on_pass() once a check passes, then the
+    thread ends) or stop(). A go_cold() before the first check ended (it
+    took longer than the bound) makes that check count as a retry: if it
+    passes, on_pass() at once.
+
+    token: cancelled by stop() (and by serve's early-stop handlers): a
+    check in progress (its docker inspect) ends on it."""
+
+    def __init__(self, check: Check, token: Optional[procs.CancelToken] = None,
+                 log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic) -> None:
         self._check = check
-        self._build = build
-        self._stop = stop  # the console's: set when shutdown begins
+        self._cancel = token if token is not None else procs.CancelToken()
+        self._stop = threading.Event()
         self.log = log or LineLog()
         self._clock = clock
-        self._ready = threading.Event()
-        self._attempt_lock = threading.Lock()
-        # Held while the console is built and ready published, and while
-        # shutdown sets the stop flag: one of them happens first, entirely.
-        self._build_lock = threading.Lock()
-        # token: one the caller already holds (serve's provisional signal
-        # handlers cancel it before the server runs); default: a new one.
-        self._cancel = token if token is not None else procs.CancelToken()
+        self._lock = threading.Lock()
+        self._mode = _FIRST
+        self._first: Optional[First] = None
+        self._first_done = threading.Event()
+        self._decided = threading.Event()
+        self._on_pass: Optional[Callable[[], None]] = None
+        self._delay = RETRY_FIRST
         self._thread: Optional[threading.Thread] = None
-        self.secret: Optional[str] = None
         self.reason = ""
         self._logged: Optional[str] = None
         self._logged_at = 0.0
         self.failures = 0
         self.attempts = 0
-
-    @property
-    def ready(self) -> bool:
-        return self._ready.is_set()
+        self.passed = False  # a cold-mode check passed (on_pass was called)
 
     @property
     def token(self) -> procs.CancelToken:
-        """Cancelled when shutdown begins: the check and build() end on it."""
         return self._cancel
 
-    # -- one attempt -------------------------------------------------------------
-    def attempt(self) -> bool:
-        """One check; on success the console is built, then ready is
-        published (last, so whoever sees it sees everything built)."""
-        with self._attempt_lock:
-            if self._ready.is_set():
-                return True
-            if self._stop.is_set():
-                return False
-            self.attempts += 1
-            try:
-                path = self._check(self._cancel)  # not under _build_lock: shutdown never waits for Docker
-                # Build and publish, or shutdown: never both (shutdown()).
-                with self._build_lock:
-                    if self._stop.is_set():
-                        return False  # shutdown began while the check finished: build nothing
-                    secret = self._build(path)
-                    self.secret = secret
-                    self.reason = ""
-                    self._ready.set()
-            except procs.Cancelled:
-                return False
-            except Exception as exc:  # noqa: BLE001 - never fatal: retried
-                if self._stop.is_set():
-                    return False  # shutdown cancelled it: not a reason worth logging
-                self._failed(str(exc) if isinstance(exc, storage.StorageError)
-                             else f"the data directory's check failed ({type(exc).__name__})")
-                return False
-        if self.failures:
-            self.log("controllerd: the data directory is verified; the console is ready")
-        return True
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
 
-    def _failed(self, reason: str) -> None:
+    # -- one check ---------------------------------------------------------------
+    def attempt(self) -> First:
+        """One check; a failure is logged (rate-limited), a cancelled one not."""
+        self.attempts += 1
+        try:
+            value = self._check(self._cancel)
+        except procs.Cancelled:
+            return First(False)
+        except Exception as exc:  # noqa: BLE001 - never fatal: cold mode, retried
+            if not (self._stop.is_set() or self._cancel.cancelled):
+                self.failed(failure_reason(exc))
+            return First(False)
+        self.reason = ""
+        return First(True, value)
+
+    def failed(self, reason: str) -> None:
+        """A failed check or start: logged the first time, when the reason
+        changes, and at most every LOG_EVERY seconds otherwise."""
         self.failures += 1
         self.reason = reason
         now = self._clock()
@@ -187,73 +265,104 @@ class Startup:
             self._logged, self._logged_at = reason, now
             self.log(f"controllerd: not ready (every request but /healthz gets 503): {' '.join(reason.split())}")
 
-    # -- the retry thread ------------------------------------------------------------
-    def start(self, on_ready: Callable[[], None]) -> None:
-        """At the app's startup: on_ready() now if ready, else retry in the
-        background and call on_ready() once ready (unless shutting down)."""
-        if self.ready:
-            on_ready()
-            return
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(target=self._retry, args=(on_ready,), name="storage-check", daemon=True)
-        self._thread.start()
+    # -- serve's side ------------------------------------------------------------
+    def start(self) -> None:
+        """The check thread, running the first check now."""
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="storage-check", daemon=True)
+            self._thread.start()
 
-    def _retry(self, on_ready: Callable[[], None]) -> None:
-        delay = RETRY_FIRST
+    def first(self, timeout: float, stopped: Callable[[], bool] = lambda: False, step: float = 0.05) -> Optional[First]:
+        """The first check's outcome, waited for at most timeout seconds
+        (in short steps, ending early once stopped() is true: serve's
+        early-stop flag, set by a signal handler that can't take locks);
+        None if it hasn't finished."""
+        end = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._first is not None:
+                    return self._first
+            left = end - time.monotonic()
+            if left <= 0 or stopped():
+                return None
+            self._first_done.wait(min(step, left))
+
+    def started(self) -> None:
+        """serve started normally from the first check: the thread ends."""
+        self._decide(_NORMAL)
+
+    def go_cold(self, on_pass: Callable[[], None], delay: float = RETRY_FIRST) -> None:
+        """Cold mode: retry after delay seconds (backing off), and call
+        on_pass() (from the check thread) once a check passes."""
+        self._decide(_COLD, on_pass, delay)
+
+    def _decide(self, mode: str, on_pass: Optional[Callable[[], None]] = None, delay: float = RETRY_FIRST) -> None:
+        with self._lock:
+            if self._mode == _FIRST:
+                self._mode, self._on_pass, self._delay = mode, on_pass, delay
+        self._decided.set()
+
+    def stop(self) -> None:
+        """Stop checking: a check in progress is cancelled (its docker
+        inspect stopped), the wait between checks ends. Never waits."""
+        self._cancel.cancel()
+        self._stop.set()
+        self._decided.set()
+
+    def join(self, timeout: float = JOIN_WAIT) -> None:
+        """Wait (bounded) for the check thread after stop()."""
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+
+    # -- the thread ----------------------------------------------------------------
+    def _run(self) -> None:
+        procs.block_stop_signals()  # stops go to the main thread (and survive a re-exec)
+        outcome = self.attempt()
+        with self._lock:
+            counts = self._mode == _COLD  # serve stopped waiting for it: it is a retry
+            if not counts:
+                self._first = outcome
+        self._first_done.set()
+        self._decided.wait()
+        with self._lock:
+            mode, on_pass, delay = self._mode, self._on_pass, self._delay
+        if mode != _COLD or self._stop.is_set():
+            return
+        if counts and outcome.passed:
+            self._pass(on_pass)
+            return
+        if counts:
+            delay = RETRY_FIRST
         while not self._stop.wait(delay):
-            if self.attempt():
-                if not self._stop.is_set():
-                    on_ready()
+            if self.attempt().passed:
+                self._pass(on_pass)
                 return
             delay = min(delay * 2, RETRY_MAX)
 
-    def cancel(self) -> None:
-        """Shutdown began: stop retrying and cancel a check in progress
-        (its docker inspect is stopped). Never waits."""
-        self._cancel.cancel()
-
-    def shutdown(self) -> None:
-        """cancel(), then set the stop flag under the build lock: when this
-        returns, the console was either built and published first (the
-        caller closes what was built) or is never built. Waits at most for
-        a build in progress (never for the Docker check); the cancel comes
-        first, so a build waiting on session.key.lock gives up at once
-        rather than after KEY_LOCK_WAIT."""
-        self.cancel()
-        with self._build_lock:
-            self._stop.set()
-
-    def join(self, timeout: float = JOIN_WAIT) -> None:
-        """Wait (bounded) for the retry thread after cancel()."""
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout)
+    def _pass(self, on_pass: Optional[Callable[[], None]]) -> None:
+        if self._stop.is_set():
+            return
+        self.passed = True
+        if on_pass is not None:
+            on_pass()
 
 
-class StorageGate:
-    """ASGI middleware between the browser boundary and the routes: 503 with
-    Retry-After until the startup is ready, decided before the session is
-    decoded (the session middleware, and its key, exist only once ready).
-    Then it is SessionMiddleware, configured as the console always was."""
+class ColdGate:
+    """ASGI middleware between the browser boundary and the (empty) cold
+    app: 503 with Retry-After for every request that gets this far (all
+    but GET /healthz and GET /readyz, which the boundary answers), before
+    any session is decoded: there is no session key in cold mode."""
 
-    def __init__(self, app, startup: Startup, session_options: dict) -> None:
+    def __init__(self, app) -> None:
         self.app = app
-        self.startup = startup
-        self.options = dict(session_options)
-        self._sessions: Optional[SessionMiddleware] = None
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)  # lifespan
             return
-        sessions = self._sessions
-        if sessions is None:
-            if not self.startup.ready:
-                await respond(scope, send, 503, NOT_READY_TEXT, {"Retry-After": RETRY_AFTER})
-                return
-            sessions = self._sessions = SessionMiddleware(self.app, secret_key=self.startup.secret, **self.options)
-        await sessions(scope, receive, send)
+        await respond(scope, send, 503, NOT_READY_TEXT, {"Retry-After": RETRY_AFTER})
 
 
-__all__ = ["LineLog", "NOT_READY_TEXT", "RETRY_AFTER", "Startup", "StorageGate"]
+__all__ = ["Checker", "ColdGate", "First", "LineLog", "NOT_READY_TEXT", "Opened", "RESTART_LINE", "RETRY_AFTER",
+           "check_storage", "open_storage"]

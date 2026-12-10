@@ -192,8 +192,10 @@ docstrings.
    unreachable (`DOCKER_HOST` names a socket in a bind-mounted scratch
    directory where nothing listens), the same 503s and nothing written; then
    a unix-socket forwarder to the daemon starts there (Docker coming back) and
-   within 120 s `/readyz` is 200, `set-password` works and a sign-in reaches
-   the dashboard. Last, the fixture console's own `data/` is set to the
+   within 120 s `/readyz` is 200 after the console re-exec'd itself (the
+   container's `StartedAt`, `RestartCount` and PID unchanged, the restart
+   line logged once), `set-password` works and a sign-in reaches the
+   dashboard. Last, the fixture console's own `data/` is set to the
    owner's legacy modes (locks and logs `0644`, `logs/` `0755`, no
    `cancelled-helpers/`) and the console recreated: ready, every entry's
    inode and mode and `session.key` unchanged (`jobs.json` aside, which every

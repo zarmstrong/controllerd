@@ -8,6 +8,7 @@ sleeps; every wait is bounded so a regression fails instead of hanging.
 
 import fcntl
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from conftest import FakeDocker, Upstream
+from test_readiness import lines  # noqa: F401 - fixture
 
 from controllerd import readiness, storage
 from controllerd.ops import Ops
@@ -41,79 +43,97 @@ def _release(fd: int) -> None:
 
 
 # -- 1: a held session.key.lock bounds the build, and shutdown doesn't wait on it ------------------
+# stage 3b: recovery re-execs (owner decision): the writes run on serve's
+# main thread before it listens (readiness.open_storage). Kept: the wait is
+# bounded and writes nothing; serve then runs cold and retries (after
+# RETRY_MAX: the read-only check passes at once); a stop while it waits for
+# the lock ends serve promptly with nothing written.
 
 def test_r2_1a_create_app_is_bounded_while_another_process_holds_session_key_lock(settings, monkeypatch):
     monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 0.5, raising=False)
     data = settings.data_dir
     held = _hold(data / "session.key.lock")
-    lines, made = [], {}
+    made = {}
     try:
-        maker = threading.Thread(target=lambda: made.update(
-            app=create_app(settings, start_scheduler=False, startup_log=lines.append)), daemon=True)
+        def make():
+            try:
+                create_app(settings, start_scheduler=False)
+            except storage.StorageError as exc:
+                made["error"] = exc
+
+        maker = threading.Thread(target=make, daemon=True)
         maker.start()
         maker.join(10)  # far above the 0.5 s bound: never a timing race
         assert not maker.is_alive(), "create_app blocked on session.key.lock"
-        startup = made["app"].state.startup
-        assert not startup.ready and made["app"].state.console.store is None
-        assert "session.key.lock is held by another process" in startup.reason
-        assert any("session.key.lock is held by another process" in line for line in lines), lines
+        assert "session.key.lock is held by another process" in str(made.get("error"))
         assert not (data / "session.key").exists()
         assert sorted(n for n in os.listdir(data) if n.startswith("session.key")) == ["session.key.lock"]
     finally:
         _release(held)
-    # Released: the next attempt (the retry thread's) makes the key and is ready.
-    assert startup.attempt() is True and startup.ready
+    # Released: the next start (the restarted process's) makes the key.
+    app = create_app(settings, start_scheduler=False)
     assert len((data / "session.key").read_text().strip()) == 64
-    assert made["app"].state.console.store is not None
+    assert app.state.console.store is not None
 
 
-def test_r2_1b_shutdown_during_a_build_blocked_on_session_key_lock_returns_promptly(settings, monkeypatch):
-    monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 60.0, raising=False)  # only the cancel can end it in time
+def test_r2_1a_serve_runs_cold_while_the_key_lock_is_held_and_retries_after_the_longest_wait(
+        settings, monkeypatch, lines):
+    from test_readiness import Serve, assert_cold, wait_for
+
+    monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 0.5, raising=False)
+    monkeypatch.setattr(readiness, "RETRY_FIRST", 60.0)  # the usual first retry: never in time
+    monkeypatch.setattr(readiness, "RETRY_MAX", 0.3)
     data = settings.data_dir
-    state = {"ok": False}
-
-    def check(cancel):
-        if not state["ok"]:
-            raise storage.Unverified(UNVERIFIED)
-        return storage.preflight(settings, cancel=cancel)
-
-    app = create_app(settings, start_scheduler=False, storage_check=check, startup_log=lambda line: None)
-    startup, console = app.state.startup, app.state.console
-    assert not startup.ready  # a cold outage: nothing built yet
-    state["ok"] = True
-
-    waiting = threading.Event()
-    real_flock = Store._flock
-
-    def flock(self, name, timeout, cancel=None):
-        if name == "session.key.lock":
-            waiting.set()  # about to wait for it (a cancel before the wait ends it too)
-        return real_flock(self, name, timeout, cancel)
-
-    monkeypatch.setattr(Store, "_flock", flock)
     held = _hold(data / "session.key.lock")
-    result = {}
-    builder = threading.Thread(target=lambda: result.update(ok=startup.attempt()), daemon=True)
-    stopper = threading.Thread(target=startup.shutdown, daemon=True)
+    serve = Serve(monkeypatch)
     try:
-        builder.start()
-        assert waiting.wait(10), "the build never reached session.key.lock"
-        started = time.monotonic()
-        stopper.start()
-        stopper.join(5)
-        assert not stopper.is_alive(), "shutdown waited on the build blocked on session.key.lock"
-        assert time.monotonic() - started < 5
-        builder.join(5)
-        assert not builder.is_alive() and result == {"ok": False}
+        def drive(serve):
+            port = serve.port()
+            assert_cold(port)
+            assert not (data / "session.key").exists()
+            wait_for(lambda: serve.server.restart_requested, what="the retry after RETRY_MAX")
+
+        serve.run(settings, drive)
     finally:
         _release(held)
-        stopper.join(10)
-        builder.join(10)
-    # Nothing built or published, nothing written.
-    assert not startup.ready and startup.secret is None
-    assert (console.store, console.users, console.jobs) == (None, None, None)
+    assert len(serve.execs) == 1
+    assert any("session.key.lock is held by another process" in line for line in lines), lines
+    assert sorted(n for n in os.listdir(data)) == ["session.key.lock"]  # nothing else written
+
+
+def test_r2_1b_stop_while_serve_waits_for_session_key_lock_returns_promptly(settings, monkeypatch, lines):
+    from test_readiness import Serve, wait_for
+
+    monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 60.0, raising=False)  # only the stop can end it in time
+    data = settings.data_dir
+    waiting = threading.Event()
+    real_lock = readiness.session_key_lock
+
+    def session_key_lock(*a, **kw):
+        waiting.set()  # about to wait for it (a stop before the wait ends it too)
+        return real_lock(*a, **kw)
+
+    monkeypatch.setattr(readiness, "session_key_lock", session_key_lock)
+    held = _hold(data / "session.key.lock")
+    serve = Serve(monkeypatch)
+    timing = {}
+    try:
+        def drive(serve):
+            assert waiting.wait(10), "serve never reached session.key.lock"
+            wait_for(lambda: serve.earlies, what="the early-stop handlers")
+            timing["stop"] = time.monotonic()
+            serve.earlies[0]._handle(signal.SIGTERM, None)  # what the handler does on SIGTERM
+
+        serve.run(settings, drive, timeout=30)
+        timing["end"] = time.monotonic()
+    finally:
+        _release(held)
+    assert serve.rc == 0 and serve.servers == [] and serve.execs == []
+    assert timing["end"] - timing["stop"] < 5, "serve waited on session.key.lock after the stop"
+    assert any("stopped before start" in line for line in lines), lines
     assert not (data / "session.key").exists()
     assert not [n for n in os.listdir(data) if n.startswith(".session.key")]
+    assert sorted(os.listdir(data)) == ["session.key.lock"]
 
 
 # -- 2a: pruning and creating the helper's log go through one checked logs/ descriptor -------------

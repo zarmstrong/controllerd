@@ -156,14 +156,18 @@ def damaged(settings):
 
 
 def test_r1_3_serve_refuses_a_short_key_with_nothing_written(damaged):
+    # stage 3b: recovery re-execs (owner decision): the read-only check (the
+    # check thread's, first and retried) refuses the key with nothing
+    # written, and so does building the console directly.
+    from controllerd import procs
+
     before = listing(damaged.data_dir)
-    lines = []
-    app = create_app(damaged, start_scheduler=False, startup_log=lines.append)
-    assert not app.state.startup.ready
-    assert "session.key" in app.state.startup.reason
-    assert listing(damaged.data_dir) == before
-    # The retry path takes the same order.
-    assert not app.state.startup.attempt()
+    for _ in range(2):
+        with pytest.raises(storage.StorageError, match="session.key"):
+            readiness.check_storage(damaged, procs.CancelToken())
+        assert listing(damaged.data_dir) == before
+    with pytest.raises(storage.StorageError, match="session.key"):
+        create_app(damaged, start_scheduler=False)
     assert listing(damaged.data_dir) == before
 
 
@@ -174,63 +178,53 @@ def test_r1_3_cli_serve_refuses_a_short_key_with_nothing_written(damaged, monkey
     monkeypatch.setenv("CONTROLLERD_ALLOWED_HOSTS", '["testserver"]')
     monkeypatch.setenv("CONTROLLERD_COOKIE_SECURE", "0")
     monkeypatch.setenv("CONTROLLERD_CHECK_INTERVAL", "0")
+    # stage 3b: recovery re-execs (owner decision): serve runs cold (no console built).
     seen = []
-    monkeypatch.setattr(uvicorn.Server, "run", lambda self: seen.append(self.config.app.state.startup.ready))
+    monkeypatch.setattr(uvicorn.Server, "run",
+                        lambda self: seen.append(hasattr(self.config.app.state, "console")))
     before = listing(damaged.data_dir)
     assert cli.main(["serve", "--host", "127.0.0.1", "--port", "1"]) == 0
     assert seen == [False]
     assert listing(damaged.data_dir) == before
 
 
-# -- 4: building the console and starting shutdown are mutually exclusive ---------------------------
+# -- 4: a stop while the check finishes; shutdown closes the jobs once ------------------------------
+# stage 3b: recovery re-execs (owner decision): there is no late build to
+# exclude any more. The properties kept: a stop while a cold-mode check is
+# finishing (and then passes) builds and writes nothing and requests no
+# restart; a console's shutdown closes its jobs once.
 
 class Controlled:
-    """The first check refuses (a cold outage); the next one passes only once
-    the test releases it."""
+    """A check that passes only once the test releases it."""
 
-    def __init__(self, settings, hold=True):
+    def __init__(self, settings):
         self.settings, self.calls = settings, 0
         self.entered, self.release = threading.Event(), threading.Event()
-        if not hold:
-            self.release.set()
 
     def __call__(self, cancel):
         self.calls += 1
-        if self.calls == 1:
-            raise storage.Unverified("could not verify the data directory's mount: test; try again")
         self.entered.set()
         assert self.release.wait(10)
-        return storage.preflight(self.settings)
+        return readiness.check_storage(self.settings, cancel)
 
 
-def test_r1_4_shutdown_while_the_check_finishes_builds_nothing(settings, monkeypatch):
-    monkeypatch.setattr(readiness, "RETRY_FIRST", 0.01)
-    settings.check_interval = 3600
+def test_r1_4_shutdown_while_the_check_finishes_builds_nothing(settings):
     check = Controlled(settings)
-    app = create_app(settings, storage_check=check, startup_log=lambda _l: None)
-    startup, console = app.state.startup, app.state.console
-    assert not startup.ready
-    started = []
-    startup.start(lambda: started.append("scheduler"))
+    checker = readiness.Checker(check, log=lambda _l: None)
+    restarts = []
+    checker.go_cold(lambda: restarts.append("restart"))  # cold: this check counts
+    checker.start()
     assert check.entered.wait(10)
-    console.begin_shutdown()  # while the check is still running
+    checker.stop()  # shutdown, while the check is still running
     check.release.set()  # ... which then passes
-    startup.join(10)
-    assert not startup.ready
-    assert console.store is None and console.jobs is None and console.users is None
-    assert started == []
-    assert not (settings.data_dir / "session.key").exists()
+    checker.join(10)
+    assert restarts == [] and not checker.passed
+    assert os.listdir(settings.data_dir) == []
 
 
 def test_r1_4_shutdown_after_the_build_closes_it_once(settings, monkeypatch):
-    monkeypatch.setattr(readiness, "RETRY_FIRST", 0.01)
-    check = Controlled(settings, hold=False)
-    app = create_app(settings, storage_check=check, startup_log=lambda _l: None)
-    startup, console = app.state.startup, app.state.console
-    ready = threading.Event()
-    startup.start(ready.set)
-    assert ready.wait(10)
-    assert startup.ready and console.jobs is not None
+    app = create_app(settings, start_scheduler=False)
+    console = app.state.console
     closes = []
     real = console.jobs.cancel_current
 
@@ -241,7 +235,7 @@ def test_r1_4_shutdown_after_the_build_closes_it_once(settings, monkeypatch):
     monkeypatch.setattr(console.jobs, "cancel_current", cancel_current)
     console.begin_shutdown()
     assert closes == [True]
-    startup.join(10)
+    console.stop()
 
 
 # -- 5: the resolved data directory is used for everything ------------------------------------------
@@ -255,7 +249,6 @@ def test_r1_5_settings_use_the_resolved_data_dir(settings, tmp_path):
     s = dataclasses.replace(settings, data_dir=link, ai_provider="openai", ai_model="gpt-4o-mini")
     app = create_app(s, start_scheduler=False)
     console = app.state.console
-    assert app.state.startup.ready
     link.unlink()
     link.symlink_to(real2)  # retargeted after the verification
     form = {"ai_provider": "openai", "ai_base_url": "", "ai_model": "saved-model", "ai_auto": False,

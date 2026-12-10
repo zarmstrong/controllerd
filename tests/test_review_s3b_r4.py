@@ -120,15 +120,14 @@ def test_r4_1_create_app_cancelled_while_waiting_for_the_key_lock_writes_nothing
     lock = data / "session.key.lock"
     cancel_then_release.held = _hold(lock)
     before = listing(data)
-    app = create_app(settings, start_scheduler=False, startup_log=lambda line: None,
-                     cancel=cancel_then_release.token)
+    # stage 3b: recovery re-execs (owner decision): the normal start's
+    # writes (readiness.open_storage, via create_app) end on the cancel.
+    with pytest.raises(procs.Cancelled):
+        create_app(settings, start_scheduler=False, cancel=cancel_then_release.token)
     assert cancel_then_release.released, "the forced interleaving didn't happen"
-    startup = app.state.startup
-    assert not startup.ready
     assert listing(data) == before  # mode kept, no logs/, no session.key, no temp file
     assert not (data / "session.key").exists() and not (data / "logs").exists()
     assert _free(lock), "the lock was left held after the cancel"
-    assert app.state.console.store is None
 
 
 # -- 2: without hard links, session.key appears whole (renamed into place) ---------------------------
@@ -332,8 +331,9 @@ def test_r4_3_sigterm_while_serving_ends_the_process_as_before(tmp_path):
 def test_r4_4_early_stop_returns_promptly_when_stderr_is_stuck(settings, monkeypatch):
     from controllerd import cli
 
-    app = create_app(settings, start_scheduler=False)  # the default startup log: stderr
-    assert app.state.startup.ready
+    # stage 3b: recovery re-execs (owner decision): the check thread's log
+    # (the default: stderr through readiness.LineLog).
+    checker = readiness.Checker(lambda cancel: None)
     release = threading.Event()
 
     class Stuck:
@@ -351,7 +351,7 @@ def test_r4_4_early_stop_returns_promptly_when_stderr_is_stuck(settings, monkeyp
 
     monkeypatch.setattr(sys, "stderr", Stuck())
     result = []
-    stopper = threading.Thread(target=lambda: result.append(cli._stopped_before_start(app, cli._EarlyStop())),
+    stopper = threading.Thread(target=lambda: result.append(cli._stopped_before_start(checker, cli._EarlyStop())),
                                daemon=True)
     started = time.monotonic()
     try:

@@ -325,7 +325,8 @@ class Store:
         timeout/cancel bound the wait for session.key.lock (serve's startup:
         readiness.KEY_LOCK_WAIT and its cancel token): another process
         holding it past timeout refuses with StorageError (nothing written;
-        the startup retries later), a cancel raises procs.Cancelled."""
+        serve runs cold and restarts once its check passes again), a cancel
+        raises procs.Cancelled."""
         key = storage.read_session_key(self.dir)
         if key is not None:
             return key

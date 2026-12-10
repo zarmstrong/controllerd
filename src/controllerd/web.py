@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, hashgate, images, notify, readiness, settings_page, storage, summary
+from . import __version__, engine, hashgate, images, notify, readiness, settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
@@ -32,8 +32,7 @@ from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
 from .procs import Cancelled, CancelToken
 from .proxytrust import ProxyTrust
-from .readiness import Startup, StorageGate
-from .store import Busy, Store, session_key_lock
+from .store import Busy, Store
 from .urlpolicy import commit_href, safe_href
 
 HERE = Path(__file__).resolve().parent
@@ -105,20 +104,16 @@ class Console:
     """Everything the routes share."""
 
     def __init__(self, settings: Settings, ops_factory=None, proxy_trust: Optional[ProxyTrust] = None,
-                 open_storage: bool = True) -> None:
+                 store: Optional[Store] = None) -> None:
         self.settings = settings
         # Who a login comes from (CONTROLLERD_TRUSTED_PROXIES): the raw peer,
         # or the X-Real-IP of a trusted proxy.
         self.proxy = proxy_trust or ProxyTrust(settings)
-        # The data directory's side (attach): built by create_app only once
-        # the directory is verified (readiness.Startup); until then None,
-        # and every request but /healthz and /readyz gets 503.
-        self.store: Optional[Store] = None
-        self.users: Optional[Users] = None
-        self.jobs: Optional[JobManager] = None
-        self.startup: Optional[Startup] = None
-        if open_storage:
-            self.attach(Store(settings.data_dir))
+        # store: the checked data directory's (serve: readiness.open_storage,
+        # before the server listens); default: a Store of settings.data_dir.
+        self.store = store if store is not None else Store(settings.data_dir)
+        self.users = Users(self.store)
+        self.jobs = JobManager(self.store)
         # Sign-in limits (auth.py): 5 attempts per client key, 10 per
         # username, per 15 minutes, both reserved at once before the hash.
         self.limits = LoginLimiter(ipv6_prefix=settings.login_ipv6_prefix)
@@ -129,17 +124,6 @@ class Console:
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
-
-    def attach(self, store: Store) -> None:
-        """The console's data-directory side: users and jobs (jobs.json is
-        read and rewritten here), from a Store of the checked directory."""
-        users = Users(store)
-        jobs = JobManager(store)
-        self.store, self.users, self.jobs = store, users, jobs
-
-    def start_scheduler(self, enabled: bool = True) -> None:
-        if enabled and self.settings.check_interval > 0:
-            threading.Thread(target=self.scheduler, name="scheduler", daemon=True).start()
 
     # -- shutdown --------------------------------------------------------------
     def install_shutdown_watcher(self) -> None:
@@ -354,33 +338,19 @@ class Console:
             if self._stop.wait(interval):
                 return
 
-    def _set_stop(self) -> None:
-        """The stop flag, set under the startup's build lock (cold outage):
-        once this returns, the console's storage side is either built (and
-        closed by the caller) or never will be."""
-        if self.startup is not None:
-            self.startup.shutdown()  # also cancels a storage check in progress
-        else:
-            self._stop.set()
-
     def begin_shutdown(self) -> None:
         """Stop scheduling, end log streams, refuse sign-ins waiting for a
         hash worker and cancel the running job, without waiting."""
-        self._set_stop()
+        self._stop.set()
         self.hash_gate.close()
-        if self.jobs is not None:  # None: never verified, nothing runs
-            self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
+        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
 
     @property
     def stopping(self) -> bool:
         return self._stop.is_set()
 
     def stop(self) -> None:
-        self._set_stop()
-        if self.startup is not None:
-            # A cold outage's retry: its docker inspect is stopped, and the
-            # console's storage side is never built after this.
-            self.startup.join()
+        self._stop.set()
         # Waiting sign-ins are answered; a running hash finishes on its own
         # daemon thread (scrypt can't be interrupted) and nothing waits for it.
         self.hash_gate.close()
@@ -390,8 +360,7 @@ class Console:
         # compose.yaml's stop_grace_period with uvicorn's graceful timeout).
         self.proxy.cancel()
         try:
-            if self.jobs is not None:
-                self.jobs.shutdown()
+            self.jobs.shutdown()
         finally:
             self.proxy.close()
 
@@ -408,68 +377,61 @@ def asset_version() -> str:
     return digest.hexdigest()[:12]
 
 
+def create_cold_app(settings: Settings, checker: readiness.Checker,
+                    report_log: Optional[ReportLog] = None) -> FastAPI:
+    """serve's cold mode (readiness.py): the data directory couldn't be
+    used at startup, so nothing is built and nothing written there (no
+    Store, session key, users, jobs or scheduler). GET /healthz answers 200
+    and GET /readyz 503 (the boundary), every other request 503 with
+    Retry-After (readiness.ColdGate) before any session decoding. checker
+    is the check thread already running (serve's); the lifespan's shutdown
+    stops it (its docker inspect cancelled, joined at most
+    readiness.JOIN_WAIT). Once a check passes, serve restarts itself
+    (cli.cmd_serve)."""
+    report = report_log or ReportLog()
+    gate = BodyGate()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        checker.stop()
+        # Off the event loop: the join and the flushes wait (bounded).
+        await asyncio.to_thread(checker.join)
+        await asyncio.to_thread(report.flush)
+        flush = getattr(checker.log, "flush", None)
+        if flush is not None:
+            await asyncio.to_thread(flush)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.checker = checker
+    app.state.body_gate = gate
+    app.state.report_log = report
+    app.add_middleware(readiness.ColdGate)
+    app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report, ready=lambda: False)
+    app.add_middleware(SecurityHeaders)
+    return app
+
+
 def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True,
                report_log: Optional[ReportLog] = None, proxy_trust: Optional[ProxyTrust] = None,
-               storage_check=None, startup_log=None, cancel: Optional[CancelToken] = None) -> FastAPI:
-    """storage_check(cancel) -> the resolved data directory, raising
-    storage.StorageError (default: storage.preflight); startup_log(line):
-    where the cold outage's lines go (default: stderr, never blocking).
-    cancel: the startup's token (Startup.token), so that a stop requested
-    before the server runs (cli.cmd_serve's provisional signal handlers)
-    ends the first check here; default: a new one."""
+               opened: Optional[readiness.Opened] = None, cancel: Optional[CancelToken] = None) -> FastAPI:
+    """The console, built now (serve: before the server listens, so no
+    request or shutdown can interleave with it), ready from its first
+    request. opened: the data directory serve already checked and wrote
+    (readiness.open_storage: its Store and session key); default: checked
+    and opened here, synchronously (raises storage.StorageError, Busy or,
+    once cancel is cancelled, procs.Cancelled, with the console unbuilt).
+    A console that can't use its data directory is serve's cold mode
+    instead (create_cold_app)."""
     settings = settings or Settings.from_env()
     problems = settings.serve_problems()
     if problems:
         raise ConfigError("; ".join(problems))
-    console = Console(settings, ops_factory, proxy_trust, open_storage=False)
-
-    def check(cancel: CancelToken) -> Path:
-        try:
-            checked = storage.check(settings, cancel=cancel)
-        except storage.StorageError:
-            cancel.check()  # stopped meanwhile (its docker inspect cancelled): not a reason to log
-            raise
-        cancel.check()  # a stop requested during the check: write nothing
-        # An existing session.key, read-only (no lock, no write), before
-        # prepare() writes anything: a damaged one refuses with the
-        # directory untouched.
-        if storage.read_session_key(checked.path) is not None:
-            return storage.prepare(checked)
-        # A missing one: session.key.lock first (bounded, cancellable; no
-        # Store, so nothing else is made), and only once it is held does
-        # prepare() write (tighten the directory, logs/); the key is then
-        # created under the same hold. Another process holding the lock
-        # refuses this attempt with nothing written (retried later).
-        with session_key_lock(checked.path, timeout=readiness.KEY_LOCK_WAIT, cancel=cancel):
-            cancel.check()  # a stop requested while it waited for the lock: write nothing
-            path = storage.prepare(checked)
-            if storage.read_session_key(path) is None:
-                storage.create_session_key(path)
-        return path
-
-    def build(path: Path) -> str:
-        # Only once the directory passed: the session key (an existing one
-        # as it is, a missing one generated), the Settings page's values,
-        # users and jobs. Everything uses the resolved directory from now
-        # on (the settings are shared by the routes, Ops and the Settings
-        # page): a configured link retargeted later can't split the state.
-        startup.token.check()  # a stop requested since the check passed: build nothing
-        settings.data_dir = path
-        store = Store(path, create=False)  # gone since the check: refused, not recreated
-        # check() above made a missing key already; with another
-        # storage_check, it is made here. Bounded and cancellable (another
-        # process holding session.key.lock fails this attempt, retried
-        # later; shutdown's cancel ends the wait).
-        secret = store.session_secret(timeout=readiness.KEY_LOCK_WAIT, cancel=startup.token)
-        settings.apply_saved()  # the Settings page's values (from_env applied them already)
-        console.attach(store)
-        return secret
-
-    startup = Startup(storage_check or check, build, console._stop, log=startup_log, token=cancel)
-    console.startup = startup
-    # The first check runs now, before the server listens (bounded by
-    # identity.TIMEOUT): normally the console is ready from its first request.
-    startup.attempt()
+    if opened is None:
+        token = cancel or CancelToken()
+        opened = readiness.open_storage(settings, readiness.check_storage(settings, token), token)
+    settings.apply_saved()  # the Settings page's values (from_env applied them already)
+    console = Console(settings, ops_factory, proxy_trust, store=opened.store)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
@@ -492,40 +454,29 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     async def lifespan(_app: FastAPI):
         console.proxy.open()
         console.hash_gate.open()
-        # The scheduler now, or (cold outage) once the retried storage check
-        # passed and the console is built (readiness.py).
-        startup.start(lambda: console.start_scheduler(start_scheduler))
+        if start_scheduler and settings.check_interval > 0:
+            threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
         # Off the event loop: the flushes wait (bounded) for a slow stderr.
         await asyncio.to_thread(report.flush)
         await asyncio.to_thread(console.proxy.log.flush)
-        if hasattr(startup.log, "flush"):
-            await asyncio.to_thread(startup.log.flush)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console
     app.state.body_gate = gate  # the body limits (tests shorten the timeout)
     app.state.report_log = report
-    app.state.startup = startup
-    # The session cookie, as it always was (tests/compat freezes it). Its
-    # key exists only once the data directory is verified: normally now
-    # (the first check passed), and the middleware is installed as before;
-    # in a cold outage readiness.StorageGate answers 503 until then and
-    # builds the same SessionMiddleware once ready.
-    session_options = dict(
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=opened.secret,
         session_cookie="controllerd_session",
         max_age=settings.session_max_age,
         same_site="strict",
         https_only=settings.cookie_secure,
     )
-    if startup.ready:
-        app.add_middleware(SessionMiddleware, secret_key=startup.secret, **session_options)
-    else:
-        app.add_middleware(StorageGate, startup=startup, session_options=session_options)
     # Added last = outermost: Host/Origin/body checks run before the session
     # is decoded, and every response (refusals too) gets the security headers.
-    app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report, ready=lambda: startup.ready)
+    app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report)
     app.add_middleware(SecurityHeaders)
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
@@ -583,8 +534,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     @app.get("/readyz")
     def readyz():
         # The boundary answers every GET /readyz (Host-exempt, like
-        # /healthz); this route makes the path's other methods answer as
-        # /healthz's do (405), once StorageGate lets them through.
+        # /healthz; "ready" in a console built at startup); this route makes
+        # the path's other methods answer as /healthz's do (405).
         return PlainTextResponse("ready")
 
     @app.get("/favicon.ico", include_in_schema=False)

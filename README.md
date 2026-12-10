@@ -395,9 +395,9 @@ Before a request reaches the session or any page, the console checks:
   none, as HAProxy's HTTP/1.0 health check sends), without touching the
   session, data files or Docker. `HEAD /healthz` and every other path are
   checked.
-- **`GET /readyz`** is exempt the same way: `200 ready` once the console
-  has verified its data directory and started, `503 not ready` (with
-  `Retry-After`) before that; fixed bodies, no details, no sign-in, and no
+- **`GET /readyz`** is exempt the same way: `200 ready` from a console that
+  verified its data directory and started, `503 not ready` (with
+  `Retry-After`) from one in a cold outage (see "Data directory checks"); fixed bodies, no details, no sign-in, and no
   Docker call or file access per request (see "Data directory checks").
   `HEAD /readyz` and other paths are checked.
 - **Request bodies** of state-changing requests: at most 16 KiB (`413`; a
@@ -945,8 +945,9 @@ and `serve`. `--help` and `--version` need nothing.
   everyone out. Only a missing key is generated (after the checks, created
   exclusively, so two processes starting at once end with one key).
   `serve` waits for `session.key.lock` (another process making the key) at
-  most 5 seconds; past that the attempt fails like any other startup check
-  (not ready, retried in the background).
+  most 5 seconds; past that the start fails like any other startup check
+  (a cold outage, below; its first retry waits 30 s, since the read-only
+  check passes at once).
 - **The self-update helper's log.** Before launching the helper, the console
   prunes old `logs/self-update-*.log` files and creates the new log through
   one descriptor of `logs/`, opened without following a link (a `logs/`
@@ -966,21 +967,41 @@ What a refusal means:
 | CLI | exit `2`, a named reason | The directory is missing, unsafe, on the wrong kind of mount, or an entry in it is (the message says which and how to fix it). Nothing was written. |
 | `serve` | `/healthz` 200, `/readyz` 503, every other request `503` with `Retry-After` | Any of the above at startup (a cold outage). |
 
-**Cold outage.** When `serve` can't verify the data directory at startup
-(Docker not answering, the identity unverified, the wrong mount, a failing
-filesystem check or a damaged `session.key`), it still answers `GET
-/healthz` with `200 ok` (so a reverse proxy keeps routing to it), `GET
-/readyz` with `503 not ready`, and every other request with `503` and
-`Retry-After: 5`, before any session cookie is read. It writes nothing to
-the data directory, creates no session key, reads no users, starts no
-scheduler, takes no run lock and runs no git or Compose. It logs why to
-stderr (the first time, when the reason changes, and every 5 minutes
-otherwise) and retries in the background, every 2 s at first and backing
-off to every 30 s. Once a check passes it opens the data directory, starts
-the scheduler and only then reports ready. A Docker outage after that
-doesn't take readiness back. Normally the first check passes before the
-server starts listening, and nothing differs from a console without these
-checks.
+**Normal start.** `serve` runs the read-only check first, before it
+listens. Normally it passes within a second: `serve` then writes what it
+needs (a missing `session.key`, `logs/`), builds the console (users, jobs,
+the scheduler) and starts listening, ready from its first request. Nothing
+differs from a console without these checks, and nothing re-checks later: a
+Docker outage after a normal start changes nothing. `serve` waits for that
+first check at most 17 s (the `docker inspect`'s 5 s, its 10 s kill grace
+and a little more); a check that takes longer (a stalled filesystem) goes
+on in the background while `serve` starts in a cold outage.
+
+**Cold outage.** When the first check fails (Docker not answering, the
+identity unverified, the wrong mount, a failing filesystem check or a
+damaged `session.key`), takes too long, or the writes after it fail,
+`serve` starts without its console: it answers `GET /healthz` with `200 ok`
+(so a reverse proxy keeps routing to it), `GET /readyz` with `503 not
+ready`, and every other request with `503` and `Retry-After: 5`, before any
+session cookie is read. It writes nothing to the data directory, creates no
+session key, reads no users, starts no scheduler, takes no run lock and
+runs no git or Compose. It logs why to stderr (the first time, when the
+reason changes, and every 5 minutes otherwise) and re-runs the read-only
+check in the background, one at a time, every 2 s at first and backing off
+to every 30 s.
+
+**Recovery restarts the console.** Once a check passes, the console
+restarts itself: it stops listening (an ordinary graceful shutdown), logs
+`controllerd: storage verified; restarting the console to start normally`
+and re-executes the same command (same container, same PID, a fresh
+interpreter), which then starts the normal way. Nothing is built inside the
+cold process. The restart takes a second or two, during which nothing
+listens on the port, `/healthz` included; HAProxy's default health check
+(`fall 3` every 2 s) rides it out, and Docker sees no restart. A
+`SIGTERM`/`SIGINT` always wins: a stop at any point of a cold outage, the
+restart included, ends `serve` as it would without the restart, and the
+console never re-executes after a stop. If the check fails again in the
+restarted console, it goes back to a cold outage with its own back-off.
 
 **Readiness vs health.** `/healthz` is a constant `200` (liveness: the
 owner's HAProxy checks it and must keep routing). `/readyz` says whether the

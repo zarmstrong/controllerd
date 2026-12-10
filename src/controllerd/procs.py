@@ -378,6 +378,24 @@ def _await_reap(proc: subprocess.Popen) -> None:
             time.sleep(0.05)
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+def block_stop_signals() -> None:
+    """In a helper thread, at its start: SIGTERM/SIGINT are never delivered
+    to it. Python runs signal handlers on the main thread anyway, so this
+    changes nothing for them, except that the kernel no longer hands a stop
+    to this thread: once the main thread blocks them too (serve's re-exec,
+    cli._restart), a stop stays pending (seen there, or carried across the
+    exec) instead of being taken by a helper thread and lost with it."""
+    if threading.current_thread() is threading.main_thread():
+        return
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    except (AttributeError, OSError, ValueError):  # no pthread_sigmask (not POSIX)
+        pass
+
+
 class CancelToken:
     """Shared between a job and the commands it runs, so cancel() can stop them."""
 

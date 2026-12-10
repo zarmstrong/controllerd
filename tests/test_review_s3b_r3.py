@@ -139,23 +139,29 @@ def test_r3_4_a_held_key_lock_refuses_before_prepare_writes(settings, monkeypatc
     made = {}
     try:
         before = listing(data)
-        maker = threading.Thread(target=lambda: made.update(
-            app=create_app(settings, start_scheduler=False, startup_log=lambda line: None)), daemon=True)
+
+        def make():
+            try:
+                create_app(settings, start_scheduler=False)
+            except storage.StorageError as exc:
+                made["error"] = exc
+
+        maker = threading.Thread(target=make, daemon=True)
         maker.start()
         maker.join(10)  # far above the 0.5 s bound
         assert not maker.is_alive(), "create_app blocked on session.key.lock"
-        startup = made["app"].state.startup
-        assert not startup.ready
-        assert "session.key.lock is held by another process" in startup.reason
+        assert "session.key.lock is held by another process" in str(made.get("error"))
         assert listing(data) == before  # not tightened, no logs/, no key, no temp file
     finally:
         _release(held)
-    # Released: a retry tightens the directory, makes logs/ and the key.
-    assert startup.attempt() is True and startup.ready
+    # stage 3b: recovery re-execs (owner decision): no retry in this
+    # process; released, the next start (a restarted serve's) tightens the
+    # directory, makes logs/ and the key.
+    app = create_app(settings, start_scheduler=False)
     assert os.stat(data).st_mode & 0o777 == 0o700
     assert (data / "logs").is_dir()
     assert len((data / "session.key").read_text().strip()) == 64
-    assert made["app"].state.console.store is not None
+    assert app.state.console.store is not None
 
 
 # -- 5: storage without hard links still gets a session key ------------------------------------------

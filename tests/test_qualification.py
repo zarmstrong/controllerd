@@ -2384,50 +2384,80 @@ def test_unix_forwarder_without_a_daemon_closes_the_connection(tmp_path, monkeyp
 
 def test_readiness_probes_against_the_real_console(settings, monkeypatch):
     """expect_not_ready/expect_ready against a real uvicorn serving the
-    console in a cold outage, then once its storage check passes."""
+    console in a cold outage, then a console started normally (stage 3b:
+    recovery re-execs (owner decision): the cold process itself never turns
+    ready, its restarted self starts normally)."""
     import dataclasses
 
     import uvicorn
 
     from controllerd import readiness, storage
-    from controllerd.web import create_app
+    from controllerd.web import create_app, create_cold_app
 
-    monkeypatch.setattr(readiness, "RETRY_FIRST", 0.05)
-    monkeypatch.setattr(readiness, "RETRY_MAX", 0.1)
     s = dataclasses.replace(settings, allowed_hosts=[scenarios.HOST_HEADER])
-    ok = threading.Event()
 
     def check(cancel):
-        if not ok.is_set():
-            raise storage.Unverified("could not verify the data directory's mount: test; try again when Docker answers")
-        return storage.preflight(s, cancel=cancel)
+        raise storage.Unverified("could not verify the data directory's mount: test; try again when Docker answers")
 
-    app = create_app(s, start_scheduler=False, storage_check=check, startup_log=lambda line: None)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, proxy_headers=False, access_log=False,
-                                           log_level="warning", timeout_graceful_shutdown=5))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    try:
+    def serving(app):
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, proxy_headers=False, access_log=False,
+                                               log_level="warning", timeout_graceful_shutdown=5))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
         end = time.monotonic() + 20
         while not server.started:
             assert thread.is_alive() and time.monotonic() < end
             time.sleep(0.02)
-        port = server.servers[0].sockets[0].getsockname()[1]
+        return server, thread, server.servers[0].sockets[0].getsockname()[1]
+
+    checker = readiness.Checker(check, log=lambda line: None)
+    checker.start()
+    assert checker.first(10) == readiness.First(False)
+    server, thread, port = serving(create_cold_app(s, checker))
+    try:
         assert "/readyz 503" in scenarios.expect_not_ready("127.0.0.1", port, "cold")
         with pytest.raises(errors.ScenarioFailed):
             scenarios.expect_ready("127.0.0.1", port, "cold")
-        ok.set()
-        end = time.monotonic() + 10
-        while True:
-            try:
-                assert scenarios.expect_ready("127.0.0.1", port, "warm") == "warm ready"
-                break
-            except errors.ScenarioFailed:
-                assert time.monotonic() < end
-                time.sleep(0.05)
+    finally:
+        server.should_exit = True
+        thread.join(15)
+    assert not thread.is_alive()
+    server, thread, port = serving(create_app(s, start_scheduler=False))
+    try:
+        assert scenarios.expect_ready("127.0.0.1", port, "warm") == "warm ready"
         with pytest.raises(errors.ScenarioFailed):
             scenarios.expect_not_ready("127.0.0.1", port, "warm")
     finally:
         server.should_exit = True
         thread.join(15)
     assert not thread.is_alive()
+
+
+def test_restart_line_matches_the_consoles():
+    from controllerd import readiness
+
+    assert scenarios.RESTART_LINE == readiness.RESTART_LINE
+
+
+def test_run_state_and_its_changes():
+    info = {"Id": "c" * 64, "RestartCount": 0,
+            "State": {"Status": "running", "Running": True, "StartedAt": "2026-12-10T10:00:00.1Z",
+                      "FinishedAt": "0001-01-01T00:00:00Z", "ExitCode": 0, "Pid": 4242, "Health": {"x": 1}}}
+    state = scenarios.run_state(info)
+    assert state == {"Status": "running", "Running": True, "StartedAt": "2026-12-10T10:00:00.1Z",
+                     "FinishedAt": "0001-01-01T00:00:00Z", "ExitCode": 0, "Pid": 4242, "RestartCount": 0}
+    assert scenarios.run_state_changes(state, dict(state)) == []  # re-exec'd in place
+    restarted = scenarios.run_state({**info, "RestartCount": 1,
+                                     "State": {**info["State"], "StartedAt": "2026-12-10T10:01:00Z", "Pid": 5000}})
+    assert scenarios.run_state_changes(state, restarted) == [
+        "Pid: 4242 -> 5000", "RestartCount: 0 -> 1",
+        "StartedAt: '2026-12-10T10:00:00.1Z' -> '2026-12-10T10:01:00Z'"]
+    assert scenarios.run_state_changes(state, scenarios.run_state({})) != []  # a failed inspect: not "unchanged"
+
+
+def test_count_lines():
+    line = scenarios.RESTART_LINE
+    logs = f"INFO: x\n{line}\nINFO: Started server process [1]\n"
+    assert scenarios.count_lines(logs, line) == 1
+    assert scenarios.count_lines(logs + line + "\n", line) == 2
+    assert scenarios.count_lines("", line) == 0

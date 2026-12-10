@@ -44,7 +44,9 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   assigns), the environment probe that reads the helper's real environment
   back before a self-update, and the private names it gets the compose settings under
   (shared by `ops.py`, `composeenv.py` and `config.py`; stdlib only)
-- `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
+- `src/controllerd/web.py` (`create_app`: the console, built before the
+  server listens; `create_cold_app`: the cold outage's app, which builds
+  nothing), `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `proxytrust.py` (which client a sign-in comes from:
   `CONTROLLERD_TRUSTED_PROXIES`, compose selectors resolved per decision in
   one bounded Docker batch), `jobs.py`, `auth.py` (users and the sign-in
@@ -64,9 +66,14 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   dirs 0700; locks opened in place; in a container on a bind/volume mount,
   through the verified identity; the session key's rules; stdlib only).
   `store.py` opens every data file through it
-- `src/controllerd/readiness.py`: `serve`'s startup check, cold outage
-  (503 + Retry-After for all but `/healthz`/`/readyz`, nothing written, a
-  bounded background retry) and readiness (serve only)
+- `src/controllerd/readiness.py`: `serve`'s startup (serve only): the
+  read-only storage check on its one check thread (`Checker`, the first
+  check waited for at most `FIRST_CHECK_WAIT`), the writes a passed check
+  allows (`open_storage`, on the main thread before listening), and the
+  cold outage (`ColdGate`: 503 + Retry-After for all but
+  `/healthz`/`/readyz`, nothing built or written, the check retried). A
+  passing cold check restarts the console: `cli.cmd_serve` re-execs itself
+  (`cli._restart`), never after a stop
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings
   saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
