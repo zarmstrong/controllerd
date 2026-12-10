@@ -781,7 +781,8 @@ def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
             # The writes and the console, here on the main thread, before
             # the server listens: nothing can interleave with them.
             try:
-                app = create_app(settings, opened=readiness.open_storage(settings, first.value, early.token))
+                app = create_app(settings, opened=readiness.open_storage(settings, first.value, early.token),
+                                 cancel=early.token)
             except procs.Cancelled:
                 return _stopped_before_start(checker, early)
             except Exception as exc:  # noqa: BLE001 - cold mode, retried

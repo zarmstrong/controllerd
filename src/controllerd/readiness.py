@@ -201,6 +201,7 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
     existing = storage.read_session_key(checked.path)
     cancel.check()
     if existing is not None:
+        storage.still_checked(checked)  # replaced while the key was read (through its open file)
         path = storage.prepare(checked)
     else:
         with session_key_lock(checked.path, timeout=KEY_LOCK_WAIT, cancel=cancel):
@@ -214,7 +215,7 @@ def open_storage(settings, checked: storage.Checked, cancel: procs.CancelToken) 
                 storage.create_session_key(path)
     cancel.check()
     settings.data_dir = path
-    store = Store(path, create=False)  # gone since the check: refused, not recreated
+    store = Store(path, create=False, ident=checked.ident)  # gone since the check: refused, not recreated
     secret = store.session_secret(timeout=KEY_LOCK_WAIT, cancel=cancel)
     return Opened(path, store, secret)
 

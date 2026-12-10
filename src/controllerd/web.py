@@ -431,6 +431,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         token = cancel or CancelToken()
         opened = readiness.open_storage(settings, readiness.check_storage(settings, token), token)
     settings.apply_saved()  # the Settings page's values (from_env applied them already)
+    if cancel is not None:
+        cancel.check()  # a stop during that read: no console (its JobManager writes jobs.json)
     console = Console(settings, ops_factory, proxy_trust, store=opened.store)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime

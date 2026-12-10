@@ -399,3 +399,57 @@ def test_r18_2_a_stop_during_the_key_lookups_writes_nothing(settings, tmp_path, 
         assert not (data / "session.key").exists(), when
         if when == "first":
             assert os.listdir(data) == []  # not even session.key.lock
+
+
+def test_r19_1_a_data_dir_replaced_during_the_key_read_is_refused(settings, tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+
+    data = tmp_path / "d19"
+    data.mkdir(mode=0o700)
+    (data / "session.key").write_text("k" * 64 + "\n")
+    os.chmod(data / "session.key", 0o600)
+    checked = storage.inspect_dir(data)
+    real_read = storage.read_session_key
+
+    swapped = []
+
+    def read(path):
+        value = real_read(path)  # read through its open file...
+        if not swapped:
+            swapped.append(1)
+            os.rename(data, tmp_path / "moved19")  # ...while a restore swaps the directory
+            data.mkdir(mode=0o700)
+        return value
+
+    monkeypatch.setattr(storage, "read_session_key", read)
+    with pytest.raises(storage.StorageError, match="replaced"):
+        readiness.open_storage(settings, checked, procs.CancelToken())
+    assert os.listdir(data) == []  # no logs/, no new key: never started over with empty state
+
+
+def test_r19_2_a_stop_during_the_settings_read_builds_no_console(settings, tmp_path, monkeypatch):
+    import os
+
+    import pytest
+
+    from controllerd import storage
+    from controllerd.web import create_app
+
+    data = tmp_path / "d19b"
+    data.mkdir(mode=0o700)
+    token = procs.CancelToken()
+    opened = readiness.open_storage(settings, storage.inspect_dir(data), token)
+    real_apply = type(settings).apply_saved
+
+    def apply_saved(self):
+        real_apply(self)
+        token.cancel()  # SIGTERM while data/settings.json was being read
+
+    monkeypatch.setattr(type(settings), "apply_saved", apply_saved)
+    with pytest.raises(procs.Cancelled):
+        create_app(settings, opened=opened, cancel=token)
+    assert "jobs.json" not in os.listdir(data)

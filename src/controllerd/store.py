@@ -18,7 +18,7 @@ import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Tuple
 
 from . import storage
 
@@ -111,7 +111,7 @@ def session_key_lock(data_dir, timeout: Optional[float] = None, cancel=None) -> 
 
 
 class Store:
-    def __init__(self, data_dir: Path, create: bool = True) -> None:
+    def __init__(self, data_dir: Path, create: bool = True, ident: Tuple[int, int] = (0, 0)) -> None:
         self.dir = Path(data_dir)
         self.logs = self.dir / "logs"
         # The entry points refuse a missing data directory before a Store
@@ -129,6 +129,9 @@ class Store:
             except FileNotFoundError:
                 raise storage.StorageError(storage.missing_message(str(self.dir))) from None
             storage.check_stat(st, f"the data directory {self.dir}", storage.DIR)
+            if ident != (0, 0) and (st.st_dev, st.st_ino) != ident:
+                raise storage.StorageError(f"the data directory {self.dir} was replaced since it was checked "
+                                           "(another directory is there now)")
             if stat.S_IMODE(st.st_mode) & 0o077:
                 raise storage.StorageError(f"the data directory {self.dir} is no longer private "
                                            f"(mode {stat.S_IMODE(st.st_mode):04o}) since it was checked")
