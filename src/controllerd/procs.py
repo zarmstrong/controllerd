@@ -437,14 +437,22 @@ class CancelToken:
         # (thread, proc) of each stop started by cancel(), for wait_stopped().
         self._stops: list = []
         self.grace = grace
+        self._requested = False  # request(): seen by check() at once
 
     @property
     def cancelled(self) -> bool:
-        return self._event.is_set()
+        return self._requested or self._event.is_set()
 
     def check(self) -> None:
-        if self._event.is_set():
+        if self._requested or self._event.is_set():
             raise Cancelled()
+
+    def request(self) -> None:
+        """Mark the token cancelled for check() and cancelled, at once and
+        signal-safely (one attribute store, no lock): a signal handler calls
+        this, then has cancel() (which takes locks and stops commands) run
+        on another thread. Code that checks in between sees the stop."""
+        self._requested = True
 
     def wait(self, timeout: float) -> bool:
         """Pause up to timeout seconds, ending at once on cancel(); True if cancelled."""

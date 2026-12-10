@@ -553,6 +553,9 @@ class _EarlyStop:
             signal.raise_signal(signum)
             return
         self.requested = True
+        # Seen by the startup's cancel checks at once, before the watcher
+        # thread below gets to run cancel() (which stops the docker inspect).
+        self.token.request()
         server = self._server
         if server is not None:
             server.should_exit = True

@@ -510,3 +510,22 @@ def test_r20_2_a_stop_during_the_dir_recheck_prevents_prepare(settings, tmp_path
         monkeypatch.undo()
         assert stat_mod.S_IMODE(os.stat(data).st_mode) == 0o755, keyed
         assert not (data / "logs").exists(), keyed
+
+
+def test_r21_1_a_recorded_stop_is_seen_by_cancel_checks_before_the_watcher_runs():
+    import os
+    import signal
+
+    import pytest
+
+    early = cli._EarlyStop()
+    early.install()
+    try:
+        w, early._w = early._w, -1  # the watcher never hears of it: the worst scheduling
+        os.kill(os.getpid(), signal.SIGTERM)  # handled on this (main) thread
+        assert early.requested
+        with pytest.raises(procs.Cancelled):
+            early.token.check()  # open_storage's checks between writes
+        early._w = w
+    finally:
+        early.restore()
