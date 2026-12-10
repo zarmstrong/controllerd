@@ -335,3 +335,9 @@ def test_console_answers_json_for_odd_lists(client, api):
     api.pages[""] = b"[" * 100000 + b"]" * 100000
     r = load(client)
     assert r.status_code == 502 and "isn't JSON" in r.json()["error"]
+
+
+def test_an_api_error_with_a_lone_surrogate_is_still_json(client, api):
+    api.status, api.pages[""] = 401, b'{"error": {"message": "bad \\ud800 key"}}'
+    r = load(client)
+    assert r.status_code == 502 and "HTTP 401: bad ? key" in r.json()["error"]

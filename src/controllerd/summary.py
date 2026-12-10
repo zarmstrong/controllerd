@@ -506,7 +506,10 @@ def _api_error(body: bytes, settings: Settings) -> str:
     message = err.get("message") if isinstance(err, dict) else (err if isinstance(err, str) else "")
     if not message:
         return ""
-    message = " ".join(_scrub(str(message), settings).split())
+    # Lone surrogates (valid JSON, invalid UTF-8) become "?": the message is
+    # sent on as JSON and stored, which both need real UTF-8.
+    message = str(message).encode("utf-8", "replace").decode("utf-8")
+    message = " ".join(_scrub(message, settings).split())
     # Some APIs echo part of a wrong key ("sk-abc***xyz"): drop anything key-like.
     message = re.sub(r"\b(?:sk|key)[-_][A-Za-z0-9*_\-]{6,}", "<key>", message)
     return ": " + _clip(message, 160)
