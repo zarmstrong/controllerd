@@ -600,7 +600,9 @@ def create_session_key(directory: PathLike) -> str:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, FILE_MODE, dir_fd=dfd)
         try:
             try:
-                os.fchmod(fd, FILE_MODE)
+                # Verified, not just requested: a filesystem that ignores
+                # chmod (CIFS file_mode=0644) must not get a readable key.
+                _make_private(fd, "a new session.key")
                 _write_all(fd, data)
                 os.fsync(fd)
             finally:

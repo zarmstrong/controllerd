@@ -36,3 +36,13 @@ def test_r5_1_atomic_write_refuses_when_chmod_is_ignored(tmp_path, monkeypatch):
         store.atomic_write(target, "{}")
     assert not target.exists()
     assert [p for p in tmp_path.iterdir()] == []  # no temp file left
+
+
+def test_r6_3_session_key_refused_when_chmod_is_ignored(tmp_path, monkeypatch):
+    # Round 6: the session key's own create path (a sibling of round 5's).
+    real = os.fchmod
+    monkeypatch.setattr(os, "fchmod", lambda fd, mode: real(fd, 0o644))
+    with pytest.raises(OSError):
+        storage.create_session_key(tmp_path)
+    assert not (tmp_path / "session.key").exists()
+    assert [p for p in tmp_path.iterdir()] == []  # no temp file left
