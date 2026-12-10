@@ -1139,29 +1139,45 @@ class Ops:
         env_args = self._helper_env_args()
         self._verify_helper_env(image, env_args, name)
         logs = self.store.logs  # the data directory as checked (resolved once)
-        for old in sorted(logs.glob("self-update-*.log"))[:-(SELF_UPDATE_LOGS - 1)]:
-            old.unlink(missing_ok=True)
-        logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
-        # The commit the automatic action validated (passed in: by now, say
-        # after update-all built the other repos, HEAD may have moved).
-        expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
-        if require_clean:
-            now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
-            if not expected or now != expected:
-                self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
-                return False
-        # The helper's shell opens its log with `>` (HELPER_SCRIPT), which
-        # follows a link and uses the umask: the console creates it first,
-        # empty, 0600 and exclusively, so `>` only truncates that file.
+        # Pruning and creating the log go through one descriptor of logs/
+        # (opened without following a link, checked as every entry): a logs/
+        # replaced by a link since the startup check refuses here, before
+        # anything is removed or created anywhere.
         try:
-            self.store.create_log(os.path.basename(logfile))
-        except FileExistsError:
-            self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
-                     "Remove it and try again")
+            logs_fd = self.store.open_logs()
+        except OSError as exc:  # StorageError included: a link, not ours, ...
+            self.log(f"Cannot use the data directory's logs/ ({exc}); not launching the self-update")
             return False
-        except OSError as exc:
-            self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
-            return False
+        try:
+            # The last SELF_UPDATE_LOGS - 1 old logs stay (the new one makes SELF_UPDATE_LOGS).
+            Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1)
+            logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
+            # The commit the automatic action validated (passed in: by now, say
+            # after update-all built the other repos, HEAD may have moved).
+            expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
+            if require_clean:
+                now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
+                if not expected or now != expected:
+                    self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
+                    return False
+            # The console creates the helper's log first, empty, 0600 and
+            # exclusively (never through a link), in the logs/ it pruned.
+            # The helper's shell then reopens it by path with `>`
+            # (HELPER_SCRIPT, which follows a link and is pinned by the
+            # helper contract): someone who can already write the data
+            # directory (0700, this user's) could swap it in between. That
+            # residual window is documented (README, "Data directory checks").
+            try:
+                self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
+            except FileExistsError:
+                self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
+                         "Remove it and try again")
+                return False
+            except OSError as exc:
+                self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
+                return False
+        finally:
+            os.close(logs_fd)
         args = [
             *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",

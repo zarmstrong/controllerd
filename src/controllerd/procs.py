@@ -397,6 +397,10 @@ class CancelToken:
         if self._event.is_set():
             raise Cancelled()
 
+    def wait(self, timeout: float) -> bool:
+        """Pause up to timeout seconds, ending at once on cancel(); True if cancelled."""
+        return self._event.wait(timeout)
+
     def attach(self, proc: subprocess.Popen) -> None:
         with self._lock:
             self._procs.add(proc)

@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from conftest import CHILD_PYTHONPATH
 
 from controllerd import cli
 from controllerd.config import ConfigError, Settings
@@ -184,7 +185,7 @@ def test_deeply_nested_json_list_cli_exits_2_with_one_line(tmp_path):
     env = {k: v for k, v in os.environ.items() if not k.startswith("CONTROLLERD_")}
     env_file = tmp_path / "deep.env"  # too long for an environment variable (128 KiB)
     env_file.write_text("CONTROLLERD_ALLOWED_HOSTS=" + "[" * 100_000 + "]" * 100_000 + "\n")
-    env.update(PYTHONPATH=SRC, CONTROLLERD_ENV_FILE=str(env_file))
+    env.update(PYTHONPATH=CHILD_PYTHONPATH, CONTROLLERD_ENV_FILE=str(env_file))
     res = subprocess.run([sys.executable, "-m", "controllerd", "status"], env=env, capture_output=True, text=True,
                          timeout=60)
     assert res.returncode == 2
@@ -401,7 +402,7 @@ def test_cli_config_error_in_a_real_process(tmp_path):
     import os
 
     env = {k: v for k, v in os.environ.items()}
-    env.update(PYTHONPATH=SRC, CONTROLLERD_FETCH_TIMEOUT=SECRET)
+    env.update(PYTHONPATH=CHILD_PYTHONPATH, CONTROLLERD_FETCH_TIMEOUT=SECRET)
     res = subprocess.run([sys.executable, "-m", "controllerd", "set-password"], env=env, capture_output=True,
                          text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert res.returncode == 2

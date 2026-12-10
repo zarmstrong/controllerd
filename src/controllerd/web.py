@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, hashgate, images, notify, settings_page, storage, summary
+from . import __version__, engine, hashgate, images, notify, readiness, settings_page, storage, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
@@ -436,7 +436,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # page): a configured link retargeted later can't split the state.
         settings.data_dir = path
         store = Store(path)
-        secret = store.session_secret()
+        # Bounded and cancellable (another process holding session.key.lock
+        # fails this attempt, retried later; shutdown's cancel ends the wait).
+        secret = store.session_secret(timeout=readiness.KEY_LOCK_WAIT, cancel=startup.token)
         settings.apply_saved()  # the Settings page's values (from_env applied them already)
         console.attach(store)
         return secret

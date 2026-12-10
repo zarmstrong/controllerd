@@ -26,6 +26,10 @@ Event, its docker inspect is cancelled) and stops nothing that was never
 built. Building the console (and publishing ready) and the start of
 shutdown are mutually exclusive (Startup.shutdown): a check that passes as
 shutdown begins builds nothing, and a console built just before is closed.
+Building waits for session.key.lock (a missing key being made) at most
+KEY_LOCK_WAIT seconds and stops at once on shutdown's cancel (Startup.token),
+so neither the first attempt in create_app nor shutdown can hang on another
+process holding it.
 """
 
 from __future__ import annotations
@@ -49,6 +53,11 @@ NOT_READY_TEXT = "controllerd is starting: it can't use its data directory yet. 
 # How long shutdown waits for a retry in progress: its docker inspect is
 # cancelled (SIGTERM, SIGKILL after procs.GRACE) and reaped.
 JOIN_WAIT = procs.GRACE + 2.0
+# How long building the console waits for session.key.lock (another process
+# creating the key): past it the attempt fails like any other (not ready,
+# retried later), and shutdown's cancel ends the wait at once, so neither
+# create_app nor shutdown (which takes the build lock) waits longer.
+KEY_LOCK_WAIT = 5.0
 
 Check = Callable[[procs.CancelToken], Path]
 
@@ -99,7 +108,9 @@ class Startup:
     build(path) -> the session key, building the console's Store, users and
     jobs (raises storage.StorageError for a refused key). Both run at most
     one at a time (the first attempt in create_app, later ones on the retry
-    thread)."""
+    thread). Anything build() waits on must end on Startup.token (cancelled
+    when shutdown begins, before shutdown takes the build lock) and be
+    bounded (KEY_LOCK_WAIT for session.key.lock)."""
 
     def __init__(self, check: Check, build: Callable[[Path], str], stop: threading.Event,
                  log: Optional[Callable[[str], None]] = None, clock: Callable[[], float] = time.monotonic) -> None:
@@ -125,6 +136,11 @@ class Startup:
     @property
     def ready(self) -> bool:
         return self._ready.is_set()
+
+    @property
+    def token(self) -> procs.CancelToken:
+        """Cancelled when shutdown begins: the check and build() end on it."""
+        return self._cancel
 
     # -- one attempt -------------------------------------------------------------
     def attempt(self) -> bool:
@@ -196,7 +212,9 @@ class Startup:
         """cancel(), then set the stop flag under the build lock: when this
         returns, the console was either built and published first (the
         caller closes what was built) or is never built. Waits at most for
-        a build in progress (never for the Docker check)."""
+        a build in progress (never for the Docker check); the cancel comes
+        first, so a build waiting on session.key.lock gives up at once
+        rather than after KEY_LOCK_WAIT."""
         self.cancel()
         with self._build_lock:
             self._stop.set()

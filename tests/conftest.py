@@ -14,6 +14,14 @@ FAKES = Path(__file__).parent / "fakes"
 if FAKES.is_dir():  # tests/fakes: fake_docker (some tests copy this file elsewhere)
     sys.path.insert(0, str(FAKES))
 
+# A controllerd child process (`python -m controllerd`, a `-c` script running
+# cli.main or serve) gets PYTHONPATH=CHILD_PYTHONPATH: the bare suite's site
+# guard (tests/bare/guard/sitecustomize.py) first, so its storage preflight
+# sees the host as outside a container (the monkeypatched read_local below
+# doesn't reach children) whatever the machine running the suite is.
+CHILD_GUARD = Path(__file__).parent / "bare" / "guard"
+CHILD_PYTHONPATH = os.pathsep.join([str(CHILD_GUARD), str(Path(__file__).resolve().parents[1] / "src")])
+
 # Hermetic tests (AGENTS.md, "Tests and real Docker"): every test runs with a
 # sanitized environment, a `docker` on PATH that refuses and reports any call,
 # no connections beyond loopback and sockets under the pytest temp root, and

@@ -11,8 +11,10 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import json
 import os
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -91,7 +93,12 @@ class Store:
                         raise Busy("another controllerd run is in progress") from None
                     if cancel is not None:
                         cancel.check()
-                    time.sleep(0.25)
+                    pause = 0.25 if deadline is None else max(0.0, min(0.25, deadline - time.monotonic()))
+                    wait = getattr(cancel, "wait", None)
+                    if wait is not None:
+                        wait(pause)  # a cancel ends the pause at once (checked above next round)
+                    else:
+                        time.sleep(pause)
             yield
         finally:
             os.close(fd)
@@ -111,16 +118,40 @@ class Store:
         finally:
             os.close(dfd)
 
-    def create_log(self, name: str) -> None:
+    def open_logs(self) -> int:
+        """The checked descriptor of logs/ (made if missing; never through a
+        link, this user's and private, as every entry). The caller closes it."""
+        return storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+
+    def create_log(self, name: str, dir_fd: Optional[int] = None) -> None:
         """Create logs/<name> empty, mode 0600 whatever the umask, exclusively:
         FileExistsError if the name holds anything (a file, a link), which is
-        left as it is."""
-        dfd = storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+        left as it is. dir_fd: logs/ as already opened (open_logs), so the
+        file lands in the directory the caller checked and listed."""
+        dfd = self.open_logs() if dir_fd is None else dir_fd
         try:
             name = os.path.basename(name)
             os.close(storage.create_file(name, f"logs/{name} in the data directory", dfd))
         finally:
-            os.close(dfd)
+            if dir_fd is None:
+                os.close(dfd)
+
+    @staticmethod
+    def prune_logs(dir_fd: int, pattern: str, keep: int) -> None:
+        """Remove all but the last `keep` names (sorted) matching pattern in
+        dir_fd (logs/ as opened by open_logs): only regular files, looked at
+        and unlinked relative to dir_fd, never through a link (anything else
+        under such a name is left alone, though it still counts)."""
+        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern))
+        for name in names[:max(0, len(names) - keep)]:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=dir_fd)
 
     # -- self-update helpers -----------------------------------------------------
     def cancel_helper(self, name: str) -> None:
@@ -239,18 +270,28 @@ class Store:
         return self.read("snapshot.json", None)
 
     # -- secrets ---------------------------------------------------------------
-    def session_secret(self) -> str:
+    def session_secret(self, timeout: Optional[float] = None, cancel=None) -> str:
         """The session signing key. An existing session.key is used as it is
         (never replaced or regenerated), and refused (StorageError, with the
         repair) when it is a link, not this user's, unreadable or shorter
         than storage.SESSION_KEY_MIN characters. Only a missing one is
         generated, created exclusively (storage.create_session_key). An
         existing key is read without the lock (it is never replaced), so a
-        refused one writes nothing, not even session.key.lock."""
+        refused one writes nothing, not even session.key.lock.
+
+        timeout/cancel bound the wait for session.key.lock (serve's startup:
+        readiness.KEY_LOCK_WAIT and its cancel token): another process
+        holding it past timeout refuses with StorageError (nothing written;
+        the startup retries later), a cancel raises procs.Cancelled."""
         key = storage.read_session_key(self.dir)
         if key is not None:
             return key
-        with self._flock("session.key.lock", None):
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(self._flock("session.key.lock", timeout, cancel))
+            except Busy:
+                raise storage.StorageError("session.key.lock is held by another process; "
+                                           "the session key can't be created yet") from None
             key = storage.read_session_key(self.dir)
             if key is not None:
                 return key

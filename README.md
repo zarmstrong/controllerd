@@ -944,6 +944,19 @@ and `serve`. `--help` and `--version` need nothing.
   is refused with the repair: delete it to generate a new one, which signs
   everyone out. Only a missing key is generated (after the checks, created
   exclusively, so two processes starting at once end with one key).
+  `serve` waits for `session.key.lock` (another process making the key) at
+  most 5 seconds; past that the attempt fails like any other startup check
+  (not ready, retried in the background).
+- **The self-update helper's log.** Before launching the helper, the console
+  prunes old `logs/self-update-*.log` files and creates the new log through
+  one descriptor of `logs/`, opened without following a link (a `logs/`
+  replaced by a link refuses the self-update; only regular files are
+  removed). The console creates the log file `0600` and exclusively, but the
+  helper's shell then reopens it by path (`>"$log"` in its `sh -c` script,
+  which is part of the rollback contract and follows a link), so someone who
+  can already write the data directory could swap it for a link in between.
+  That residual window needs write access to the private (`0700`) `logs/`,
+  that is the data directory's owner or root.
 
 What a refusal means:
 
