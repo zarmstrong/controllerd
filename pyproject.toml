@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2", "httpx2>=2.18"]
+dev = ["pytest>=9.2", "pytest-xdist>=3.8", "httpx2>=2.18"]
 
 [project.scripts]
 controllerd = "controllerd.cli:main"

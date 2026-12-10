@@ -823,8 +823,11 @@ container (`/opt/controllerd/data`).
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q -n auto
 ```
+
+`-n auto` (pytest-xdist) spreads the tests over one worker per CPU; leave it
+off (or pass `-n 0`) to run a single test or debug with `pdb`.
 
 The tests build throwaway git repos and use a fake Docker client; they never
 touch `/opt` checkouts or the running stack.

@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements-dev.txt
-      - run: python -m pytest -q
+      - run: python -m pytest -q -n auto
       - name: CLI runs on a bare python3 (no third-party packages)
         run: |
           python -m venv /tmp/bare

@@ -69,7 +69,7 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q -n auto   # pytest-xdist; -n 0 runs serially
 # The CLI on a bare interpreter (stdlib unittest; also collected by pytest):
 python3 -m venv /tmp/bare && PYTHONPATH=src /tmp/bare/bin/python -m unittest discover -s tests/bare -t .
 ```
