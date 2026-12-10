@@ -139,19 +139,34 @@ docstrings.
    `POST /logout` with a wrong token gets 403 and the session still works; a
    same-origin POST with the CSRF token passes (409 for a job that isn't
    running); `/healthz` without Host stays 200.
-5. `status`: `status --json` and `check` inside the console list `qapp`,
+5. `proxy_trust` (issue #12 stage 2b): the console's `.env` gets
+   `CONTROLLERD_TRUSTED_PROXIES='["compose:<project>/qproxy@<project>_default"]'`
+   (the owner's recipe) and the console is recreated. Sign-ins through
+   qproxy (which replaces `X-Real-IP`, from `CF-Connecting-IP` when given,
+   as the owner's HAProxy does) count against the address qproxy forwards:
+   five failures claiming one address lock out that one and not another.
+   Direct sign-ins to the console with a spoofed `X-Real-IP` count against
+   the connection's own address. With qproxy stopped, a sign-in gets `503`
+   with `Retry-After` and `/healthz` stays 200. A probe container
+   (`python:3.12-slim`, run-labelled) joins the network, qproxy is recreated
+   and is trusted again at once; the probe's spoofed sign-ins count against
+   its own address (the detail says whether it got qproxy's former address,
+   i.e. whether former-address reuse was exercised). Afterwards `.env` is
+   restored byte for byte, the console recreated without the setting, and
+   qproxy left running (on a new container).
+6. `status`: `status --json` and `check` inside the console list `qapp`,
    `qproxy`, `controllerd`, up to date, no errors.
-6. `update_service`: a commit pushed to qapp's origin, `controllerd update
+7. `update_service`: a commit pushed to qapp's origin, `controllerd update
    --no-prompt`: fast-forward, qapp recreated on a new image, state.json
    record, and the exited and tfd.yml services (IDs, labels), the proxy and
    the console untouched.
-7. `self_update_helper`: a README-only commit to the console's origin,
+8. `self_update_helper`: a README-only commit to the console's origin,
    `controllerd update --no-prompt`: the detached `controllerd-self-update-*`
    helper rebuilds the console; it comes back healthy on a new image from
    that commit; users.json, session.key (bytes, modes), the run.lock inode and
    the earlier session survive. `data/` is archived first (the rollback
    archive, kept on the VM).
-8. `compose_target_env` (issue #12 stage 3a; the console's `.env` says
+9. `compose_target_env` (issue #12 stage 3a; the console's `.env` says
    `CONTROLLERD_COMPOSE_ENV_MODE=inherit`, as the owner's will, and this
    scenario sets the other `CONTROLLERD_COMPOSE_*` settings per command with
    `docker exec -e`): with a commit pushed to qapp's origin, `controllerd
@@ -165,7 +180,7 @@ docstrings.
    variable set only in the console's process environment did not reach
    compose's interpolation (`QUAL_PROCESS_ONLY=unset`) while the one named in
    `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` did; the others untouched.
-9. `teardown_scope` (always, last): after the teardown nothing with the run's
+10. `teardown_scope` (always, last): after the teardown nothing with the run's
    labels (or a helper, or an image the run recorded) remains as of the
    check, and every resource that predates the run still exists.
 

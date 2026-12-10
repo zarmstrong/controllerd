@@ -79,7 +79,7 @@ def test_protected_interrupt_keeps_deadline():
     real_first_wait = procs._communicate
     calls = []
 
-    def first_wait(proc, timeout, partial):
+    def first_wait(proc, timeout, partial, *rest):
         calls.append(timeout)
         time.sleep(0.6)
         raise KeyboardInterrupt  # the interrupt, 0.6s into a 1s budget

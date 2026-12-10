@@ -45,7 +45,15 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   back before a self-update, and the private names it gets the compose settings under
   (shared by `ops.py`, `composeenv.py` and `config.py`; stdlib only)
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
-  middleware), `jobs.py`, `auth.py`, `templates/`, `static/`: console
+  middleware), `proxytrust.py` (which client a sign-in comes from:
+  `CONTROLLERD_TRUSTED_PROXIES`, compose selectors resolved per decision in
+  one bounded Docker batch), `jobs.py`, `auth.py`, `templates/`, `static/`:
+  console
+- `src/controllerd/identity.py`: verified self identity (the console's own
+  container from `/proc/self/mountinfo`, checked with a read-only `docker
+  inspect` through the Compose policy; without a runtime ID, found by
+  hostname only through this host's unix socket (`local_endpoint`); roles
+  console/helper/oneoff; "none" outside a container; stdlib only)
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings
   saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client

@@ -104,7 +104,27 @@ Limitations:
 - Commands (git, hooks, docker) are stopped with everything they started.
   A process that detaches into its own session is stopped too if it still
   holds the command's output; one that detaches and closes its output can't
-  be traced and may outlive the job.
+  be traced and may outlive the job. Such a process is signalled only
+  through a pidfd opened when it was found (Linux 5.3+), so a signal never
+  reaches a later process given its pid; without pidfd support it isn't
+  signalled at all, only logged, and may outlive the job.
+- No signal goes to a process that merely reuses a command's pid. A
+  command's process group is signalled (by its ID, the command's pid) only
+  while the command itself hasn't been reaped, so that ID can't have been
+  reused. The command is reaped only after its group is stopped: when it
+  exits and something it started is still in its group, that is stopped
+  first (SIGTERM, SIGKILL after the kill grace), and nothing signals the
+  group once the command is reaped. The command itself gets each signal
+  once, through its group. Detached processes (the ones holding the output
+  above) are pinned by pidfds.
+- These guarantees are for Linux, which is what controllerd supports (the
+  container, or a Linux host). Elsewhere, stopping what a command started
+  is best effort: without `os.waitid` (macOS before Python 3.13) a
+  command's exit can't be seen without reaping it, so leftovers in its
+  group get one SIGKILL right after the reap, in a brief window where its
+  pid could in principle be reused; without `/proc` (macOS, FreeBSD) a
+  command's group can't be checked for leftovers, so they get one SIGKILL
+  before the reap, with no SIGTERM and grace first.
 - Untracked files that a context sends but no `COPY` uses (notes, logs) still
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
@@ -306,8 +326,10 @@ allowed from the LAN/VPN ranges only. The container has no published port.
 
 - Sign-in uses a scrypt password hash, a signed `Secure`/`SameSite=Strict`
   session cookie, CSRF tokens on every action, and a lockout after 5 failed
-  attempts per IP (10 per username) in 15 minutes. Changing a password signs
-  out that user's sessions.
+  attempts per client address (10 per username) in 15 minutes; behind a
+  proxy, the client address comes from it only when it is listed in
+  `CONTROLLERD_TRUSTED_PROXIES` (see "Proxy trust and client addresses").
+  Changing a password signs out that user's sessions.
 - Create or change a user:
   `docker exec -it controllerd controllerd set-password --username zach`
   (or `bin/controllerd set-password` on the host).
@@ -366,6 +388,104 @@ Before a request reaches the session or any page, the console checks:
 - **Sign-out** needs the page's token: a wrong or missing one gets `403` and
   the session stays signed in.
 
+### Proxy trust and client addresses
+
+The sign-in limits (5 failed attempts per client address, 10 per username,
+in 15 minutes) key on the client's address. The console reads it from the
+TCP connection (Uvicorn runs with `proxy_headers=False`), and from an
+`X-Real-IP` header only when the connection comes from a proxy listed in
+`CONTROLLERD_TRUSTED_PROXIES`. That is a JSON array (single-quoted in
+`.env`; default `[]`, which trusts nobody) of:
+
+- **an IP address**, e.g. `"172.18.0.5"`: only for a proxy with a fixed
+  address (IPv4-mapped IPv6 such as `::ffff:172.18.0.5` counts as IPv4);
+- **a CIDR**, e.g. `"172.18.0.0/16"` (network form: no host bits set): every
+  address in the range is trusted, so anything else in it can claim to be
+  any client;
+- **a Compose selector**, `"compose:<project>/<service>@<network>"`: the one
+  running container Compose manages for that project and service (exact
+  label match: not a one-off `docker compose run`, not a plain `docker run`
+  of the same image), trusted only at its address on `<network>`, the
+  Docker network name as `docker network ls` shows it. The console must be
+  attached to that same network. No wildcards.
+
+Duplicates (after canonicalisation: an address and its own `/32` are the
+same entry), empty strings, wildcards and anything else stop every command
+with a configuration error naming the entry's index. Private ranges, Docker
+networks and the bridge gateway are never trusted on their own.
+
+The owner's setup (HAProxy as `haproxy_server` in `zachs_stack`, sharing
+`zachs_stack_default` with the console, its address dynamic):
+
+```bash
+CONTROLLERD_TRUSTED_PROXIES='["compose:zachs_stack/haproxy_server@zachs_stack_default"]'
+```
+
+**A Compose selector is resolved again for every sign-in**, with read-only
+Docker queries (`docker ps`, then one `docker inspect` of the candidates and
+the console's own container, in the Compose policy's environment and
+directory; see "Compose target and environment"): the console verifies its
+own container first (by the container ID in `/proc/self/mountinfo`:
+running, same hostname, same mounts; when mountinfo names no container, a
+container found by the console's hostname, with all of its addresses and
+mounts the console's own, is accepted only when that Docker endpoint is
+this host's unix socket: `DOCKER_HOST` unset or `unix://...`, and, with no
+`DOCKER_HOST`, `DOCKER_CONTEXT` unset or `default` and, with neither, no
+`currentContext` other than `default` in `$DOCKER_CONFIG/config.json`
+(`~/.docker/config.json`); in the default context without a `DOCKER_HOST`,
+a nonempty `DOCKER_TLS` or `DOCKER_TLS_VERIFY` (any value, `0` included)
+makes the docker CLI use `tcp://localhost:2376` instead, which isn't the
+socket either; with any other endpoint, which could be another
+daemon running a copy of this deployment, the console's identity is
+unverified) and then that exactly one eligible
+proxy container runs and that both share the named network. Nothing
+successful is cached: a recreated proxy is trusted at its new address on the
+next sign-in, and its old address isn't trusted any more, whoever has it
+now. Concurrent sign-ins share one lookup (at most 8 waiting; the 9th is
+refused), which is stopped after 5 seconds.
+
+**While a selector can't be verified, every sign-in gets `503` with
+`Retry-After: 5`**, from any address, before any limit is counted, the form
+is read or a password is hashed: at startup until Docker answers, during a
+Docker outage, while the proxy is stopped, being recreated, or runs twice
+(zero or several eligible containers), when it or the console left the
+network, and when the console isn't in a container (the host CLI's `serve`:
+selectors need the console's own container). A failed lookup is remembered
+for one second (that only ever refuses). `GET /healthz` never looks
+anything up and stays `200 ok`. Other pages don't depend on the client
+address and don't wait for the lookup.
+
+**What a trusted proxy must do:**
+
+- **Replace** `X-Real-IP`, never append to it: exactly one header holding one
+  IP address (no list, port or brackets). A missing, repeated, malformed or
+  comma-separated value refuses the sign-in with `400` (before anything is
+  counted), never falling back to the proxy's own address. HAProxy:
+  `http-request set-header X-Real-IP %[src]` (`set-header` replaces), and
+  for Cloudflare traffic `http-request set-header X-Real-IP
+  %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }`
+  (only on a frontend that really is behind Cloudflare). nginx:
+  `proxy_set_header X-Real-IP $remote_addr;`.
+- **Pass the external `Host` on unchanged** (the console checks it; see
+  "Browser boundaries").
+- **Share a Docker network with the console**, and be the only way to it (no
+  published port on the console).
+
+No other forwarded header is read (`X-Forwarded-For`, `Forwarded`,
+`X-Forwarded-Proto`, `CF-Connecting-IP`, ...). A connection from any other
+address is its own client: its `X-Real-IP` is ignored (and logged, rate-
+limited: `controllerd: proxy trust: ignored X-Real-IP from <peer>`; header
+values are never logged).
+
+**Unsupported: a host nginx/Caddy reaching a published port.** Docker's NAT
+or userland proxy can make the peer the bridge gateway (`172.x.0.1`) instead
+of the proxy, even for a port published on loopback. Trusting loopback then
+puts every client in one bucket; trusting the gateway lets anything on the
+host (any container that can reach the port too) claim any client address.
+Never trust the gateway. Run the proxy as a container on the console's
+network instead. Without a trusted proxy, every client the proxy forwards
+shares the proxy's bucket.
+
 ## Deploy
 
 ```bash
@@ -399,6 +519,7 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_ALLOWED_HOSTS` | the public URL's host | JSON array of `host[:port]` names the console answers, e.g. `'["controllerd.example", "controllerd.localhost:8080"]'` (single-quoted in `.env`): DNS names, IPv4 or `[IPv6]` literals, no scheme, path or wildcard; case and a trailing dot don't matter; `[]` refuses everything (`serve` won't start). See "Browser boundaries" |
 | `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
+| `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`; `[]` trusts nobody. See "Proxy trust and client addresses" |
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |
@@ -420,6 +541,17 @@ Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
 `CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
 `CONTROLLERD_AI_MAX_PER_CHECK` 0-1000. The host and origin checks are only
 needed by `serve`: the CLI's other commands run without them.
+
+**Trusted proxies (breaking change).** The console used to take `X-Real-IP`
+from any connection, so anyone who could reach it directly could pick the
+address their sign-in attempts counted against. Now it is read only from
+`CONTROLLERD_TRUSTED_PROXIES`, which defaults to `[]`. Until it is set,
+every sign-in through the proxy counts against the proxy's own address:
+all users share one bucket, and five failed attempts by anyone lock everyone
+out for 15 minutes. **Set it before deploying** (for the owner's stack:
+`CONTROLLERD_TRUSTED_PROXIES='["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`),
+and make sure the proxy replaces `X-Real-IP` rather than appending to it
+(see "Proxy trust and client addresses").
 
 ### Compose target and environment
 

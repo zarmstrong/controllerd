@@ -30,6 +30,7 @@ from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
 from .procs import Cancelled, CancelToken
+from .proxytrust import ProxyTrust
 from .store import Busy, Store
 from .urlpolicy import commit_href, safe_href
 
@@ -101,8 +102,11 @@ def clocktime(ts: Optional[float]) -> str:
 class Console:
     """Everything the routes share."""
 
-    def __init__(self, settings: Settings, ops_factory=None) -> None:
+    def __init__(self, settings: Settings, ops_factory=None, proxy_trust: Optional[ProxyTrust] = None) -> None:
         self.settings = settings
+        # Who a login comes from (CONTROLLERD_TRUSTED_PROXIES): the raw peer,
+        # or the X-Real-IP of a trusted proxy.
+        self.proxy = proxy_trust or ProxyTrust(settings)
         self.store = Store(settings.data_dir)
         self.users = Users(self.store)
         self.jobs = JobManager(self.store)
@@ -336,13 +340,15 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
-        self.jobs.shutdown()
-
-
-def client_ip(request: Request) -> str:
-    # The container has no published port: only haproxy reaches it, and haproxy
-    # replaces X-Real-IP with the real client address on the LAN frontend.
-    return request.headers.get("x-real-ip") or (request.client.host if request.client else "?")
+        # The proxy lookup's docker process is stopped while the job winds
+        # down; close() then waits out what is left of that (at most
+        # proxytrust.CLOSE_WAIT after jobs.SHUTDOWN_WAIT, both inside
+        # compose.yaml's stop_grace_period with uvicorn's graceful timeout).
+        self.proxy.cancel()
+        try:
+            self.jobs.shutdown()
+        finally:
+            self.proxy.close()
 
 
 # The GitHub release release-please creates for each version (tag vX.Y.Z).
@@ -358,12 +364,12 @@ def asset_version() -> str:
 
 
 def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True,
-               report_log: Optional[ReportLog] = None) -> FastAPI:
+               report_log: Optional[ReportLog] = None, proxy_trust: Optional[ProxyTrust] = None) -> FastAPI:
     settings = settings or Settings.from_env()
     problems = settings.serve_problems()
     if problems:
         raise ConfigError("; ".join(problems))
-    console = Console(settings, ops_factory)
+    console = Console(settings, ops_factory, proxy_trust)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
@@ -385,12 +391,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        console.proxy.open()
         if start_scheduler and settings.check_interval > 0:
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
-        # Off the event loop: the flush waits (bounded) for a slow stderr.
+        # Off the event loop: the flushes wait (bounded) for a slow stderr.
         await asyncio.to_thread(report.flush)
+        await asyncio.to_thread(console.proxy.log.flush)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console
@@ -472,7 +480,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     @app.post("/login")
     async def login(request: Request):
-        ip_key = "ip:" + client_ip(request)
+        # Who the client is, before any rate counter, body read or hash: the
+        # raw peer, or a trusted proxy's X-Real-IP (proxytrust.py). A proxy
+        # selector that can't be verified now refuses every peer (503), and
+        # a trusted proxy's missing or malformed X-Real-IP refuses (400).
+        who = await console.proxy.decide(request.scope)
+        if who.status:
+            return PlainTextResponse(who.text, status_code=who.status, headers=who.headers)
+        ip_key = "ip:" + who.client
         # A blocked client gets its answer before its body is read (blocked()
         # records nothing; the attempt itself is reserved further down).
         blocked = console.ip_limiter.blocked(ip_key)
