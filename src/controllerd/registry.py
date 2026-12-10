@@ -204,13 +204,22 @@ def _request_sync(url: str, method: str, headers: Optional[dict], cancel: Option
     for _hop in range(5):
         if cancel is not None:
             cancel.check()
-        parts = urllib.parse.urlsplit(url)
+        # A bad URL (a redirect's, say: "host:<not a port>") is never echoed,
+        # since a server may have put anything in it.
+        try:
+            parts = urllib.parse.urlsplit(url)
+            hostname, port = parts.hostname, parts.port
+        except ValueError:
+            raise RegistryError("bad URL") from None
         host = parts.netloc
-        if parts.scheme not in ("https", "http") or not parts.hostname:
+        if parts.scheme not in ("https", "http") or not hostname:
             raise RegistryError(f"unsupported URL: {parts.scheme}://{host}")
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         kwargs = {"context": _ssl_context()} if parts.scheme == "https" else {}
-        conn = cls(parts.hostname, parts.port, timeout=timeout, **kwargs)
+        try:
+            conn = cls(hostname, port, timeout=timeout, **kwargs)
+        except (ValueError, http.client.HTTPException):
+            raise RegistryError("bad URL") from None
         try:
             # Connected first, so the socket exists when the holder sees it
             # (and is cut right away if the request was given up meanwhile).

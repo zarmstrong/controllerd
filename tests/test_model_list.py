@@ -341,3 +341,23 @@ def test_an_api_error_with_a_lone_surrogate_is_still_json(client, api):
     api.status, api.pages[""] = 401, b'{"error": {"message": "bad \\ud800 key"}}'
     r = load(client)
     assert r.status_code == 502 and "HTTP 401: bad ? key" in r.json()["error"]
+
+
+@pytest.mark.parametrize("cursor", [None, "", 7, "\ud800"])
+def test_more_to_come_without_a_usable_cursor_is_an_error(ai, api, cursor):
+    ai.ai_provider = "anthropic"
+    page = {"data": [{"id": "a"}], "has_more": True}
+    if cursor is not None:
+        page["last_id"] = cursor
+    api.pages[""] = json.dumps(page).encode()
+    with pytest.raises(summary.SummaryError, match="bad page cursor"):
+        summary.list_models(ai)
+    assert len(api.requests) == 1
+
+
+def test_a_redirect_to_a_bad_url_is_a_clean_error(client, api):
+    api.redirect = f"http://127.0.0.1:{SECRET}/models"
+    r = load(client)
+    assert r.status_code == 502 and SECRET not in r.text and "bad URL" in r.json()["error"]
+    with pytest.raises(registry.RegistryError, match="^bad URL$"):
+        registry._request(api.url + "/models")

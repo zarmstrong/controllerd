@@ -472,9 +472,9 @@ def list_models(settings: Settings, cancel: Optional[CancelToken] = None,
         after = data.get("last_id") if isinstance(data, dict) else None
         if more or not anthropic or not (isinstance(data, dict) and data.get("has_more")):
             break
-        if not isinstance(after, str) or not after:
-            break
-        if not _model_name(after, settings):  # a cursor the next URL can't carry
+        if not isinstance(after, str) or not _model_name(after, settings):
+            # More to come but no cursor the next URL can carry: an error,
+            # not a list that looks complete.
             raise SummaryError(f"{host}: unexpected answer (a bad page cursor)")
         if page == MAX_MODEL_PAGES - 1:
             more = True
