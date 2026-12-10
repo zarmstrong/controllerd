@@ -547,7 +547,7 @@ def read_session_key(directory: PathLike) -> Optional[str]:
 
 
 # What os.link raises on storage that has no hard links (some FUSE, SMB/CIFS
-# and vfat-style mounts): session.key is then created in place instead.
+# and vfat-style mounts): the temp file is then renamed into place instead.
 _NO_LINKS = frozenset({errno.EPERM, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", errno.ENOTSUP), errno.EMLINK,
                        errno.EXDEV, errno.ENOSYS})
 
@@ -575,14 +575,16 @@ def _winner(directory: str) -> str:
 
 def create_session_key(directory: PathLike) -> str:
     """A new key in directory/session.key (secrets.token_urlsafe(48) and a
-    newline), linked into place so it is never half-written and never
-    replaces a key another process put there first (then that one is
-    returned). Call it under session.key.lock.
+    newline), written in full and fsynced in a temp file first, then
+    linked into place: never half-written, and never replacing a key
+    another process put there first (then that one is returned). Call it
+    under session.key.lock.
 
     Where the filesystem has no hard links (os.link fails with EPERM,
-    ENOTSUP, EXDEV, EMLINK...), session.key is created in place instead,
-    exclusively (O_EXCL, never through a link), mode FILE_MODE, written
-    in full and fsynced before it is closed."""
+    ENOTSUP, EXDEV, EMLINK...), the same complete temp file is renamed into
+    place instead, once session.key is seen to be absent (_rename_into_place).
+    Either way a reader (read_session_key takes no lock) sees no key or the
+    whole key, never a prefix. The temp file is removed on every failure."""
     directory = os.fspath(directory)
     key = secrets.token_urlsafe(48)
     data = (key + "\n").encode("ascii")
@@ -604,11 +606,11 @@ def create_session_key(directory: PathLike) -> str:
             except OSError as exc:
                 if exc.errno not in _NO_LINKS:
                     raise
-                return _create_in_place(directory, dfd, key, data)
+                return _rename_into_place(directory, dfd, tmp, key)
             _sync_dir(dfd)
         finally:
             try:
-                os.unlink(tmp, dir_fd=dfd)
+                os.unlink(tmp, dir_fd=dfd)  # gone already after a rename
             except FileNotFoundError:
                 pass
     finally:
@@ -616,32 +618,21 @@ def create_session_key(directory: PathLike) -> str:
     return key
 
 
-def _create_in_place(directory: str, dfd: int, key: str, data: bytes) -> str:
-    """create_session_key without a link (the caller holds session.key.lock,
-    so no other controllerd writes it meanwhile). A reader that doesn't take
-    the lock (read_session_key on an existing key) may see it half-written:
-    then it reads a key shorter than SESSION_KEY_MIN and refuses (the startup
-    retries later), and it never replaces a key that exists, so it can't
-    clobber this one. A write that fails removes the partial key, still
-    under the lock."""
+def _rename_into_place(directory: str, dfd: int, tmp: str, key: str) -> str:
+    """create_session_key without a link: the complete, fsynced temp file
+    renamed to session.key (atomic: a reader sees no key or the whole key).
+    A rename replaces what is there, so it happens only once session.key is
+    seen to be absent; the caller holds session.key.lock and every creator
+    takes it, so no other key can appear between that check and the rename.
+    One that is there already (made before the lock was taken) wins and is
+    returned. On a failure the caller removes the temp file."""
     try:
-        fd = os.open(SESSION_KEY, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, FILE_MODE,
-                     dir_fd=dfd)
-    except FileExistsError:
+        os.lstat(SESSION_KEY, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    else:
         return _winner(directory)
-    try:
-        try:
-            _make_private(fd, "session.key in the data directory")
-            _write_all(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except BaseException:
-        try:
-            os.unlink(SESSION_KEY, dir_fd=dfd)  # ours (O_EXCL), under the lock
-        except OSError:
-            pass
-        raise
+    os.rename(tmp, SESSION_KEY, src_dir_fd=dfd, dst_dir_fd=dfd)
     _sync_dir(dfd)
     return key
 

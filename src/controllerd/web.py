@@ -441,6 +441,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # created under the same hold. Another process holding the lock
         # refuses this attempt with nothing written (retried later).
         with session_key_lock(checked.path, timeout=readiness.KEY_LOCK_WAIT, cancel=cancel):
+            cancel.check()  # a stop requested while it waited for the lock: write nothing
             path = storage.prepare(checked)
             if storage.read_session_key(path) is None:
                 storage.create_session_key(path)

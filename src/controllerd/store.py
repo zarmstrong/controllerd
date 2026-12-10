@@ -73,6 +73,12 @@ def _flock_at(path: str, label: str, timeout: Optional[float], cancel=None) -> I
                     wait(pause)  # a cancel ends the pause at once (checked above next round)
                 else:
                     time.sleep(pause)
+        if cancel is not None and cancel.cancelled:
+            # Cancelled while waiting, and the holder let go before the next
+            # try: the lock is ours, but the caller must not go on (shutdown
+            # began). Released (here, and by the close below) as the wait would.
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            cancel.check()
         yield
     finally:
         os.close(fd)
@@ -87,7 +93,8 @@ def session_key_lock(data_dir, timeout: Optional[float] = None, cancel=None) -> 
     created: serve's startup takes it before storage.prepare() writes
     anything). Opening it creates the file only when it is missing, and
     then nobody holds it. Past timeout: StorageError (KEY_LOCK_BUSY);
-    cancel ends the wait with procs.Cancelled."""
+    cancel ends the wait with procs.Cancelled, also when the lock was got
+    after the cancel (released again, the body never runs)."""
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(_flock_at(os.path.join(os.fspath(data_dir), "session.key.lock"),
