@@ -252,8 +252,11 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   `data/settings.json` is there but can't be read, or holds anything this
   version doesn't write (a damaged file), AI summaries pause (the
   page says why) rather than falling back to `.env`, which could turn back on
-  something the page turned off; saving the page again repairs it. An older image
-  ignores `data/settings.json` (after a rollback, `.env` applies again).
+  something the page turned off; saving the page again repairs it. An image
+  from before the Settings page ignores `data/settings.json` (after a
+  rollback, `.env` applies again). One that has the page but not a setting
+  saved there (the summary length limits, rolled back to an image without
+  them, when they were changed on the page) reads the file as broken and pauses summaries until the page is saved again.
 - **Fill in for a service:** the Settings page can fill in the provider,
   base URL and a suggested small model for OpenAI (`gpt-6-luna`), Anthropic
   (`claude-haiku-5-5`), Google Gemini (`gemini-3.5-flash-lite` through its
@@ -264,9 +267,12 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   another server asks for its key, as above, and Fill in clears any key
   typed before it (type the key after filling in). Models that think at length by default over the OpenAI-compatible
   API (DeepSeek, Groq's gpt-oss) aren't offered: their thinking counts against
-  the answer's 800-token cap there and can cut the summary short. Anthropic
-  requests allow 4,000 tokens, since Claude Haiku 5.5 and later think
-  adaptively by default (only the tokens generated are billed). Any other
+  the answer's token cap there (200 plus 150 per bullet a list may have:
+  1,700 at the default 10) and can cut the summary short. Anthropic requests
+  allow 4,000 tokens (plus 150 per bullet over 10), since Claude Haiku 5.5 and
+  later think adaptively by default (only the tokens generated are billed).
+  Above 10 bullets per list that's more than the 4,096 the oldest Claude
+  models can write, and they refuse the request. Any other
   OpenAI-compatible service still works with its base URL and model typed in.
 - **Load models:** next to the Model field, it asks the server the form
   points at now (provider, base URL and key choice, saved or not) for the
@@ -285,8 +291,13 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   again once in the form it takes, with 25,000 tokens for its thinking and
   the answer (OpenAI's advice; only the tokens generated are billed).
 - **What's sent:** only the compiled changelog (release notes, commit
-  subjects, the two versions and the source repo's name), cut to about 24,000
-  characters. Never the compose file, `.env` or anything else from the host.
+  subjects, the two versions and the source repo's name), each release's
+  notes cut to `CONTROLLERD_AI_MAX_RELEASE_CHARS` (15,000) characters and the
+  whole to `CONTROLLERD_AI_MAX_INPUT` (60,000, about 15k tokens); the model is
+  told where anything was cut. Lower them for a local model with a small
+  context window. A summary lists at most `CONTROLLERD_AI_MAX_ITEMS` (10)
+  notable changes, breaking changes and security fixes each; changing any of
+  these asks for the summaries again. Never the compose file, `.env` or anything else from the host.
   Source repos' incoming commit subjects are sent only with
   `CONTROLLERD_AI_SUMMARIZE_REPOS=1`, since some repos are private.
 - **When:** by default only on demand, with a **Summarize** button on each
@@ -525,6 +536,9 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_AI_AUTO_SUMMARIZE` | `0` | summarize at every check and show the summaries in Discord notices |
 | `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit subjects to the model |
 | `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
+| `CONTROLLERD_AI_MAX_ITEMS` | `10` | bullets per list in a summary (notable, breaking, security) |
+| `CONTROLLERD_AI_MAX_RELEASE_CHARS` | `15000` | characters of one release's notes sent to the model |
+| `CONTROLLERD_AI_MAX_INPUT` | `60000` | characters of changelog sent for one summary |
 | `CONTROLLERD_ALLOWED_HOSTS` | the public URL's host | JSON array of `host[:port]` names the console answers, e.g. `'["controllerd.example", "controllerd.localhost:8080"]'` (single-quoted in `.env`): DNS names, IPv4 or `[IPv6]` literals, no scheme, path or wildcard; case and a trailing dot don't matter; `[]` refuses everything (`serve` won't start). See "Browser boundaries" |
 | `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
@@ -548,7 +562,9 @@ typo in `CONTROLLERD_COOKIE_SECURE` dropped `Secure`); now it is an error.
 Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
 0-31536000, `CONTROLLERD_FETCH_TIMEOUT` 1-86400,
 `CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
-`CONTROLLERD_AI_MAX_PER_CHECK` 0-1000. The host and origin checks are only
+`CONTROLLERD_AI_MAX_PER_CHECK` 0-1000, `CONTROLLERD_AI_MAX_ITEMS` 1-25,
+`CONTROLLERD_AI_MAX_RELEASE_CHARS` 1000-20000, `CONTROLLERD_AI_MAX_INPUT`
+4000-200000. The host and origin checks are only
 needed by `serve`: the CLI's other commands run without them.
 
 **Trusted proxies (breaking change).** The console used to take `X-Real-IP`

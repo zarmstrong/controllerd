@@ -113,6 +113,27 @@
         <p class="hint">With automatic summaries on, at most this many requests per check; the rest wait for the next one.</p>
         {{ origin(dict(F.ai_max_per_check, name="ai_max_per_check", env_text=F.ai_max_per_check.env), F.ai_max_per_check.env) }}
       </div>
+
+      <div class="set-field">
+        <label for="ai_max_items">Bullets per list</label>
+        <input id="ai_max_items" name="ai_max_items" type="number" min="{{ s.limits.ai_max_items[1] }}" max="{{ s.limits.ai_max_items[2] }}" step="1" inputmode="numeric" value="{{ F.ai_max_items.value }}">
+        <p class="hint">At most this many notable changes, breaking changes and security fixes in a summary ({{ s.limits.ai_max_items[1] }}-{{ s.limits.ai_max_items[2] }}). Discord notices keep the first ones that fit; the console shows them all.</p>
+        {{ origin(dict(F.ai_max_items, name="ai_max_items", env_text=F.ai_max_items.env), F.ai_max_items.env) }}
+      </div>
+
+      <div class="set-field">
+        <label for="ai_release_chars">Characters of each release's notes sent</label>
+        <input id="ai_release_chars" name="ai_release_chars" type="number" min="{{ s.limits.ai_release_chars[1] }}" max="{{ s.limits.ai_release_chars[2] }}" step="1" inputmode="numeric" value="{{ F.ai_release_chars.value }}">
+        <p class="hint">Longer release notes are cut here, and the model is told so ({{ s.limits.ai_release_chars[1] }}-{{ s.limits.ai_release_chars[2] }}).</p>
+        {{ origin(dict(F.ai_release_chars, name="ai_release_chars", env_text=F.ai_release_chars.env), F.ai_release_chars.env) }}
+      </div>
+
+      <div class="set-field">
+        <label for="ai_max_input">Characters of changelog sent</label>
+        <input id="ai_max_input" name="ai_max_input" type="number" min="{{ s.limits.ai_max_input[1] }}" max="{{ s.limits.ai_max_input[2] }}" step="1" inputmode="numeric" value="{{ F.ai_max_input.value }}">
+        <p class="hint">The whole changelog sent for one summary, about 4 characters per token ({{ s.limits.ai_max_input[1] }}-{{ s.limits.ai_max_input[2] }}). Lower it for a local model with a small context window.</p>
+        {{ origin(dict(F.ai_max_input, name="ai_max_input", env_text=F.ai_max_input.env), F.ai_max_input.env) }}
+      </div>
     </div>
     <footer class="settings-foot">
       <p class="alert" id="settings-error" role="alert" hidden></p>

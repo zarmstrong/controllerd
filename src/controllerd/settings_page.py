@@ -26,7 +26,7 @@ from .config import EDITABLE, SETTINGS_FILE, Settings, read_saved, read_saved_fi
 from .config import clean_text
 from .config import endpoint as config_endpoint
 
-from .config import MAX_KEY, MAX_PER_CHECK, MAX_TEXT  # noqa: E402 - shared with the file's reader
+from .config import AI_LIMITS, MAX_KEY, MAX_PER_CHECK, MAX_TEXT  # noqa: E402 - shared with the file's reader
 
 LABELS = {
     "ai_provider": "provider",
@@ -36,6 +36,9 @@ LABELS = {
     "ai_auto": "automatic summaries",
     "ai_summarize_repos": "source repos",
     "ai_max_per_check": "summaries per check",
+    "ai_max_items": "bullets per list",
+    "ai_max_input": "characters of changelog sent",
+    "ai_release_chars": "characters of one release's notes sent",
 }
 
 
@@ -43,7 +46,8 @@ LABELS = {
 # puts the provider, base URL and a suggested model in the form (nothing is
 # saved until Save, through the same checks as any other value). Models are
 # the services' small, fast ones, picked to answer within the request's token
-# cap: over the OpenAI-compatible API (800 tokens) no model that thinks at
+# cap: over the OpenAI-compatible API (summary.answer_tokens: 1,700 at 10
+# bullets per list) no model that thinks at
 # length by default (DeepSeek, Groq's gpt-oss, Claude 5.5 through OpenRouter),
 # whose thinking would eat the cap and cut the answer short. OpenAI's
 # reasoning models are fine: the 400 they answer the first request with
@@ -114,6 +118,7 @@ def view(settings: Settings, store) -> dict:
         "providers": list(summary.PROVIDERS),
         "provider_urls": summary.PROVIDERS,
         "presets": presets(),
+        "limits": AI_LIMITS,
         # A key that works where requests go now: Fill in for the same
         # server keeps it; anywhere else (or with none) asks for one.
         "key_usable": bool(key_from) and not summary.problem(settings),
@@ -167,11 +172,12 @@ def _bool(form: dict, name: str) -> bool:
 
 
 def _int(form: dict, name: str) -> int:
+    low, high = AI_LIMITS[name][1:] if name in AI_LIMITS else (0, MAX_PER_CHECK)
     value = form.get(name)
     if isinstance(value, str) and re.fullmatch(r"\s*\d{1,9}\s*", value):  # bounded: int() of a huge one raises
         value = int(value)
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_PER_CHECK:
-        raise Invalid(f"The {LABELS[name]} must be a whole number from 0 to {MAX_PER_CHECK}")
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise Invalid(f"The {LABELS[name]} must be a whole number from {low} to {high}")
     return value
 
 
@@ -220,6 +226,7 @@ def _resolve(settings: Settings, form: dict) -> Tuple[Dict[str, object], bool, s
         "ai_auto": _bool(form, "ai_auto"),
         "ai_summarize_repos": _bool(form, "ai_summarize_repos"),
         "ai_max_per_check": _int(form, "ai_max_per_check"),
+        **{name: _int(form, name) for name in AI_LIMITS},
     }
     if wanted["ai_provider"] not in summary.PROVIDERS:
         raise Invalid(f"The provider must be one of {', '.join(summary.PROVIDERS)}")

@@ -119,6 +119,9 @@
       ai_auto: document.getElementById("ai_auto").checked,
       ai_summarize_repos: document.getElementById("ai_summarize_repos").checked,
       ai_max_per_check: document.getElementById("ai_max_per_check").value,
+      ai_max_items: document.getElementById("ai_max_items").value,
+      ai_max_input: document.getElementById("ai_max_input").value,
+      ai_release_chars: document.getElementById("ai_release_chars").value,
       ai_api_key_action: keyAction(),
     };
     if (body.ai_api_key_action === "set") body.ai_api_key = keyInput.value;

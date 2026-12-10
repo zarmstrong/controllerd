@@ -35,6 +35,18 @@ EDITABLE = {
     "ai_auto": ("CONTROLLERD_AI_AUTO_SUMMARIZE", bool),
     "ai_summarize_repos": ("CONTROLLERD_AI_SUMMARIZE_REPOS", bool),
     "ai_max_per_check": ("CONTROLLERD_AI_MAX_PER_CHECK", int),
+    "ai_max_items": ("CONTROLLERD_AI_MAX_ITEMS", int),
+    "ai_max_input": ("CONTROLLERD_AI_MAX_INPUT", int),
+    "ai_release_chars": ("CONTROLLERD_AI_MAX_RELEASE_CHARS", int),
+}
+
+# How much a summary may say, and how much of a changelog is sent for it:
+# field -> (default, lowest, highest). The highest release_chars is what a
+# compiled changelog holds of one release (images.MAX_BODY).
+AI_LIMITS = {
+    "ai_max_items": (10, 1, 25),  # bullets per list (notable, breaking, security)
+    "ai_max_input": (60000, 4000, 200000),  # characters of changelog sent
+    "ai_release_chars": (15000, 1000, 20000),  # characters of one release's notes sent
 }
 
 
@@ -126,6 +138,8 @@ def _in_range(name: str, value) -> bool:
         return value in PROVIDERS
     if name == "ai_max_per_check":
         return 0 <= value <= MAX_PER_CHECK
+    if name in AI_LIMITS:
+        return AI_LIMITS[name][1] <= value <= AI_LIMITS[name][2]
     if name == "ai_api_key":
         return len(value) <= MAX_KEY
     if isinstance(value, str):
@@ -708,6 +722,10 @@ class Settings:
     ai_summarize_repos: bool = False
     # New summaries one check may ask for (the rest wait for the next check).
     ai_max_per_check: int = 10
+    # How much a summary may say and how much is sent for it (AI_LIMITS).
+    ai_max_items: int = AI_LIMITS["ai_max_items"][0]
+    ai_max_input: int = AI_LIMITS["ai_max_input"][0]
+    ai_release_chars: int = AI_LIMITS["ai_release_chars"][0]
     # The EDITABLE fields as the environment and .env set them, before the
     # Settings page's values were laid over them (apply_saved).
     env_values: dict = field(default_factory=dict, repr=False, compare=False)
@@ -869,6 +887,7 @@ class Settings:
             ai_auto=_env_bool("CONTROLLERD_AI_AUTO_SUMMARIZE", False),
             ai_summarize_repos=_env_bool("CONTROLLERD_AI_SUMMARIZE_REPOS", False),
             ai_max_per_check=_env_int("CONTROLLERD_AI_MAX_PER_CHECK", 10, 0, 1000),
+            **{name: _env_int(EDITABLE[name][0], *limits) for name, limits in AI_LIMITS.items()},
             allowed_hosts=parse_allowed_hosts(hosts) if hosts is not None else None,
             allowed_origins=parse_allowed_origins(origins) if origins is not None else None,
             host_check_mode=_env_choice("CONTROLLERD_HOST_CHECK_MODE", "enforce", HOST_CHECK_MODES),

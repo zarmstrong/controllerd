@@ -210,7 +210,7 @@ def test_anthropic_messages_request_and_answer(ai, model):
     assert req["path"] == "/v1/messages"
     assert req["headers"]["x-api-key"] == SECRET and req["headers"]["anthropic-version"] == summary.ANTHROPIC_VERSION
     assert "authorization" not in req["headers"]
-    assert req["body"]["system"] == summary.SYSTEM and req["body"]["max_tokens"] == 4000  # (PR 21 r1: room for adaptive thinking)
+    assert req["body"]["system"] == summary.system_prompt(10) and req["body"]["max_tokens"] == 4000  # (PR 21 r1: room for adaptive thinking)
     assert req["body"]["messages"] == [{"role": "user", "content": req["body"]["messages"][0]["content"]}]
 
 
@@ -610,14 +610,15 @@ def test_r1_unread_release_notes_are_not_sent_as_empty(ai):
     assert "## v1.0.5\n(release notes not looked up" in text
     assert "## v1.1.0\n(no release notes)" in text  # read, and really empty
     assert "weren't looked up" in text and "Error: github: HTTP 403" in text and "may be incomplete" in text
-    assert "don't answer \"yes\"" in summary.SYSTEM
+    assert "don't answer \"yes\"" in summary.system_prompt()
 
 
 # -- review round 2 ------------------------------------------------------------------------------------------
 def test_r2_cut_release_notes_say_so(ai):
     cl = changelog(releases=[{"tag": "v1.1.0", "name": "v1.1.0", "body": "x" * 50, "truncated": True}])
     assert "x" * 50 + "\n(release notes cut short here" in summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
-    long = changelog(releases=[{"tag": "v1.1.0", "name": "x", "body": "y" * 100000}])
+    # (Limits PR: each release is cut to ai_release_chars first, so it takes several to fill the input.)
+    long = changelog(releases=[{"tag": f"v1.{i}.0", "name": "x", "body": "y" * 100000} for i in range(12)])
     text = summary.source_text(ai, image_row(changelog=long), summary.CHANGELOG)
     assert len(text) <= summary.MAX_INPUT and text.endswith("(changelog cut short here; the rest wasn't sent)")
 
@@ -1076,3 +1077,103 @@ def test_s9_source_repos_turned_off_during_the_first_follow_up(ai, model):
 
     notify.notify(ai, store, {**snap_of(*rows), "started_at": 2}, print, sender=sender)
     assert len(sent) == 1 and sent[0].startswith(notify.LATE_HEADER)
+
+
+
+# -- summary length limits (ai_max_items, ai_release_chars, ai_max_input) --------------------------------------
+def test_limits_default_and_come_from_env(tmp_path, monkeypatch):
+    monkeypatch.setenv("CONTROLLERD_DATA_DIR", str(tmp_path / "data"))
+    s = Settings.from_env()
+    assert (s.ai_max_items, s.ai_release_chars, s.ai_max_input) == (10, 15000, 60000)
+    monkeypatch.setenv("CONTROLLERD_AI_MAX_ITEMS", "3")
+    monkeypatch.setenv("CONTROLLERD_AI_MAX_RELEASE_CHARS", "2000")
+    monkeypatch.setenv("CONTROLLERD_AI_MAX_INPUT", "8000")
+    s = Settings.from_env()
+    assert (s.ai_max_items, s.ai_release_chars, s.ai_max_input) == (3, 2000, 8000)
+    for name, bad in (("CONTROLLERD_AI_MAX_ITEMS", "0"), ("CONTROLLERD_AI_MAX_ITEMS", "26"),
+                      ("CONTROLLERD_AI_MAX_RELEASE_CHARS", "20001"), ("CONTROLLERD_AI_MAX_INPUT", "100")):
+        monkeypatch.setenv(name, bad)
+        with pytest.raises(config.ConfigError, match=name):
+            Settings.from_env()
+        monkeypatch.delenv(name)
+
+
+def test_the_compiled_notes_hold_what_the_highest_limit_sends():
+    assert images.MAX_BODY == config.AI_LIMITS["ai_release_chars"][2]
+
+
+def test_each_release_is_cut_to_the_setting_and_says_so(ai):
+    cl = changelog(releases=[{"tag": "v1.1.0", "name": "x", "body": "y" * 20000},
+                             {"tag": "v1.0.9", "name": "z", "body": "short notes"}])
+    text = summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    assert "y" * 15000 + "\n(release notes cut short here; the rest wasn't sent)" in text and "y" * 15001 not in text
+    assert "short notes" in text and "the rest wasn't sent)\n\n## z" in text
+    ai.ai_release_chars = 1000
+    text = summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    assert "y" * 1000 + "\n(release notes cut short" in text and "y" * 1001 not in text
+    # Notes the compiler already cut, and within the limit: said as before.
+    cl = changelog(releases=[{"tag": "v1.1.0", "name": "x", "body": "y" * 50, "truncated": True}])
+    assert "\n(release notes cut short here; the rest wasn't read)" in summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+
+
+def test_the_whole_input_is_cut_to_the_setting(ai):
+    cl = changelog(releases=[{"tag": f"v1.{i}.0", "name": "x", "body": "y" * 9000} for i in range(12)])
+    assert len(summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)) == 60000
+    ai.ai_max_input = 8000
+    text = summary.source_text(ai, image_row(changelog=cl), summary.CHANGELOG)
+    assert len(text) == 8000 and text.endswith("(changelog cut short here; the rest wasn't sent)")
+    ai.ai_summarize_repos = True
+    row = repo_row(incoming=[{"sha": "c" * 40, "subject": "s" * 100, "author": "me", "time": 1}] * 300, behind=300)
+    assert len(summary.source_text(ai, row, summary.INCOMING)) == 8000
+
+
+def test_the_prompt_and_the_parser_use_the_bullet_limit(ai, model):
+    many = dict(ANSWER, notable=[f"change {i}" for i in range(30)], breaking=[f"b {i}" for i in range(30)],
+                security=[f"s {i}" for i in range(30)])
+    model.answer = json.dumps(many)
+    got = summary.ask_model(ai, "the changelog")
+    assert len(got["notable"]) == len(got["breaking"]) == len(got["security"]) == 10  # was 5
+    body = model.requests[-1]["body"]
+    assert "up to 10 of the most important" in body["messages"][0]["content"]
+    assert body["max_tokens"] == summary.answer_tokens(10) == 1700
+    ai.ai_max_items = 3
+    got = summary.ask_model(ai, "the changelog")
+    assert len(got["notable"]) == len(got["breaking"]) == len(got["security"]) == 3
+    body = model.requests[-1]["body"]
+    assert "up to 3 of the most important" in body["messages"][0]["content"] and "{max_items}" not in body["messages"][0]["content"]
+
+
+def test_anthropic_gets_room_for_more_bullets(ai, model):
+    ai.ai_provider = "anthropic"
+    summary.ask_model(ai, "the changelog")
+    assert model.requests[-1]["body"]["max_tokens"] == 4000  # up to 10 bullets: within the oldest models' 4,096
+    ai.ai_max_items = 25
+    summary.ask_model(ai, "the changelog")
+    body = model.requests[-1]["body"]
+    assert body["max_tokens"] == 4000 + 150 * 15 and "up to 25 breaking changes" in body["system"]
+
+
+def test_a_changed_limit_asks_again(ai, model):
+    row = image_row()
+    text = summary.source_text(ai, row, summary.CHANGELOG)
+    key = summary.cache_key(ai, text)
+    ai.ai_max_items = 4
+    assert summary.cache_key(ai, text) != key  # the same input, asked for fewer bullets
+    store = Store(ai.data_dir)
+    summary.summarize(ai, store, row, summary.CHANGELOG, text)
+    summary.summarize(ai, store, row, summary.CHANGELOG, text)
+    assert len(model.requests) == 1
+    ai.ai_max_items = 10
+    summary.summarize(ai, store, row, summary.CHANGELOG, text)
+    assert len(model.requests) == 2
+
+
+def test_a_limit_changed_on_the_page_after_compiling_isnt_sent(ai, model):
+    cl = changelog(releases=[{"tag": "v1.1.0", "name": "x", "body": "y" * 20000}])
+    row = image_row(changelog=cl)
+    text = summary.source_text(ai, row, summary.CHANGELOG)
+    ai.data_dir.mkdir(parents=True, exist_ok=True)
+    (ai.data_dir / config.SETTINGS_FILE).write_text(json.dumps({"version": 1, "values": {"ai_release_chars": 2000}}))
+    with pytest.raises(summary.SummaryError, match="settings changed"):
+        summary.summarize(ai, Store(ai.data_dir), row, summary.CHANGELOG, text)
+    assert model.requests == []
