@@ -285,7 +285,9 @@ def for_listing(settings: Settings, form: dict) -> Tuple[Settings, bool]:
     now = summary.current(settings)
     # The fields a list doesn't depend on: as they are now (only checked by
     # Save), so an unfinished Model or per-check field can't block the list.
-    full = {"ai_model": "", "ai_auto": False, "ai_summarize_repos": False, "ai_max_per_check": 0}
+    full = {"ai_model": "", "ai_auto": False, "ai_summarize_repos": False, "ai_max_per_check": 0,
+            # The summary length limits: as they are now (in range, so Save's checks pass).
+            **{name: getattr(now, name) for name in AI_LIMITS}}
     full.update({name: form.get(name, "") for name in LISTING_FIELDS if name in form or name != "ai_api_key"})
     _wanted, _store_key, key_for, candidate = _resolve(now, full)
     dropped = False
