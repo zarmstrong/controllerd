@@ -68,6 +68,9 @@ def test_unrecognised_boolean_is_an_error_not_false(monkeypatch, name, raw):
     ("CONTROLLERD_AI_MAX_PER_CHECK", "0", "ai_max_per_check", 0),
     ("CONTROLLERD_CHECK_INTERVAL", "", "check_interval", 3600),
     ("CONTROLLERD_SESSION_MAX_AGE", "", "session_max_age", 604800),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", "", "login_ipv6_prefix", 64),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", "32", "login_ipv6_prefix", 32),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", " 128 ", "login_ipv6_prefix", 128),
 ])
 def test_integers(monkeypatch, name, raw, attr, value):
     assert getattr(from_env(monkeypatch, **{name: raw}), attr) == value
@@ -80,6 +83,9 @@ def test_integers(monkeypatch, name, raw, attr, value):
     ("CONTROLLERD_FETCH_TIMEOUT", "0"), ("CONTROLLERD_SESSION_MAX_AGE", "59"),
     ("CONTROLLERD_SESSION_MAX_AGE", "999999999"), ("CONTROLLERD_AI_MAX_PER_CHECK", "1001"),
     ("CONTROLLERD_FETCH_TIMEOUT", SECRET),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", "31"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", "129"),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", "/64"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", "64.0"),
+    ("CONTROLLERD_LOGIN_IPV6_PREFIX", "-64"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", SECRET),
 ])
 def test_bad_integers_are_errors_without_the_value(monkeypatch, name, raw):
     msg = config_error(monkeypatch, **{name: raw})

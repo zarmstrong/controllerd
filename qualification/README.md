@@ -153,7 +153,9 @@ docstrings.
    its own address (the detail says whether it got qproxy's former address,
    i.e. whether former-address reuse was exercised). Afterwards `.env` is
    restored byte for byte, the console recreated without the setting, and
-   qproxy left running (on a new container).
+   qproxy left running (on a new container). Every sign-in `429` in these
+   checks must carry a valid `Retry-After` (whole seconds, at least 1;
+   stage 2c).
 6. `status`: `status --json` and `check` inside the console list `qapp`,
    `qproxy`, `controllerd`, up to date, no errors.
 7. `update_service`: a commit pushed to qapp's origin, `controllerd update

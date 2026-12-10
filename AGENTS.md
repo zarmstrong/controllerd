@@ -47,8 +47,11 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
 - `src/controllerd/web.py`, `boundary.py` (Host/Origin/body-limit ASGI
   middleware), `proxytrust.py` (which client a sign-in comes from:
   `CONTROLLERD_TRUSTED_PROXIES`, compose selectors resolved per decision in
-  one bounded Docker batch), `jobs.py`, `auth.py`, `templates/`, `static/`:
-  console
+  one bounded Docker batch), `jobs.py`, `auth.py` (users and the sign-in
+  limits; stdlib only, imported by the bare CLI for set-password, so no
+  threads or asyncio at import), `hashgate.py` (bounded password hashing:
+  2 dedicated hash threads, 8 FIFO waiters holding no thread, 5 s; serve
+  only), `templates/`, `static/`: console
 - `src/controllerd/identity.py`: verified self identity (the console's own
   container from `/proc/self/mountinfo`, checked with a read-only `docker
   inspect` through the Compose policy; without a runtime ID, found by

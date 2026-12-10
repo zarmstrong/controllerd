@@ -49,6 +49,10 @@ AI_LIMITS = {
     "ai_release_chars": (15000, 1000, 20000),  # characters of one release's notes sent
 }
 
+# CONTROLLERD_LOGIN_IPV6_PREFIX: (default, lowest, highest). An IPv6 sign-in
+# client is counted per network of this length (a /64 is one subscriber).
+LOGIN_IPV6_PREFIX = (64, 32, 128)
+
 
 # The providers' own APIs (an empty base URL means these).
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
@@ -783,8 +787,15 @@ class Settings:
     # Peers whose X-Real-IP names the client (proxytrust.py): IP addresses,
     # CIDRs and compose selectors. () trusts nobody.
     trusted_proxies: tuple = ()
+    # IPv6 sign-in clients are counted per network of this prefix length
+    # (auth.client_identity); IPv4 ones per address.
+    login_ipv6_prefix: int = LOGIN_IPV6_PREFIX[0]
 
     def __post_init__(self) -> None:
+        low, high = LOGIN_IPV6_PREFIX[1:]
+        if (isinstance(self.login_ipv6_prefix, bool) or not isinstance(self.login_ipv6_prefix, int)
+                or not low <= self.login_ipv6_prefix <= high):
+            raise ConfigError(f"CONTROLLERD_LOGIN_IPV6_PREFIX must be a whole number from {low} to {high}")
         # Strict whichever way they arrive (tests construct Settings directly).
         self.trusted_proxies = parse_trusted_proxies(self.trusted_proxies)
         self.compose_env_mode = parse_compose_env_mode(self.compose_env_mode)
@@ -899,6 +910,7 @@ class Settings:
             compose_project=parse_compose_project(_get("CONTROLLERD_COMPOSE_PROJECT", "")),
             compose_files=parse_compose_files(files),
             trusted_proxies=parse_trusted_proxies(proxies),
+            login_ipv6_prefix=_env_int("CONTROLLERD_LOGIN_IPV6_PREFIX", *LOGIN_IPV6_PREFIX),
         )
         problem = settings._origin_problem()
         if problem:

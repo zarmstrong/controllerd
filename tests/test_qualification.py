@@ -2212,6 +2212,30 @@ def test_browser_boundaries_reads_only_the_head_of_the_declared_body_probe():
     assert "rawhttp.send_head(" in body and '_declared_only("/api/check", 20000' in body
 
 
+def test_proxy_trust_requires_retry_after_on_sign_in_429s(tmp_path, monkeypatch):
+    """Stage 2c: every sign-in 429 the scenario sees carries Retry-After."""
+    assert scenarios.valid_retry_after("1") and scenarios.valid_retry_after("900")
+    for bad in (None, "", "0", "-1", "1.5", " 5", "5 ", "Wed, 21 Oct 2015 07:28:00 GMT", "9" * 9):
+        assert not scenarios.valid_retry_after(bad), bad
+    page = rawhttp.Response(200, "OK", [("Set-Cookie", f"{scenarios.COOKIE}=c; path=/")],
+                            b'<input name="csrf" value="tok">')
+    answers = []
+
+    def fake_http(_host, _port, raw):
+        return page if raw.startswith(b"GET ") else answers.pop(0)
+
+    monkeypatch.setattr(scenarios, "http", fake_http)
+    ctx = make_ctx(tmp_path, FakeDaemon())
+    answers.append(rawhttp.Response(429, "Too Many Requests", [("Retry-After", "840")], b""))
+    assert scenarios._sign_in_attempt(ctx, "127.0.0.1", 1, [], "u") == 429
+    answers.append(rawhttp.Response(429, "Too Many Requests", [], b""))
+    with pytest.raises(errors.ScenarioFailed, match="Retry-After"):
+        scenarios._sign_in_attempt(ctx, "127.0.0.1", 1, [], "u")
+    answers.append(rawhttp.Response(401, "Unauthorized", [], b""))
+    assert scenarios._sign_in_attempt(ctx, "127.0.0.1", 1, [], "u") == 401
+    compile(scenarios.PROBE_PY, "<probe>", "exec")
+
+
 def test_teardown_never_prunes_image_parents(tmp_path):
     """Codex r15: `docker image rm` without --no-prune also deletes untagged
     parents, which may predate the run."""

@@ -106,7 +106,9 @@ def test_a_trusted_peer_names_the_client(settings, counters, proxies, peer):
         assert attempt(c, [("X-Real-IP", CLIENT_IP)]).status_code == 401
         assert attempt(c, [("X-Real-IP", "::ffff:198.51.100.4")]).status_code == 401
         assert attempt(c, [("X-Real-IP", "2001:DB8::0:9")]).status_code == 401
-    assert ip_keys(app) == {f"ip:{CLIENT_IP}", "ip:198.51.100.4", "ip:2001:db8::9"}
+    # Stage 2c: an IPv6 client is counted per /64 (CONTROLLERD_LOGIN_IPV6_PREFIX),
+    # no longer per address; the header is still read in canonical form.
+    assert ip_keys(app) == {f"ip:{CLIENT_IP}", "ip:198.51.100.4", "ip:2001:db8::/64"}
     assert query.calls == []
 
 
@@ -143,6 +145,7 @@ def test_a_trusted_proxy_without_one_valid_x_real_ip_gets_400_before_anything(se
     assert receive.calls == 0, "the body was read"
     assert counters["hash"] == 0 and len(app.state.console.ip_limiter) == 0
     assert len(app.state.console.user_limiter) == 0
+    assert app.state.console.hash_gate.calls == 0  # nor the hash gate (stage 2c)
     # Never the proxy's own bucket either; and the warning quotes no value.
     assert any("trusted proxy 172.18.0.5 sent" in line for line in lines)
     for v in values:
@@ -158,6 +161,7 @@ def test_the_400_comes_before_a_blocked_proxy_address(settings, counters):
         app.state.console.ip_limiter.reserve("ip:172.18.0.5")
     status, _, _, receive = form_post(app, "172.18.0.5", [])
     assert status == 400 and receive.calls == 0
+    assert app.state.console.hash_gate.calls == 0
 
 
 def test_non_ascii_x_real_ip_is_malformed(settings, counters):
@@ -225,6 +229,7 @@ def test_an_unverified_selector_refuses_every_peer_with_503(settings, counters, 
         assert receive.calls == 0
     assert counters["hash"] == 0 and len(app.state.console.ip_limiter) == 0
     assert len(app.state.console.user_limiter) == 0
+    assert app.state.console.hash_gate.calls == 0  # nor the hash gate (stage 2c)
     assert any(why in line for line in lines), list(lines)
 
 
@@ -244,7 +249,7 @@ def test_a_docker_failure_is_a_503(settings, counters, which, err):
     app, trust, query, _ = make(settings, [SELECTOR])
     query.fail[which] = (1, err)
     assert form_post(app, PROXY_IP, [("X-Real-IP", CLIENT_IP)])[0] == 503
-    assert counters["hash"] == 0
+    assert counters["hash"] == 0 and app.state.console.hash_gate.calls == 0
 
 
 def test_a_candidate_removed_between_ps_and_inspect_counts_as_gone(settings):
@@ -436,7 +441,7 @@ def test_a_batch_past_its_deadline_is_killed_and_answers_503(settings, tmp_path,
     took = time.monotonic() - started
     assert (status, headers["retry-after"]) == (503, proxytrust.RETRY_AFTER)
     assert took < 4, f"answered after {took:.1f}s"
-    assert receive.calls == 0 and counters["hash"] == 0
+    assert receive.calls == 0 and counters["hash"] == 0 and app.state.console.hash_gate.calls == 0
     end = time.monotonic() + 15
     while trust._batch.running:
         assert time.monotonic() < end, "the batch never finished"
