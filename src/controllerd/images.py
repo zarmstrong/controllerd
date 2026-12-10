@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .dockerctl import Docker, parse_docker_time
+from .gitrepo import clip_body
 from .procs import Cancelled, CancelToken
 from .registry import (
     GitHub, ImageRef, NotPublic, Registry, RegistryError, TooLarge, github_repo, newer_tags, parse_ref, tag_shape,
@@ -1308,12 +1309,19 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
                 out["compare_url"] = cmp.get("html_url") or f"https://github.com/{repo}/compare/{a}...{b}"
                 for c in reversed(commits[-MAX_COMMITS:]):
                     info = c.get("commit") or {}
-                    out["commits"].append({
+                    message = str(info.get("message") or "")
+                    entry = {
                         "sha": c.get("sha", ""),
-                        "subject": (info.get("message") or "").splitlines()[0][:200] if info.get("message") else "",
+                        "subject": message.splitlines()[0][:200] if message.strip() else "",
                         "author": ((info.get("author") or {}).get("name") or ""),
                         "url": c.get("html_url", ""),
-                    })
+                    }
+                    # The rest of the message, for the AI summary: what a
+                    # fix! commit breaks is in its body, not its subject.
+                    body = clip_body("\n".join(message.splitlines()[1:]))
+                    if body:
+                        entry["body"] = body
+                    out["commits"].append(entry)
         except RegistryError as exc:
             errors.append(str(exc))
     out["error"] = "; ".join(errors)

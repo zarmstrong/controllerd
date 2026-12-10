@@ -27,6 +27,17 @@ DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
 
 # Largest file raw_changed_after compares; bigger ones count as changed.
 RAW_COMPARE_MAX = 16 << 20
+# Characters of a commit's message body kept (engine.INCOMING_BODIES of a
+# repo's incoming commits carry one, for the AI summary of them).
+BODY_CHARS = 2000
+
+
+def clip_body(body: str, room: int = BODY_CHARS) -> str:
+    """A commit message body cut to room characters, saying so."""
+    body = body.strip()
+    if len(body) <= room:
+        return body
+    return body[:room].rstrip() + "\n(cut short)"
 
 def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     """Directories between each file and the input path containing it."""
@@ -639,14 +650,24 @@ class Git:
                     result[ref[len("refs/heads/"):]] = path
         return result
 
-    def log(self, rev_range: str, limit: int = 20) -> List[dict]:
-        sep = "\x1f"
-        out = self.out("log", f"--max-count={limit}", f"--format=%H{sep}%s{sep}%an{sep}%ct", rev_range)
+    def log(self, rev_range: str, limit: int = 20, bodies: int = 0) -> List[dict]:
+        """Commits in rev_range, newest first. bodies: the newest this many
+        also carry their message body ("body", cut to BODY_CHARS): where a
+        commit says what it changes (a BREAKING CHANGE footer, for one)."""
+        sep, end = "\x1f", "\x1e"
+        fmt = f"%H{sep}%s{sep}%an{sep}%ct" + (f"{sep}%b{end}" if bodies else end)
+        out = self.out("log", f"--max-count={limit}", f"--format={fmt}", rev_range)
         commits = []
-        for line in out.splitlines():
-            parts = line.split(sep)
-            if len(parts) == 4:
-                commits.append({"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
+        for record in out.split(end):
+            parts = record.strip("\n").split(sep, 4)
+            if len(parts) not in (4, 5):
+                continue
+            commit = {"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])}
+            if len(parts) == 5 and len(commits) < bodies:
+                body = parts[4].strip()
+                if body:
+                    commit["body"] = clip_body(body)
+            commits.append(commit)
         return commits
 
     def subject(self, ref: str) -> str:
