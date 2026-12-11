@@ -12,8 +12,9 @@ B. a recheck refusal replaces the Ops' cached verdict: update all's later
 C. the binding is checked again before every Compose step that acts: the
    `up` after a pull, the `up --build` after a no-cache build, and the
    helper launch after its environment probe.
-D. read-only checks say what is true: no git fetch, no check results saved;
-   a console job is still recorded in the job history.
+D. blocked checks say what is true: no repo read, no check results saved;
+   a console job is still recorded in the job history. (Rewritten for the
+   owner's "narrow blocked checks" decision on issue #12: was read-only.)
 E. a binding whose nested inputs are malformed is damaged (no traceback):
    the CLI's status and adopt --show, and a console check.
 
@@ -36,7 +37,7 @@ from test_target_binding import Target, cli_env, run_cli, show_digest  # noqa: F
 
 from controllerd import binding, gitrepo, procs, web
 from controllerd.dockerctl import Docker
-from controllerd.ops import Ops, TargetRefusal
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 FROM_ENV_FILE = "comes from an env file (or a multi-line value looks like it)"
@@ -188,20 +189,22 @@ def test_r4_b_update_all_stops_acting_after_a_recheck_refusal(pristine_settings,
         assert docker.builds == [] and docker.no_cache_builds == []
         assert not result.ok
         # The banner follows the fresh verdict once the job ended.
-        assert console.target_view[0]["state"] == binding.MISMATCHED
+        assert console.target["state"] == binding.MISMATCHED
         page = client.get("/").text
         assert 'data-target-state="mismatched"' in page and "is now read for includes" in page
 
 
 def test_r4_b_later_gates_in_the_same_ops_refuse(pristine_settings, upstream, tmp_path):
     """The CLI's multi-repo update (one Ops) likewise: after the refusal,
-    target_gate refuses and checks run read-only. Old: still matched."""
+    target_gate refuses and checks are blocked. Old: still matched."""
     s, checkout, docker = _compose_in_repo(pristine_settings, upstream, tmp_path)
     _add_an_include(upstream)
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker)
     with pytest.raises(TargetRefusal):
         ops.update(ops.find(str(checkout)))
-    assert ops.binding_refused and ops.read_only
+    assert ops.binding_refused
+    with pytest.raises(CheckBlocked, match="doesn't match its binding"):
+        ops.check(fetch=False)
     with pytest.raises(TargetRefusal, match="doesn't match its binding"):
         ops.build(ops.find(str(checkout)), ["app"])
     assert docker.builds == []
@@ -276,27 +279,30 @@ def test_r4_c_a_target_change_during_the_helper_probe_refuses_before_the_launch(
     assert sorted(p.name for p in Path(store.logs).iterdir()) == logs  # no helper log created
 
 
-# -- D: what a read-only check says it saves -----------------------------------------------------
+# -- D: what a blocked check says it saves ------------------------------------------------------
 
-def test_r4_d_the_cli_note_and_the_log_line(cli_env, monkeypatch, capsys):
+def test_r4_d_the_cli_message(cli_env, monkeypatch, capsys):
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match is blocked (exit 1 / a refused job), not read-only.
     Target(monkeypatch)
     code, _out, err = run_cli(capsys, "check")
-    assert code == 0
-    assert "no git fetch ran and no check results were saved" in err and "nothing was saved" not in err
+    assert code == 1
+    assert "No repo was read and no check result was saved" in err and "nothing was saved" not in err
     code, out, err = run_cli(capsys, "status")
-    assert code == 0 and "no check results were saved" in err
-    assert "Read-only check:" in out + err and "no check results are saved" in out + err
-    assert "nothing is saved" not in out + err
+    assert code == 1 and "no check result was saved" in err
+    assert "Checking repos" not in out + err and "nothing is saved" not in out + err
 
 
 def test_r4_d_the_banner_says_the_job_is_recorded_and_it_is(unadopted_console):
     """A console check while unadopted writes its job history and log (as
     every job): the banner says so. Old: "save nothing"."""
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match is blocked (exit 1 / a refused job), not read-only.
     client, data, headers = unadopted_console
     from test_web import wait_job
 
     job = wait_job(client, client.post("/api/check", headers=headers).json()["job"]["id"])
-    assert job["status"] == "succeeded"
+    assert job["status"] == "failed" and job["summary"].startswith("check blocked:")
     assert (data / "jobs.json").exists() and any(p.name.startswith("job-") for p in (data / "logs").iterdir())
     page = client.get("/").text
     assert 'data-target-state="unbound"' in page
@@ -394,8 +400,8 @@ def test_r4_e_the_cli_reads_a_malformed_binding_as_damaged(how, cli_env, monkeyp
     assert run_cli(capsys, "adopt", "--confirm", digest)[0] == 0
     _tamper(cli_env, how)
     code, out, err = run_cli(capsys, "status", "--no-fetch")
-    assert code == 0 and "Traceback" not in out + err
-    assert "read-only: the Compose target can't be compared with its binding" in err
+    assert code == 1 and "Traceback" not in out + err  # blocked (was read-only, exit 0)
+    assert "check blocked: the Compose target can't be compared with its binding" in err
     code, out, err = run_cli(capsys, "adopt", "--show")
     assert code == 1 and "Traceback" not in out + err
     assert "isn't a binding this controllerd understands" in err and "move it aside" in err
@@ -403,7 +409,8 @@ def test_r4_e_the_cli_reads_a_malformed_binding_as_damaged(how, cli_env, monkeyp
     (cli_env / binding.BINDING).rename(cli_env / "target-binding.json.bad")
     digest, _ = show_digest(capsys)
     assert run_cli(capsys, "adopt", "--confirm", digest)[0] == 0
-    assert run_cli(capsys, "status", "--no-fetch")[2].count("read-only") == 0
+    code, _out, err = run_cli(capsys, "status", "--no-fetch")
+    assert code == 0 and "check blocked" not in err
 
 
 @pytest.mark.parametrize("how", [_files, _env_file_entry, _missing_key], ids=lambda f: f.__name__.strip("_"))
@@ -414,10 +421,10 @@ def test_r4_e_a_console_check_shows_it_as_damaged(how, settings, checkout):
     console = web.Console(settings, ops_factory=lambda ctx: Ops(settings, Store(settings.data_dir), ctx.log,
                                                                 docker=docker, cancel=ctx.cancel))
     ctx = types.SimpleNamespace(log=lambda _l: None, cancel=procs.CancelToken(), job=None)
-    with Store(settings.data_dir).run_lock():
-        result = console.job_check(ctx)
-    assert result.startswith("read-only: the Compose target can't be compared with its binding")
-    assert console.target_view[0]["state"] == binding.DAMAGED
+    with Store(settings.data_dir).run_lock():  # blocked (was read-only): the job ends refused
+        with pytest.raises(CheckBlocked, match="check blocked: the Compose target can't be compared with its"):
+            console.job_check(ctx)
+    assert console.target["state"] == binding.DAMAGED
 
 
 def test_r4_e_evaluate_turns_a_comparison_failure_into_damaged(settings, monkeypatch):

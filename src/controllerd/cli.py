@@ -17,7 +17,7 @@ from . import __version__, binding, engine, images, procs, notify, storage, summ
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
-from .ops import ActionError, Ops, require_actions
+from .ops import ActionError, CheckBlocked, Ops, require_actions
 from .store import Busy, Store
 
 COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -129,25 +129,20 @@ def _ai_summaries(settings: Settings, store: Store, row: dict) -> dict:
             for which in (summary.CHANGELOG, summary.TAG_CHANGELOG)}
 
 
-def _read_only_note(ops: Ops) -> None:
-    """On stderr, after a check that ran read-only (Ops.target_gate): why,
-    and what to run. Nothing when the target matched."""
-    verdict = ops.binding_verdict
-    if verdict is not None and not verdict.matched:
-        print(f"controllerd: read-only: {verdict.describe()}; no git fetch ran and no check results were saved "
-              "(no snapshot, build record, cache or notice; Docker and Compose were read, with Compose's remote "
-              "loaders off). Run `controllerd adopt --show` to review the "
-              "target, then adopt it.", file=sys.stderr, flush=True)
-
-
 def cmd_status(settings: Settings, store: Store, args) -> int:
+    """Not matched (stage 3c), the check is blocked (Ops.check raises
+    CheckBlocked: main prints it, exit 1); with --json, a JSON object with
+    the target's state and reason (no repos) on stdout first, still exit 1."""
     ops = Ops(settings, store, log if not args.json else (lambda _l: None))
     with store.run_lock(timeout=args.wait_lock):
         if args.json:
-            # The target first (stage 3c): unadopted, the check is read-only.
-            read_only = ops.read_only
-            snap = engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch and not read_only,
-                                    read_only=read_only)
+            # The target first (stage 3c): not matched, nothing else is read.
+            verdict = ops.target_gate(action=False)
+            if not verdict.matched:
+                blocked = CheckBlocked(verdict)
+                print(json.dumps({"target": verdict.to_dict(), "error": blocked.reason}, indent=2))
+                raise blocked
+            snap = engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
         else:
             snap = ops.check(fetch=not args.no_fetch)
     if args.json:
@@ -155,7 +150,6 @@ def cmd_status(settings: Settings, store: Store, args) -> int:
     else:
         print()
         print_status(snap)
-    _read_only_note(ops)
     return 0
 
 
@@ -230,7 +224,6 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
-            _read_only_note(ops)  # (a dry run's read-only check)
         except BaseException as exc:
             raised = exc
             raise
@@ -259,7 +252,7 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
 
     Nor when the target gate didn't match (stage 3c, Ops.binding_refused):
     the action was refused before any step, or the run (`update
-    --dry-run`) was a read-only check, which fetches, saves and resolves
+    --dry-run`) was a blocked check, which reads, saves and resolves
     nothing, so no snapshot, notify or other write follows either."""
     if ops.binding_refused:
         return
@@ -415,11 +408,9 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
 def cmd_check(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     with store.run_lock(timeout=args.wait_lock):
+        # Not matched (stage 3c): CheckBlocked, exit 1 (main), before any
+        # repo is read; no AI summary or notice follows.
         snap = ops.check(fetch=True)
-    if ops.binding_verdict is not None and not ops.binding_verdict.matched:
-        # Read-only (stage 3c): no AI summaries cached, no notice sent or recorded.
-        _read_only_note(ops)
-        return 0
     try:
         # With CONTROLLERD_AI_AUTO_SUMMARIZE=1 (outside the run lock: no git
         # or Compose), before the notice that shows them.
@@ -488,7 +479,7 @@ def cmd_adopt(settings: Settings, store: Store, args) -> int:
               f"{(p.restore or {}).get('generation')}'s binding. `controllerd adopt --show` compares it with the "
               "target now.")
     else:
-        print(f"Undone: generation {written['generation']} leaves the data directory unbound. Checks are read-only "
+        print(f"Undone: generation {written['generation']} leaves the data directory unbound. Checks are blocked "
               "and actions are refused until the next `controllerd adopt` (there is no automatic adoption: "
               "instance.json stays).")
     return 0

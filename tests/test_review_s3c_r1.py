@@ -12,9 +12,9 @@
      controllerd hands compose, relative entries against the compose
      directory; the default .env of both of Compose's passes.
 7.   Default discovery: the first default name, then the first override.
-8.   Read-only Git reaches submodules.
-9.   Read-only Git never lazy-fetches: GIT_NO_LAZY_FETCH=1, and a partial
-     clone is an error before any query.
+(8 and 9, read-only Git's submodules and lazy fetches, were removed with
+read-only checks: the owner's "narrow blocked checks" decision on issue #12;
+a check that doesn't match reads no repo, tests/test_review_s3c_narrow.py.)
 
 Fake-backed (FakeDocker, the CLI's own code) with real temporary git repos;
 no real docker."""
@@ -23,16 +23,14 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import FakeDocker, git
+from conftest import FakeDocker
 from test_target_binding import SECRET, Target, cli_env, listing, run_cli  # noqa: F401 (fixture)
 
-from controllerd import binding, engine, gitrepo, procs
-from controllerd.gitrepo import Git
-from controllerd.ops import Ops, TargetRefusal
+from controllerd import binding
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 real = os.path.realpath
@@ -181,8 +179,11 @@ def test_r1_2_a_refusal_makes_checks_and_actions_unverified(settings, checkout):
     with pytest.raises(TargetRefusal, match="can't be verified") as exc:
         ops.build(ops.find(str(checkout)))
     assert "interpolation ($)" in str(exc.value) and str(top) in str(exc.value)
-    snap = ops.check(fetch=True)
-    assert ops.binding_verdict.state == binding.UNVERIFIED and snap["fetched"] is False
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # the check is blocked, not read-only.
+    with pytest.raises(CheckBlocked, match="can't be verified"):
+        ops.check(fetch=True)
+    assert ops.binding_verdict.state == binding.UNVERIFIED
 
 
 def test_r1_3_an_indented_root_mapping_is_read_and_its_include_change_detected(compose):
@@ -440,140 +441,3 @@ def test_r1_7_compose_file_entries_resolve_against_the_compose_dir_and_must_exis
     monkeypatch.setenv("COMPOSE_FILE", "a.yml" + os.pathsep + "missing.yml")
     with pytest.raises(binding.BindingError, match="Compose refuses it"):
         binding.compute_inputs(compose, facts(COMPOSE_FILE="a.yml" + os.pathsep + "missing.yml"))
-
-
-# -- 8, 9: read-only Git -------------------------------------------------------------------------
-
-def run(*args, cwd=None):
-    subprocess.run(list(args), check=True, capture_output=True, cwd=cwd)
-
-
-def _unadopted_check(s, repo: Path):
-    """A check of repo (its app/ the context of service app) while the
-    target isn't adopted: read-only."""
-    Path(s.compose_dir).mkdir(exist_ok=True)
-    write(Path(s.compose_dir) / "docker-compose.yml")
-    docker = FakeDocker({"app": {"context": str(repo / "app"), "dockerfile": "Dockerfile"}})
-    ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker)
-    snap = ops.check(fetch=True)
-    assert ops.binding_verdict.state == binding.NOT_ADOPTED and snap["fetched"] is False
-    return snap
-
-
-def test_r1_8_a_read_only_check_leaves_an_initialized_submodule_untouched(pristine_settings, upstream, tmp_path,
-                                                                          monkeypatch):
-    """Old: tree_fingerprint (and the other helpers) built the submodule's
-    Git without read_only, so its `git diff` ran with optional locks and
-    rewrote the submodule's index after a touch (and `git diff` rewrites
-    an index even with optional locks off: diff.autoRefreshIndex)."""
-    repo = _with_submodule(upstream, tmp_path)
-    sub_git = repo / ".git" / "modules" / "app" / "mod"
-    assert (sub_git / "index").is_file()
-    later = (repo / "app" / "mod" / "f.txt").stat().st_mtime + 100
-    os.utime(repo / "app" / "mod" / "f.txt", (later, later))  # touched, same content
-    os.utime(repo / "app" / "Dockerfile", (later, later))  # (the parent's own index too)
-    seen = []
-    real_fp = Git.tree_fingerprint
-
-    def spy(self, *a, **kw):
-        seen.append((self.path, self.read_only))
-        return real_fp(self, *a, **kw)
-
-    monkeypatch.setattr(Git, "tree_fingerprint", spy)
-    before = listing(repo / ".git")
-    snap = _unadopted_check(pristine_settings, repo)
-    assert snap["repos"][0]["path"] == str(repo)
-    assert (str(repo / "app" / "mod"), True) in seen  # the submodule was read, read-only
-    assert [p for p, ro in seen if not ro] == []
-    assert listing(repo / ".git") == before  # the submodule's git dir (index included) untouched
-
-
-def test_r1_8_read_only_git_diff_doesnt_refresh_the_index(upstream, tmp_path, monkeypatch):
-    """`git diff` writes a refreshed index whatever GIT_OPTIONAL_LOCKS says
-    (refresh_index_quietly); read-only git turns diff.autoRefreshIndex off.
-    Review round 2 (s3c): inherited process config is no longer kept after
-    it (GIT_CONFIG_PARAMETERS would override it): read-only git refuses
-    while any is set (test_review_s3c_r2.py), so this runs without."""
-    repo = upstream.clone(tmp_path / "checkout")
-    later = (repo / "app" / "Dockerfile").stat().st_mtime + 100
-    os.utime(repo / "app" / "Dockerfile", (later, later))  # touched, same content
-    before = listing(repo / ".git")
-    assert Git(str(repo), read_only=True).tree_fingerprint(["app"]) == ""
-    assert listing(repo / ".git") == before
-    env = gitrepo.read_only_env()
-    assert (env.get("GIT_CONFIG_KEY_0"), env.get("GIT_CONFIG_VALUE_0")) == ("diff.autoRefreshIndex", "false")
-    # Normal mode is unchanged: it may refresh the index, as before.
-    Git(str(repo)).tree_fingerprint(["app"])
-
-
-def _with_submodule(upstream, tmp_path) -> Path:
-    """A checkout whose app/ holds an initialized submodule app/mod."""
-    src = tmp_path / "subsrc"
-    run("git", "init", "-q", "-b", "main", str(src))
-    write(src / "f.txt", "same\n")
-    git(src, "add", "f.txt")
-    git(src, "commit", "-q", "-m", "sub")
-    git(upstream.seed, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(src), "app/mod")
-    git(upstream.seed, "commit", "-q", "-m", "add the submodule")
-    git(upstream.seed, "push", "-q", "origin", "main")
-    repo = upstream.clone(tmp_path / "checkout")
-    git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
-    return repo
-
-
-def test_r1_8_every_helper_reads_submodules_read_only_with_the_same_token(upstream, tmp_path, monkeypatch):
-    """Old: newest_input_time, local_change_time, mode_fingerprint,
-    tree_fingerprint and raw_changed_after built the submodule's Git
-    without read_only."""
-    repo = _with_submodule(upstream, tmp_path)
-    write(repo / "app" / "mod" / "f.txt", "edited\n")  # a changed submodule (local_change_time looks inside)
-    made = []
-    init = Git.__init__
-
-    def spy(self, path, *a, **kw):
-        init(self, path, *a, **kw)
-        made.append(self)
-
-    monkeypatch.setattr(Git, "__init__", spy)
-    token = procs.CancelToken()
-    g = Git(str(repo), timeout=7, cancel=token, read_only=True)
-    for call in (lambda: g.newest_input_time(["app"]), lambda: g.local_change_time(["app"]),
-                 lambda: g.mode_fingerprint(["app"]), lambda: g.tree_fingerprint(["app"]),
-                 lambda: g.raw_changed_after(["app"], 0)):
-        made.clear()
-        call()
-        subs = [s for s in made if s.path == str(repo / "app" / "mod")]
-        assert subs, "the submodule wasn't read"
-        assert [(s.read_only, s.cancel, s.timeout) for s in subs] == [(True, token, 7)] * len(subs)
-
-
-def test_r1_9_read_only_git_disables_lazy_fetches():
-    """Old: only GIT_OPTIONAL_LOCKS=0."""
-    assert gitrepo.read_only_env().get("GIT_NO_LAZY_FETCH") == "1"
-    assert Git("/x", read_only=True)._env.get("GIT_NO_LAZY_FETCH") == "1"
-
-
-def test_r1_9_a_partial_clone_is_an_error_and_its_objects_are_untouched(pristine_settings, tmp_path):
-    """Old: the read-only check ran its queries on a partial clone, and
-    `git diff HEAD` lazily fetched the missing blobs into .git/objects."""
-    bare, seed = tmp_path / "pc" / "origin.git", tmp_path / "pc" / "seed"
-    run("git", "init", "-q", "--bare", "-b", "main", str(bare))
-    git(bare, "config", "uploadpack.allowFilter", "true")
-    run("git", "clone", "-q", str(bare), str(seed))
-    git(seed, "checkout", "-q", "-b", "main")
-    write(seed / "app" / "Dockerfile", "FROM scratch\n")
-    write(seed / "app" / "x.txt", "one\n")
-    git(seed, "add", "-A")
-    git(seed, "commit", "-q", "-m", "init")
-    git(seed, "push", "-q", "origin", "main")
-    repo = tmp_path / "partial"
-    run("git", "clone", "-q", "--filter=blob:none", "--no-checkout", "file://" + str(bare), str(repo))
-    git(repo, "read-tree", "HEAD")  # the index from the tree: no blob is fetched
-    write(repo / "app" / "Dockerfile", "FROM scratch AS edited\n")  # its HEAD blob is missing locally
-    write(repo / "app" / "x.txt", "edited\n")
-    assert list((repo / ".git" / "objects" / "pack").glob("*.promisor"))
-    before = listing(repo / ".git")
-    snap = _unadopted_check(pristine_settings, repo)
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and gitrepo.PARTIAL_CLONE in entry["error"]
-    assert listing(repo / ".git") == before  # nothing fetched into .git/objects, nothing else written

@@ -24,7 +24,7 @@ from controllerd.composeenv import ComposeTarget
 from controllerd.config import ConfigError, Settings
 from controllerd.dockerctl import Docker, TargetRefused
 from controllerd.gitrepo import Git
-from controllerd.ops import Ops, TargetRefusal
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 MODE = "CONTROLLERD_COMPOSE_ENV_MODE"
@@ -661,19 +661,19 @@ def test_isolated_without_files_refuses_before_any_git_or_compose_change(
     assert getattr(docker, "verified", []) == []
 
 
-def test_isolated_without_files_still_reads(settings, checkout, docker_for):
+def test_isolated_without_files_check_is_blocked(settings, checkout, docker_for):
     """Stage 3c: rewritten to the new contract. Isolated without FILES may
     not act, so `adopt --confirm` refuses it (its target checks refuse) and
     it is never bound: the selection differs from the binding the fixture
-    adopted (inherit), and checks still read, read-only (nothing fetched or
-    saved; the snapshot only returned). Before 3c this check fetched and
-    saved its snapshot."""
+    adopted (inherit), and checks are blocked (the owner's "narrow blocked
+    checks" decision, issue #12: no repo read, nothing fetched or saved).
+    Before 3c this check fetched and saved its snapshot."""
     s = isolated(settings, check_images=False)
     before = data_files(s.data_dir)
     fetched = (checkout / ".git" / "FETCH_HEAD").exists()
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker_for())
-    snap = ops.check(fetch=True)
-    assert [r["path"] for r in snap["repos"]] == [str(checkout)]
+    with pytest.raises(CheckBlocked, match="doesn't match its binding"):
+        ops.check(fetch=True)
     assert ops.binding_verdict.state == "mismatched"
     assert data_files(s.data_dir) == before and Store(s.data_dir).snapshot() is None
     assert (checkout / ".git" / "FETCH_HEAD").exists() == fetched

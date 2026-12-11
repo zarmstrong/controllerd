@@ -28,7 +28,7 @@ def test_environment_is_sanitized(tmp_path_factory):
     # The owner's mode, set by the fixture; no project, files or pass-through.
     assert env["CONTROLLERD_COMPOSE_ENV_MODE"] == "inherit"
     assert not os.path.exists(env["CONTROLLERD_ENV_FILE"])
-    assert sorted(n for n in env if n.startswith("GIT_")) == ["GIT_CONFIG_NOSYSTEM"]  # ($HOME/.gitconfig: global)
+    assert sorted(n for n in env if n.startswith("GIT_")) == ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]
     assert sorted(n for n in env if n.startswith("DOCKER_")) == ["DOCKER_CONFIG", "DOCKER_HOST"]
     assert env["DOCKER_HOST"] == "unix:///nonexistent/controllerd-tests.sock"
     assert os.path.realpath(env["DOCKER_CONFIG"]).startswith(root + "/")

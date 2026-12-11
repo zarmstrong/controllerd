@@ -117,6 +117,18 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
     return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
 
 
+class CheckBlocked(ActionError):
+    """A check while the Compose target isn't adopted or doesn't match its
+    binding (Ops.check, stage 3c: the owner's "narrow blocked checks"
+    decision on issue #12): nothing was read or written beyond the target's
+    own inputs (binding.evaluate). verdict: what the gate found."""
+
+    def __init__(self, verdict: "binding.Verdict") -> None:
+        self.verdict = verdict
+        self.reason = verdict.blocked_check()
+        super().__init__(self.reason)
+
+
 class TargetRefusal(ActionError):
     """The Compose selection may not act, or doesn't match the live stack.
     changed: whether this run had already attempted a step that may have
@@ -190,8 +202,8 @@ class Ops:
         action, once per Ops. Legacy data may be adopted here
         (binding.auto_eligible, then the target checks an update runs).
         action: refuse (a TargetRefusal, before any git or compose change)
-        unless the target matches; a check instead runs read-only
-        (read_only)."""
+        unless the target matches. A check that doesn't match is blocked
+        instead (check: CheckBlocked, before it reads any repo)."""
         if self.binding_verdict is None:
             self.cancel.check()
             self.binding_verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=True,
@@ -202,15 +214,9 @@ class Ops:
         return verdict
 
     @property
-    def read_only(self) -> bool:
-        """Whether this Ops' checks run read-only (target_gate didn't match).
-        Runs the gate if it hasn't run yet."""
-        return not self.target_gate(action=False).matched
-
-    @property
     def binding_refused(self) -> bool:
         """Whether target_gate ran and didn't match, or a recheck_binding
-        found the target changed since: this Ops' checks run read-only and
+        found the target changed since: this Ops' checks are blocked and
         its actions are refused, and it writes nothing more (no after-action
         refresh or notify write; after a recheck refusal, the steps taken
         before it stand, as the refusal names them). False when the gate
@@ -230,7 +236,7 @@ class Ops:
 
         The fresh verdict then replaces target_gate's for the rest of this
         Ops (review round 4): every later gate refuses (update all's next
-        repos: no fetch or merge), checks run read-only, binding_refused
+        repos: no fetch or merge), checks are blocked, binding_refused
         holds (no after-action refresh or notify write), and the console's
         banner follows it (web.Console._note_target after the job)."""
         self.cancel.check()
@@ -392,11 +398,7 @@ class Ops:
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
             self._services = self.docker.compose_services()
-            # Read-only git once the gate found no match (not the gate itself:
-            # it runs this while it adopts legacy data).
-            verdict = self.binding_verdict
-            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services,
-                                             cancel=self.cancel, read_only=verdict is not None and not verdict.matched)
+            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services, cancel=self.cancel)
         return self._repos
 
     def find(self, ref: str) -> RepoInfo:
@@ -453,8 +455,6 @@ class Ops:
                 "(its outcome is unknown; some remote-tracking refs may have moved)")
 
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
-        read_only = self.read_only  # (target_gate) unadopted: never a fetch
-        fetch = fetch and not read_only
         at: List[int] = []  # the fetch's entry in _done, once it started
 
         def fetching() -> None:
@@ -462,7 +462,7 @@ class Ops:
 
         st, _ = engine.inspect_repo(
             self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel,
-            remote_default=self._remote_defaults.get(repo.path), read_only=read_only,
+            remote_default=self._remote_defaults.get(repo.path),
             **({"on_fetch": fetching} if fetch else {}),
         )
         if fetch and st.default_branch and not st.error:
@@ -496,19 +496,18 @@ class Ops:
 
     def check(self, fetch: bool = True) -> dict:
         """Check every repo (and image); saved as the dashboard's snapshot.
-        While the target isn't adopted or doesn't match its binding
-        (target_gate), read-only: no git fetch, git with
-        GIT_OPTIONAL_LOCKS=0, no check result saved (no snapshot, assumed
-        build record, cache or notice: the snapshot is only returned). A
-        console job is still recorded in its job history, with its log, as
-        every job is."""
+
+        The target against its binding first (target_gate; legacy data may
+        be adopted there, then the check runs as usual). While it isn't
+        adopted or doesn't match (stage 3c, the owner's "narrow blocked
+        checks" decision on issue #12), the check is blocked: CheckBlocked
+        naming the verdict and the adopt hint, before any git command,
+        registry or GitHub request or write (no snapshot, build record,
+        cache or notice). A console job is still recorded in its job
+        history, with its log, as every job is."""
         verdict = self.target_gate(action=False)
-        read_only = not verdict.matched
-        if read_only:
-            fetch = False
-            self.log(f"Read-only check: {verdict.describe()}. No git fetch runs and no check results are saved "
-                     "(a console job is still recorded in the job history, with this log); "
-                     f"{binding.SHOW_HINT} to review and adopt it.")
+        if not verdict.matched:
+            raise CheckBlocked(verdict)
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         built_before = self.store.built()
@@ -525,7 +524,6 @@ class Ops:
 
         try:
             snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
-                                    read_only=read_only,
                                     **({"on_fetch": fetching, "fetch_outcomes": outcomes} if fetch else {}))
         except BaseException:
             # Stopped part-way: the fetches that started keep their "outcome
@@ -551,9 +549,8 @@ class Ops:
                     *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
                     *failed, *unknown,
                 ]
-        if not read_only:
-            self._note_assumed(built_before)
-            self._note_change(CHECK, "saved the status snapshot")
+        self._note_assumed(built_before)
+        self._note_change(CHECK, "saved the status snapshot")
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -781,8 +778,8 @@ class Ops:
         save it to the snapshot, as after a pull."""
         from . import notify
 
-        if self.read_only:
-            return  # not matched (target_gate, or a recheck since): no check result is saved
+        if not self.target_gate(action=False).matched:
+            return  # not matched (target_gate, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1187,13 +1184,13 @@ class Ops:
         meanwhile loses its row)."""
         from . import notify
 
-        if self.read_only:
-            return  # not matched (target_gate, or a recheck since): no check result is saved
+        if not self.target_gate(action=False).matched:
+            return  # not matched (target_gate, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
             return
-        built =self.store.built()
+        built = self.store.built()
         found = set()
         previous = {r["path"]: r for r in snap["repos"]}
         current = self.repos(refresh=True)

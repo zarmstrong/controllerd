@@ -12,9 +12,12 @@ first, under the run lock it already holds (Ops.target_gate):
   (a field differs), damaged (target-binding.json unreadable) or unverified
   (the target's inputs couldn't be read: Docker down, compose config
   failing, an include section the reader doesn't follow): actions refuse
-  before any git or compose change, and checks run read-only (no git fetch,
-  GIT_OPTIONAL_LOCKS=0, GIT_NO_LAZY_FETCH=1, no check result saved; a
-  console job is still recorded in the job history, as every job).
+  before any git or compose change, and checks are blocked (the owner's
+  "narrow blocked checks" decision on issue #12): they read no repo (no git
+  command, registry or GitHub request), save no check result and send no
+  notice; they only report the verdict and ADOPT_HINT (the CLI exits 1; a
+  console job ends refused and is recorded in the job history, as every
+  job).
 
 What is bound (the "inputs"; README.md, "Target binding"): the daemon ID
 (`docker info`), the project (`config --format json`'s name), the
@@ -83,6 +86,10 @@ UNVERIFIED = "unverified"
 ADOPT, UNDO_ACTION = "adopt", "undo"
 
 SHOW_HINT = "run `controllerd adopt --show`"
+# A blocked check's hint: both forms of the command (on the host, and in the
+# console's container).
+ADOPT_HINT = ("run `controllerd adopt --show` (in a container: `docker exec -it controllerd controllerd adopt "
+              "--show`) to review the target, then adopt it (`controllerd adopt --confirm <digest>`)")
 
 # The file-selection controls: their values are stored (paths and flags);
 # no other value from Compose's environment is ever kept, printed or hashed.
@@ -1257,6 +1264,12 @@ class Verdict:
         """An action's refusal reason (ops.refusal_message adds what was done: nothing)."""
         return f"not acting: {self.describe()}; {SHOW_HINT} to review it, then adopt it"
 
+    def blocked_check(self) -> str:
+        """A blocked check's message (ops.CheckBlocked): the verdict, that
+        nothing was read or saved, and ADOPT_HINT."""
+        return (f"check blocked: {self.describe()}. No repo was read and no check result was saved; "
+                f"{ADOPT_HINT}")
+
     def to_dict(self) -> dict:
         return {"state": self.state, "reason": self.reason, "differences": list(self.differences),
                 "adopted": self.adopted, "hint": "" if self.matched else SHOW_HINT}
@@ -1480,7 +1493,7 @@ def render(p: Plan, verified: str) -> List[str]:
             lines += _describe_inputs(p.restore.get("inputs") or {})
             found = differences(p.inputs, p.restore.get("inputs") or {})
             lines.append("  They match the target now." if not found else
-                         "  They differ from the target now (checks stay read-only, actions refused):")
+                         "  They differ from the target now (checks blocked, actions refused):")
             lines += [f"    - {d}" for d in found]
     lines.append("")
     if p.action == ADOPT:

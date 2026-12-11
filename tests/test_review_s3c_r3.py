@@ -8,11 +8,14 @@ B. every docker/compose command controllerd runs gets
    COMPOSE_EXPERIMENTAL_GIT_REMOTE=false and COMPOSE_EXPERIMENTAL_OCI_REMOTE=false
    (both modes, over inherited and passed-through values), so Compose's
    remote loaders never fetch; their refusal reads "can't verify: the compose
-   files use a remote reference, which controllerd can't bind"; read-only
-   messages say what is true (no git fetch; nothing saved);
-C. a CLI action that did nothing because the binding refused it, or ran
-   read-only (`update --dry-run`), writes nothing to the data directory
+   files use a remote reference, which controllerd can't bind"; the
+   blocked-check messages say what is true (no repo read; nothing saved);
+C. a CLI action that did nothing because the binding refused it, or was a
+   blocked check (`update --dry-run`), writes nothing to the data directory
    (no notified.json write); console action jobs likewise.
+
+(B's and C's read-only checks were rewritten for the owner's "narrow blocked
+checks" decision on issue #12: a check that doesn't match reads no repo.)
 
 Real git on temporary repos; FakeDocker and the fake daemon behind procs.run;
 no real docker."""
@@ -34,7 +37,7 @@ from test_target_binding import Target, listing, run_cli, services_of, show_dige
 
 from controllerd import binding, composeenv, engine, procs
 from controllerd.dockerctl import Docker, DockerError
-from controllerd.ops import Ops, TargetRefusal
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 GIT_REMOTE, OCI_REMOTE = "COMPOSE_EXPERIMENTAL_GIT_REMOTE", "COMPOSE_EXPERIMENTAL_OCI_REMOTE"
@@ -281,28 +284,31 @@ def test_r3_b_the_cli_reports_it_for_adopt_show_and_checks(cli_compose, monkeypa
     daemon.refuse = True
     code, _out, err = run_cli(capsys, "adopt", "--show")
     assert code == 1 and REMOTE in err
+    # A fresh data directory's check is blocked before any compose read
+    # (the owner's "narrow blocked checks" decision, issue #12).
     code, _out, err = run_cli(capsys, "check")
-    assert code == 1 and REMOTE in err
+    assert code == 1 and "check blocked: the Compose target isn't adopted" in err
 
 
-def test_r3_b_read_only_messages_say_what_is_true(cli_compose, monkeypatch, capsys, pristine_settings):
-    """Old: "nothing was fetched or saved" (Compose and Docker are read)."""
+def test_r3_b_blocked_check_messages_say_what_is_true(cli_compose, monkeypatch, capsys, pristine_settings):
+    """Old: "nothing was fetched or saved" (Compose and Docker are read).
+    Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    a blocked check says no repo was read and nothing saved."""
     Target(monkeypatch)
     code, _out, err = run_cli(capsys, "check")
-    assert code == 0 and "no git fetch ran and no check results were saved" in err
+    assert code == 1 and "No repo was read and no check result was saved" in err
     assert "nothing was fetched" not in err
     Path(pristine_settings.compose_dir).mkdir()
     (Path(pristine_settings.compose_dir) / "docker-compose.yml").write_text("services: {}\n")
     lines = []
-    Ops(pristine_settings, Store(pristine_settings.data_dir), lines.append, docker=FakeDocker({})).check()
-    read_only = [line for line in lines if line.startswith("Read-only check:")]
-    assert read_only and "No git fetch runs and no check results are saved" in read_only[0]
-    assert "Nothing is fetched" not in read_only[0]
+    with pytest.raises(CheckBlocked, match="No repo was read and no check result was saved"):
+        Ops(pristine_settings, Store(pristine_settings.data_dir), lines.append, docker=FakeDocker({})).check()
+    assert lines == []
     banner = (Path(engine.__file__).parent / "templates" / "_summary.html").read_text()
-    assert "Checks run without a git fetch and save no check results" in banner and "without fetching" not in banner
+    assert "checks read no repo and save no check results" in banner and "without a git fetch" not in banner
 
 
-# -- C: nothing written when the binding refused, or the run was read-only -------------------------
+# -- C: nothing written when the binding refused, or the check was blocked ------------------------
 
 NOTIFIED = json.dumps({"__snapshot_started_at__": 1.0, "/somewhere": "update:abc"}).encode()
 
@@ -325,7 +331,7 @@ def _notified(data: Path) -> None:
 
 @pytest.mark.parametrize("state", ["no binding yet", "undone, with a snapshot"])
 @pytest.mark.parametrize("args, code", [
-    (["update", "--dry-run"], 0),
+    (["update", "--dry-run"], 1),  # blocked (was read-only, exit 0)
     (["update", "--no-prompt"], 1),
     (["build", "stack"], 1),
     (["switch", "stack", "--yes"], 1),

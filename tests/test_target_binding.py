@@ -5,8 +5,9 @@ daemon, project, compose directory, environment mode and pass-through
 names, file selection and its include/env-file closure), and every check or
 action compares the target now with that binding first, under the run lock:
 matched acts as before; unbound, mismatched, damaged or unverified refuses
-actions before any git or compose change and runs checks read-only (no
-fetch, GIT_OPTIONAL_LOCKS=0, nothing written). Legacy data (records or a
+actions before any git or compose change and blocks checks (the owner's
+"narrow blocked checks" decision: no git command, nothing written).
+Legacy data (records or a
 snapshot from before this stage, inherit mode, no FILES) is adopted by the
 first locked check or action. Fake-backed: FakeDocker, the fake daemon
 behind procs.run (test_compose_target_env.Daemon) and the CLI's own code;
@@ -27,8 +28,7 @@ from test_compose_target_env import Daemon, container
 
 from controllerd import binding, cli, engine, notify, procs, storage
 from controllerd.dockerctl import Docker, DockerError, TargetRefused
-from controllerd.gitrepo import Git, GitError
-from controllerd.ops import Ops, TargetRefusal
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 SECRET = "s3c-sentinel-value-never-shown"
@@ -501,7 +501,7 @@ def test_instance_marker_is_created_once(unadopted):
     assert (Path(unadopted.data_dir) / binding.INSTANCE).read_bytes() == raw
 
 
-# -- read-only while unbound or mismatched ----------------------------------------------------
+# -- blocked while unbound or mismatched ------------------------------------------------------
 
 def _mismatch(case, s, checkout, docker, monkeypatch):
     """Bind s's target, then change one input; returns the settings to use."""
@@ -581,7 +581,9 @@ def test_actions_refuse_before_git_or_compose(case, action, pristine_settings, c
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_checks_run_read_only(case, pristine_settings, checkout, upstream, monkeypatch):
+def test_checks_are_blocked(case, pristine_settings, checkout, upstream, monkeypatch):
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match reads no repo and writes nothing.
     s = pristine_settings
     Path(s.compose_dir).mkdir()
     (Path(s.compose_dir) / "docker-compose.yml").write_text("services: {}\n")
@@ -602,20 +604,17 @@ def test_checks_run_read_only(case, pristine_settings, checkout, upstream, monke
     ops = Ops(s, store, lines.append, docker=docker)
     with monkeypatch.context() as mp:
         mp.setattr(procs.subprocess, "Popen", popen)  # what controllerd runs (not refs() below)
-        snap = ops.check(fetch=True)
-    assert [r["path"] for r in snap["repos"]] == [str(checkout)] and snap["fetched"] is False
-    assert snap["repos"][0]["state"] == engine.OK  # the upstream commit isn't fetched
-    assert ops.binding_verdict.state == ("unbound" if case == "unbound" else "mismatched")
-    assert any(line.startswith("Read-only check:") for line in lines)
+        with pytest.raises(CheckBlocked) as blocked:
+            ops.check(fetch=True)
+        # The after-action refreshes are blocked too (nothing read or saved).
+        ops.refresh_snapshot()
+        ops.refresh_images()
+    state = "unbound" if case == "unbound" else "mismatched"
+    assert ops.binding_verdict.state == state and blocked.value.verdict.state == state
+    assert "controllerd adopt --show" in str(blocked.value) and "docker exec -it controllerd" in str(blocked.value)
+    assert not any(line.startswith("Checking repos") for line in lines)
     assert refs(checkout) == before and listing(Path(s.data_dir)) == data
-    gits = [(argv, env) for argv, env in seen if argv[0] == "git"]
-    assert gits and [argv for argv, env in gits if env is None or env.get("GIT_OPTIONAL_LOCKS") != "0"] == []
-    assert not [argv for argv, _env in gits if "fetch" in argv or "ls-remote" in argv]
-    # Status and the after-action refreshes read only too.
-    ops.status(ops.find(str(checkout)), fetch=True)
-    ops.refresh_snapshot()
-    ops.refresh_images()
-    assert refs(checkout) == before and listing(Path(s.data_dir)) == data
+    assert [argv for argv, _env in seen if argv[0] == "git"] == []
 
 
 def test_a_matched_check_fetches_and_saves(settings, checkout, upstream):
@@ -626,7 +625,9 @@ def test_a_matched_check_fetches_and_saves(settings, checkout, upstream):
     assert Store(settings.data_dir).snapshot()["repos"][0]["state"] == engine.UPDATE
 
 
-def test_unverified_inputs_refuse_actions_and_check_read_only(settings, checkout):
+def test_unverified_inputs_refuse_actions_and_block_checks(settings, checkout):
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match reads no repo and writes nothing.
     class Down(FakeDocker):
         def binding_facts(self):
             raise DockerError("docker info failed: Cannot connect to the Docker daemon")
@@ -636,33 +637,27 @@ def test_unverified_inputs_refuse_actions_and_check_read_only(settings, checkout
     before = listing(Path(settings.data_dir))
     with pytest.raises(TargetRefusal, match="can't be verified"):
         ops.build(ops.find(str(checkout)))
-    snap = ops.check(fetch=True)
-    assert snap["fetched"] is False and listing(Path(settings.data_dir)) == before
-
-
-def test_read_only_git_refuses_fetches_and_changes(checkout):
-    g = Git(str(checkout), read_only=True)
-    for call in (lambda: g.fetch("origin"), lambda: g.fetch_default("origin"), lambda: g.mutate("switch", "-c", "x")):
-        with pytest.raises(GitError, match="read-only"):
-            call()
-    assert g.rev("HEAD")
-    with pytest.raises(ValueError):
-        engine.check_all(types.SimpleNamespace(), FakeDocker({}), None, fetch=True, read_only=True)
+    with pytest.raises(CheckBlocked, match="can't be verified"):
+        ops.check(fetch=True)
+    assert listing(Path(settings.data_dir)) == before
 
 
 # -- the CLI while unbound -------------------------------------------------------------------
 
-def test_cli_check_and_status_read_only_and_actions_refuse(cli_env, monkeypatch, capsys):
+def test_cli_check_and_status_blocked_and_actions_refuse(cli_env, monkeypatch, capsys):
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match reads no repo and writes nothing.
     Target(monkeypatch)
     sent = []
     monkeypatch.setattr(notify, "notify", lambda *a, **k: sent.append(a))
     run_cli(capsys, "status", "--no-fetch")
     before = listing(cli_env)
     code, _out, err = run_cli(capsys, "check", "--notify")
-    assert code == 0 and "read-only: the Compose target isn't adopted (no binding yet)" in err
+    assert code == 1 and "check blocked: the Compose target isn't adopted (no binding yet)" in err
     assert "controllerd adopt --show" in err and sent == []
     code, out, err = run_cli(capsys, "status", "--json")
-    assert code == 0 and json.loads(out)["fetched"] is False and "read-only" in err
+    doc = json.loads(out)
+    assert code == 1 and doc["target"]["state"] == "unbound" and "repos" not in doc and "check blocked" in err
     for args in (["build", "stack"], ["update", "--no-prompt"], ["switch", "stack", "--yes"], ["pull", "db", "--yes"]):
         code, out, err = run_cli(capsys, *args)
         assert code == 1 and "run `controllerd adopt --show`" in err + out, args
@@ -719,8 +714,9 @@ def test_no_automatic_adoption_otherwise(why, unadopted, checkout):
         docker.facts = {"remote": "DOCKER_CONTEXT selects another Docker context"}
     before = listing(Path(s.data_dir))
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker)
-    snap = ops.check(fetch=True)
-    assert ops.binding_verdict.state == "unbound" and snap["fetched"] is False
+    with pytest.raises(CheckBlocked):  # (the owner's "narrow blocked checks" decision, issue #12)
+        ops.check(fetch=True)
+    assert ops.binding_verdict.state == "unbound"
     assert listing(Path(s.data_dir)) == before
     if why in ("checks-fail", "remote"):
         assert "wasn't adopted automatically" in ops.binding_verdict.reason
@@ -746,7 +742,9 @@ def test_startup_never_adopts(unadopted, monkeypatch):
 
 # -- the console ------------------------------------------------------------------------------
 
-def test_console_banner_and_read_only_scheduled_check(unadopted, checkout, upstream, monkeypatch):
+def test_console_banner_and_blocked_scheduled_check(unadopted, checkout, upstream, monkeypatch):
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12):
+    # a check that doesn't match reads no repo and writes nothing.
     from fastapi.testclient import TestClient
     from test_web import PASSWORD, login
 
@@ -763,20 +761,21 @@ def test_console_banner_and_read_only_scheduled_check(unadopted, checkout, upstr
     upstream.push("app/x.txt", "new\n")
     with TestClient(app, base_url="http://testserver") as client:
         login(client)
-        assert "Read-only" not in client.get("/").text  # nothing checked yet
+        assert "data-target-state" not in client.get("/").text  # nothing checked yet
         state = {n: (Path(unadopted.data_dir) / n).read_bytes() for n in ("users.json",)}
         ctx = types.SimpleNamespace(log=lambda _l: None, cancel=procs.CancelToken(), job=None)
         with Store(unadopted.data_dir).run_lock():  # as JobManager runs it (the scheduler's job too)
-            result = console.job_check(ctx)
-        assert result.startswith("read-only: the Compose target isn't adopted")
+            with pytest.raises(CheckBlocked, match="check blocked: the Compose target isn't adopted"):
+                console.job_check(ctx)
         assert sent == [] and Store(unadopted.data_dir).snapshot() is None
         assert {n: (Path(unadopted.data_dir) / n).read_bytes() for n in state} == state
         assert not (Path(unadopted.data_dir) / "notified.json").exists()
         page = client.get("/").text
         assert 'data-target-state="unbound"' in page and "controllerd adopt --show" in page
-        assert str(checkout.name) in page  # the read-only check's rows, from memory
+        assert str(checkout.name) not in page and "No check has been saved yet" in page
         partial = client.get("/partials/summary").text
-        assert 'data-target-state="unbound"' in partial and "Read-only: the Compose target isn't adopted" in partial
+        assert 'data-target-state="unbound"' in partial and "Checks are blocked: the Compose target isn't adopted" \
+            in partial
         # Adopted: the banner goes, the next check saves as before.
         adopt_fixture(unadopted, docker)
         with Store(unadopted.data_dir).run_lock():
@@ -797,7 +796,7 @@ def test_console_escapes_the_reason(settings, monkeypatch):
 
     Users(Store(settings.data_dir)).set_password("zach", PASSWORD)
     app = create_app(settings, start_scheduler=False)
-    app.state.console.target_view = ({"state": "mismatched", "reason": "<script>alert(1)</script>"}, None)
+    app.state.console.target = {"state": "mismatched", "reason": "<script>alert(1)</script>"}
     with TestClient(app, base_url="http://testserver") as client:
         login(client)
         page = client.get("/").text

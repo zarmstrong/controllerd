@@ -122,11 +122,11 @@ class Console:
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
-        # Stage 3c: (what the last job's run found of the Compose target
+        # Stage 3c: what the last job's run found of the Compose target
         # against its binding (binding.Verdict.to_dict(); None: no job ran
-        # yet), the snapshot of the last read-only check, kept in memory
-        # only). One tuple, replaced whole by the job thread.
-        self.target_view: tuple = (None, None)
+        # yet), for the banner and the action endpoints. Replaced whole by
+        # the job thread.
+        self.target: Optional[dict] = None
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
 
@@ -192,29 +192,24 @@ class Console:
         """Re-inspect repos after an action so the dashboard shows the result."""
         ops.refresh_snapshot(paths)
 
-    def _note_target(self, ops, snap: Optional[dict] = None) -> None:
-        """What ops' target gate found (stage 3c), for the banner; snap: a
-        check's result, kept in memory when it was read-only (never saved).
-        A run whose gate didn't run (refused before it) changes nothing."""
+    def _note_target(self, ops) -> None:
+        """What ops' target gate found (stage 3c; a recheck's verdict once it
+        replaced the gate's), for the banner and the action endpoints. A run
+        whose gate didn't run (refused before it) changes nothing."""
         verdict = getattr(ops, "binding_verdict", None)
-        if verdict is None:
-            return
-        if verdict.matched:
-            self.target_view = (verdict.to_dict(), None)
-        else:
-            kept = snap if snap is not None else self.target_view[1]
-            self.target_view = (verdict.to_dict(), kept)
+        if verdict is not None:
+            self.target = verdict.to_dict()
 
     def target_refusal(self) -> str:
         """While the last job's verdict isn't matched (stage 3c), the
         refusal an action gives (binding.Verdict.refusal, as the job's
-        TargetRefusal words it), for the action endpoints: the dashboard
-        then shows the read-only check's rows, which the saved snapshot they
-        look rows up in doesn't have. '' when matched, or before any job ran
-        (each job's own gate still decides). The next check job's verdict
-        replaces it (_note_target), so an adoption made with the CLI shows
-        once a check ran."""
-        target = self.target_view[0]
+        TargetRefusal words it), for the action endpoints: answered at once,
+        before a job is queued (the dashboard shows the last saved check,
+        under the banner). '' when matched, or before any job ran (each
+        job's own gate still decides). The next job's verdict replaces it
+        (_note_target), so an adoption made with the CLI shows once a check
+        ran."""
+        target = self.target
         if not target or target.get("state") == binding.MATCHED:
             return ""
         verdict = binding.Verdict(str(target.get("state") or ""), str(target.get("reason") or ""),
@@ -225,15 +220,11 @@ class Console:
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
         try:
+            # Not matched (stage 3c): CheckBlocked before any repo is read;
+            # the job ends refused with its reason (no summary or notice).
             snap = ops.check(fetch=True)
         finally:
             self._note_target(ops)
-        verdict = getattr(ops, "binding_verdict", None)
-        if verdict is not None and not verdict.matched:
-            # Read-only (stage 3c): shown from memory; no AI summary cached,
-            # no notice sent or recorded.
-            self._note_target(ops, snap)
-            return f"read-only: {verdict.describe()}; run `controllerd adopt --show`"
         self._auto_summarize(ctx, snap)
         notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
         summary = f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
@@ -694,10 +685,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     def page_context(request: Request, user: str) -> dict:
         # Stage 3c: while the target isn't adopted (or doesn't match), the
-        # last read-only check's result, from memory, under a banner.
-        target, unsaved = console.target_view
-        snap = unsaved if target and target.get("state") != "matched" and unsaved is not None \
-            else console.store.snapshot()
+        # last saved check (if any) under the banner (target).
+        target = console.target
+        snap = console.store.snapshot()
         repos = snap["repos"] if snap else []
         image_rows = (snap or {}).get("images") or []
         image_updates = [r for r in image_rows if r["state"] in (images.UPDATE, images.RESTART)]
@@ -861,7 +851,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             # a slow disk can't stall the event loop.
             path = str(body.get("repo", ""))
             refused = console.target_refusal()
-            if refused:  # the rows shown are the read-only check's: refused as the action would be
+            if refused:  # refused as the action would be, before a job is queued
                 return JSONResponse({"error": refused}, status_code=409)
             snap = console.store.snapshot() or {"repos": []}
             repo = next((r for r in snap["repos"] if r["path"] == path), None)

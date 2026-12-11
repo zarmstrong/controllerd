@@ -149,9 +149,7 @@ def git_env(tmp_path_factory, monkeypatch, request):
     home = tmp_path_factory.mktemp("home")
     cfg = home / ".gitconfig"
     cfg.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
-    # $HOME/.gitconfig is git's global config (XDG_CONFIG_HOME is removed
-    # above). Not GIT_CONFIG_GLOBAL: read-only git (stage 3c) refuses an
-    # inherited one, as the owner audit does; tests set it where they need it.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("HOME", str(home))
     # Never the real .env: it holds the live Discord webhook.
@@ -441,7 +439,7 @@ def pristine_settings(tmp_path):
 @pytest.fixture
 def settings(tmp_path):
     # Stage 3c: checks and actions need an adopted Compose target (a fresh
-    # data directory is read-only until `controllerd adopt`). The shared
+    # data directory's checks are blocked until `controllerd adopt`). The shared
     # fixture's data directory is adopted for the FakeDocker target, through
     # the real adopt path (adopt_fixture: a compose.yaml in the compose
     # directory, then target-binding.json and instance.json, and logs/ from

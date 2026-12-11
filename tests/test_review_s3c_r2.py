@@ -1,12 +1,9 @@
 """Stage 3c of issue #12, review round 2.
 
-A. read-only git refuses a repo (or an initialized submodule) with filter.*,
-   core.fsmonitor or core.hooksPath set in any scope before any command that
-   could run them (a port of tools/owner_audit_child.py check_repo);
-B. inherited GIT_* variables: dropped when they only steer tracing, prompts,
-   pagers, editors, ssh or http; any other one makes read-only git refuse to
-   read repos (named, never its value), since GIT_CONFIG_PARAMETERS
-   overrides the protections (tools/owner-audit.py check_git_env);
+(A and B, read-only git's config guard and inherited GIT_* variables, were
+removed with read-only checks: the owner's "narrow blocked checks" decision
+on issue #12; a check that doesn't match reads no repo,
+tests/test_review_s3c_narrow.py.)
 C. an include of a remote reference (git, OCI) can't be verified;
 D. the adopt/undo digest covers the instance ID, the whole current binding
    and what undo puts back;
@@ -22,156 +19,13 @@ import os
 from pathlib import Path
 
 import pytest
-from conftest import FakeDocker, adopt_fixture, git
-from test_review_s3c_r1 import _unadopted_check, _with_submodule, write
+from conftest import FakeDocker, adopt_fixture
+from test_review_s3c_r1 import write
 from test_target_binding import Target, cli_env, listing, run_cli, services_of, show_digest, unadopted  # noqa: F401
 
-from controllerd import binding, engine, gitrepo
-from controllerd.gitrepo import Git, GitError
-from controllerd.ops import Ops, TargetRefusal
+from controllerd import binding
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
-
-RUNS = "is set: reading it read-only could run it"
-
-
-def marker_program(tmp_path: Path, name: str, then: str = "exit 1") -> tuple:
-    """An executable that records that it ran (in its marker file)."""
-    marker = tmp_path / f"{name}.ran"
-    script = tmp_path / f"{name}.sh"
-    script.write_text(f"#!/bin/sh\necho ran >> '{marker}'\n{then}\n")
-    script.chmod(0o755)
-    return script, marker
-
-
-def touch(path: Path) -> None:
-    """A new mtime, the same content: git must look at the file again."""
-    later = path.stat().st_mtime + 100
-    os.utime(path, (later, later))
-
-
-# -- A: programs git config would run ---------------------------------------------------------
-
-@pytest.mark.parametrize("scope", ["local", "global include"])
-def test_r2_a_an_fsmonitor_hook_isnt_run_and_the_repo_is_an_error(scope, pristine_settings, upstream, tmp_path):
-    """Old: `git status` (and diff) in a read-only check ran the
-    core.fsmonitor hook (a program)."""
-    repo = upstream.clone(tmp_path / "checkout")
-    hook, marker = marker_program(tmp_path, "fsmonitor")
-    if scope == "local":
-        git(repo, "config", "core.fsmonitor", str(hook))
-    else:  # set in a file the global config includes: git resolves it
-        extra = tmp_path / "included.gitconfig"
-        extra.write_text(f"[core]\n\tfsmonitor = {hook}\n")
-        with open(Path(os.environ["HOME"]) / ".gitconfig", "a") as fh:
-            fh.write(f"[include]\n\tpath = {extra}\n")
-    touch(repo / "app" / "Dockerfile")
-    before = listing(repo / ".git")
-    snap = _unadopted_check(pristine_settings, repo)
-    assert not marker.exists()  # the hook never ran (the config read doesn't run it either)
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and "core.fsmonitor" in entry["error"] and RUNS in entry["error"]
-    assert ("global" if scope != "local" else "local") in entry["error"]  # the scope it was found in
-    assert listing(repo / ".git") == before
-
-
-def test_r2_a_a_filter_driver_isnt_run_and_the_repo_is_an_error(pristine_settings, upstream, tmp_path):
-    """Old: a clean filter (as git LFS's) ran on `git status` and `git diff`
-    of a touched file."""
-    repo = upstream.clone(tmp_path / "checkout")
-    clean, marker = marker_program(tmp_path, "clean", then="cat")
-    with open(Path(os.environ["HOME"]) / ".gitconfig", "a") as fh:  # the global scope
-        fh.write(f"[filter \"lfs\"]\n\tclean = {clean}\n")
-    write(repo / ".gitattributes", "app/Dockerfile filter=lfs\n")
-    touch(repo / "app" / "Dockerfile")
-    snap = _unadopted_check(pristine_settings, repo)
-    assert not marker.exists()  # the filter never ran
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and "filter.lfs.clean" in entry["error"] and RUNS in entry["error"]
-
-
-def test_r2_a_an_initialized_submodule_with_a_hook_makes_its_parent_an_error(pristine_settings, upstream, tmp_path):
-    """Old: the parent's `git status --ignore-submodules=none` (and diff)
-    entered the submodule and ran its core.fsmonitor hook."""
-    repo = _with_submodule(upstream, tmp_path)
-    hook, marker = marker_program(tmp_path, "subhook")
-    git(repo / "app" / "mod", "config", "core.fsmonitor", str(hook))  # the submodule's own config
-    touch(repo / "app" / "mod" / "f.txt")
-    snap = _unadopted_check(pristine_settings, repo)
-    assert not marker.exists()  # the submodule's hook never ran
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and "core.fsmonitor" in entry["error"] and RUNS in entry["error"]
-    assert str(repo / "app" / "mod") in entry["error"]  # names the submodule
-
-
-def test_r2_a_hooks_path_refuses_and_actions_are_unchanged(upstream, tmp_path):
-    """core.hooksPath refuses read-only git too; an action's git (not
-    read-only) runs as before. (The second half passes on the old code too:
-    a guard against over-reach.)"""
-    repo = upstream.clone(tmp_path / "checkout")
-    git(repo, "config", "core.hooksPath", str(tmp_path / "hooks"))
-    with pytest.raises(GitError, match="core.hookspath"):
-        Git(str(repo), read_only=True).changes()
-    assert Git(str(repo)).changes() == (0, 0)
-
-
-# -- B: inherited GIT_* variables ----------------------------------------------------------------
-
-def test_r2_b_inherited_config_parameters_cant_turn_the_index_refresh_back_on(pristine_settings, upstream, tmp_path,
-                                                                              monkeypatch):
-    """Old: read_only_env kept GIT_CONFIG_PARAMETERS and added its own
-    config through GIT_CONFIG_COUNT, which git applies first, so an
-    inherited diff.autoRefreshIndex=true won and `git diff` rewrote the
-    index."""
-    repo = upstream.clone(tmp_path / "checkout")
-    touch(repo / "app" / "Dockerfile")
-    before = listing(repo / ".git")
-    value = "'diff.autoRefreshIndex=true'"
-    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", value)
-    with pytest.raises(GitError) as exc:
-        Git(str(repo), read_only=True).tree_fingerprint(["app"])
-    assert "GIT_CONFIG_PARAMETERS" in str(exc.value) and "autoRefreshIndex" not in str(exc.value)
-    assert listing(repo / ".git") == before  # the index untouched
-    # Through a whole read-only check: the repo is an error naming it.
-    snap = _unadopted_check(pristine_settings, repo)
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and "GIT_CONFIG_PARAMETERS" in entry["error"]
-    assert "autoRefreshIndex" not in json.dumps(snap)
-    assert listing(repo / ".git") == before
-
-
-@pytest.mark.parametrize("name", ["GIT_INDEX_FILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT",
-                                  "GIT_CONFIG_KEY_0", "GIT_ATTR_SOURCE", "GIT_NO_REPLACE_OBJECTS",
-                                  "GIT_SOMETHING_NEW"])
-def test_r2_b_other_inherited_git_variables_make_read_only_git_refuse(name, pristine_settings, upstream, tmp_path,
-                                                                      monkeypatch):
-    """Old: they reached read-only git (or, process config, were kept) and
-    the repo read as usual."""
-    repo = upstream.clone(tmp_path / "checkout")
-    # A value git accepts (a tree-ish for GIT_ATTR_SOURCE), so only the refusal makes the repo an error.
-    value = "HEAD" if name == "GIT_ATTR_SOURCE" else str(tmp_path / "inherited-value-never-shown")
-    monkeypatch.setenv(name, value)
-    snap = _unadopted_check(pristine_settings, repo)
-    entry = snap["repos"][0]
-    assert entry["state"] == engine.ERROR and name in entry["error"]
-    assert "inherited-value-never-shown" not in json.dumps(snap)
-
-
-def test_r2_b_tracing_and_prompt_variables_are_dropped(pristine_settings, upstream, tmp_path, monkeypatch):
-    """Old: an inherited GIT_TRACE reached read-only git, which wrote its
-    trace file."""
-    repo = upstream.clone(tmp_path / "checkout")
-    trace = tmp_path / "trace.log"
-    monkeypatch.setenv("GIT_TRACE", str(trace))
-    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
-    monkeypatch.setenv("GIT_PAGER", "false")
-    monkeypatch.setenv("GIT_SSH_COMMAND", "false")
-    snap = _unadopted_check(pristine_settings, repo)
-    entry = snap["repos"][0]
-    assert entry["state"] != engine.ERROR, entry["error"]
-    assert not trace.exists()
-    env = gitrepo.read_only_env()
-    assert env.get("GIT_TRACE") == "0" and "GIT_PAGER" not in env and env.get("GIT_CONFIG_NOSYSTEM") == "1"
-
 
 # -- C: remote includes ----------------------------------------------------------------------------
 
@@ -218,8 +72,10 @@ def test_r2_c_a_remote_include_makes_checks_and_actions_unverified(settings, che
     with pytest.raises(TargetRefusal, match="can't be verified") as exc:
         ops.build(ops.find(str(checkout)))
     assert REMOTE[1] in str(exc.value)
-    snap = ops.check(fetch=True)
-    assert ops.binding_verdict.state == binding.UNVERIFIED and snap["fetched"] is False
+    # Rewritten for the owner's "narrow blocked checks" decision (issue #12).
+    with pytest.raises(CheckBlocked, match="can't be verified"):
+        ops.check(fetch=True)
+    assert ops.binding_verdict.state == binding.UNVERIFIED
 
 
 # -- D: what the digest covers ------------------------------------------------------------------
@@ -292,9 +148,12 @@ def test_r2_d_an_adopt_digest_is_tied_to_the_instance(cli_env, monkeypatch, caps
 # -- E: the console's action endpoints while not matched ----------------------------------------
 
 def test_r2_e_action_endpoints_refuse_as_the_action_while_not_matched(unadopted, checkout, monkeypatch):
-    """Old: the dashboard showed the read-only check's rows, but the repo
-    and image endpoints looked them up in the saved snapshot (none) and
-    answered 404 "Unknown repo; run a check first", which a check can't fix."""
+    """Old: the repo and image endpoints looked rows up in the saved
+    snapshot (none) and answered 404 "Unknown repo; run a check first",
+    which a check can't fix. Rewritten for the owner's "narrow blocked
+    checks" decision (issue #12): the check job ends refused, the dashboard
+    shows no rows (nothing saved), and the endpoints still answer with the
+    action's refusal."""
     from fastapi.testclient import TestClient
     from test_web import PASSWORD, login, page_csrf, wait_job
 
@@ -312,9 +171,9 @@ def test_r2_e_action_endpoints_refuse_as_the_action_while_not_matched(unadopted,
         token = page_csrf(client)
         headers = {"X-CSRF-Token": token}
         job = wait_job(client, client.post("/api/check", headers=headers).json()["job"]["id"])
-        assert job["status"] == "succeeded"
+        assert job["status"] == "failed" and job["summary"].startswith("check blocked:")
         page = client.get("/").text
-        assert 'data-target-state="unbound"' in page and checkout.name in page  # the read-only rows
+        assert 'data-target-state="unbound"' in page and checkout.name not in page  # nothing saved
         r = client.post("/api/repo/build", json={"repo": str(checkout)}, headers=headers)
         assert r.status_code == 409, r.text
         error = r.json()["error"]

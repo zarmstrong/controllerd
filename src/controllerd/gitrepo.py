@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -64,275 +63,19 @@ class GitError(Exception):
     pass
 
 
-# Process git config of read-only git commands (as tools/owner-audit.py's
-# CHILD_GIT_CONFIG): porcelain `git diff` refreshes the index and writes it
-# back (refresh_index_quietly) whatever GIT_OPTIONAL_LOCKS says, unless
-# diff.autoRefreshIndex is false (its output is the same: stat-only changes
-# still aren't shown); and no automatic gc or maintenance.
-READ_ONLY_CONFIG = (
-    ("diff.autoRefreshIndex", "false"),
-    ("gc.auto", "0"),
-    ("maintenance.auto", "false"),
-)
-
-
-# Inherited GIT_* variables in read-only mode, by what happens to them
-# (inherited_git_problem, read_only_env). A copy of tools/owner-audit.py's
-# GIT_DROPPED / GIT_DROPPED_PREFIXES / GIT_PASSED / check_git_env: keep the
-# two in sync (that tool runs standalone, and owner_audit_child.py imports
-# controllerd from the audited revision, so neither side imports the other).
-# Dropped: they only steer tracing, prompts, pagers, editors, programs and
-# the network, none of which a read-only inspection uses; they can't change
-# what git computes from a repo.
-GIT_DROPPED = ("GIT_TERMINAL_PROMPT", "GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_ASKPASS", "GIT_SSH",
-               "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_PROTOCOL_FROM_USER", "GIT_ALLOW_PROTOCOL",
-               "GIT_OPTIONAL_LOCKS", "GIT_NO_LAZY_FETCH", "GIT_PROGRESS_DELAY", "GIT_MERGE_VERBOSITY",
-               "GIT_CURL_VERBOSE")
-GIT_DROPPED_PREFIXES = ("GIT_TRACE", "GIT_HTTP_", "GIT_SSL_")
-# Passed on as is: it only removes the system config, for the guard and the commands alike.
-GIT_PASSED = ("GIT_CONFIG_NOSYSTEM",)
-# Every other inherited GIT_* variable makes read-only git refuse to read
-# repos (named, never its value): repository location and discovery, what
-# git reads (index, objects, replace refs, config files, attributes), process
-# config (GIT_CONFIG_PARAMETERS, which git applies after GIT_CONFIG_COUNT and
-# so would override READ_ONLY_CONFIG; GIT_CONFIG_COUNT/KEY_n/VALUE_n),
-# pathspec modes, unknown ones.
-# tools/owner-audit.py's GIT_TRACE_OFF: GIT_TRACE*=0 also overrides
-# trace2.*Target in the system/global config (no trace files written).
-GIT_TRACE_OFF = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_PACKET",
-                 "GIT_TRACE_PERFORMANCE", "GIT_TRACE_SETUP", "GIT_TRACE_CURL", "GIT_TRACE_PACK_ACCESS",
-                 "GIT_TRACE_SHALLOW", "GIT_TRACE_FSMONITOR", "GIT_TRACE_REFS")
-
-
-def _process_config_var(name: str) -> bool:
-    return name in ("GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT") or name.startswith(("GIT_CONFIG_KEY_",
-                                                                                     "GIT_CONFIG_VALUE_"))
-
-
-def _dropped(name: str) -> bool:
-    return name in GIT_DROPPED or name.startswith(GIT_DROPPED_PREFIXES)
-
-
-def inherited_git_problem(environ=None) -> str:
-    """Why read-only git can't run in this process's environment ('' when
-    it can): inherited GIT_* variables that change what git reads, computes
-    or runs (tools/owner-audit.py check_git_env; names only, never values)."""
-    environ = os.environ if environ is None else environ
-    names = sorted(k for k in environ if k.startswith("GIT_") and k not in GIT_PASSED and not _dropped(k))
-    process = [k for k in names if _process_config_var(k)]
-    other = [k for k in names if not _process_config_var(k)]
-    problems = []
-    if process:
-        problems.append("inherited process git config (" + ", ".join(process) + ") is set, and it would override "
-                        "the read-only protections: unset it (put that config in $HOME/.gitconfig or the system "
-                        "config)")
-    if other:
-        problems.append(", ".join(other) + " set: they change what git reads or computes; unset them")
-    return "; ".join(problems)
-
-
-def read_only_env() -> dict:
-    """git's environment in read-only mode (stage 3c: a check while the
-    Compose target isn't adopted): procs.base_env() without any inherited
-    GIT_* variable but GIT_PASSED (Git refuses to run at all while one that
-    matters is set: inherited_git_problem), with GIT_OPTIONAL_LOCKS=0, so
-    `git status` and friends don't write the index's refreshed stat data
-    back, READ_ONLY_CONFIG as the only process config, so `git diff`
-    doesn't either, GIT_NO_LAZY_FETCH=1, so a missing object in a partial
-    clone is an error rather than a fetch (git >= 2.44 and the 2024
-    security backports honour it; older gits don't, hence the partial-clone
-    refusal too), and tracing off. Child gits (status in submodules)
-    inherit all of it."""
-    env = {k: v for k, v in procs.base_env().items() if not k.startswith("GIT_") or k in GIT_PASSED}
-    env.update({k: "0" for k in GIT_TRACE_OFF})
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_NO_LAZY_FETCH"] = "1"
-    for n, (key, value) in enumerate(READ_ONLY_CONFIG):
-        env[f"GIT_CONFIG_KEY_{n}"] = key
-        env[f"GIT_CONFIG_VALUE_{n}"] = value
-    env["GIT_CONFIG_COUNT"] = str(len(READ_ONLY_CONFIG))
-    return env
-
-
-# The config keys read-only git refuses a repo for, in any scope (system,
-# global, local, worktree, and the includes git resolves): the ones that make
-# git commands run configured programs (filter drivers such as git LFS run on
-# status, diff and cat-file --filters and can download; core.fsmonitor runs
-# a hook program; core.hooksPath), and the ones that make it a partial
-# clone, where reading a missing object fetches it. A copy of
-# tools/owner_audit_child.py's GUARD_REGEXP (check_repo): keep the two in
-# sync (that tool runs on revisions without this module's).
-GUARD_KEYS = (r"^(filter\..*|core\.fsmonitor|core\.hookspath"
-              r"|remote\..*\.promisor|remote\..*\.partialclonefilter|extensions\.partialclone)$")
-PARTIAL_CLONE_KEYS = r"^(remote\..*\.promisor|remote\..*\.partialclonefilter|extensions\.partialclone)$"
-PARTIAL_CLONE = "partial clone: reading it read-only could fetch"
-RUNS_PROGRAMS = "is set: reading it read-only could run it"
-MAX_SUBMODULE_DEPTH = 10  # submodule nesting levels checked (owner_audit_child.MAX_DEPTH); deeper refuses
-
-
 class Git:
-    def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None,
-                 read_only: bool = False) -> None:
+    def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None) -> None:
         self.path = path
         self.timeout = timeout
         self.cancel = cancel
-        # read_only: every command runs with GIT_OPTIONAL_LOCKS=0 and
-        # GIT_NO_LAZY_FETCH=1, fetch/mutate refuse (the check that uses it
-        # may not change the checkout or its refs), and a partial clone is
-        # refused before its first query (partial_clone). None:
-        # procs.base_env(), as always.
-        self.read_only = read_only
-        self._env = read_only_env() if read_only else None
-        # read-only: why this repo can't be read (inherited GIT_* variables,
-        # guarded config or a partial clone here or in a submodule; '' when
-        # it can), once asked (_guard)
-        self._blocked: Optional[str] = None
-
-    def sub(self, path: str) -> "Git":
-        """A Git for a repo nested in this one (a submodule), run the same
-        way: timeout, cancel token and read-only mode."""
-        return Git(path, timeout=self.timeout, cancel=self.cancel, read_only=self.read_only)
-
-    def _refuse_writes(self, what: str) -> None:
-        if self.read_only:
-            raise GitError(f"git {what} refused: this is a read-only inspection of {self.path}")
-
-    # -- the read-only guard (a port of tools/owner_audit_child.py check_repo;
-    # keep the two in sync) ---------------------------------------------------
-    def _plain(self, path: str, *args: str):
-        """A git command of the guard itself: one that reads configuration
-        or the index as it is (no refresh, filter, fsmonitor or hook), in
-        read-only git's environment."""
-        return procs.run([*GIT, "-C", path, *args], timeout=self.timeout, cancel=self.cancel, env=self._env)
-
-    def _config_problem(self, path: str) -> str:
-        """Why path's repo can't be read read-only for its config ('' when
-        it can): a GUARD_KEYS key set in any scope. `git config
-        --show-scope --get-regexp` only reads configuration (includes
-        resolved); remote.*.promisor=false doesn't count."""
-        res = self._plain(path, "config", "--show-scope", "-z", "--get-regexp", GUARD_KEYS)
-        if res.returncode == 1 and not res.stdout.strip("\0"):
-            return ""  # nothing set
-        if res.returncode != 0:
-            return (f"{path}: couldn't read its git config (exit {res.returncode}), so a read-only inspection can't "
-                    "tell that reading it runs no filter, fsmonitor or hook and fetches nothing")
-        programs, partial = [], []
-        items = res.stdout.split("\0")
-        # -z with --show-scope: scope NUL key LF value NUL
-        for i in range(0, len(items) - 1, 2):
-            scope, (key, _, value) = items[i], items[i + 1].partition("\n")
-            if not key:
-                continue
-            if re.fullmatch(PARTIAL_CLONE_KEYS, key, re.I):
-                if re.fullmatch(r"remote\..*\.promisor", key, re.I) and \
-                        value.strip().lower() not in ("true", "yes", "on", "1", ""):
-                    continue  # promisor=false
-                partial.append(key)
-            else:
-                programs.append(f"{key} ({scope} config)")
-        if programs:
-            return f"{path}: {', '.join(programs)} {RUNS_PROGRAMS}"
-        if partial:
-            return f"{PARTIAL_CLONE} ({path}: {', '.join(partial)})"
-        return ""
-
-    def _submodule_dirs(self, path: str):
-        """The initialized submodules of path's repo (gitlinks in its index,
-        which `ls-files --stage` reads as it is, plus .gitmodules' paths,
-        read as a config file only): their directories holding a .git; or
-        an error string."""
-        res = self._plain(path, "-c", "core.fsmonitor=false", "ls-files", "--stage", "-z")
-        if res.returncode != 0:
-            return f"{path}: couldn't list its index (exit {res.returncode})"
-        links: List[str] = []
-        for entry in res.stdout.split("\0"):
-            meta, _, rel = entry.partition("\t")
-            if meta.split(" ")[0] == "160000" and rel not in links:
-                links.append(rel)
-        if os.path.isfile(os.path.join(path, ".gitmodules")):
-            res = self._plain(path, "config", "--file", ".gitmodules", "-z", "--get-regexp", r"^submodule\..*\.path$")
-            for item in res.stdout.split("\0"):
-                _, _, rel = item.partition("\n")
-                if rel and rel not in links:
-                    links.append(rel)
-        found = []
-        for rel in links:
-            full = os.path.join(path, rel)
-            try:
-                if not stat.S_ISDIR(os.stat(full).st_mode):
-                    continue  # not a checked-out submodule: git doesn't enter it
-                entries = os.listdir(full)
-            except FileNotFoundError:
-                continue  # not checked out
-            except OSError as exc:
-                return f"{full}: can't read the submodule's directory ({type(exc).__name__})"
-            if ".git" in entries:
-                found.append(full)
-        return found
-
-    def unsafe(self) -> str:
-        """Why a read-only inspection can't read this repo ('' when it can),
-        found before any git command that could run a configured program or
-        fetch: inherited GIT_* variables that matter (inherited_git_problem),
-        or, in the repo and recursively in each initialized submodule (each
-        only after its parent passed: `git status` and `git diff` enter
-        them), a GUARD_KEYS key set in any scope or *.promisor packs."""
-        problem = inherited_git_problem()
-        if problem:
-            return f"{self.path}: can't be read read-only: {problem}"
-        seen = set()
-        pending = [(self.path, 0)]
-        while pending:
-            path, depth = pending.pop(0)
-            real = os.path.realpath(path)
-            if real in seen:
-                continue
-            seen.add(real)
-            if depth > MAX_SUBMODULE_DEPTH:
-                return f"{path}: submodules nested more than {MAX_SUBMODULE_DEPTH} levels deep"
-            found = self._config_problem(path)
-            if found:
-                return found
-            res = self._plain(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-            common = res.stdout.strip()
-            if res.returncode != 0 or not common:
-                return f"{path}: couldn't find its git directory (exit {res.returncode})"
-            try:
-                packs = sorted(n for n in os.listdir(os.path.join(common, "objects", "pack"))
-                               if n.endswith(".promisor"))
-            except FileNotFoundError:
-                packs = []
-            except OSError as exc:
-                return f"{path}: couldn't list its packs ({type(exc).__name__})"
-            if packs:
-                return f"{PARTIAL_CLONE} ({path}: promisor packs {', '.join(packs)})"
-            subs = self._submodule_dirs(path)
-            if isinstance(subs, str):
-                return subs
-            pending.extend((sub, depth + 1) for sub in subs)
-        return ""
-
-    def _guard(self) -> None:
-        """Read-only mode: refuse (GitError, the repo's error) before any
-        query that could run a filter, fsmonitor or hook, or read (and so
-        fetch) a missing object (unsafe)."""
-        if not self.read_only:
-            return
-        if self._blocked is None:
-            self._blocked = self.unsafe()
-        if self._blocked:
-            raise GitError(self._blocked)
 
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
-        self._guard()
         return procs.run(
             [*GIT, "-C", self.path, *args],
             timeout=timeout or self.timeout,
             cancel=self.cancel if cancellable else None,
             protect=not cancellable,
-            env=self._env,
         )
 
     def mutate(self, *args: str, timeout: Optional[float] = None) -> str:
@@ -342,7 +85,6 @@ class Git:
         can leave a half-updated tree and a stale index.lock. Bounded by
         MUTATE_TIMEOUT, which console shutdown waits out.
         """
-        self._refuse_writes(args[0] if args else "mutate")
         if self.cancel is not None:
             self.cancel.check()
         return self.out(*args, timeout=timeout or MUTATE_TIMEOUT, cancellable=False)
@@ -350,9 +92,7 @@ class Git:
     def zlist(self, *args: str) -> List[str]:
         """NUL-separated output (-z) as a list. Read as bytes and decoded with
         os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
-        self._guard()
-        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True,
-                         env=self._env)
+        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -370,15 +110,13 @@ class Git:
 
     # -- queries ------------------------------------------------------------
     @staticmethod
-    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None, read_only: bool = False) -> Optional[str]:
-        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel,
-                        env=read_only_env() if read_only else None)
+    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> Optional[str]:
+        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
         # Only drop git's line terminator: whitespace can be part of a path.
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
 
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
-        self._refuse_writes("fetch")
         args = ["fetch", "--quiet", "--prune", remote]
         res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
@@ -408,7 +146,6 @@ class Git:
         fetches keep it, so after upstream switches master -> main it would
         go on pointing at master; asking the remote avoids following that.
         """
-        self._refuse_writes("fetch")  # it may fetch the branch (and asks the remote)
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
         res = procs.run(
@@ -466,7 +203,7 @@ class Git:
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
                 # A submodule: in-place edits inside it don't touch its
                 # directory, so look at its own files.
-                t = self.sub(os.path.join(self.path, rel)).newest_input_time(
+                t = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel).newest_input_time(
                     ["."], {".": [""]}
                 )
                 if t is not None:
@@ -505,9 +242,8 @@ class Git:
             if os.path.isdir(full) and os.path.exists(os.path.join(full, ".git")):
                 # A changed submodule: its directory's times say nothing about
                 # edits to files inside; ask the submodule itself.
-                sub = self.sub(full)
-                inner = sub.local_change_time(["."], {".": [""]})
-                commit_t = sub.last_commit_time(["."])
+                inner = Git(full, timeout=self.timeout, cancel=self.cancel).local_change_time(["."], {".": [""]})
+                commit_t = Git(full, timeout=self.timeout, cancel=self.cancel).last_commit_time(["."])
                 for t in (inner, commit_t):
                     if t is not None:
                         newest = t if newest is None else max(newest, t)
@@ -555,11 +291,10 @@ class Git:
             if os.path.isfile(path):
                 return True
         # .gitattributes files take effect tracked, untracked or even ignored.
-        self._guard()
         res = procs.run(
             ["git", "--glob-pathspecs", "-C", self.path, "ls-files", "-z", "--cached", "--others",
              "--", "**/.gitattributes"],
-            timeout=self.timeout, cancel=self.cancel, env=self._env,
+            timeout=self.timeout, cancel=self.cancel,
         )
         return res.returncode == 0 and bool(res.stdout.strip("\0"))
 
@@ -589,7 +324,7 @@ class Git:
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
-                inner = self.sub(os.path.join(self.path, rel))
+                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
                 h.update(f"\0sub:{rel}:{inner.mode_fingerprint(['.'])}".encode("utf-8", "surrogateescape"))
         return h.hexdigest()[:32]
 
@@ -698,10 +433,9 @@ class Git:
         """
         # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
         # U+FFFD, making different edits look the same.
-        self._guard()
         diff = procs.run(
             [*GIT, "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
-            timeout=120, cancel=self.cancel, binary=True, env=self._env,
+            timeout=120, cancel=self.cancel, binary=True,
         )
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
@@ -714,7 +448,7 @@ class Git:
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
-                inner = self.sub(os.path.join(self.path, rel))
+                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
                 fp = inner.tree_fingerprint(["."], {".": [""]})
                 if fp:
                     subs.append(f"{rel}\0{fp}".encode("utf-8", "surrogateescape"))
@@ -793,7 +527,9 @@ class Git:
             if len(parts) > 1 and parts[0] == "160000":
                 # A submodule: its own attributes decide; check its files.
                 inner = os.path.join(self.path, rel)
-                if os.path.exists(os.path.join(inner, ".git")) and self.sub(inner).raw_changed_after(["."], when):
+                if os.path.exists(os.path.join(inner, ".git")) and Git(
+                    inner, timeout=self.timeout, cancel=self.cancel
+                ).raw_changed_after(["."], when):
                     return True
                 continue
             if not normalizes:
@@ -815,10 +551,9 @@ class Git:
                 continue
             if st.st_size > RAW_COMPARE_MAX:
                 return True  # too big to compare in memory: can't vouch for it
-            self._guard()
             res = procs.run(
                 [*GIT, "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
-                timeout=self.timeout, cancel=self.cancel, binary=True, env=self._env,
+                timeout=self.timeout, cancel=self.cancel, binary=True,
             )
             if res.returncode != 0 or len(res.stdout) != st.st_size:
                 return True
@@ -846,11 +581,10 @@ class Git:
             return set(files)
         out: set = set()
         for i in range(0, len(files), 200):
-            self._guard()
             res = procs.run(
                 [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
                  "working-tree-encoding", "--", *files[i:i + 200]],
-                timeout=self.timeout, cancel=self.cancel, binary=True, env=self._env,
+                timeout=self.timeout, cancel=self.cancel, binary=True,
             )
             # Bytes, decoded like the file names above: names that aren't
             # valid UTF-8 must still match.

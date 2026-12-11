@@ -825,7 +825,7 @@ def adopt(ctx: Context, env: Optional[Dict[str, str]] = None, undo: bool = False
 def status(ctx: Context) -> str:
     """The fixture's fresh data directory is adopted first (stage 3c:
     `controllerd adopt --show`, then `--confirm` with its digest; unadopted,
-    checks are read-only and save nothing). Then `controllerd status --json`
+    checks are blocked: exit 1, no repo read, no check result saved). Then `controllerd status --json`
     and `controllerd check` inside the console find the three source-built
     fixture repos (qapp, qproxy, controllerd), each up to date with no error
     or blocker, and skip nothing; check writes a new snapshot.json (the one
@@ -1202,13 +1202,16 @@ def _binding_fresh(ctx: Context, root: Path) -> str:
     data = _new_data_dir(root, "fresh")
     env = {DATA_DIR_ENV: str(data)}
     qapp = ctx.service_container("qapp")
-    res = ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600, env=env),
-                   "controllerd check on a fresh data directory")
-    if "read-only" not in res.err:
-        raise ScenarioFailed(f"the check on a fresh data directory didn't say it was read-only: {res.tail(ctx.redact, 3)}")
-    wrote = [n for n in ("snapshot.json", "state.json", "target-binding.json", "instance.json") if (data / n).exists()]
+    # Blocked (the owner's "narrow blocked checks" decision, issue #12):
+    # exit 1 naming the verdict and the adopt hint, no repo read, nothing saved.
+    res = console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600, env=env)
+    expect_refused(ctx, res, "check on a fresh data directory",
+                   ("check blocked: the Compose target isn't adopted", "controllerd adopt --show",
+                    "docker exec -it controllerd controllerd adopt --show"))
+    wrote = [n for n in ("snapshot.json", "state.json", "notified.json", "target-binding.json", "instance.json")
+             if (data / n).exists()]
     if wrote:
-        raise ScenarioFailed(f"the read-only check wrote {', '.join(wrote)}")
+        raise ScenarioFailed(f"the blocked check wrote {', '.join(wrote)}")
     before = tree_state(data)
     res = console_exec(ctx, *BUILD_QAPP, timeout=600, env=env)
     expect_refused(ctx, res, "build on a fresh data directory", ("controllerd adopt --show", "nothing was changed"))
@@ -1232,7 +1235,7 @@ def _binding_fresh(ctx: Context, root: Path) -> str:
         raise ScenarioFailed("the binding doesn't say it was confirmed")
     ctx.must(console_exec(ctx, *BUILD_QAPP, timeout=1200, env=env), "build after adopting")
     ctx.note_image(ctx.service_container("qapp").get("Image", ""))
-    return ("fresh data dir: check read-only (nothing saved), build refused (qapp untouched); adopt --show wrote "
+    return ("fresh data dir: check blocked (exit 1, nothing saved), build refused (qapp untouched); adopt --show wrote "
             "nothing; --confirm bound it (0600); the build then ran")
 
 
@@ -1336,7 +1339,8 @@ def target_binding(ctx: Context) -> str:
     """Stage 3c (controllerd adopt, target-binding.json), with data
     directories of its own under /opt (CONTROLLERD_DATA_DIR per command) and
     the fixture's real stack: (1) a fresh data directory: `controllerd
-    check` runs read-only (says so; no snapshot, state or binding written),
+    check` is blocked (exit 1 with the adopt hint; no snapshot, state,
+    notice or binding written),
     `controllerd build qapp` is refused naming `controllerd adopt --show`
     with nothing written and qapp untouched, `adopt --show` writes nothing,
     `adopt --confirm <its digest>` writes target-binding.json and

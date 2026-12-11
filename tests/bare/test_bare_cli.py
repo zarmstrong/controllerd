@@ -191,8 +191,13 @@ class ComposeTargetEnv(SandboxTest):
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), head)
         self.assertEqual(self.box.git(self.co, "rev-parse", "refs/remotes/origin/main"), remote)
         self.assertEqual(self.box.docker_calls(), [])
-        # Reads still work, with the isolated environment.
-        self.assertOk(self.box.run("status", "--no-fetch", **self.isolated))
+        # A check on this fresh (unadopted) data directory is blocked before
+        # it reads anything (the owner's "narrow blocked checks" decision,
+        # issue #12; it used to run read-only and exit 0).
+        res = self.box.run("status", "--no-fetch", **self.isolated)
+        self.assertOk(res, 1)
+        self.assertIn("check blocked: the Compose target isn't adopted", res.stderr)
+        self.assertEqual(self.box.docker_calls(), [])
 
     def test_isolated_update_with_project_and_files(self):
         sha = self.box.push("app/x.txt", "new\n")
@@ -296,8 +301,8 @@ class RunLock(SandboxTest):
 class TargetBinding(SandboxTest):
     """Stage 3c on a bare interpreter: `controllerd adopt` (--show writes
     nothing, --confirm binds exactly what was shown, --undo), checks
-    read-only and actions refused until then, legacy data adopted by the
-    first check."""
+    blocked and actions refused until then (the owner's "narrow blocked
+    checks" decision, issue #12), legacy data adopted by the first check."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -317,14 +322,22 @@ class TargetBinding(SandboxTest):
     def mutations(self):
         return [c for c in self.box.docker_calls() if c[:1] == ["compose"] and any(s in c for s in ("up", "build", "pull"))]
 
-    def test_unadopted_checks_read_only_and_actions_refuse_until_adopted(self):
-        self.assertOk(self.box.run("status", "--no-fetch"))  # the preflight's own first writes
+    def test_unadopted_checks_blocked_and_actions_refuse_until_adopted(self):
+        # Rewritten for the owner's "narrow blocked checks" decision (issue
+        # #12): blocked (exit 1, the reason and the adopt hint), not read-only.
+        self.assertOk(self.box.run("status", "--no-fetch"), 1)  # the preflight's own first writes
         remote = self.box.git(self.co, "rev-parse", "refs/remotes/origin/main")
         self.box.push("app/x.txt", "new\n")
         before = self.listing()
-        res = self.box.run("check")
-        self.assertOk(res)
-        self.assertIn("read-only: the Compose target isn't adopted", res.stderr)
+        for args in (["check"], ["check", "--notify"], ["status"], ["status", "--no-fetch"]):
+            res = self.box.run(*args)
+            self.assertOk(res, 1)
+            self.assertIn("check blocked: the Compose target isn't adopted", res.stderr)
+            self.assertIn("docker exec -it controllerd controllerd adopt --show", res.stderr)
+        res = self.box.run("status", "--json")
+        self.assertOk(res, 1)
+        self.assertEqual(json.loads(res.stdout)["target"]["state"], "unbound")
+        self.assertNotIn("repos", json.loads(res.stdout))
         self.assertFalse((self.box.data / "snapshot.json").exists())
         res = self.box.run("build", "stack", "--services", "app")
         self.assertOk(res, 1)

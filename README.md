@@ -338,8 +338,10 @@ Runs on the host's `python3` with only the standard library:
 
 Every check and action (`status`, `check`, `update`, `build`, `switch`,
 `pull`) first compares the Compose target with the one adopted for the data
-directory, under the run lock: unadopted or different, checks are read-only
-and actions refuse ("Target binding" under Deploy).
+directory, under the run lock: unadopted or different, checks are blocked
+(they read no repo and save nothing; `status` and `check` exit 1 with the
+reason and `controllerd adopt --show`) and actions refuse ("Target binding"
+under Deploy).
 
 `status` lists registry images below the repos; `pull` takes an image
 reference as written in the compose file, or a service name.
@@ -921,7 +923,8 @@ Compose target they would use with the one adopted for this data directory
 (`data/target-binding.json`) first. Until a target is adopted, or while it
 doesn't match, nothing acts: `update`, `build`, `switch`, `pull`, the
 console's buttons and the self-update helper refuse (`run controllerd adopt
---show`), and checks run read-only. An existing install with build records
+--show`), and checks are blocked (exit 1; they read no repo and save
+no check result). An existing install with build records
 or a snapshot, `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and
 `CONTROLLERD_COMPOSE_FILES` unset is adopted automatically by its first
 check or action (below): it needs no `.env` change and no adopt step. Any
@@ -1038,7 +1041,7 @@ changed in a tracked file); then that step refuses, naming the
 differences: the git change was already applied and stays (so do images
 already pulled or built without the cache), but no container was
 recreated, no build record changes, and the job (or the CLI) reports a
-failure as for any failed build. From then on the run is read-only, as if
+failure as for any failed build. From then on the run is blocked, as if
 its first check had found the mismatch: an update all's remaining repos
 are refused before any fetch or merge (a deferred self-update too), no
 after-action refresh saves the snapshot, and the console's banner shows
@@ -1080,39 +1083,43 @@ legacy adoption never comes back (`instance.json` stays). Undo doesn't move
 checkouts or containers; to go back to an older selection, restore the
 settings and files too.
 
-**Unadopted or mismatched: read-only.** Checks still run (CLI `status` and
-`check`, the console's scheduled and manual checks, `update --dry-run`):
-no git fetch (Docker and Compose are still read, as every check reads
-them, with Compose's remote loaders off: no remote compose file is
-fetched; no registry is asked), git
-(submodules included) with `GIT_OPTIONAL_LOCKS=0`,
-`diff.autoRefreshIndex=false` (`git diff` writes a refreshed index
-otherwise), `GIT_NO_LAZY_FETCH=1` and tracing off, a partial clone reported
-as an error ("partial clone: reading it read-only could fetch") without
-running its queries, and so is a repo or initialized submodule with
-`filter.*` (git LFS, say), `core.fsmonitor` or `core.hooksPath` set in any
-scope (system, global, local, worktree, includes): "<key> is set: reading
-it read-only could run it" (the same guard as `tools/owner-audit.py`).
-Inherited `GIT_*` variables don't reach read-only git: those that only
-steer tracing, prompts, pagers, editors, ssh or http are dropped; any other
-one (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_GLOBAL`, process config such
-as `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_COUNT`, `GIT_ATTR_*`, unknown
-ones; `GIT_CONFIG_NOSYSTEM` excepted) makes every repo an error naming it
-(never its value): unset it. No assumed build records, no snapshot, no
-image or changelog cache, no Discord notice or `notified.json` write, no AI
-summaries, no binding written: no check result is saved (a refused action
-changes nothing either). A console check or refused action is still a job:
-it is recorded in the job history (`jobs.json`) with its log under `logs/`,
-as every console job is. The CLI prints the result and says why on stderr (exit 0); the
-console keeps it in memory and shows it under a banner naming the state and
-`controllerd adopt --show`; its rows' buttons answer with the refusal the
-action would give. The console has no adopt button: adoption is a
-CLI step, and the console acts again after its next check finds the target
-matched. A target that can't be read now (Docker down, `docker compose
-config` failing, an include section the reader refuses) counts as not
-verified: actions refuse, checks fail or
-read as before. A damaged `target-binding.json` refuses too (restore it
-from a backup, or move it aside and adopt again).
+**Unadopted or mismatched: checks are blocked.** While the target isn't
+adopted, doesn't match its binding, can't be compared with it (a damaged
+`target-binding.json`) or can't be verified, a check (CLI `status`,
+`status --no-fetch`, `status --json`, `check`, `check --notify`, `update
+--dry-run`; the console's manual and scheduled checks; the image rows'
+refresh) reads only what the comparison needs: `docker info`, the compose
+config reads (with Compose's remote loaders off: no remote compose file is
+fetched) and whether the selected files exist. It runs no git command,
+asks no registry or GitHub, writes no snapshot, build record, image or
+changelog cache, AI summary, Discord notice or `notified.json`, and then
+reports the verdict:
+
+- **CLI**: `status` and `check` print the reason and the hint on stderr
+  (`controllerd: check blocked: the Compose target isn't adopted (no
+  binding yet). No repo was read and no check result was saved; run
+  `controllerd adopt --show` (in a container: `docker exec -it controllerd
+  controllerd adopt --show`) to review the target, then adopt it`) and exit
+  1. `status --json` prints `{"target": {"state", "reason", "differences",
+  ...}, "error": ...}` (no `repos`) and exits 1 too. Actions refuse as
+  before (exit 1).
+- **Console**: the dashboard shows the last saved check (from before the
+  target stopped matching, if any) under a banner naming the state, the
+  reason and `controllerd adopt --show`, with "Showing the last saved check
+  from <time>" (or "No check has been saved yet"). A manual or scheduled
+  check ends refused with the reason; like every console job it is
+  recorded in the job history (`jobs.json`) with its log under `logs/`. The
+  rows' buttons answer with the refusal the action would give, before a
+  job is queued. The console has no adopt button: adoption is a CLI step,
+  and the console acts again after its next check finds the target
+  matched.
+
+A target that can't be read now (Docker down, `docker compose config`
+failing, an include section the reader refuses) counts as not verified:
+checks are blocked and actions refuse. A damaged `target-binding.json`
+blocks and refuses too (restore it from a backup, or move it aside and
+adopt again). Legacy data (below) is adopted by the first check that holds
+the run lock, which then runs as usual.
 
 **Legacy data is adopted automatically.** When the data directory has no
 `target-binding.json` and no `instance.json`, holds build records or a

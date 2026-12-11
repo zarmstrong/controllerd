@@ -158,7 +158,8 @@ docstrings.
    stage 2c).
 6. `status`: the fixture's fresh data directory is adopted first (issue
    #12 stage 3c: `controllerd adopt --show`, then `--confirm` with the
-   digest it printed; until then checks are read-only and save nothing);
+   digest it printed; until then checks are blocked: exit 1 with the
+   adopt hint, no repo read, no check result saved);
    then `status --json` and `check` inside the console list `qapp`,
    `qproxy`, `controllerd`, up to date, no errors.
 7. `update_service`: a commit pushed to qapp's origin, `controllerd update
@@ -190,8 +191,9 @@ docstrings.
    the owner's selection (inherit) is adopted again.
 10. `target_binding` (issue #12 stage 3c), with data directories of its own
    under `/opt/qual-binding-<run>` (`CONTROLLERD_DATA_DIR` per command) on
-   the fixture's real stack: a fresh data directory's `check` runs
-   read-only (says so, saves nothing) and `build qapp` is refused naming
+   the fixture's real stack: a fresh data directory's `check` is blocked
+   (exit 1 naming `controllerd adopt --show`, no snapshot, state or notice
+   written) and `build qapp` is refused naming
    `controllerd adopt --show`, qapp untouched; `adopt --show` writes nothing,
    `adopt --confirm <digest>` writes `target-binding.json` and
    `instance.json` (`0600`) and the build then runs; a digest shown before

@@ -52,16 +52,13 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   `adopt --show` prints, `target-binding.json`/`instance.json` (through
   `store.py`), and `evaluate`: the comparison every check and action runs
   first under the run lock (`Ops.target_gate`), with legacy auto-adoption.
-  Not matched: actions refuse before any git or compose change, checks run
-  read-only (`engine.check_all(read_only=True)`, `gitrepo.Git(read_only=True)`,
-  forwarded to submodules by `Git.sub`: no fetch, `GIT_OPTIONAL_LOCKS=0`,
-  `diff.autoRefreshIndex=false`, `GIT_NO_LAZY_FETCH=1`, partial clones and
-  repos or initialized submodules with filter.*, core.fsmonitor or
-  core.hooksPath set refused before any query, inherited GIT_* variables
-  dropped or, unless they only steer tracing/prompts/pagers/ssh/http,
-  refused; a copy of tools/owner-audit.py's guard and allowlist, kept in
-  sync by hand; no check result saved, though a console job is still
-  recorded in the job history with its log)
+  Not matched: actions refuse before any git or compose change, and checks
+  are blocked (`Ops.check` raises `ops.CheckBlocked` right after the gate:
+  no git command, registry/GitHub request, AI summary, notice or check
+  result written; the CLI's `status`/`check` exit 1 with the reason and the
+  adopt hint, a console check job ends refused and is recorded in the job
+  history with its log; the dashboard shows the last saved snapshot under
+  the banner)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

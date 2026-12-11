@@ -59,9 +59,6 @@ from dataclasses import asdict
 
 MARKER = "CONTROLLERD_AUDIT_PARENT_HOLDS_LOCK"
 # Keys whose presence makes git commands run configured programs, or fetch.
-# src/controllerd/gitrepo.py keeps a copy for read-only git (GUARD_KEYS, and
-# check_repo's walk in Git.unsafe): keep the two in sync (this tool runs on
-# revisions without that module's).
 GUARD_REGEXP = (r"^(filter\..*|core\.fsmonitor|core\.hookspath"
                 r"|remote\..*\.promisor|remote\..*\.partialclonefilter|extensions\.partialclone)$")
 MAX_DEPTH = 10  # submodule nesting levels checked; deeper blocks the audit

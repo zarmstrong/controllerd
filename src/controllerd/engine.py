@@ -252,11 +252,9 @@ def _within(path: str, root: str) -> bool:
 
 
 def discover(
-    docker: Docker, root: str = "/opt", services: Optional[dict] = None, cancel: Optional[CancelToken] = None,
-    read_only: bool = False,
+    docker: Docker, root: str = "/opt", services: Optional[dict] = None, cancel: Optional[CancelToken] = None
 ) -> Tuple[List[RepoInfo], List[Skipped]]:
-    """Running services that are built from a git checkout under root, grouped by repo.
-    read_only: git runs as in a read-only check (gitrepo.read_only_env)."""
+    """Running services that are built from a git checkout under root, grouped by repo."""
     build = docker.build_services(services)
     running = docker.running()
     repos: Dict[str, RepoInfo] = {}
@@ -272,7 +270,7 @@ def discover(
         if ctx not in tops:
             if cancel is not None:
                 cancel.check()
-            tops[ctx] = Git.toplevel(ctx, cancel, read_only=read_only) if os.path.isdir(ctx) else None
+            tops[ctx] = Git.toplevel(ctx, cancel) if os.path.isdir(ctx) else None
         top = tops[ctx]
         if not top:
             skipped.append(Skipped(name, ctx, "build context is not a git checkout"))
@@ -433,18 +431,12 @@ def inspect_repo(
     remote_default: Optional[str] = None,
     fetch_error: str = "",
     on_fetch: Optional[Callable[[], None]] = None,
-    read_only: bool = False,
 ) -> Tuple[RepoStatus, Dict[str, str]]:
     """remote_default: the default branch the remote reported earlier (used
     when not fetching, so the answer doesn't fall back to a stale origin/HEAD).
     on_fetch: called right before `git fetch` starts (whatever its outcome,
-    even a failed fetch may have moved some remote-tracking refs).
-    read_only (stage 3c, a check while the Compose target isn't adopted):
-    git runs with GIT_OPTIONAL_LOCKS=0 and may not fetch (ValueError if
-    asked to)."""
-    if read_only and fetch:
-        raise ValueError("a read-only inspection never fetches")
-    git = Git(repo.path, cancel=cancel, read_only=read_only)
+    even a failed fetch may have moved some remote-tracking refs)."""
+    git = Git(repo.path, cancel=cancel)
     st = RepoStatus(repo.name, repo.path, [s.name for s in repo.services])
     assume: Dict[str, str] = {}
     if not fetch and fetch_error:
@@ -537,14 +529,8 @@ def inspect_repo(
 def check_all(
     settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
     on_fetch: Optional[Callable[[str], None]] = None, fetch_outcomes: Optional[dict] = None,
-    read_only: bool = False,
 ) -> dict:
     """Inspect every repo and return a JSON-able snapshot (also saved to the store).
-
-    read_only (stage 3c: the Compose target isn't adopted, or doesn't match
-    its binding): no git fetch (ValueError if asked to), git runs
-    with GIT_OPTIONAL_LOCKS=0, no assumed build record is written and the
-    snapshot is only returned, never saved: the store is read, not written.
 
     on_fetch: called with a repo's path right before its `git fetch` starts
     (from the worker threads; see inspect_repo). fetch_outcomes: filled with
@@ -553,13 +539,11 @@ def check_all(
 
     A cancelled check raises Cancelled and saves nothing.
     """
-    if read_only and fetch:
-        raise ValueError("a read-only check never fetches")
     cancel = cancel or CancelToken()
     cancel.check()
     started = time.time()
     services = docker.compose_services()  # one read for the repos and the images
-    repos, skipped = discover(docker, str(settings.repo_root), services, cancel=cancel, read_only=read_only)
+    repos, skipped = discover(docker, str(settings.repo_root), services, cancel=cancel)
     built = store.built()
     # Linked worktrees share remote-tracking refs: concurrent fetches into
     # one git dir fail each other's ref updates, so they take turns.
@@ -567,14 +551,14 @@ def check_all(
     for r in repos:
         cancel.check()
         try:
-            key = Git(r.path, cancel=cancel, read_only=read_only).common_dir()
+            key = Git(r.path, cancel=cancel).common_dir()
         except GitError:
             key = r.path
         r.fetch_lock = fetch_locks.setdefault(key, threading.Lock())
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         results = list(pool.map(lambda r: inspect_repo(
-            settings, r, built, fetch, cancel, read_only=read_only,
+            settings, r, built, fetch, cancel,
             **({"on_fetch": lambda p=r.path: on_fetch(p)} if on_fetch is not None else {})), repos))
     except BaseException:
         # Ctrl-C, SIGTERM or a failure: stop the other workers' commands
@@ -585,8 +569,6 @@ def check_all(
     pool.shutdown(wait=True)
     cancel.check()
     for repo, (st, assume) in zip(repos, results):
-        if read_only:
-            break  # what it would assume stays unrecorded
         for service, rec in assume.items():
             store.record_build(
                 service, repo.path, rec["sha"], assumed=True, tree=rec["tree"], image=rec["image"],
@@ -607,8 +589,7 @@ def check_all(
         "images": image_rows,
         "images_error": images_error,
     }
-    if not read_only:
-        store.save_snapshot(snapshot)
+    store.save_snapshot(snapshot)
     return snapshot
 
 

@@ -302,16 +302,26 @@ def test_r2_4_bare_cli_children_ignore_a_container_host():
     box = Sandbox()
     try:
         box.upstream()
+        # Stage 3c: adopted first, so `status` runs (an unadopted data
+        # directory's checks are blocked, exit 1: the owner's "narrow blocked
+        # checks" decision, issue #12).
+        box.adopt()
 
         def run(**extra):
             return subprocess.run([sys.executable, "-c", SIMULATE_CONTAINER_HOST, "status", "--no-fetch"],
                                   cwd=box.tmp, env=box.env(**extra), capture_output=True, text=True,
                                   timeout=120, start_new_session=True)
 
+        # What a plain host's `status` inspects: the stack's containers, by
+        # name, and (stage 3c, the binding's evidence) by ID.
+        plain = box.run("status", "--no-fetch")
+        assert plain.returncode == 0, (plain.returncode, plain.stdout, plain.stderr)
+        stack = {tuple(c) for c in box.docker_calls() if c[:1] == ["inspect"]}
+        box.docker_log.unlink()
         res = run()
         assert res.returncode == 0, (res.returncode, res.stdout, res.stderr)
         # Never asked who it is (status inspects only the stack's containers).
-        assert [c for c in box.docker_calls() if c[:1] == ["inspect"] and
+        assert [c for c in box.docker_calls() if c[:1] == ["inspect"] and tuple(c) not in stack and
                 not all(ref.startswith("stack-") for ref in c[1:] if not ref.startswith("-"))] == []
         # Opted in, the same simulated host is a container: verified through
         # the fake docker, which can't, so the mount is unverified (75).
