@@ -326,19 +326,22 @@ class Console:
             return None
         return key, rec
 
-    def active(self, key: str, rec: dict) -> None:
+    def active(self, key: str, rec: dict) -> bool:
         """A page load or an action: the session's last activity, written
         each time (only page loads and actions count, a few a minute at
-        most; never moved backwards). A failed write keeps the session signed
-        in (logged); it lapses only by its own times."""
+        most; never moved backwards). False if the record is gone by the
+        time the write runs (signed out meanwhile): the request is then
+        signed out too. A failed write keeps the session signed in (logged);
+        it lapses only by its own times."""
         now = int(time.time())
         if int(rec["seen"]) >= now:
-            return  # already this second
+            return True  # already this second
         try:
-            self.sessions.touch(key, now)
+            return self.sessions.touch(key, now)
         except Exception as exc:  # noqa: BLE001 - activity is best effort
             self.log.event("sessions", "seen", f"couldn't record session activity ({type(exc).__name__}); "
                                                "still signed in")
+            return True
 
     def session_rows(self, user: str, current: Optional[str]) -> Optional[list]:
         """user's live sessions for the Settings page; None if unreadable."""
@@ -725,8 +728,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return None
         key, rec = found
         request.state.session_key, request.state.session_record = key, rec
-        if is_activity(request):
-            console.active(key, rec)
+        if is_activity(request) and not console.active(key, rec):
+            request.session.clear()  # signed out while this request was checked
+            return None
         if not isinstance(request.session.get("t"), int):
             request.session["t"] = int(time.time())  # older session: re-signed with this response
         return user

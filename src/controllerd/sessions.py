@@ -186,11 +186,10 @@ class Sessions:
         now = self.now()
 
         def fn(recs):
+            # Records of another password are left alone here: this sign-in's
+            # fp may itself be the stale one (a password changed while its
+            # check ran). Dead ones aren't listed (for_user) and lapse by time.
             self._prune(recs, now)
-            # This user's records of an older password are dead (the cookie
-            # check refuses them): a set-password whose cleanup failed.
-            for k in [k for k, r in recs.items() if r["u"] == user and not same(str(r["fp"]), fp)]:
-                del recs[k]
             recs[key] = {"u": user, "fp": fp, "created": now, "seen": now,
                          "ip": clean_text(ip, IP_MAX), "ua": clean_text(ua, UA_MAX)}
             order = lambda k: (int(recs[k]["seen"]), int(recs[k]["created"]), k != key)  # noqa: E731

@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-4 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-5 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -238,8 +238,10 @@ def test_activity_noted_out_of_order_never_moves_back(settings, monkeypatch):
 
 
 # r4#3: a set-password whose session cleanup failed left the old records,
-# and Settings listed them as signed-in sessions.
-def test_sessions_of_an_old_password_are_not_listed_and_go_at_the_next_sign_in(settings, monkeypatch):
+# and Settings listed them as signed-in sessions. (Round 5: they are no
+# longer deleted at the next sign-in, which could hit a fresh session; they
+# stay on file, unlisted and unusable, until they lapse.)
+def test_sessions_of_an_old_password_are_not_listed(settings, monkeypatch):
     from test_sessions import sign_in
 
     app = _idle_app(settings, idle=3600)
@@ -249,5 +251,41 @@ def test_sessions_of_an_old_password_are_not_listed_and_go_at_the_next_sign_in(s
     assert console.session_rows("zach", None) == []
     assert len(console.sessions._load()) == 1  # still on file
     sign_in(app, password="a brand new long password")
-    rows = console.session_rows("zach", None)
-    assert len(rows) == 1 and len(console.sessions._load()) == 1
+    assert len(console.session_rows("zach", None)) == 1
+
+
+# r5#1: a sign-in whose password check ran against the old password, and
+# that created its record after a password change, deleted the session of a
+# browser that had signed in with the new password meanwhile.
+def test_a_late_sign_in_with_the_old_password_keeps_new_password_sessions(settings, monkeypatch):
+    from test_sessions import sign_in, signed_in
+
+    app = _idle_app(settings, idle=3600)
+    users = Users(Store(settings.data_dir))
+    old_fp = users.fingerprint("zach")
+    users.set_password("zach", "a brand new long password")
+    fresh = sign_in(app, password="a brand new long password")
+    app.state.console.sessions.create("zach", old_fp, "192.0.2.9", "Late/1.0")  # the delayed sign-in
+    assert signed_in(fresh)
+
+
+# r5#2: an action whose activity write found the record gone (signed out
+# after the session was checked) went ahead anyway.
+def test_an_action_whose_session_ends_before_its_activity_write_is_refused(settings, monkeypatch):
+    from test_sessions import Clock, sign_in
+
+    app = _idle_app(settings, idle=3600)
+    clock = Clock(monkeypatch)
+    c = sign_in(app)
+    clock.advance(5)
+    console = app.state.console
+    real = console.sessions.touch
+
+    def signed_out_first(key, now=None):
+        console.sessions.delete(key)  # a sign-out lands here
+        return real(key, now)
+
+    monkeypatch.setattr(console.sessions, "touch", signed_out_first)
+    r = c.post("/api/check", headers={"X-CSRF-Token": c.csrf})
+    assert r.status_code == 401
+    assert c.get("/", follow_redirects=False).status_code == 303
