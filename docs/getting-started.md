@@ -10,8 +10,11 @@ defaults need no extra settings.
 
 ## What you need
 
-- **A Linux host running Docker Engine with the Compose plugin**, v2.24 or
-  newer (`compose.yaml` uses the `required:` key of `env_file`). Run
+- **A Linux host running Docker Engine with the Compose plugin**, v2.28 or
+  newer. The console brings its own Compose in its image, but the host's runs
+  `docker compose up` for it (`compose.yaml` uses `env_file`'s `required:`
+  key, v2.24+), and the host CLI uses the host's Compose for everything
+  (`docker compose config --environment`, v2.28+). Run
   `docker compose version` to check.
 - **A Compose stack whose source-built services are git checkouts.** A
   service is managed when it's running, its `build.context` sits inside a git

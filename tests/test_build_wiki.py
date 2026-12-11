@@ -234,3 +234,12 @@ def test_the_cli_guide_says_confirmations_need_a_terminal():
     text = " ".join((REPO / "docs" / "cli.md").read_text().split())
     assert "Asks first unless `--yes`." not in text
     assert "they act at once, as with `--yes`" in text
+
+
+def test_the_guide_asks_for_a_compose_that_has_config_environment():
+    """Review r7: compose_services() runs `docker compose config --environment`,
+    which Compose added in v2.28.0 (cmd/compose/config.go), so the host CLI
+    needs 2.28, not the 2.24 compose.yaml alone would need."""
+    assert '"config", "--environment"' in (REPO / "src" / "controllerd" / "dockerctl.py").read_text()
+    text = " ".join((REPO / "docs" / "getting-started.md").read_text().split())
+    assert "with the Compose plugin**, v2.28 or newer" in text
