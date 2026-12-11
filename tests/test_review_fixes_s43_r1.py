@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-6 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-7 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -329,3 +329,32 @@ def test_a_waiting_unlock_is_never_applied_twice_however_many_follow():
         lim.apply_unlocks([a, b])
     assert auth.unlock_key("user", "zach") in lim.users._hits  # A not applied again
     assert len(lim._applied) <= 2  # only what still waits is remembered
+
+
+# r7#1: a huge integer time in login_limits.json made math.isfinite raise
+# OverflowError, so every save failed until the file was repaired. Session
+# records took any int too (a far-future time never lapses; a huge one
+# can't be shown as a date).
+def test_huge_integer_times_are_malformed_not_an_exception(settings):
+    store = Store(settings.data_dir)
+    huge = 10 ** 400
+    store.write(auth.LIMITS_FILE, {"version": 1, "clients": {"ip:192.0.2.1": [huge, 5.0]},
+                                   "users": {}, "cleared": [{"kind": "all", "key": "", "at": huge, "id": "x"}]})
+    doc = store.read(auth.LIMITS_FILE, None)
+    assert auth.saved_unlocks(doc) == []
+    assert auth.saved_tables(doc)["clients"].get("ip:192.0.2.1", [5.0]) == [5.0]
+    lim = LoginLimiter()
+    lim.reserve(lim.client("192.0.2.2"), lim.user("zach"))  # dirty
+    assert auth.save_limits(store, lim)  # the saver replaces the file instead of failing on it
+
+
+@pytest.mark.parametrize("bad", [10 ** 400, 2 ** 40, -5])
+def test_session_records_with_out_of_range_times_are_dropped(bad):
+    from controllerd import sessions as sessions_mod
+
+    key = sessions_mod.key_of("some session id")
+    good = {"u": "zach", "fp": "f", "created": 100, "seen": 100}
+    for field in ("created", "seen"):
+        doc = {"sessions": {key: dict(good, **{field: bad})}}
+        assert sessions_mod.records(doc) == {}
+    assert key in sessions_mod.records({"sessions": {key: good}})

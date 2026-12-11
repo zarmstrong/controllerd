@@ -70,8 +70,14 @@ def same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8", "surrogateescape"), b.encode("utf-8", "surrogateescape"))
 
 
+# The latest unix time a record may carry (year 2242): anything outside
+# 0..MAX_TIME is malformed, so a damaged file can't hold a session that
+# never lapses or a time too large to show as a date.
+MAX_TIME = 2 ** 33
+
+
 def _is_int(value) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_TIME
 
 
 def _record(raw) -> Optional[Record]:

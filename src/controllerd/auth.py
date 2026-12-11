@@ -515,8 +515,19 @@ _TIMES_MAX = 64  # attempts read per saved key
 UNLOCK_KINDS = ("user", "client", "all")
 
 
+# The latest unix time login_limits.json may carry (year 2242). Checked
+# before math.isfinite, which raises OverflowError on a huge int.
+MAX_TIME = 2 ** 33
+
+
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A time as saved: a finite int or float in 0..MAX_TIME (a bool or a
+    huge int is malformed, never an exception)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return 0 <= value <= MAX_TIME
 
 
 def saved_tables(doc) -> dict:
