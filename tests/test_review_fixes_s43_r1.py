@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-15 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-16 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -759,3 +759,47 @@ def test_unlock_works_in_a_run_that_doesnt_save_counts(settings, monkeypatch):
     finally:
         release.set()
     assert "saved" not in store.read(auth.LIMITS_FILE, {})  # the counts were never written by this run
+
+
+# r16#2: the stream's session check read sessions.json with no deadline, so
+# a stalled read kept the stream open past the session's lifetime.
+def test_a_stalled_session_check_ends_the_stream(settings, monkeypatch):
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    monkeypatch.setattr(web, "AUTH_RECHECK", 0.2)
+    c = sign_in(app)
+    console = app.state.console
+    done, unstall = threading.Event(), threading.Event()
+    job = console.jobs.submit("check", "Long", "zach", lambda ctx: done.wait(30) and "done")
+    real_verify = console.verify
+    real_read = console.jobs.read_log
+    streaming = threading.Event()
+
+    def reading(job_id, offset):
+        streaming.set()  # the stream's loop runs: the request's own checks are done
+        return real_read(job_id, offset)
+
+    def stalled(*a):
+        if streaming.is_set():  # the stream's check stalls
+            unstall.wait(15)  # bounded for the old code
+        return real_verify(*a)
+
+    monkeypatch.setattr(console.jobs, "read_log", reading)
+    monkeypatch.setattr(console, "verify", stalled)
+    try:
+        # One event loop for the whole client, as uvicorn has: a client
+        # without `with` starts and closes a loop per request, and closing
+        # it waits for the stalled worker thread.
+        with TestClient(app, base_url="http://testserver") as tc:
+            tc.cookies.set("controllerd_session", c.cookies.get("controllerd_session"))
+            t0 = time.monotonic()
+            with tc.stream("GET", f"/api/jobs/{job.id}/stream") as resp:
+                "".join(resp.iter_text())
+            took = time.monotonic() - t0
+            unstall.set()
+            done.set()  # the job ends before the client's shutdown waits for it
+    finally:
+        unstall.set()
+        done.set()
+    assert took < 6

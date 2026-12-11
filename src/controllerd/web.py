@@ -1342,8 +1342,15 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         async def still_signed_in() -> bool:
             # A password change, a sign-out or revoke (the record deleted) and
             # the idle timeout (the stream doesn't count as activity) end
-            # open streams too.
-            return await asyncio.to_thread(console.verify, user, sid, fingerprint) is not None
+            # open streams too. A check that doesn't answer in time (a
+            # stalled disk) ends the stream as well, by its lifetime at the
+            # latest: the browser reconnects and is checked like any request.
+            wait = min(max(AUTH_RECHECK, 1.0), max(0.1, expires - time.monotonic()))
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(console.verify, user, sid, fingerprint),
+                                              wait) is not None
+            except asyncio.TimeoutError:
+                return False
 
         # A stream must not outlive its session's absolute lifetime, which
         # runs from the record's sign-in ("created"); the reconnect then has
