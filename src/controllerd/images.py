@@ -1318,9 +1318,8 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
                     }
                     # The rest of the message, for the AI summary: what a
                     # fix! commit breaks is in its body, not its subject.
-                    body = clip_body("\n".join(message.splitlines()[1:]))
-                    if body:
-                        entry["body"] = body
+                    # "" when it has none (a missing key: not read).
+                    entry["body"] = clip_body("\n".join(message.splitlines()[1:]))
                     out["commits"].append(entry)
         except RegistryError as exc:
             errors.append(str(exc))

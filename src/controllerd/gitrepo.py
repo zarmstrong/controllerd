@@ -30,6 +30,11 @@ RAW_COMPARE_MAX = 16 << 20
 # Characters of a commit's message body kept (engine.INCOMING_BODIES of a
 # repo's incoming commits carry one, for the AI summary of them).
 BODY_CHARS = 2000
+# A commit object larger than this (bytes, headers and signature included)
+# isn't read at all: its body says so. What one read of bodies may hold is
+# then bounded by count * BODY_MAX_BYTES, whatever the messages contain.
+BODY_MAX_BYTES = 64 * 1024
+BODY_TOO_LONG = "(this commit's message is too long; it wasn't read)"
 
 
 def clip_body(body: str, room: int = BODY_CHARS) -> str:
@@ -662,26 +667,40 @@ class Git:
             if len(parts) == 4:
                 commits.append({"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
         if bodies and commits:
-            found = self.bodies(rev_range, min(bodies, limit))
+            try:
+                found = self.bodies([c["sha"] for c in commits[:bodies]])
+            except GitError:
+                found = {}  # the bodies are extra: never a failed check, just not read
             for commit in commits[:bodies]:
-                if found.get(commit["sha"]):
+                if commit["sha"] in found:
+                    # "" when read and empty; no key: not read (a reader
+                    # must say so, not take it for an empty message).
                     commit["body"] = found[commit["sha"]]
         return commits
 
-    def bodies(self, rev_range: str, count: int) -> Dict[str, str]:
-        """sha -> message body (cut to BODY_CHARS) of the newest count commits
-        in rev_range. A body may hold any byte but NUL, so each record is
-        NUL-terminated (-z) and starts with its sha on a line of its own.
-        Git itself cuts each body (%<(N,trunc)), so a huge commit message
-        never reaches this process whole."""
-        width = BODY_CHARS + 64  # past BODY_CHARS: clip_body then says it was cut
-        out = self.out("log", "-z", f"--max-count={count}", f"--format=%H%n%<({width},trunc)%b", rev_range)
-        found = {}
-        for record in out.split("\0"):
-            sha, _, body = record.lstrip("\n").partition("\n")
-            body = body.strip()
-            if sha and all(c in "0123456789abcdef" for c in sha) and body:
-                found[sha] = clip_body(body)
+    def bodies(self, shas: Sequence[str]) -> Dict[str, str]:
+        """sha -> message body (cut to BODY_CHARS, "" for none) of these
+        commits. Each commit's object size is asked first: one larger than
+        BODY_MAX_BYTES isn't read (BODY_TOO_LONG), so the output read here
+        is bounded in bytes. A body may hold any byte but NUL: each record
+        is NUL-terminated (-z) and starts with its sha on a line of its own."""
+        found: Dict[str, str] = {}
+        small = []
+        for sha in shas:
+            size = self.out("cat-file", "-s", sha)
+            if not size.isdigit():
+                continue
+            if int(size) > BODY_MAX_BYTES:
+                found[sha] = BODY_TOO_LONG
+            else:
+                small.append(sha)
+        if small:
+            out = self.out("log", "-z", "--no-walk=unsorted", "--format=%H%n%b", *small)
+            wanted = set(small)
+            for record in out.split("\0"):
+                sha, _, body = record.lstrip("\n").partition("\n")
+                if sha in wanted:
+                    found[sha] = clip_body(body)
         return found
 
     def subject(self, ref: str) -> str:
