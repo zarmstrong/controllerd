@@ -94,7 +94,6 @@ def test_reader_without_an_include_section():
 
 
 @pytest.mark.parametrize("section", [
-    "include: [a.yml]\n",  # flow style
     "include:\n  - &a a.yml\n  - *a\n",  # anchors, aliases
     "include:\n  - ${DIR}/a.yml\n",  # interpolation
     "include:\n  - $DIR/a.yml\n",
@@ -103,19 +102,13 @@ def test_reader_without_an_include_section():
     "include:\n  - path: a.yml\n    extends: x\n",  # unknown key
     "include:\n  - path: a.yml\n     env_file: e\n",  # odd indentation
     "include:\n  - a.yml\n   - b.yml\n",
-    "include:\n  - path: [a.yml]\n",
     "include: !reset\n",
     "include:\n  - \"a\\\\b.yml\"\n",  # an escape
     "include:\n  - a.yml\n    b.yml\n",  # a multi-line plain scalar
 ])
-def test_reader_fingerprints_what_it_doesnt_read_for_certain(section):
-    how, found = binding.read_includes("services: {}\n" + section + "volumes: {}\n")
-    assert how == "fingerprint" and found["of"] == "include section"
-    # An edit elsewhere in the file: the same fingerprint.
-    assert binding.read_includes("services:\n  app: {image: y}\n" + section + "volumes: {v: {}}\n") == (how, found)
-    # An edit inside the section: another one.
-    changed = binding.read_includes("services: {}\n" + section.rstrip("\n") + "  # edited\n" + "volumes: {}\n")
-    assert changed[0] == "fingerprint" and changed[1] != found
+def test_reader_refuses_what_it_doesnt_read_for_certain(section):
+    how, reason = binding.read_includes("services: {}\n" + section + "volumes: {}\n")
+    assert how == "refuse" and reason.startswith("line ")
 
 
 @pytest.mark.parametrize("text", [
@@ -123,13 +116,11 @@ def test_reader_fingerprints_what_it_doesnt_read_for_certain(section):
     "{include: [a.yml], services: {}}\n",  # a flow mapping
     "x-base: &base\n  include: [a.yml]\n<<: *base\nservices: {}\n",  # a merge key
     "? include\n: [a.yml]\n",  # a complex key
-    "x: [a,\n  b]\ninclude:\n  - a.yml\n",  # a value that continues
     "- a\n- b\n",  # not a mapping
     "\"inc\\x6cude\": [a.yml]\n",
 ])
-def test_reader_fingerprints_the_whole_file_when_the_document_is_odd(text):
-    how, found = binding.read_includes(text)
-    assert how == "fingerprint" and found["of"] == "file"
+def test_reader_refuses_a_document_it_cant_follow(text):
+    assert binding.read_includes(text)[0] == "refuse"
 
 
 def test_an_edit_outside_the_include_section_leaves_the_inputs_alone(unadopted):
@@ -155,16 +146,19 @@ def test_closure_resolves_relative_paths_recursively_and_handles_cycles(tmp_path
                    "  - oci://registry/x:1\n")
     (tmp_path / "sub" / "a.yml").write_text("include:\n  - ../top.yml\n  - b.yml\n")  # a cycle back
     (tmp_path / "sub" / "b.yml").write_text("services: {}\n")
+    (tmp_path / "a.env").write_text(f"KEY={SECRET}\n")
     (tmp_path / "sub" / "a.env").write_text(f"KEY={SECRET}\n")
     found = binding.include_closure([str(top)])
     real = os.path.realpath
     assert sorted(found) == sorted([real(top), real(tmp_path / "sub" / "a.yml"), real(tmp_path / "sub" / "b.yml")])
     entries = found[real(top)]["include"]
     assert entries[0]["path"] == [{"path": real(tmp_path / "sub" / "a.yml"), "kind": "file"}]
-    # env_file relative to the including file's directory (top.yml's): a.env isn't there.
-    assert entries[0]["env_file"] == [{"path": real(tmp_path / "a.env"), "kind": "missing"}]
+    # env_file relative to the declaring project's directory (the main
+    # project's: top.yml's), not the included file's.
+    assert entries[0]["env_file"] == [{"path": real(tmp_path / "a.env"), "kind": "file"}]
     assert entries[1]["path"] == [{"path": real(tmp_path / "missing.yml"), "kind": "missing"}]
     assert entries[2]["path"] == [{"path": "oci://registry/x:1", "kind": "remote"}]
+    assert entries[2]["project_directory"] is None and entries[2]["env_file"] == []
     assert SECRET not in json.dumps(found)  # paths and kinds only
 
 
@@ -181,20 +175,22 @@ def test_closure_bounds_depth_and_count(tmp_path, monkeypatch):
 
 # -- the inputs -----------------------------------------------------------------------
 
-@pytest.mark.parametrize("names", [["compose.yaml"], ["compose.yml"], ["docker-compose.yml"], ["docker-compose.yaml"],
-                                   ["compose.yaml", "compose.override.yaml"],
-                                   ["docker-compose.yml", "docker-compose.override.yml", "compose.yml"]])
-def test_native_discovery_records_every_default_name_present(names, pristine_settings):
+@pytest.mark.parametrize("names, selected", [
+    (["compose.yaml"], ["compose.yaml"]), (["compose.yml"], ["compose.yml"]),
+    (["docker-compose.yml"], ["docker-compose.yml"]), (["docker-compose.yaml"], ["docker-compose.yaml"]),
+    (["compose.yaml", "compose.override.yaml"], ["compose.yaml", "compose.override.yaml"]),
+    (["docker-compose.yml", "docker-compose.override.yml", "compose.yml"], ["compose.yml", "docker-compose.override.yml"]),
+])
+def test_native_discovery_selects_compose_s_winner(names, selected, pristine_settings):
     compose = Path(pristine_settings.compose_dir)
     compose.mkdir()
     for n in names:
         (compose / n).write_text("services: {}\n")
     inputs = binding.compute_inputs(pristine_settings, FakeDocker({}).binding_facts())
-    order = [*binding.DEFAULT_FILES, *binding.OVERRIDE_FILES]
     assert inputs["file_selection"]["source"] == "default names"
-    assert [e["path"] for e in inputs["file_selection"]["files"]] == [
-        os.path.realpath(compose / n) for n in sorted(names, key=order.index)]
-    assert inputs["closure"]["env_files"] == [{"path": os.path.realpath(compose / ".env"), "kind": "missing"}]
+    assert [e["path"] for e in inputs["file_selection"]["files"]] == [os.path.realpath(compose / n) for n in selected]
+    assert inputs["closure"]["env_files"] == [{"path": os.path.realpath(compose / ".env"), "kind": "missing",
+                                               "default": True}]
 
 
 def test_no_compose_file_refuses_naming_the_setting(pristine_settings):
@@ -203,27 +199,43 @@ def test_no_compose_file_refuses_naming_the_setting(pristine_settings):
         binding.compute_inputs(pristine_settings, FakeDocker({}).binding_facts())
 
 
-def test_files_setting_and_the_controls(pristine_settings, tmp_path):
+def test_files_setting_and_the_controls(pristine_settings, tmp_path, monkeypatch):
     stack = tmp_path / "stack"
     stack.mkdir()
     (stack / "a.yml").write_text("services: {}\n")
     link = tmp_path / "stack-link"
     link.symlink_to(stack)
+    compose = Path(pristine_settings.compose_dir)
+    compose.mkdir()
+    (compose / "one.env").write_text(f"K={SECRET}\n")
+    (tmp_path / "two.env").write_text(f"K={SECRET}\n")
     s = dataclasses.replace(pristine_settings, compose_files=[str(link / "a.yml"), str(stack / "b.yml")])
-    env = {"COMPOSE_FILE": "x.yml", "COMPOSE_PATH_SEPARATOR": ";", "COMPOSE_ENV_FILES": "one.env,/abs/two.env",
+    # COMPOSE_ENV_FILES / COMPOSE_DISABLE_ENV_FILE: compose reads them from
+    # the environment controllerd hands it; relative entries resolve
+    # against the compose directory (compose's working directory).
+    monkeypatch.setenv("COMPOSE_ENV_FILES", f"one.env,{tmp_path / 'two.env'}")
+    monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "false")
+    env = {"COMPOSE_FILE": "x.yml", "COMPOSE_PATH_SEPARATOR": ";", "COMPOSE_ENV_FILES": "one.env",
            "COMPOSE_DISABLE_ENV_FILE": "false", "SECRET_TOKEN": SECRET}
     inputs = binding.compute_inputs(s, {**FakeDocker({}).binding_facts(), "environment": env})
     sel = inputs["file_selection"]
     assert sel["source"] == "CONTROLLERD_COMPOSE_FILES"
     assert sel["files"] == [{"path": str(stack / "a.yml"), "kind": "file"}, {"path": str(stack / "b.yml"), "kind": "missing"}]
-    assert sel["controls"] == {"COMPOSE_ENV_FILES": "one.env,/abs/two.env", "COMPOSE_DISABLE_ENV_FILE": "false"}
-    # The project directory is the first file's as named (the link's), canonical.
-    assert [e["path"] for e in inputs["closure"]["env_files"]] == [str(stack / "one.env"), "/abs/two.env"]
+    assert sel["controls"] == {"COMPOSE_ENV_FILES": f"one.env,{tmp_path / 'two.env'}", "COMPOSE_DISABLE_ENV_FILE": "false"}
+    assert [e["path"] for e in inputs["closure"]["env_files"]] == [os.path.realpath(compose / "one.env"),
+                                                                   str(tmp_path / "two.env")]
+    # Without COMPOSE_ENV_FILES: the first file's directory as named (the link's), canonical.
+    monkeypatch.delenv("COMPOSE_ENV_FILES")
+    inputs = binding.compute_inputs(s, FakeDocker({}).binding_facts())
+    assert [e["path"] for e in inputs["closure"]["env_files"]] == [str(stack / ".env")]
     assert SECRET not in json.dumps(inputs)
 
 
-def test_compose_file_and_its_separator(unadopted):
+def test_compose_file_and_its_separator(unadopted, monkeypatch):
     compose = Path(unadopted.compose_dir)
+    (compose / "extra").mkdir()
+    (compose / "extra" / "o.yml").write_text("services: {}\n")
+    monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
     env = {"COMPOSE_FILE": "docker-compose.yml;extra/o.yml", "COMPOSE_PATH_SEPARATOR": ";",
            "COMPOSE_DISABLE_ENV_FILE": "1", "OTHER": SECRET}
     inputs = binding.compute_inputs(unadopted, {**FakeDocker({}).binding_facts(), "environment": env})
@@ -484,7 +496,7 @@ def test_instance_marker_is_created_once(unadopted):
 
 # -- read-only while unbound or mismatched ----------------------------------------------------
 
-def _mismatch(case, s, checkout, docker):
+def _mismatch(case, s, checkout, docker, monkeypatch):
     """Bind s's target, then change one input; returns the settings to use."""
     if case in ("mode", "passthrough", "files"):
         top = Path(s.compose_dir) / "docker-compose.yml"
@@ -512,7 +524,10 @@ def _mismatch(case, s, checkout, docker):
     elif case == "env-file":
         (compose / ".env").write_text(f"X={SECRET}\n")
     elif case == "env-files-control":
-        docker.facts = {"environment": {"COMPOSE_ENV_FILES": "a.env"}}
+        # compose reads COMPOSE_ENV_FILES from the environment controllerd
+        # hands it (relative to the compose directory)
+        (compose / "a.env").write_text("A=1\n")
+        monkeypatch.setenv("COMPOSE_ENV_FILES", "a.env")
     elif case == "service-env-file":
         docker.facts = {"service_env_files": ["/srv/new.env"]}
     return s
@@ -524,14 +539,14 @@ CASES = ["unbound", "daemon", "project", "dir", "mode", "passthrough", "files", 
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("action", ["update", "switch", "build", "update_all", "pull_images", "self_update"])
-def test_actions_refuse_before_git_or_compose(case, action, pristine_settings, checkout, upstream):
+def test_actions_refuse_before_git_or_compose(case, action, pristine_settings, checkout, upstream, monkeypatch):
     s = dataclasses.replace(pristine_settings, in_container=True)
     Path(s.compose_dir).mkdir()
     (Path(s.compose_dir) / "docker-compose.yml").write_text("services: {}\n")
     docker = FakeDocker({**services_of(checkout), "controllerd": {"context": str(checkout / "app"),
                                                                   "dockerfile": "Dockerfile"}}, image_only=["db"])
     if case != "unbound":
-        s = _mismatch(case, s, checkout, docker)
+        s = _mismatch(case, s, checkout, docker, monkeypatch)
     upstream.push("app/x.txt", "new\n")
     if action == "switch":
         git(checkout, "switch", "-q", "-c", "feature")
@@ -565,7 +580,7 @@ def test_checks_run_read_only(case, pristine_settings, checkout, upstream, monke
     (Path(s.compose_dir) / "docker-compose.yml").write_text("services: {}\n")
     docker = FakeDocker(services_of(checkout))
     if case != "unbound":
-        s = _mismatch(case, s, checkout, docker)
+        s = _mismatch(case, s, checkout, docker, monkeypatch)
     upstream.push("app/x.txt", "new\n")
     seen = []
     real = procs.subprocess.Popen

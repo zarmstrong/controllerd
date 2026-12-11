@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -63,14 +64,47 @@ class GitError(Exception):
     pass
 
 
+# Process git config of read-only git commands (as tools/owner-audit.py's
+# CHILD_GIT_CONFIG): porcelain `git diff` refreshes the index and writes it
+# back (refresh_index_quietly) whatever GIT_OPTIONAL_LOCKS says, unless
+# diff.autoRefreshIndex is false (its output is the same: stat-only changes
+# still aren't shown); and no automatic gc or maintenance.
+READ_ONLY_CONFIG = (
+    ("diff.autoRefreshIndex", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+)
+
+
 def read_only_env() -> dict:
     """git's environment in read-only mode (stage 3c: a check while the
     Compose target isn't adopted): procs.base_env() with
     GIT_OPTIONAL_LOCKS=0, so `git status` and friends don't write the
-    index's refreshed stat data back."""
+    index's refreshed stat data back, READ_ONLY_CONFIG (after any process
+    config already there), so `git diff` doesn't either, and
+    GIT_NO_LAZY_FETCH=1, so a missing object in a partial clone is an
+    error rather than a fetch (git >= 2.44 and the 2024 security backports
+    honour it; older gits don't, hence Git.partial_clone's refusal too).
+    Child gits (status in submodules) inherit all of it."""
     env = procs.base_env()
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    count = env.get("GIT_CONFIG_COUNT", "")
+    n = int(count) if count.isdigit() else 0
+    for key, value in READ_ONLY_CONFIG:
+        env[f"GIT_CONFIG_KEY_{n}"] = key
+        env[f"GIT_CONFIG_VALUE_{n}"] = value
+        n += 1
+    env["GIT_CONFIG_COUNT"] = str(n)
     return env
+
+
+# The config keys that make a repo a partial clone, where reading a missing
+# object fetches it (tools/owner_audit_child.py GUARD_REGEXP's partial-clone
+# part; that tool keeps its own copy, as it runs on revisions without this
+# module's).
+PARTIAL_CLONE_KEYS = r"^(remote\..*\.promisor|remote\..*\.partialclonefilter|extensions\.partialclone)$"
+PARTIAL_CLONE = "partial clone: reading it read-only could fetch"
 
 
 class Git:
@@ -79,18 +113,75 @@ class Git:
         self.path = path
         self.timeout = timeout
         self.cancel = cancel
-        # read_only: every command runs with GIT_OPTIONAL_LOCKS=0, and
-        # fetch/mutate refuse (the check that uses it may not change the
-        # checkout or its refs). None: procs.base_env(), as always.
+        # read_only: every command runs with GIT_OPTIONAL_LOCKS=0 and
+        # GIT_NO_LAZY_FETCH=1, fetch/mutate refuse (the check that uses it
+        # may not change the checkout or its refs), and a partial clone is
+        # refused before its first query (partial_clone). None:
+        # procs.base_env(), as always.
         self.read_only = read_only
         self._env = read_only_env() if read_only else None
+        self._partial: Optional[str] = None  # read-only: partial_clone()'s answer, once asked
+
+    def sub(self, path: str) -> "Git":
+        """A Git for a repo nested in this one (a submodule), run the same
+        way: timeout, cancel token and read-only mode."""
+        return Git(path, timeout=self.timeout, cancel=self.cancel, read_only=self.read_only)
 
     def _refuse_writes(self, what: str) -> None:
         if self.read_only:
             raise GitError(f"git {what} refused: this is a read-only inspection of {self.path}")
 
+    def partial_clone(self) -> str:
+        """Why this repo is a partial clone ('' when it isn't), as
+        tools/owner_audit_child.py check_repo detects it: a guarded config
+        key in any scope (`git config --get-regexp`, which only reads
+        configuration; remote.*.promisor=false doesn't count), or a
+        *.promisor pack in the common git directory. Neither reads an
+        object."""
+        res = procs.run([*GIT, "-C", self.path, "config", "-z", "--get-regexp", PARTIAL_CLONE_KEYS],
+                        timeout=self.timeout, cancel=self.cancel, env=self._env)
+        if res.returncode not in (0, 1) or (res.returncode == 1 and res.stdout.strip("\0")):
+            return f"couldn't read its git config (exit {res.returncode})"
+        found = []
+        for item in res.stdout.split("\0"):
+            key, _, value = item.partition("\n")
+            if not key:
+                continue
+            if re.fullmatch(r"remote\..*\.promisor", key, re.I) and \
+                    value.strip().lower() not in ("true", "yes", "on", "1", ""):
+                continue  # promisor=false
+            found.append(key)
+        if found:
+            return ", ".join(found)
+        res = procs.run([*GIT, "-C", self.path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        timeout=self.timeout, cancel=self.cancel, env=self._env)
+        common = res.stdout.strip()
+        if res.returncode != 0 or not common:
+            return f"couldn't find its git directory (exit {res.returncode})"
+        try:
+            packs = sorted(n for n in os.listdir(os.path.join(common, "objects", "pack")) if n.endswith(".promisor"))
+        except FileNotFoundError:
+            packs = []
+        except OSError as exc:
+            return f"couldn't list its packs ({type(exc).__name__})"
+        return f"promisor packs {', '.join(packs)}" if packs else ""
+
+    def _guard(self) -> None:
+        """Read-only mode: refuse a partial clone before any query that
+        could read (and so fetch) a missing object."""
+        if not self.read_only:
+            return
+        if self._partial is None:
+            self._partial = self.partial_clone()
+        if self._partial.startswith("couldn't"):
+            raise GitError(f"{self.path}: {self._partial}, so a read-only inspection can't tell that it isn't a "
+                           "partial clone (which reading could fetch into)")
+        if self._partial:
+            raise GitError(f"{PARTIAL_CLONE} ({self.path}: {self._partial})")
+
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
+        self._guard()
         return procs.run(
             [*GIT, "-C", self.path, *args],
             timeout=timeout or self.timeout,
@@ -114,6 +205,7 @@ class Git:
     def zlist(self, *args: str) -> List[str]:
         """NUL-separated output (-z) as a list. Read as bytes and decoded with
         os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
+        self._guard()
         res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True,
                          env=self._env)
         if res.returncode != 0:
@@ -229,7 +321,7 @@ class Git:
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
                 # A submodule: in-place edits inside it don't touch its
                 # directory, so look at its own files.
-                t = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel).newest_input_time(
+                t = self.sub(os.path.join(self.path, rel)).newest_input_time(
                     ["."], {".": [""]}
                 )
                 if t is not None:
@@ -268,8 +360,9 @@ class Git:
             if os.path.isdir(full) and os.path.exists(os.path.join(full, ".git")):
                 # A changed submodule: its directory's times say nothing about
                 # edits to files inside; ask the submodule itself.
-                inner = Git(full, timeout=self.timeout, cancel=self.cancel).local_change_time(["."], {".": [""]})
-                commit_t = Git(full, timeout=self.timeout, cancel=self.cancel).last_commit_time(["."])
+                sub = self.sub(full)
+                inner = sub.local_change_time(["."], {".": [""]})
+                commit_t = sub.last_commit_time(["."])
                 for t in (inner, commit_t):
                     if t is not None:
                         newest = t if newest is None else max(newest, t)
@@ -317,6 +410,7 @@ class Git:
             if os.path.isfile(path):
                 return True
         # .gitattributes files take effect tracked, untracked or even ignored.
+        self._guard()
         res = procs.run(
             ["git", "--glob-pathspecs", "-C", self.path, "ls-files", "-z", "--cached", "--others",
              "--", "**/.gitattributes"],
@@ -350,7 +444,7 @@ class Git:
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
-                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
+                inner = self.sub(os.path.join(self.path, rel))
                 h.update(f"\0sub:{rel}:{inner.mode_fingerprint(['.'])}".encode("utf-8", "surrogateescape"))
         return h.hexdigest()[:32]
 
@@ -459,6 +553,7 @@ class Git:
         """
         # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
         # U+FFFD, making different edits look the same.
+        self._guard()
         diff = procs.run(
             [*GIT, "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
             timeout=120, cancel=self.cancel, binary=True, env=self._env,
@@ -474,7 +569,7 @@ class Git:
         for entry in self.zlist("ls-files", "-z", "-s", "--", *paths):
             meta, _, rel = entry.partition("\t")
             if meta.startswith("160000 ") and os.path.exists(os.path.join(self.path, rel, ".git")):
-                inner = Git(os.path.join(self.path, rel), timeout=self.timeout, cancel=self.cancel)
+                inner = self.sub(os.path.join(self.path, rel))
                 fp = inner.tree_fingerprint(["."], {".": [""]})
                 if fp:
                     subs.append(f"{rel}\0{fp}".encode("utf-8", "surrogateescape"))
@@ -553,9 +648,7 @@ class Git:
             if len(parts) > 1 and parts[0] == "160000":
                 # A submodule: its own attributes decide; check its files.
                 inner = os.path.join(self.path, rel)
-                if os.path.exists(os.path.join(inner, ".git")) and Git(
-                    inner, timeout=self.timeout, cancel=self.cancel
-                ).raw_changed_after(["."], when):
+                if os.path.exists(os.path.join(inner, ".git")) and self.sub(inner).raw_changed_after(["."], when):
                     return True
                 continue
             if not normalizes:
@@ -577,6 +670,7 @@ class Git:
                 continue
             if st.st_size > RAW_COMPARE_MAX:
                 return True  # too big to compare in memory: can't vouch for it
+            self._guard()
             res = procs.run(
                 [*GIT, "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
                 timeout=self.timeout, cancel=self.cancel, binary=True, env=self._env,
@@ -607,6 +701,7 @@ class Git:
             return set(files)
         out: set = set()
         for i in range(0, len(files), 200):
+            self._guard()
             res = procs.run(
                 [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
                  "working-tree-encoding", "--", *files[i:i + 200]],

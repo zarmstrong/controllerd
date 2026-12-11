@@ -44,14 +44,18 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   inputs (daemon ID, project, canonical compose dir, env mode and
   pass-through names, the file selection and its include/env-file closure:
   paths and kinds only, never contents or environment values beyond the
-  four file-selection controls), a conservative `include:` reader that
-  fingerprints what it doesn't read for certain, the evidence and digest
+  four file-selection controls; file selection, include resolution and env
+  files ported from Docker Compose v5.8.0 / compose-go v2.17.0), a strict
+  `include:` reader that refuses (can't verify, naming the file and the
+  construct) whatever it doesn't read for certain, the evidence and digest
   `adopt --show` prints, `target-binding.json`/`instance.json` (through
   `store.py`), and `evaluate`: the comparison every check and action runs
   first under the run lock (`Ops.target_gate`), with legacy auto-adoption.
   Not matched: actions refuse before any git or compose change, checks run
-  read-only (`engine.check_all(read_only=True)`, `gitrepo.Git(read_only=True)`:
-  no fetch, `GIT_OPTIONAL_LOCKS=0`, nothing saved)
+  read-only (`engine.check_all(read_only=True)`, `gitrepo.Git(read_only=True)`,
+  forwarded to submodules by `Git.sub`: no fetch, `GIT_OPTIONAL_LOCKS=0`,
+  `diff.autoRefreshIndex=false`, `GIT_NO_LAZY_FETCH=1`, partial clones
+  refused before any query, nothing saved)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

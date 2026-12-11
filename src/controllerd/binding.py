@@ -11,21 +11,28 @@ first, under the run lock it already holds (Ops.target_gate):
 - unbound (no binding yet, or the first adoption was undone), mismatched
   (a field differs), damaged (target-binding.json unreadable) or unverified
   (the target's inputs couldn't be read: Docker down, compose config
-  failing): actions refuse before any git or compose change, and checks
-  run read-only (no fetch, GIT_OPTIONAL_LOCKS=0, nothing saved).
+  failing, an include section the reader doesn't follow): actions refuse
+  before any git or compose change, and checks run read-only (no fetch,
+  GIT_OPTIONAL_LOCKS=0, GIT_NO_LAZY_FETCH=1, nothing saved).
 
 What is bound (the "inputs"; README.md, "Target binding"): the daemon ID
 (`docker info`), the project (`config --format json`'s name), the
 canonical compose directory, the environment mode and pass-through NAMES,
 the file selection (CONTROLLERD_COMPOSE_FILES, or Compose's native
-discovery: the four file-selection controls `config --environment` reports
-and the default-named files in the compose directory, or COMPOSE_FILE's
-entries) and its closure: each file's top-level `include:` entries
-(read_includes: paths, env files and project directories, recursively,
-bounded) and the env files Compose interpolates with (the project's .env or
-COMPOSE_ENV_FILES, none with COMPOSE_DISABLE_ENV_FILE) and the services'
-env_file paths. Paths, existence and type only: never a file's contents,
-and from Compose's environment only those four controls.
+discovery: COMPOSE_FILE's entries, else the first default-named file in the
+compose directory and its first override file) and its closure: each
+file's top-level `include:` entries (read_includes: paths, env files and
+project directories, resolved as compose-go's loader does, recursively,
+bounded), the env files Compose interpolates with (COMPOSE_ENV_FILES, or
+the default .env files, none with COMPOSE_DISABLE_ENV_FILE) and the
+services' env_file paths. Paths, existence and type only: never a file's
+contents, and from the environment only the four file-selection controls.
+
+An include section the reader doesn't follow for certain (read_includes:
+anchors, aliases, tags, merge keys, interpolation, block scalars, several
+documents, tabs, unknown keys...) makes the inputs uncomputable
+(BindingError naming the file and the construct): adopt refuses, and
+checks and actions get "can't be verified".
 
 Editing a compose file's contents changes nothing here (config hashes still
 decide rebuilds); a change to the selection (another daemon, project,
@@ -45,11 +52,13 @@ import json
 import os
 import re
 import secrets
+import stat as _stat
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-from .composeenv import CONFIG_FILES_LABEL, INHERIT, ISOLATED, SERVICE_LABEL, WORKING_DIR_LABEL, ComposeTarget
+from .composeenv import (CONFIG_FILES_LABEL, INHERIT, ISOLATED, SERVICE_LABEL, WORKING_DIR_LABEL, ComposeTarget,
+                         compose_pwd)
 
 SCHEMA = 1
 BINDING = "target-binding.json"
@@ -71,17 +80,29 @@ ADOPT, UNDO_ACTION = "adopt", "undo"
 
 SHOW_HINT = "run `controllerd adopt --show`"
 
-# The file-selection controls Compose reports in `config --environment`:
-# their values are stored (paths and flags); no other value from that
-# environment is ever kept, printed or hashed.
+# The file-selection controls: their values are stored (paths and flags);
+# no other value from Compose's environment is ever kept, printed or hashed.
+# COMPOSE_FILE and COMPOSE_PATH_SEPARATOR are read by compose-go from the
+# project environment (cli/options.go WithConfigFileEnv reads
+# o.Environment, which the .env files complete: `config --environment`
+# reports it); COMPOSE_ENV_FILES and COMPOSE_DISABLE_ENV_FILE from the
+# process environment (cmd/compose/compose.go defaultStringArrayVar:
+# os.Getenv; cli/options.go WithEnvFiles: os.LookupEnv), i.e. the
+# environment controllerd hands compose (composeenv.environment for the
+# configured mode).
 SELECTION_CONTROLS = ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE")
+FILE_CONTROLS = ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR")
 ENV_FILE_CONTROLS = ("COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE")
-# compose-go's default file names (cli/options.go DefaultFileNames and
-# DefaultOverrideFileNames): every one that exists in the compose directory
-# is recorded (no upward parent search).
+# compose-go's default file names, in its order of preference (cli/options.go
+# DefaultFileNames and DefaultOverrideFileNames): the first one that exists
+# in the compose directory is selected, then the first override file
+# (WithDefaultConfigPath). No upward parent search: with no default file in
+# the compose directory, the inputs can't be computed.
 DEFAULT_FILES = ("compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml")
 OVERRIDE_FILES = ("compose.override.yml", "compose.override.yaml", "docker-compose.override.yml",
                   "docker-compose.override.yaml")
+SUPPORTED_INCLUDE = ("write the include list in block style with literal paths (`include:` followed by `- path` "
+                     "lines, or by `- path:` entries with `env_file:` and `project_directory:`)")
 
 # The include closure's bounds: nesting levels below a top-level file, and
 # files read in all. Past either, the inputs can't be computed (refused).
@@ -90,6 +111,9 @@ MAX_FILES = 64
 READ_MAX = 4 << 20  # bytes of one compose file read for its include section
 
 FILES_SETTING = "CONTROLLERD_COMPOSE_FILES"
+NO_COMPOSE_FILE = ("no compose file to bind: none of {names} is in the compose directory {dir}, and controllerd "
+                   "doesn't search its parents as Compose does. Set " + FILES_SETTING + " to the stack's "
+                   "top-level compose file(s)")
 
 
 class BindingError(Exception):
@@ -107,8 +131,6 @@ def kind_of(path: str) -> str:
         return "missing"
     except OSError:
         return "unreadable"
-    import stat as _stat
-
     if _stat.S_ISREG(st.st_mode):
         return "file"
     if _stat.S_ISDIR(st.st_mode):
@@ -117,294 +139,488 @@ def kind_of(path: str) -> str:
 
 
 def _remote(path: str) -> bool:
-    """A remote include (git or OCI): recorded as written, never read."""
+    """A remote include or file (git or OCI): recorded as written, never read."""
     return "://" in path or path.startswith(("git@", "oci:"))
 
 
-def canonical(path: str, base: str) -> str:
-    """path made absolute against base, then canonical (realpath)."""
-    if _remote(path):
-        return path
-    return os.path.realpath(os.path.join(base, path))
+def _clean(path: str) -> str:
+    """Go's filepath.Clean, as filepath.Join, Abs and Dir apply it: lexical
+    (`..` drops the element before it without following links)."""
+    if not path:
+        return "."
+    out = os.path.normpath(path)
+    if out.startswith("//"):  # POSIX keeps a leading "//"; Go doesn't
+        out = "/" + out.lstrip("/")
+    return out
+
+
+def _join(base: str, path: str) -> str:
+    """Go's filepath.Join(base, path) (cleaned). Callers keep an absolute
+    path as it is first, as compose-go does (filepath.IsAbs checks)."""
+    return _clean(base + "/" + path)
+
+
+def _dir(path: str) -> str:
+    """Go's filepath.Dir."""
+    head = os.path.dirname(path)
+    return _clean(head) if head else "."
+
+
+def _abs(path: str, cwd: str) -> str:
+    """Go's filepath.Abs in a process whose working directory is cwd."""
+    return _clean(path) if os.path.isabs(path) else _join(cwd, path)
+
+
+def canonical(path: str) -> str:
+    """path made canonical (realpath; a remote reference as written)."""
+    return path if _remote(path) else os.path.realpath(path)
 
 
 def _entry(path: str) -> dict:
-    return {"path": path, "kind": "remote" if _remote(path) else kind_of(path)}
+    return {"path": canonical(path), "kind": "remote" if _remote(path) else kind_of(path)}
 
 
-def _truthy(value: str) -> bool:
-    """Go's strconv.ParseBool true values (how Compose reads
-    COMPOSE_DISABLE_ENV_FILE); anything else is false."""
-    return value.strip() in ("1", "t", "T", "TRUE", "true", "True")
+def _parse_bool(value: str) -> Optional[bool]:
+    """Go's strconv.ParseBool (how compose-go reads COMPOSE_DISABLE_ENV_FILE,
+    cli/options.go WithEnvFiles); None for anything else (Compose fails)."""
+    if value in ("1", "t", "T", "TRUE", "true", "True"):
+        return True
+    if value in ("0", "f", "F", "FALSE", "false", "False"):
+        return False
+    return None
+
+
+def _expand_user(path: str, home: str) -> str:
+    """compose-go v2.17.0 paths.ExpandUser (paths/home.go), with home the HOME
+    of compose's environment (os.UserHomeDir: $HOME, an error when empty):
+
+        if isHomePath(p) {
+            home, err := os.UserHomeDir()
+            if err != nil { logrus.Warn(...); return p }
+            return filepath.Join(home, p[1:])
+        }
+        return p
+
+    isHomePath: p is "~", or "~" followed by a path separator. "~user/x"
+    (another user's home) is not looked up and stays as written.
+    """
+    if not (path == "~" or path.startswith("~/")):
+        return path
+    if not home:
+        return path
+    return _join(home, path[1:])
 
 
 # -- the include reader -----------------------------------------------------------------
+#
+# A small reader for the one part of a compose file that selects other files:
+# its top-level `include:` section. It reads a strict subset of YAML for
+# certain, and refuses (naming the line and the construct) everything else,
+# so that what it returns is exactly what compose-go's YAML decoder
+# (yaml.v3) would hand loadIncludeConfig (loader/include.go).
+#
+# The document: an optional leading `---`, then a block mapping whose keys
+# sit at the indentation of the first content line (the root may be
+# indented); a content line less indented than that, a top-level line that
+# isn't a `key:` line (or an indentless `- ` item under one), several
+# documents (`---` after content, `...`), a top-level merge key `<<` (it
+# could bring an `include` in), a tab in the indentation of a top-level
+# line and line breaks YAML reads besides LF/CRLF all refuse. Lines more
+# indented than the root belong to the top-level key above them and are
+# not looked at, except in the include section.
+#
+# The include section: `include:` with nothing after it (a block list below,
+# or nothing: no includes), or a flow list of plain or quoted paths on the
+# same line (`include: [a.yml, "b.yml"]`). A block list's items: a path
+# (plain, single- or double-quoted), or a mapping of path (a path, or a
+# block or flow list of them), env_file (a path or a list) and
+# project_directory (a path). Refused anywhere in it: `$` (interpolation),
+# anchors, aliases, tags, merge keys, complex keys, block scalars, flow
+# mappings, nested lists, escapes in double quotes, values that continue on
+# the next line, tabs, unknown or repeated keys, and plain values YAML
+# doesn't read as strings (null, booleans, numbers: quote them).
 
-_HEADER = re.compile(r"""^(?:include|"include"|'include')[ ]*:[ ]*(?:#.*)?$""")
-_KEY_LINE = re.compile(r"""^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|"[^"\\]*"|'[^']*')[ ]*:(?:[ ]|$)""")
-_MAP_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)[ ]*:(?:[ ]+(.*))?$")
-# Characters the reader doesn't interpret in an include section (anchors,
-# aliases, tags, flow collections, block scalars, interpolation, escapes,
-# tabs): the section's text is fingerprinted instead.
-_UNSURE = set("&*!{}[]|>$\\\t%@`")
+class _Refuse(Exception):
+    """read_includes: a construct the reader doesn't follow for certain."""
+
+
+class _Row(NamedTuple):
+    no: int  # line number (1-based)
+    indent: int
+    text: str  # the line from its first non-space character, comment included
+
+
 INCLUDE_KEYS = ("path", "env_file", "project_directory")
+# Line breaks yaml.v3 reads besides LF (and CRLF): a line this reader would
+# take as one could be two there.
+_ODD_BREAKS = {"\r": "a carriage return", "\x85": "a NEL character (U+0085)",
+               " ": "a line separator (U+2028)", " ": "a paragraph separator (U+2029)"}
+_INDICATORS = {
+    "&": "an anchor (&)", "*": "an alias (*)", "!": "a tag (!)", "|": "a block scalar (|)",
+    ">": "a block scalar (>)", "[": "a flow list ([...])", "]": "a stray ]", "{": "a flow mapping ({...})",
+    "}": "a stray }", "-": "a nested list, or a value starting with -", "?": "a complex key (?)",
+    ":": "a value starting with :", ",": "an empty value", "#": "an empty value", "%": "a directive (%)",
+    "@": "a reserved indicator (@)", "`": "a reserved indicator (`)", "<": "a value starting with <",
+}
+# Plain scalars yaml.v3 doesn't decode as strings (null, booleans in either
+# YAML version, numbers, infinities): loadIncludeConfig would get no string.
+_NOT_STRING = re.compile(r"~|null|Null|NULL|true|True|TRUE|false|False|FALSE|y|Y|yes|Yes|YES|n|N|no|No|NO"
+                         r"|on|On|ON|off|Off|OFF|[-+]?\.?[0-9].*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
 
 
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+def _is_item(text: str) -> bool:
+    """A block list item: `-` alone or followed by a space."""
+    return text == "-" or text.startswith("- ")
 
 
-def _strip_comment(line: str) -> str:
-    """line without a trailing YAML comment (a # at the start or after
-    whitespace, outside quotes: a quote opens only where a scalar can
-    start, so `it's` in a plain scalar is just a character); a quote left
-    open keeps the rest of the line."""
-    quote = ""
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote:
-                quote = ""
-            continue
-        if ch in "'\"" and (i == 0 or line[i - 1] in " \t"):
-            quote = ch
-        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
-            return line[:i].rstrip()
-    return line.rstrip()
+def _rest_empty(text: str, i: int) -> bool:
+    """Nothing but blanks and a comment after index i (a comment needs a
+    blank before it, or the start of the line)."""
+    j = i
+    while j < len(text) and text[j] in " \t":
+        j += 1
+    if j == len(text):
+        return True
+    return text[j] == "#" and (j > i or j == 0)
 
 
-def _balanced(text: str) -> bool:
-    """Quotes closed and flow brackets balanced on one line (a top-level
-    value that continues on the next line can't be followed safely)."""
-    depth, quote = 0, ""
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if quote:
-            if ch == quote:
-                if quote == "'" and text[i + 1:i + 2] == "'":
-                    i += 2
-                    continue
-                quote = ""
-            elif ch == "\\" and quote == '"':
-                i += 1
-        elif ch in "'\"":
-            quote = ch
-        elif ch in "[{":
-            depth += 1
-        elif ch in "]}":
-            depth -= 1
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
-            break
+def _skip(text: str, i: int) -> int:
+    while i < len(text) and text[i] in " \t":
         i += 1
-    return not quote and depth == 0
+    return i
 
 
-def _scalar(text: str) -> Optional[str]:
-    """A one-line scalar the reader is sure of: single-quoted ('' escapes),
-    double-quoted without backslashes, or plain (no ': ', no trailing ':',
-    not starting with an indicator, not null/~/empty). None otherwise."""
-    text = text.strip()
-    if not text:
+def _quoted(text: str, i: int, no: int) -> Tuple[str, int]:
+    """The single- or double-quoted scalar at text[i] and the index after
+    it. It must close on its line; double quotes without escapes."""
+    q, j, out = text[i], i + 1, []
+    while j < len(text):
+        c = text[j]
+        if q == "'" and c == "'":
+            if text[j + 1:j + 2] == "'":
+                out.append("'")
+                j += 2
+                continue
+            return "".join(out), j + 1
+        if q == '"':
+            if c == "\\":
+                raise _Refuse(f"line {no}: an escape sequence (\\) in a double-quoted value")
+            if c == '"':
+                return "".join(out), j + 1
+        out.append(c)
+        j += 1
+    raise _Refuse(f"line {no}: a quoted value that continues on the next line")
+
+
+def _key(text: str, i: int, no: int) -> Optional[Tuple[str, int]]:
+    """(key, index after its colon) when text[i:] is a `key:` (a plain or
+    quoted key, then a colon followed by a blank or the end of the line);
+    None when it isn't one. A key this reader doesn't take apart for
+    certain (anchor, alias, tag, merge or complex key, a flow collection)
+    refuses."""
+    if i >= len(text):
         return None
-    if text[0] == "'":
-        out, i = [], 1
-        while i < len(text):
-            if text[i] == "'":
-                if text[i + 1:i + 2] == "'":
-                    out.append("'")
-                    i += 2
-                    continue
-                return "".join(out) if not text[i + 1:].strip() else None
-            out.append(text[i])
-            i += 1
+    ch = text[i]
+    if ch in "'\"":
+        value, j = _quoted(text, i, no)
+        k = _skip(text, j)
+        if k < len(text) and text[k] == ":" and (k + 1 == len(text) or text[k + 1] in " \t"):
+            return value, k + 1
         return None
-    if text[0] == '"':
-        end = text.find('"', 1)
-        if end < 0 or text[end + 1:].strip():
-            return None
-        value = text[1:end]
-        return value if value else None
-    if text[0] in "-?:,#'\"<~" or ": " in text or text.endswith(":") or " #" in text:
+    if text.startswith("<<", i):
+        raise _Refuse(f"line {no}: a merge key (<<)")
+    if ch in "&*!?|>%@`{[<":
+        raise _Refuse(f"line {no}: {_INDICATORS[ch]}")
+    if ch in "-:,]}#":
         return None
-    if text in ("null", "Null", "NULL"):
-        return None
-    return text
+    j = i
+    while j < len(text):
+        c = text[j]
+        if c == "#" and text[j - 1] in " \t":
+            return None  # a comment before any colon
+        if c == ":" and (j + 1 == len(text) or text[j + 1] in " \t"):
+            return text[i:j].rstrip(" \t"), j + 1
+        j += 1
+    return None
 
 
-def _rows(lines: Sequence[str]) -> Optional[List[Tuple[int, str]]]:
-    """(indentation, content) of each line that isn't blank or a comment;
-    None when a line can't be read for certain."""
-    rows = []
-    for line in lines:
-        content = _strip_comment(line)
-        if not content.strip():
-            continue
-        if any(ch in _UNSURE for ch in content):
-            return None
-        indent = len(content) - len(content.lstrip(" "))
-        rows.append((indent, content[indent:]))
-    return rows
+def _checked(value: str, plain: bool, no: int) -> str:
+    if "$" in value:
+        raise _Refuse(f"line {no}: interpolation ($) in {value!r}")
+    if not value:
+        raise _Refuse(f"line {no}: an empty value")
+    if plain and _NOT_STRING.fullmatch(value):
+        raise _Refuse(f"line {no}: {value!r} isn't read as a string by YAML (quote it)")
+    return value
 
 
-def _sequence_values(rows: List[Tuple[int, str]]) -> Optional[List[str]]:
-    """A block sequence of one-line scalars (every dash at one column)."""
-    if not rows:
-        return None
-    col = rows[0][0]
+def _scalar(text: str, i: int, flow: bool, no: int) -> Tuple[str, int]:
+    """The plain or quoted scalar at text[i] (a path) and the index after it
+    (trailing blanks excluded). flow: inside `[...]` (it ends at `,` or `]`)."""
+    if i >= len(text):
+        raise _Refuse(f"line {no}: an empty value")
+    ch = text[i]
+    if ch in "'\"":
+        value, j = _quoted(text, i, no)
+        return _checked(value, False, no), j
+    if text.startswith("<<", i):
+        raise _Refuse(f"line {no}: a merge key (<<)")
+    if ch in _INDICATORS:
+        raise _Refuse(f"line {no}: {_INDICATORS[ch]}")
+    j = i
+    while j < len(text):
+        c = text[j]
+        if c == "#" and text[j - 1] in " \t":
+            break  # a comment
+        if c == ":" and (j + 1 == len(text) or text[j + 1] in " \t" or (flow and text[j + 1] in ",]")):
+            raise _Refuse(f"line {no}: a mapping where a path was expected")
+        if flow and c in ",]":
+            break
+        if flow and c in "[{}":
+            raise _Refuse(f"line {no}: {_INDICATORS[c]} inside a flow list")
+        j += 1
+    value = text[i:j].rstrip(" \t")
+    return _checked(value, True, no), i + len(value)
+
+
+def _flow_list(text: str, i: int, no: int) -> Tuple[List[str], int]:
+    """`[a, 'b', "c"]` at text[i] (one line, no nesting, no empty or
+    trailing item) and the index after its `]`."""
+    out: List[str] = []
+    j = _skip(text, i + 1)
+    if j < len(text) and text[j] == "]":
+        return out, j + 1
+    while True:
+        if j >= len(text):
+            raise _Refuse(f"line {no}: a flow list that continues on the next line")
+        if text[j] in ",]":
+            raise _Refuse(f"line {no}: an empty item in a flow list")
+        value, j = _scalar(text, j, True, no)
+        out.append(value)
+        j = _skip(text, j)
+        if j >= len(text):
+            raise _Refuse(f"line {no}: a flow list that continues on the next line")
+        if text[j] == "]":
+            return out, j + 1
+        if text[j] != ",":
+            raise _Refuse(f"line {no}: {text[j]!r} where a flow list expects , or ]")
+        j = _skip(text, j + 1)
+
+
+def _block_list(rows: List[_Row]) -> List[str]:
+    """A block list of paths (every `- ` at one column, one path each)."""
+    col = rows[0].indent
     out = []
-    for indent, content in rows:
-        if indent != col or not content.startswith("- "):
-            return None
-        value = _scalar(content[2:])
-        if value is None:
-            return None
+    for r in rows:
+        if r.indent != col or not _is_item(r.text):
+            raise _Refuse(f"line {r.no}: a list of paths whose items don't line up")
+        j = _skip(r.text, 1)
+        if _rest_empty(r.text, 1):
+            raise _Refuse(f"line {r.no}: an empty list item")
+        if _is_item(r.text[j:]):
+            raise _Refuse(f"line {r.no}: a nested list")
+        if _key(r.text, j, r.no) is not None:
+            raise _Refuse(f"line {r.no}: a mapping where a path was expected")
+        value, e = _scalar(r.text, j, False, r.no)
+        if not _rest_empty(r.text, e):
+            raise _Refuse(f"line {r.no}: more after the path")
         out.append(value)
     return out
 
 
-def _mapping(rows: List[Tuple[int, str]]) -> Optional[dict]:
-    """An include entry written as a mapping: path (a string or a list),
-    env_file (a string or a list), project_directory (a string); keys at
-    one column, list values on the lines below (deeper, or at the key's
-    column as an indentless sequence)."""
-    if not rows:
-        return None
-    col = rows[0][0]
+def _mapping(rows: List[_Row]) -> Dict[str, List[str]]:
+    """An include entry written as a mapping (its keys at one column)."""
+    col = rows[0].indent
     found: Dict[str, List[str]] = {}
     i = 0
     while i < len(rows):
-        indent, content = rows[i]
-        m = _MAP_KEY.match(content) if indent == col else None
-        if m is None or m.group(1) not in INCLUDE_KEYS or m.group(1) in found:
-            return None
-        key, inline = m.group(1), (m.group(2) or "").strip()
+        r = rows[i]
+        if r.indent != col:
+            raise _Refuse(f"line {r.no}: odd indentation in an include entry")
+        kv = _key(r.text, 0, r.no)
+        if kv is None:
+            raise _Refuse(f"line {r.no}: not a `key: value` line in an include entry")
+        key, j = kv
+        if key not in INCLUDE_KEYS:
+            raise _Refuse(f"line {r.no}: the key {key!r} in an include entry (only path, env_file and "
+                          "project_directory are read)")
+        if key in found:
+            raise _Refuse(f"line {r.no}: {key} given twice in one include entry")
         i += 1
-        below = []
-        while i < len(rows) and (rows[i][0] > col or (rows[i][0] == col and rows[i][1].startswith("- "))):
-            below.append(rows[i])
+        start = i
+        while i < len(rows) and (rows[i].indent > col or (rows[i].indent == col and _is_item(rows[i].text))):
             i += 1
-        if inline:
-            value = _scalar(inline)
-            if value is None or below:
-                return None
-            found[key] = [value]
+        below = rows[start:i]
+        k = _skip(r.text, j)
+        if not _rest_empty(r.text, j):
+            if r.text[k] == "[":
+                if key == "project_directory":
+                    raise _Refuse(f"line {r.no}: project_directory takes one path, not a list")
+                values, e = _flow_list(r.text, k, r.no)
+            else:
+                value, e = _scalar(r.text, k, False, r.no)
+                values = [value]
+            if not _rest_empty(r.text, e):
+                raise _Refuse(f"line {r.no}: more after the value of {key}")
+            if below:
+                raise _Refuse(f"line {below[0].no}: a value that continues on the next line")
         else:
-            values = _sequence_values(below)
-            if values is None:
-                return None
-            found[key] = values
-    if "path" not in found or len(found.get("project_directory", [])) > 1:
-        return None
+            if not below:
+                raise _Refuse(f"line {r.no}: {key} has no value")
+            if key == "project_directory":
+                raise _Refuse(f"line {below[0].no}: project_directory takes one path, not a list")
+            values = _block_list(below)
+        found[key] = values
+    if not found.get("path"):
+        raise _Refuse(f"line {rows[0].no}: an include entry without a path")
     return found
 
 
-def _entries(rows: List[Tuple[int, str]]) -> Optional[List[dict]]:
-    """The include section's block sequence: each item a path, or a mapping
-    (_mapping)."""
-    if not rows:
-        return []
-    col = rows[0][0]
-    out: List[dict] = []
+def _entries(rows: List[_Row]) -> List[Dict[str, List[str]]]:
+    """The include section's block list: each item a path, or a mapping."""
+    col = rows[0].indent
+    out: List[Dict[str, List[str]]] = []
     i = 0
     while i < len(rows):
-        indent, content = rows[i]
-        if indent != col or not (content == "-" or content.startswith("- ")):
-            return None
-        first = content[1:].lstrip(" ")
+        r = rows[i]
+        if r.indent != col:
+            raise _Refuse(f"line {r.no}: odd indentation in the include list")
+        if not _is_item(r.text):
+            raise _Refuse(f"line {r.no}: " + ("the include section isn't a list" if i == 0 else "not a list item"))
         i += 1
-        body = []
-        while i < len(rows) and rows[i][0] > col:
-            body.append(rows[i])
+        start = i
+        while i < len(rows) and rows[i].indent > col:
             i += 1
-        if first and not _MAP_KEY.match(first):
-            value = _scalar(first)
-            if value is None or body:
-                return None
-            out.append({"path": [value]})
+        body = rows[start:i]
+        j = _skip(r.text, 1)
+        if _rest_empty(r.text, 1):
+            if not body:
+                raise _Refuse(f"line {r.no}: an empty list item")
+            out.append(_mapping(body))
             continue
-        item_rows = ([(col + (len(content) - len(first)), first)] if first else []) + body
-        found = _mapping(item_rows)
-        if found is None:
-            return None
-        out.append(found)
+        if _is_item(r.text[j:]):
+            raise _Refuse(f"line {r.no}: a nested list")
+        if _key(r.text, j, r.no) is not None:
+            out.append(_mapping([_Row(r.no, col + j, r.text[j:])] + body))
+            continue
+        value, e = _scalar(r.text, j, False, r.no)
+        if not _rest_empty(r.text, e):
+            raise _Refuse(f"line {r.no}: more after the path")
+        if body:
+            raise _Refuse(f"line {body[0].no}: a value that continues on the next line")
+        out.append({"path": [value]})
     return out
+
+
+def _what(text: str) -> str:
+    ch = text[:1]
+    if ch in ("'", '"'):
+        return "a single value"
+    return _INDICATORS.get(ch, "a single value")
+
+
+def _read(text: str) -> Tuple[str, Any]:
+    if text.startswith(chr(0xFEFF)):  # a byte order mark
+        text = text[1:]
+    text = text.replace("\r\n", "\n")
+    for ch, name in _ODD_BREAKS.items():
+        if ch in text:
+            line = text[:text.index(ch)].count("\n") + 1
+            raise _Refuse(f"line {line}: {name}, which YAML reads as a line break")
+    lines = text.split("\n")
+    root: Optional[int] = None
+    marker = False
+    include: Optional[Tuple[int, int]] = None  # (line index, index after its colon)
+    end: Optional[int] = None  # line index ending the include section
+    for idx, line in enumerate(lines):
+        no = idx + 1
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if re.match(r"(?:---|\.\.\.)(?:[ \t]|$)", line):
+            if line.startswith("..."):
+                raise _Refuse(f"line {no}: a document end marker (...)")
+            if root is not None or marker:
+                raise _Refuse(f"line {no}: several YAML documents (--- after the first)")
+            if not _rest_empty(line, 3):
+                raise _Refuse(f"line {no}: content on the --- line")
+            marker = True
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        tab = "\t" in line[:len(line) - len(stripped)]
+        if root is None:
+            if tab:
+                raise _Refuse(f"line {no}: a tab in the indentation of the top level")
+            if _is_item(stripped) or _key(stripped, 0, no) is None:
+                raise _Refuse(f"line {no}: the file's top level isn't a block mapping of `key:` lines")
+            root = indent
+        if indent < root:
+            raise _Refuse(f"line {no}: less indented than the file's first key (line content at column "
+                          f"{indent}, keys at column {root})")
+        if tab and indent <= root:
+            raise _Refuse(f"line {no}: a tab in the indentation of the top level")
+        if indent > root:
+            continue  # under the top-level key above (the include section is read below)
+        body = line[indent:]
+        if _is_item(body):
+            continue  # an indentless list item of the top-level key above
+        kv = _key(body, 0, no)
+        if kv is None:
+            raise _Refuse(f"line {no}: not a `key:` line at the top level")
+        if include is not None and end is None:
+            end = idx
+        if kv[0] == "include":
+            if include is not None:
+                raise _Refuse(f"line {no}: a second top-level include key")
+            include = (idx, root + kv[1])
+    if include is None:
+        return "none", None
+    at, after = include
+    no = at + 1
+    head = lines[at]
+    if "\t" in head:
+        raise _Refuse(f"line {no}: a tab on the include line")
+    rows: List[_Row] = []
+    for idx in range(at + 1, len(lines) if end is None else end):
+        line = lines[idx]
+        stripped = line.lstrip(" \t")
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "\t" in line:
+            raise _Refuse(f"line {idx + 1}: a tab in the include section")
+        indent = len(line) - len(stripped)
+        rows.append(_Row(idx + 1, indent, stripped))
+    if not _rest_empty(head, after):
+        k = _skip(head, after)
+        if head[k] != "[":
+            raise _Refuse(f"line {no}: `include:` followed by {_what(head[k:])}; only a list is read (a flow "
+                          "list of paths on that line, or a block list below it)")
+        values, e = _flow_list(head, k, no)
+        if not _rest_empty(head, e):
+            raise _Refuse(f"line {no}: more after the include list")
+        if rows:
+            raise _Refuse(f"line {rows[0].no}: lines below a flow include list")
+        return "entries", [{"path": [v]} for v in values]
+    if not rows:
+        return "entries", []  # `include:` with no value: no includes
+    return "entries", _entries(rows)
 
 
 def read_includes(text: str) -> Tuple[str, Any]:
     """What a compose file's top-level `include:` says, for certain:
 
-    ("none", None): no include section;
+    ("none", None): no top-level include key;
     ("entries", [{"path": [...], "env_file": [...], "project_directory": [...]}, ...]):
-        a block list of strings, or of mappings with those keys (as written,
-        relative paths unresolved);
-    ("fingerprint", {"of": ..., "sha256": ...}): anything else. "include
-        section": the section's exact text (its header line through the line
-        before the next top-level key), when it uses what this reader
-        doesn't interpret (flow style, anchors/aliases, tags, ${...}
-        interpolation, block scalars, escapes, tabs, odd indentation,
-        unknown keys); "file": the whole file, when the document itself
-        isn't a plain block mapping read for certain (several documents, a
-        flow or merged top-level mapping, complex keys, a value that
-        continues past its line), so an include can't be told apart.
-
-    So a change to the include list always changes the answer, and an edit
-    elsewhere in the file doesn't (except in the "file" case)."""
-    if text.startswith(chr(0xFEFF)):  # a byte order mark
-        text = text[1:]
-    # CRLF line ends read as LF (the section's fingerprint too).
-    lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
-
-    def whole() -> Tuple[str, Any]:
-        return "fingerprint", {"of": "file", "sha256": _sha256(text)}
-
-    sections: List[Tuple[int, int]] = []  # [start, end) line ranges of include sections
-    inline: set = set()  # sections whose header line carries a value
-    start: Optional[int] = None
-    seen_content = False
-    for n, line in enumerate(lines):
-        if not line or line[0] in " \t":
-            continue  # indented (or blank): inside whatever section is open
-        if line[0] == "#":
-            continue
-        if line[0] == "-" and not line.startswith(("---", "-\t")) and (line == "-" or line[1] == " "):
-            if not seen_content:
-                return whole()  # a top-level sequence: not a mapping
-            continue  # an indentless sequence item of the key above
-        if re.match(r"^(---|\.\.\.)([ \t]|$)", line):
-            if seen_content or line.strip() not in ("---",):
-                return whole()  # several documents, or a document with properties
-            continue
-        seen_content = True
-        if start is not None:
-            sections.append((start, n))
-            start = None
-        m = _KEY_LINE.match(line)
-        if m is None:
-            return whole()  # flow mapping, merge key, complex key, directive, alias...
-        key = m.group(0).rstrip(" :")
-        if key[:1] in "'\"":
-            key = key[1:-1]
-        if key == "include":
-            start = n
-            if not _HEADER.match(line):
-                inline.add(n)  # `include: [...]`, `include: &x`, `include: !reset`: not read
-            continue
-        if not _balanced(line[m.end():]):
-            return whole()  # a value that continues on later lines
-    if start is not None:
-        sections.append((start, len(lines)))
-    if not sections:
-        return "none", None
-    if len(sections) > 1:
-        joined = "\n".join("\n".join(lines[a:b]) for a, b in sections)
-        return "fingerprint", {"of": "include section", "sha256": _sha256(joined)}
-    a, b = sections[0]
-    section = "\n".join(lines[a:b])
-    rows = _rows(lines[a + 1:b]) if a not in inline else None
-    entries = _entries(rows) if rows is not None else None
-    if entries is None:
-        return "fingerprint", {"of": "include section", "sha256": _sha256(section)}
-    return "entries", entries
+        the entries as written (relative paths unresolved; env_file and
+        project_directory only when given);
+    ("refuse", reason): the file uses, in its include section or where it
+        decides what the top-level keys are, something this reader doesn't
+        follow for certain (see the comment above); the reason names the
+        line and the construct."""
+    try:
+        return _read(text)
+    except _Refuse as exc:
+        return "refuse", str(exc)
 
 
 def _read_text(path: str) -> str:
@@ -415,84 +631,262 @@ def _read_text(path: str) -> str:
         raise BindingError(f"can't read {path} for its include section ({type(exc).__name__})") from None
     if len(raw) > READ_MAX:
         raise BindingError(f"{path} is larger than {READ_MAX} bytes; it can't be read for its include section")
-    return raw.decode("utf-8", "surrogateescape")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise BindingError(f"{path} isn't UTF-8 text; controllerd can't read its include section, so the target "
+                           "can't be verified") from None
 
 
-def include_closure(top: Sequence[str]) -> Dict[str, Any]:
-    """canonical file -> what its include section says (read_includes),
-    with relative paths resolved against that file's directory and each
-    path's kind, for the top-level files and, recursively, every included
-    file that exists (at most MAX_DEPTH levels and MAX_FILES files: past
-    that, BindingError). A file met again (a cycle, or included twice) is
-    read once."""
+# -- the closure --------------------------------------------------------------------------
+
+def _include_entry(item: Dict[str, List[str]], project: str) -> Tuple[dict, List[str], Optional[str]]:
+    """One include entry resolved as compose-go v2.17.0's loader/include.go
+    does, declared by a file of the project whose directory is project:
+    (what is recorded, the local files it loads, their project directory).
+
+    (*includer).resolvePath / localResourceLoader.Load: a relative path is
+    joined to the declaring project's directory (the local loader's
+    WorkingDir: the main project's working directory, or the including
+    entry's ProjectDirectory, (*includer).loadOptions).
+
+    (*includer).setProjectDirectory:
+        case r.ProjectDirectory == "":            filepath.Dir(path)
+        case !filepath.IsAbs(r.ProjectDirectory): filepath.Join(i.projectDirectory(), r.ProjectDirectory)
+        default:                                  r.ProjectDirectory
+    with i.projectDirectory() the declaring project's directory.
+
+    (*includer).resolveEnvFiles / checkRelativeEnvFile:
+        no env_file: filepath.Join(r.ProjectDirectory, ".env") when it
+            exists and isn't a directory (recorded whatever it is: its
+            appearing or going is a selection change);
+        "/dev/null": skipped;
+        relative: filepath.Join(i.projectDirectory(), f), which must exist
+            and not be a directory (Compose fails otherwise: BindingError),
+            as must an absolute one (dotenv.GetEnvFromFile)."""
+    paths = [p if (_remote(p) or os.path.isabs(p)) else _join(project, p) for p in item["path"]]
+    first = paths[0]
+    declared = item.get("project_directory")
+    if declared:
+        pd: Optional[str] = declared[0] if os.path.isabs(declared[0]) else _join(project, declared[0])
+    elif _remote(first):
+        pd = None  # the remote copy's directory: not followed
+    else:
+        pd = _dir(first)
+    env: List[dict] = []
+    if not item.get("env_file"):
+        if pd is not None:
+            env.append({**_entry(_join(pd, ".env")), "implicit": True})
+    else:
+        for f in item["env_file"]:
+            if f == "/dev/null":
+                continue
+            f = _clean(f) if os.path.isabs(f) else _join(project, f)
+            kind = kind_of(f)
+            if kind in ("missing", "dir", "unreadable"):
+                raise BindingError(f"the include of {item['path'][0]} names the env file {f}, which is {kind}: "
+                                   "Compose fails on it, so the target can't be verified")
+            env.append(_entry(f))
+    recorded = {"path": [_entry(p) for p in paths], "project_directory": None if pd is None else _entry(pd),
+                "env_file": env}
+    local = [p for p in paths if not _remote(p)] if pd is not None else []
+    return recorded, local, pd
+
+
+def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Dict[str, Any]:
+    """canonical file -> {"project_directory": the directory its relative
+    include paths resolve against, "include": its entries resolved
+    (_include_entry)}, for the top-level files (top, absolute as Compose
+    names them) and, recursively, every included file that exists (at most
+    MAX_DEPTH levels and MAX_FILES files: past that, BindingError).
+
+    working_dir: the main project's working directory (Compose's
+    GetWorkingDir: the first file's directory by default); every top-level
+    file's includes resolve against it, whichever directory the file is in
+    (loader.go loadYamlModel loads every config file with the one
+    config.WorkingDir). An included file's includes resolve against its
+    entry's project directory. A file met again with the same project
+    directory is read once; with another one, it is read again (its key
+    then names that directory). An include section read_includes refuses
+    makes the inputs uncomputable (BindingError naming the file)."""
+    if working_dir is None:
+        working_dir = _dir(top[0]) if top else "."
     out: Dict[str, Any] = {}
-    todo = [(path, 0) for path in top]
+    todo = [(path, working_dir, 0) for path in top]
     while todo:
-        path, depth = todo.pop(0)
-        if path in out or _remote(path) or kind_of(path) != "file":
+        path, project, depth = todo.pop(0)
+        if _remote(path) or kind_of(path) != "file":
+            continue
+        real, real_project = os.path.realpath(path), os.path.realpath(project)
+        key = real
+        if key in out and out[key]["project_directory"] != real_project:
+            key = f"{real} (project directory {real_project})"
+        if key in out:
             continue
         if len(out) >= MAX_FILES:
             raise BindingError(f"the compose files include more than {MAX_FILES} files; controllerd can't follow them")
         how, found = read_includes(_read_text(path))
-        if how != "entries":
-            out[path] = {"include": found} if how == "fingerprint" else {"include": []}
-            continue
-        base = os.path.dirname(path)
+        if how == "refuse":
+            raise BindingError(f"controllerd can't tell what {path} includes ({found}), so the target can't be "
+                               f"verified; {SUPPORTED_INCLUDE}")
         entries = []
-        for item in found:
-            paths = [canonical(p, base) for p in item["path"]]
-            entries.append({
-                "path": [_entry(p) for p in paths],
-                "env_file": [_entry(canonical(p, base)) for p in item.get("env_file", [])],
-                "project_directory": [_entry(canonical(p, base)) for p in item.get("project_directory", [])],
-            })
-            for p in paths:
-                if p not in out:
-                    if depth + 1 > MAX_DEPTH:
-                        raise BindingError(f"the compose files nest includes deeper than {MAX_DEPTH} levels; "
-                                           "controllerd can't follow them")
-                    todo.append((p, depth + 1))
-        out[path] = {"include": entries}
+        for item in found or []:
+            recorded, local, pd = _include_entry(item, project)
+            entries.append(recorded)
+            for p in local:
+                if depth + 1 > MAX_DEPTH:
+                    raise BindingError(f"the compose files nest includes deeper than {MAX_DEPTH} levels; "
+                                       "controllerd can't follow them")
+                todo.append((p, pd, depth + 1))
+        out[key] = {"project_directory": real_project, "include": entries}
     return out
 
 
 # -- inputs and evidence ------------------------------------------------------------
 
+def _accept_compose_file(entry: str, cwd: str) -> str:
+    """One COMPOSE_FILE entry, as cli/options.go acceptComposeFile takes it:
+    a remote reference as written, else filepath.Abs (against the compose
+    process's working directory), which must be a regular file (Compose
+    fails otherwise: BindingError)."""
+    if entry == "-":
+        raise BindingError("COMPOSE_FILE names standard input (-); controllerd can't bind that")
+    if _remote(entry):
+        return entry
+    path = _abs(entry, cwd)
+    kind = kind_of(path)
+    if kind != "file":
+        raise BindingError(f"COMPOSE_FILE's entry {entry!r} is {path}, which is {kind}: Compose refuses it, so the "
+                           "target can't be verified")
+    return path
+
+
+def _default_files(cwd: str) -> List[str]:
+    """cli/options.go WithDefaultConfigPath in the compose directory (cwd):
+
+        candidates := findFiles(DefaultFileNames, pwd)
+        if len(candidates) > 0 {
+            winner := candidates[0]
+            ...ConfigPaths = append(o.ConfigPaths, winner)
+            overrides := findFiles(DefaultOverrideFileNames, pwd)
+            if len(overrides) > 0 { ...append(o.ConfigPaths, overrides[0]) }
+            return nil
+        }
+        (else the parent directory, up to the root: not ported, BindingError)
+
+    findFiles keeps the names whose os.Stat succeeds."""
+    def find(names: Sequence[str]) -> List[str]:
+        found = []
+        for n in names:
+            f = _join(cwd, n)
+            try:
+                os.stat(f)
+            except OSError:
+                continue
+            found.append(f)
+        return found
+
+    candidates = find(DEFAULT_FILES)
+    if not candidates:
+        raise BindingError(NO_COMPOSE_FILE.format(names=", ".join(DEFAULT_FILES), dir=cwd))
+    overrides = find(OVERRIDE_FILES)
+    return [candidates[0]] + overrides[:1]
+
+
+def _project_env_files(handed: Mapping[str, str], reported: Mapping[str, str], cwd: str, working_dir: str,
+                       files_set: bool) -> List[dict]:
+    """The env files Compose reads for the main project, as docker/compose
+    v5.8.0 and compose-go v2.17.0 choose them:
+
+    COMPOSE_ENV_FILES (compose.go defaultStringArrayVar: os.Getenv split on
+    ',' dropping empty parts; normalizeProjectOptions: paths.ExpandUser,
+    then filepath.Abs against the process's working directory, the compose
+    directory): those files, each of which must exist and not be a
+    directory (dotenv.GetEnvFromFile; BindingError otherwise).
+
+    Else (cli/options.go WithEnvFiles): none when COMPOSE_DISABLE_ENV_FILE
+    (os.LookupEnv, strconv.ParseBool: another value fails) is true; else
+    <GetWorkingDir()>/.env when it exists and isn't a directory.
+    toProjectOptions applies WithEnvFiles twice: before COMPOSE_FILE and
+    the default names are applied (GetWorkingDir: the first -f file's
+    directory with CONTROLLERD_COMPOSE_FILES, else os.Getwd(): the compose
+    directory), and after (the first selected file's directory); the second
+    one only adds a .env (one that doesn't exist leaves the first in
+    place), so both directories' .env are recorded, present or not.
+
+    COMPOSE_DISABLE_ENV_FILE in an env file Compose reads (reported by
+    `config --environment` but not in the environment controllerd hands
+    it) is exported by compose's setEnvWithDotEnv before the project loads,
+    with effects controllerd doesn't predict: BindingError."""
+    raw = handed.get("COMPOSE_ENV_FILES", "")
+    explicit = [p for p in raw.split(",") if p]
+    if explicit:
+        out = []
+        for p in explicit:
+            p = _expand_user(p, handed.get("HOME", ""))
+            p = _clean(p) if os.path.isabs(p) else _join(cwd, p)
+            kind = kind_of(p)
+            if kind in ("missing", "dir", "unreadable"):
+                raise BindingError(f"COMPOSE_ENV_FILES names {p}, which is {kind}: Compose fails on it, so the target "
+                                   "can't be verified")
+            out.append(_entry(p))
+        return out
+    if "COMPOSE_DISABLE_ENV_FILE" in handed:
+        value = handed["COMPOSE_DISABLE_ENV_FILE"]
+        disabled = _parse_bool(value)
+        if disabled is None:
+            raise BindingError(f"COMPOSE_DISABLE_ENV_FILE={value!r} isn't a boolean Compose reads "
+                               "(strconv.ParseBool): Compose fails on it, so the target can't be verified")
+        if disabled:
+            return []
+    elif "COMPOSE_DISABLE_ENV_FILE" in reported:
+        raise BindingError("COMPOSE_DISABLE_ENV_FILE is set in an env file Compose reads, not in the environment "
+                           "controllerd hands it, and Compose applies it after reading that file in a way "
+                           "controllerd doesn't predict; set it in controllerd's environment (inherit mode, or a "
+                           "pass-through name) or remove it")
+    dirs = [working_dir if files_set else cwd]
+    if not files_set and working_dir != cwd:
+        dirs.append(working_dir)
+    return [{**_entry(_join(d, ".env")), "default": True} for d in dirs]
+
+
 def compute_inputs(settings, facts: dict) -> dict:
     """The target's inputs from settings and Docker.binding_facts() (read
     under the run lock), with the files read now. BindingError when they
-    can't be computed (no compose file to bind, includes past the bounds)."""
+    can't be computed (no compose file to bind, a file selection or env
+    file Compose would refuse, an include section the reader doesn't
+    follow, includes past the bounds)."""
     target = ComposeTarget.from_settings(settings)
     compose_dir = os.path.realpath(str(settings.compose_dir))
-    env = facts.get("environment") or {}
-    controls = {k: str(env[k]) for k in SELECTION_CONTROLS if k in env}
+    # Every compose command runs in the compose directory with PWD set to
+    # it, canonical (dockerctl: cwd=compose_dir; composeenv.compose_pwd):
+    # that is what Go's os.Getwd() returns there, the directory compose-go
+    # makes relative paths absolute against (filepath.Abs).
+    cwd = compose_pwd(str(settings.compose_dir))
+    reported = {k: str(v) for k, v in (facts.get("environment") or {}).items() if k in SELECTION_CONTROLS}
+    handed = target.environment(str(settings.compose_dir))
+    controls: Dict[str, str] = {}
     if target.files:
         source = FILES_SETTING
-        given = [os.path.abspath(f) for f in target.files]
-        controls = {k: v for k, v in controls.items() if k in ENV_FILE_CONTROLS}  # -f: COMPOSE_FILE is unused
-    elif controls.get("COMPOSE_FILE", ""):
-        source = "COMPOSE_FILE"
-        sep = controls.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-        given = [os.path.join(compose_dir, e) for e in controls["COMPOSE_FILE"].split(sep) if e]
+        given = [_abs(f, cwd) for f in target.files]  # -f: COMPOSE_FILE is unused
     else:
-        source = "default names"
-        given = [os.path.join(compose_dir, n) for n in DEFAULT_FILES + OVERRIDE_FILES
-                 if kind_of(os.path.join(compose_dir, n)) == "file"]
-    files = [canonical(f, compose_dir) for f in given]
-    if not files:
-        raise BindingError(
-            f"no compose file to bind: none of {', '.join(DEFAULT_FILES)} (or their override files) is in the "
-            f"compose directory {compose_dir}, and controllerd doesn't search its parents as Compose does. "
-            f"Set {FILES_SETTING} to the stack's top-level compose file(s)")
-    # Compose's project directory: the first file's, as it was named (a
-    # symlinked compose file keeps its link's directory), made canonical.
-    project_dir = os.path.realpath(os.path.dirname(given[0]))
-    if _truthy(controls.get("COMPOSE_DISABLE_ENV_FILE", "")):
-        env_files: List[str] = []
-    elif controls.get("COMPOSE_ENV_FILES", ""):
-        env_files = [canonical(e, project_dir) for e in controls["COMPOSE_ENV_FILES"].split(",") if e]
-    else:
-        env_files = [os.path.join(project_dir, ".env")]
+        controls.update({k: reported[k] for k in FILE_CONTROLS if k in reported})
+        if "COMPOSE_FILE" in reported:
+            # cli/options.go WithConfigFileEnv: o.Environment[COMPOSE_FILE]
+            # (set, even empty), split on COMPOSE_PATH_SEPARATOR (default
+            # os.PathListSeparator).
+            source = "COMPOSE_FILE"
+            sep = reported.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
+            given = [_accept_compose_file(e, cwd) for e in reported["COMPOSE_FILE"].split(sep)]
+        else:
+            source = "default names"
+            given = _default_files(cwd)
+    controls.update({k: handed[k] for k in ENV_FILE_CONTROLS if k in handed})
+    # cli/options.go GetWorkingDir: the first file's directory (filepath.Abs,
+    # as named: a symlinked file keeps its link's directory); os.Getwd()
+    # when it is remote.
+    working_dir = cwd if _remote(given[0]) else _dir(given[0])
+    env_files = _project_env_files(handed, reported, cwd, working_dir, bool(target.files))
     service_env_files = facts.get("service_env_files")
     return {
         "daemon": str(facts.get("daemon") or ""),
@@ -500,13 +894,13 @@ def compute_inputs(settings, facts: dict) -> dict:
         "compose_dir": compose_dir,
         "env_mode": target.mode,
         "passthrough": sorted(set(target.passthrough)),
-        "file_selection": {"source": source, "files": [_entry(f) for f in files], "controls": controls},
+        "file_selection": {"source": source, "files": [_entry(f) for f in given], "controls": controls},
         "closure": {
-            "includes": include_closure(files),
-            "env_files": [_entry(f) for f in env_files],
+            "includes": include_closure(given, working_dir),
+            "env_files": env_files,
             # None: this compose can't report them (`--no-env-resolution` unknown)
             "service_env_files": None if service_env_files is None else [
-                _entry(os.path.realpath(p)) for p in sorted(set(service_env_files))],
+                _entry(p) for p in sorted(set(service_env_files))],
         },
     }
 
@@ -698,7 +1092,8 @@ def differences(now: dict, bound: dict) -> List[str]:
                 elif path not in ib:
                     out.append(f"{label}: {path} is no longer read for includes")
                 elif ia[path] != ib[path]:
-                    out.append(f"{label}: the include section of {path} changed")
+                    out.append(f"{label}: the include section of {path} changed (what it selects: paths, env files "
+                               "or project directories)")
             out += [f"{label}: {d}" for d in _set_diff("env file", _paths(a.get("env_files")),
                                                        _paths(b.get("env_files")))]
             sa, sb = a.get("service_env_files"), b.get("service_env_files")
@@ -890,6 +1285,10 @@ def apply(store, p: Plan) -> dict:
     return write_binding(store, BOUND, UNDO, p.restore.get("inputs"), p.current)
 
 
+def _describe_entry(e: Any) -> str:
+    return f"{e.get('path')} [{e.get('kind')}]" if isinstance(e, dict) else str(e)
+
+
 def _describe_inputs(inputs: dict) -> List[str]:
     sel = inputs.get("file_selection") or {}
     clo = inputs.get("closure") or {}
@@ -903,31 +1302,30 @@ def _describe_inputs(inputs: dict) -> List[str]:
         f"  pass-through names: {', '.join(inputs.get('passthrough') or []) or '(none)'}",
         f"  files ({sel.get('source')}):",
     ]
-    lines += [f"    {e.get('path')} [{e.get('kind')}]" for e in sel.get("files") or []]
+    lines += [f"    {_describe_entry(e)}" for e in sel.get("files") or []]
     for name, value in sorted((sel.get("controls") or {}).items()):
         lines.append(f"  {name}={value}")
     lines.append("  includes:")
     includes = clo.get("includes") or {}
-    if not any((v.get("include") for v in includes.values())):
+    if not any((v.get("include") for v in includes.values() if isinstance(v, dict))):
         lines.append("    (none)")
     for path, found in sorted(includes.items()):
-        inc = found.get("include")
-        if isinstance(inc, dict):
-            lines.append(f"    {path}: {inc.get('of')} fingerprinted (sha256 {inc.get('sha256')}): "
-                         "not read for certain")
-            continue
-        for item in inc or []:
-            paths = ", ".join(f"{e['path']} [{e['kind']}]" for e in item.get("path") or [])
-            extra = [f"env_file {e['path']} [{e['kind']}]" for e in item.get("env_file") or []]
-            extra += [f"project_directory {e['path']} [{e['kind']}]" for e in item.get("project_directory") or []]
+        for item in (found.get("include") if isinstance(found, dict) else None) or []:
+            paths = ", ".join(_describe_entry(e) for e in item.get("path") or [])
+            extra = []
+            if item.get("project_directory"):
+                extra.append(f"project directory {_describe_entry(item['project_directory'])}")
+            for e in item.get("env_file") or []:
+                extra.append(f"{'default ' if e.get('implicit') else ''}env_file {_describe_entry(e)}")
             lines.append(f"    {path} includes {paths}" + (f" ({'; '.join(extra)})" if extra else ""))
     env_files = clo.get("env_files") or []
     lines.append("  interpolation env files: "
-                 + (", ".join(f"{e['path']} [{e['kind']}]" for e in env_files) or "(none: COMPOSE_DISABLE_ENV_FILE)"))
+                 + (", ".join(_describe_entry(e) + (" (default .env)" if e.get("default") else "")
+                              for e in env_files) or "(none: COMPOSE_DISABLE_ENV_FILE)"))
     sef = clo.get("service_env_files")
     lines.append("  services' env_file paths: " + (
         "(unknown: this compose has no `config --no-env-resolution`)" if sef is None
-        else ", ".join(f"{e['path']} [{e['kind']}]" for e in sef) or "(none)"))
+        else ", ".join(_describe_entry(e) for e in sef) or "(none)"))
     return lines
 
 

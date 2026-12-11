@@ -927,34 +927,61 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   canonical compose directory;
 - the environment mode and the pass-through variable *names* (never
   values);
-- the file selection: `CONTROLLERD_COMPOSE_FILES` in order, or, without it,
-  Compose's native discovery: the selection controls Compose reports
-  (`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`,
-  `COMPOSE_DISABLE_ENV_FILE`; their values are stored, nothing else from
-  Compose's environment is) and every default-named file in the compose
-  directory (`compose.yaml`, `compose.yml`, `docker-compose.yml`,
-  `docker-compose.yaml` and their `.override` variants), or `COMPOSE_FILE`'s
-  entries when it is set. controllerd doesn't search parent directories as
-  Compose does: with no compose file in the compose directory, adopt
-  refuses and asks for `CONTROLLERD_COMPOSE_FILES`;
-- the closure of those files: each file's top-level `include:` list (paths,
-  `env_file` and `project_directory`, relative to the including file,
-  followed recursively up to 8 levels and 64 files), the env files Compose
-  interpolates with (the project directory's `.env`, or
-  `COMPOSE_ENV_FILES`' entries, none with `COMPOSE_DISABLE_ENV_FILE`) and
-  the services' `env_file` paths (`docker compose config
-  --no-env-resolution`; left out with a Compose that lacks the flag). Paths,
-  and whether each exists and is a file or a directory: never contents.
+- the file selection, as Compose makes it (ported from Docker Compose
+  v5.8.0 and compose-go v2.17.0): `CONTROLLERD_COMPOSE_FILES` in order, or,
+  without it, `COMPOSE_FILE`'s entries (split on `COMPOSE_PATH_SEPARATOR`,
+  `:` by default; relative entries against the compose directory, where
+  every compose command runs; each must be an existing file), or else the
+  first of `compose.yaml`, `compose.yml`, `docker-compose.yml`,
+  `docker-compose.yaml` in the compose directory, followed by the first of
+  `compose.override.yml`, `compose.override.yaml`,
+  `docker-compose.override.yml`, `docker-compose.override.yaml` there (an
+  override file alone selects nothing). The four selection controls
+  (`COMPOSE_FILE` and `COMPOSE_PATH_SEPARATOR` as Compose reports them,
+  `.env` included; `COMPOSE_ENV_FILES` and `COMPOSE_DISABLE_ENV_FILE` from
+  the environment controllerd hands Compose, which is where Compose reads
+  those two) are stored; nothing else from the environment is. controllerd
+  doesn't search parent directories as Compose does: with no default-named
+  file in the compose directory, adopt refuses and asks for
+  `CONTROLLERD_COMPOSE_FILES`;
+- the closure of those files: each file's top-level `include:` list,
+  followed recursively up to 8 levels and 64 files and resolved as
+  compose-go resolves it: in every top-level file (a second `-f` file or an
+  override in another directory too), relative `path`, `project_directory`
+  and `env_file` entries are relative to the project's working directory
+  (the first file's directory); in an included file, to its include
+  entry's project directory (`project_directory`, else the directory of
+  the entry's first path). Each entry's effective project directory is
+  recorded, and so is the `.env` there that an entry without `env_file`
+  reads (whether it exists or not: creating it is a selection change);
+  `env_file: /dev/null` is skipped, and a named env file that is missing
+  or a directory (Compose fails on it) can't be verified. Then the env
+  files Compose interpolates with: `COMPOSE_ENV_FILES`' entries (empty
+  parts dropped, `~` expanded, relative ones against the compose
+  directory; each must exist), else the `.env` of the compose directory and
+  of the first file's directory (only the first file's with
+  `CONTROLLERD_COMPOSE_FILES`), none when `COMPOSE_DISABLE_ENV_FILE` is
+  true (`1`, `t`, `true`...; a value Go's `strconv.ParseBool` rejects, or
+  one set in a `.env` file rather than controllerd's environment, can't be
+  verified). And the services' `env_file` paths (`docker compose config
+  --no-env-resolution`; left out with a Compose that lacks the flag).
+  Paths, and whether each exists and is a file or a directory: never
+  contents.
 
-The `include:` list is read by a small, conservative reader: block lists
-of paths, or of mappings with `path` (a path or a list), `env_file` and
-`project_directory`. When the section uses anything else (flow style
-`[...]`, anchors or aliases, `${...}` interpolation, tags, block scalars,
-tabs, odd indentation, unknown keys), its exact text is fingerprinted
-instead: then any edit to the include section needs adoption, and edits
-elsewhere in the file still don't. A file whose top level the reader can't
-follow at all (several documents, a flow or merged top-level mapping) is
-fingerprinted whole.
+The `include:` list is read by a small, strict reader, which follows:
+`include:` then a block list whose items are paths (plain, `'single'` or
+`"double"`-quoted) or mappings with `path` (a path, or a block or flow
+list of paths), `env_file` (a path or a list) and `project_directory` (a
+path); or a one-line flow list of paths (`include: [a.yml, "b.yml"]`). The
+file's top level may be indented as a whole (its keys at the first key's
+column). Anything else makes adopt refuse (and checks and actions read the
+target as not verifiable), naming the file, the line and the construct:
+`$` interpolation in an include value, anchors, aliases, tags or merge
+keys in the include section, a top-level `<<` merge key, block scalars,
+several documents (`---` after content, `...`), tabs, unknown or repeated
+keys, nested lists, values that continue on the next line, plain values
+YAML doesn't read as strings (quote them), a line less indented than the
+first key. Write the include list in block style with literal paths.
 
 **What needs adopting again, and what doesn't.** Editing a compose file's
 contents (services, images, build settings, environment values) needs
@@ -999,13 +1026,18 @@ settings and files too.
 
 **Unadopted or mismatched: read-only.** Checks still run (CLI `status` and
 `check`, the console's scheduled and manual checks): without fetching, git
-with `GIT_OPTIONAL_LOCKS=0`, no assumed build records, no snapshot, no
+(submodules included) with `GIT_OPTIONAL_LOCKS=0`,
+`diff.autoRefreshIndex=false` (`git diff` writes a refreshed index
+otherwise) and `GIT_NO_LAZY_FETCH=1`, a partial clone reported as an error
+("partial clone: reading it read-only could fetch") without running its
+queries, no assumed build records, no snapshot, no
 image or changelog cache, no Discord notice, no AI summaries, no binding
 written. The CLI prints the result and says why on stderr (exit 0); the
 console keeps it in memory and shows it under a banner naming the state and
 `controllerd adopt --show`. The console has no adopt button: adoption is a
 CLI step. A target that can't be read now (Docker down, `docker compose
-config` failing) counts as not verified: actions refuse, checks fail or
+config` failing, an include section the reader refuses) counts as not
+verified: actions refuse, checks fail or
 read as before. A damaged `target-binding.json` refuses too (restore it
 from a backup, or move it aside and adopt again).
 
