@@ -422,7 +422,10 @@ def _check(users: dict, user: str, code: str, at: float, pending: Optional[Tuple
         if not _is_time(issued) or not pending_live(issued, at):
             return False, Check(ON, left=left, ident=which, pending="expired")
         digest = pending_hash(pid)
-        kept = [item for item in entry["completed"] if pending_live(item[1], at)]
+        # Pruned only once too OLD: a record issued after `at` (this check
+        # waited for the lock while a later marker completed) is kept, or
+        # its marker could complete a second time.
+        kept = [item for item in entry["completed"] if int(at) - item[1] < PENDING_MAX_AGE]
         if any(hmac.compare_digest(item[0], digest) for item in kept):
             return False, Check(ON, left=left, ident=which, pending="used")
         if len(kept) >= MAX_COMPLETED:

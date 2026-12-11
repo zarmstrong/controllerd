@@ -484,3 +484,16 @@ def test_f8_a_held_lock_reads_anyway_and_every_reader_says_it_may_be_incomplete(
     finally:
         os.close(fd)
     assert "may be incomplete" not in c.get("/settings").text
+
+
+# PR #44 review round 3: a check that waited for the lock with an older
+# time pruned a later marker's completion record (issued "in the future"
+# from its point of view), so that marker could complete a second time.
+def test_r3_a_delayed_check_keeps_a_later_markers_completion(store, clock, secret):
+    t = int(clock.now)
+    b = totp.verify(store, "zach", secret.codes[0], now=t, pending=("marker-b", t - 1))
+    assert b.ok
+    a = totp.verify(store, "zach", secret.codes[1], now=t - 3, pending=("marker-a", t - 4))  # waited for the lock
+    assert a.ok
+    replay = totp.verify(store, "zach", secret.codes[2], now=t + 30, pending=("marker-b", t - 1))
+    assert not replay.ok and replay.pending == "used"
