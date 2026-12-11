@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-12 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-13 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -644,3 +644,25 @@ def test_the_limits_read_thread_blocks_stop_signals(settings, monkeypatch):
     loading.start()
     assert loading.wait(5)
     assert seen and signal.SIGTERM in seen[0]
+
+
+# r13#1: a request that read the record just before its idle deadline, while
+# another request refreshed it, signed the browser out even though the
+# locked re-check (delete_expired) found the session live and kept it.
+def test_activity_landing_before_the_locked_expiry_check_keeps_the_session(settings, monkeypatch):
+    from test_sessions import Clock, sign_in, signed_in
+
+    app = _idle_app(settings, idle=300)
+    clock = Clock(monkeypatch)
+    c = sign_in(app)
+    console = app.state.console
+    real = console.sessions.delete_expired
+
+    def refreshed_first(key):
+        console.sessions.touch(key, int(clock.now))  # another request's activity lands here
+        return real(key)
+
+    monkeypatch.setattr(console.sessions, "delete_expired", refreshed_first)
+    clock.advance(300)  # this request read the record as lapsed
+    assert c.get("/", follow_redirects=False).status_code == 200
+    monkeypatch.undo()

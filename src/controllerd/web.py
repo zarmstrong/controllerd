@@ -388,10 +388,18 @@ class Console:
             return None
         if state == sessions.EXPIRED:
             try:
-                self.sessions.delete_expired(key)
+                deleted = self.sessions.delete_expired(key)
             except Exception as exc:  # noqa: BLE001 - signed out anyway
                 self.log.event("sessions", "prune", f"couldn't delete a lapsed session ({type(exc).__name__})")
-            return None
+                return None
+            if deleted:
+                return None
+            # Not lapsed after all under the lock (another request's activity
+            # landed after this one read the record), or gone: checked again.
+            try:
+                state, key, rec = self.sessions.validate(sid, user, cookie_fp)
+            except Exception:  # noqa: BLE001 - logged above for this file; signed out
+                return None
         if state != sessions.OK:
             return None
         return key, rec
