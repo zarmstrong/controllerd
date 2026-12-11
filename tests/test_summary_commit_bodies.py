@@ -6,6 +6,10 @@ only answer "marked breaking, the changelog doesn't say what changed".
 """
 
 import json
+import shutil
+import subprocess
+
+import pytest
 
 from controllerd import engine, gitrepo, images, summary
 from controllerd.gitrepo import Git
@@ -104,6 +108,26 @@ def test_bodies_are_cut_by_characters_and_say_so(tmp_path, monkeypatch):
     assert wide["body"].endswith("BREAKING CHANGE: remove v1")
     assert long["body"].endswith("(cut short)") and long["body"].startswith("変" * 100)
     assert len(long["body"]) < gitrepo.BODY_CHARS + 20 and max(sizes) < 3 * gitrepo.BODY_MAX_BYTES
+
+
+def test_signed_commits_keep_their_bodies_with_show_signature_on(tmp_path):
+    # r3: with log.showSignature, git printed each signature check ahead of
+    # the sha, and the record was dropped.
+    if not shutil.which("ssh-keygen"):
+        pytest.skip("needs ssh-keygen to sign a commit")
+    key = tmp_path / "key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    up = Upstream(tmp_path)
+    clone = up.clone(tmp_path / "clone")
+    (up.seed / "app" / "s").write_text("s")
+    git(up.seed, "add", "app/s")
+    git(up.seed, "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "commit", "-q", "-S",
+        "-m", "fix!: signed", "-m", "BREAKING CHANGE: signed footer")
+    git(up.seed, "push", "-q", "origin", up.branch)
+    git(clone, "fetch", "-q")
+    git(clone, "config", "log.showSignature", "true")
+    [commit] = Git(str(clone)).log("HEAD..origin/main", limit=10, bodies=5)
+    assert commit["body"] == "BREAKING CHANGE: signed footer"
 
 
 def test_a_failed_body_read_leaves_them_unread_not_a_failed_check(tmp_path, monkeypatch):

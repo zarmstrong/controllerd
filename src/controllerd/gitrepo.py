@@ -695,7 +695,9 @@ class Git:
             else:
                 small.append(sha)
         if small:
-            out = self.out("log", "-z", "--no-walk=unsorted", "--format=%H%n%b", *small)
+            # --no-show-signature: log.showSignature would print each
+            # signed commit's check ahead of its sha.
+            out = self.out("log", "-z", "--no-show-signature", "--no-walk=unsorted", "--format=%H%n%b", *small)
             wanted = set(small)
             for record in out.split("\0"):
                 sha, _, body = record.lstrip("\n").partition("\n")
