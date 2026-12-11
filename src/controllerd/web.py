@@ -323,6 +323,8 @@ class Console:
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
             try:
+                # The target gate first (find_for_action), then discovery:
+                # its verdict is noted however the lookup ends (review round 8).
                 repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
             finally:
                 self._note_target(ops)

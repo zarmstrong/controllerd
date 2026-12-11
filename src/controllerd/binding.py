@@ -1340,10 +1340,21 @@ def _valid(doc: Any, nested: bool = False) -> bool:
     return prior is None or _valid(prior, nested=True)
 
 
+def _too_large(name: str, exc) -> str:
+    """Why a data file over store.READ_LIMIT is damaged (store.TooLarge)."""
+    return (f"{name} in the data directory is damaged: it is {exc.size} bytes, over the {exc.limit} bytes "
+            "controllerd reads back")
+
+
 def read_binding(store) -> Tuple[Optional[dict], str]:
     """(binding, '') or (None, '') when there is none, (None, problem) when
-    target-binding.json can't be used."""
-    raw = store.read_bytes(BINDING)
+    target-binding.json can't be used (one too large to read back
+    included: damaged, as one that isn't JSON; other storage refusals, a
+    link, another owner's, raise as they do for every data file)."""
+    try:
+        raw = store.read_bytes(BINDING)
+    except _store.TooLarge as exc:
+        return None, _too_large(BINDING, exc)
     if raw is None:
         return None, ""
     try:
@@ -1356,8 +1367,12 @@ def read_binding(store) -> Tuple[Optional[dict], str]:
 
 
 def read_instance(store) -> Optional[str]:
-    """instance.json's ID, None when it is missing; BindingError when damaged."""
-    raw = store.read_bytes(INSTANCE)
+    """instance.json's ID, None when it is missing; BindingError when damaged
+    (too large to read back included)."""
+    try:
+        raw = store.read_bytes(INSTANCE)
+    except _store.TooLarge as exc:
+        raise BindingError(f"{_too_large(INSTANCE, exc)}: restore it from a backup") from None
     if raw is None:
         return None
     try:

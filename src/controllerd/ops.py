@@ -634,7 +634,14 @@ class Ops:
         """find() for an action (build, switch, a console repo job). A repo
         it can't find may be the selection's doing (a project with no
         containers beside the stack's): the stack check then refuses with
-        that reason instead."""
+        that reason instead.
+
+        The settings' refusal and the target gate first, before discovery
+        (review round 8: a `compose config` or Docker failure in discovery
+        ended a console job before its gate, so the banner kept an older
+        verdict; the gate's Docker failure is its "unverified" verdict)."""
+        self.require_actions()
+        self.target_gate(action=True)
         try:
             return self.find(ref)
         except ActionError:
@@ -1489,45 +1496,53 @@ class Ops:
         # (Once more after the probe, a container run of up to PROBE_TIMEOUT:
         # right before the launch, below; review rounds 4 and 6.)
         logs = self.store.logs  # the data directory as checked (resolved once)
-        # Pruning and creating the log go through one descriptor of logs/
-        # (opened without following a link, checked as every entry): a logs/
-        # replaced by a link since the startup check refuses here, before
-        # anything is removed or created anywhere.
+        # Creating the log and pruning the old ones go through one descriptor
+        # of logs/ (opened without following a link, checked as every entry):
+        # a logs/ replaced by a link since the startup check refuses here,
+        # before anything is removed or created anywhere.
         try:
             logs_fd = self.store.open_logs()
         except OSError as exc:  # StorageError included: a link, not ours, ...
             self.log(f"Cannot use the data directory's logs/ ({exc}); not launching the self-update")
             return False
         try:
-            # The last SELF_UPDATE_LOGS - 1 old logs stay (the new one makes SELF_UPDATE_LOGS).
-            Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1)
-            logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
-            # The commit the automatic action validated (passed in: by now, say
-            # after update-all built the other repos, HEAD may have moved).
-            expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
-            if require_clean:
-                now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
-                if not expected or now != expected:
-                    self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
-                    return False
-            # The console creates the helper's log first, empty, 0600 and
-            # exclusively (never through a link), in the logs/ it pruned.
-            # The helper's shell then reopens it by path with `>`
-            # (HELPER_SCRIPT, which follows a link and is pinned by the
-            # helper contract): someone who can already write the data
-            # directory (0700, this user's) could swap it in between. That
-            # residual window is documented (README, "Data directory checks").
-            try:
-                self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
-            except FileExistsError:
-                self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
-                         "Remove it and try again")
-                return False
-            except OSError as exc:
-                self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
-                return False
+            return self._hand_off(repo, require_clean, approved, image, name, env_args, stamp, suffix,
+                                  logs, logs_fd)
         finally:
             os.close(logs_fd)
+
+    def _hand_off(self, repo: RepoInfo, require_clean: bool, approved: str, image: str, name: str,
+                  env_args: List[str], stamp: str, suffix: str, logs: str, logs_fd: int) -> bool:
+        """_self_update's last steps, with logs/ open (logs_fd, closed by the
+        caller): the helper's log, the last re-check, the launch, then the
+        pruning of the old logs. Nothing is removed before the launch is
+        attempted (review round 8): a refused or cancelled hand-off leaves
+        every old log as it was (its own new log goes again)."""
+        logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
+        # The commit the automatic action validated (passed in: by now, say
+        # after update-all built the other repos, HEAD may have moved).
+        expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
+        if require_clean:
+            now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
+            if not expected or now != expected:
+                self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
+                return False
+        # The console creates the helper's log first, empty, 0600 and
+        # exclusively (never through a link), in the logs/ it opened.
+        # The helper's shell then reopens it by path with `>`
+        # (HELPER_SCRIPT, which follows a link and is pinned by the
+        # helper contract): someone who can already write the data
+        # directory (0700, this user's) could swap it in between. That
+        # residual window is documented (README, "Data directory checks").
+        try:
+            self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
+        except FileExistsError:
+            self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
+                     "Remove it and try again")
+            return False
+        except OSError as exc:
+            self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
+            return False
         args = [
             *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
@@ -1554,6 +1569,15 @@ class Ops:
             # can fail; the marker makes one that starts anyway stand down.
             self.store.cancel_helper(name)
             raise
+        finally:
+            # Once the launch was attempted (whatever its outcome, as before
+            # this moved here): the last SELF_UPDATE_LOGS - 1 old logs stay,
+            # this one aside, so it and they make SELF_UPDATE_LOGS. Not
+            # before the last re-check (review round 8): a refusal there
+            # says nothing was changed, and no old log is gone.
+            with contextlib.suppress(OSError):
+                Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1,
+                                 spare=os.path.basename(logfile))
         if code != 0:
             # Reported as not started: one the daemon starts later must not
             # deploy behind that report.

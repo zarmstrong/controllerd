@@ -770,12 +770,12 @@ class Docker:
         signal window), where on_command_start is called too. A refusal, a
         cancel during the guard's reads or after them but before the start,
         or a failed start ran nothing; so does a refusal of before_start,
-        called last, right before the process starts."""
+        called last, after the command's log line (a log write can block)
+        and the environment are done: only the process spawn follows it."""
         self.command_started = False
         self._guard(services, what, cmd)
-        if self.before_start is not None:
-            self.before_start()
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        env = self.env()
         hook = self.on_command_start
 
         def started() -> None:
@@ -783,7 +783,9 @@ class Docker:
             if hook is not None:
                 hook()
 
-        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=self.env(), on_start=started)
+        if self.before_start is not None:
+            self.before_start()
+        return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=env, on_start=started)
 
     def own_image(self) -> Optional[str]:
         """Image ID of the container this process runs in (by its hostname)."""

@@ -230,6 +230,9 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         continue
                     if not ask(f"Switch {s.name} from {s.branch or 'detached HEAD'} to {s.default_branch} and build?"):
                         continue
+                    # A refusal describes this repo's steps only, not the
+                    # repos built or switched before it (review round 8).
+                    ops.begin_repo()
                     try:
                         if not ops.switch(ops.find(s.path)):
                             failures += 1

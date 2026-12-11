@@ -36,6 +36,16 @@ class Busy(Exception):
     """Another controllerd run holds the lock."""
 
 
+class TooLarge(storage.StorageError):
+    """read_bytes: a data file larger than what is read back (label: the
+    file as messages name it; size: its size in bytes; limit: the bound).
+    binding.py reads it as a damaged binding or instance.json."""
+
+    def __init__(self, label: str, size: int, limit: int) -> None:
+        super().__init__(f"{label} is larger than {limit} bytes ({size} bytes)")
+        self.label, self.size, self.limit = label, size, limit
+
+
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     """Replace path with text (a temp file in the same directory, renamed
     over it). The directory must exist; what path holds now must be a
@@ -220,12 +230,13 @@ class Store:
                 os.close(dfd)
 
     @staticmethod
-    def prune_logs(dir_fd: int, pattern: str, keep: int) -> None:
+    def prune_logs(dir_fd: int, pattern: str, keep: int, spare: str = "") -> None:
         """Remove all but the last `keep` names (sorted) matching pattern in
         dir_fd (logs/ as opened by open_logs): only regular files, looked at
         and unlinked relative to dir_fd, never through a link (anything else
-        under such a name is left alone, though it still counts)."""
-        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern))
+        under such a name is left alone, though it still counts). spare: a
+        name left out (never removed, not counted), say the log just made."""
+        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern) and n != spare)
         for name in names[:max(0, len(names) - keep)]:
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
@@ -302,15 +313,17 @@ class Store:
 
     def read_bytes(self, name: str, limit: int = READ_LIMIT) -> Optional[bytes]:
         """A data file's bytes as they are (checked as every entry), None
-        when it is missing; StorageError when it is larger than limit."""
+        when it is missing; TooLarge (a StorageError) when it is larger
+        than limit."""
         try:
             fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
         except FileNotFoundError:
             return None
         with os.fdopen(fd, "rb") as fh:
             raw = fh.read(limit + 1)
+            size = os.fstat(fh.fileno()).st_size if len(raw) > limit else 0
         if len(raw) > limit:
-            raise storage.StorageError(f"{self._label(name)} is larger than {limit} bytes")
+            raise TooLarge(self._label(name), max(size, len(raw)), limit)
         return raw
 
     def exists(self, name: str) -> bool:

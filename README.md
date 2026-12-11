@@ -1242,10 +1242,11 @@ and `serve`. `--help` and `--version` need nothing.
   (a cold outage, below; its first retry waits 30 s, since the read-only
   check passes at once).
 - **The self-update helper's log.** Before launching the helper, the console
-  prunes old `logs/self-update-*.log` files and creates the new log through
-  one descriptor of `logs/`, opened without following a link (a `logs/`
-  replaced by a link refuses the self-update; only regular files are
-  removed). The console creates the log file `0600` and exclusively, but the
+  creates the new log, and once the launch was attempted it prunes old
+  `logs/self-update-*.log` files (never before the last binding re-check: a
+  refused hand-off removes no old log), both through one descriptor of
+  `logs/`, opened without following a link (a `logs/` replaced by a link
+  refuses the self-update; only regular files are removed). The console creates the log file `0600` and exclusively, but the
   helper's shell then reopens it by path (`>"$log"` in its `sh -c` script,
   which is part of the rollback contract and follows a link), so someone who
   can already write the data directory could swap it for a link in between.
