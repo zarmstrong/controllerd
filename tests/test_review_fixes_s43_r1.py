@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-5 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-6 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -289,3 +289,43 @@ def test_an_action_whose_session_ends_before_its_activity_write_is_refused(setti
     r = c.post("/api/check", headers={"X-CSRF-Token": c.csrf})
     assert r.status_code == 401
     assert c.get("/", follow_redirects=False).status_code == 303
+
+
+# r6#1: set-password's cleanup deleted every record of the user, including
+# a browser that signed in with the NEW password between the save and the
+# cleanup.
+def test_set_password_keeps_a_session_signed_in_with_the_new_password(settings, monkeypatch):
+    from test_sessions import sign_in, signed_in
+
+    app = _idle_app(settings, idle=3600)
+    old = sign_in(app)
+    new_password = "a brand new long password"
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt="": new_password)
+    fresh = []
+    real_set = Users.set_password
+
+    def set_then_sign_in(self, user, password):
+        real_set(self, user, password)
+        fresh.append(sign_in(app, password=new_password))  # lands before the cleanup
+
+    monkeypatch.setattr(Users, "set_password", set_then_sign_in)
+    args = type("A", (), {"username": "zach"})()
+    assert cli.cmd_set_password(settings, Store(settings.data_dir), args) == 0
+    monkeypatch.undo()
+    assert signed_in(fresh[0])
+    assert not signed_in(old)
+
+
+# r6#2: applied unlock requests were remembered in a bounded history; one
+# still waiting in the file (saves failing) could fall out of it and be
+# applied again, erasing attempts counted since.
+def test_a_waiting_unlock_is_never_applied_twice_however_many_follow():
+    lim = LoginLimiter(clock=lambda: 100.0)
+    a = {"kind": "user", "key": auth.unlock_key("user", "zach"), "at": 1.0, "id": "a"}
+    assert lim.apply_unlocks([a]) == 1
+    lim.reserve(lim.client("192.0.2.1"), lim.user("zach"))  # a failure after the unlock
+    for i in range(6 * auth.UNLOCKS_MAX):  # B replaced over and over, A still waiting
+        b = {"kind": "user", "key": auth.unlock_key("user", "other"), "at": 2.0 + i, "id": f"b{i}"}
+        lim.apply_unlocks([a, b])
+    assert auth.unlock_key("user", "zach") in lim.users._hits  # A not applied again
+    assert len(lim._applied) <= 2  # only what still waits is remembered

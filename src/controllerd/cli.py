@@ -404,8 +404,9 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     if password != getpass.getpass("Repeat it: "):
         print("The passwords don't match.", file=sys.stderr)
         return 2
+    users = Users(store)
     try:
-        Users(store).set_password(username, password)
+        users.set_password(username, password)
     except ValueError as exc:
         print(f"Not saved: {exc}", file=sys.stderr)
         return 2
@@ -414,7 +415,9 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     from .sessions import Sessions
 
     try:
-        Sessions(store).delete_user(username)
+        # Sessions of the new password (a browser signed in with it between
+        # the save and here) are kept.
+        Sessions(store).delete_user(username, keep_fp=users.fingerprint(username))
     except (OSError, storage.StorageError) as exc:
         print(f"controllerd: the old session records weren't deleted ({type(exc).__name__}); "
               "they no longer sign in and expire on their own", file=sys.stderr)

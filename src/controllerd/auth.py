@@ -463,16 +463,25 @@ class LoginLimiter:
     def apply_unlocks(self, entries) -> int:
         """Apply unlock requests (controllerd unlock) not applied before:
         "user"/"client" forget that exact key's attempts, "all" forgets every
-        attempt, fallback buckets included. Returns how many were new."""
+        attempt, fallback buckets included. Returns how many were new.
+
+        entries is every request waiting in the file (both callers pass the
+        whole list). What this console applied is remembered exactly while
+        the request still waits there (a failed save leaves it), and
+        forgotten once it is gone: ids are random, so a request that left
+        the file never comes back. That bounds the memory by the file's own
+        cap (UNLOCKS_MAX) without ever forgetting a request still waiting,
+        which would apply it again over newer attempts."""
         applied = 0
+        idents = [(e["kind"], e["key"], e["at"], e.get("id", "")) for e in entries]
         with self._lock:
-            for entry in entries:
-                ident = (entry["kind"], entry["key"], entry["at"], entry.get("id", ""))
+            waiting = set(idents)
+            for ident in [i for i in self._applied if i not in waiting]:
+                del self._applied[ident]
+            for entry, ident in zip(entries, idents):
                 if ident in self._applied:
                     continue
                 self._applied[ident] = None
-                while len(self._applied) > 4 * UNLOCKS_MAX:
-                    self._applied.popitem(last=False)
                 applied += 1
                 if entry["kind"] == "all":
                     for limiter in (self.clients, self.users):
