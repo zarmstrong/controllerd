@@ -59,20 +59,26 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   2 dedicated hash threads, 8 FIFO waiters holding no thread, 5 s; serve
   only; two-factor code checks run on it too), `templates/`, `static/`: console
 - `src/controllerd/totp.py`: two-factor sign-in (RFC 6238 codes, one-time
-  recovery codes, `totp.json`, which fails closed: unreadable is never "no
-  2FA", and only a missing user key is: any other non-entry value is
-  damaged; a code is checked and consumed in one locked update, together
-  with the Settings change it authorizes; changes write totp.json before
+  recovery codes, `totp.json`, which fails closed: unreadable (an existing
+  document without a "users" object included) is never "no 2FA", and only
+  a missing file or user key is: any other non-entry value is damaged
+  (times outside 0..sessions.MAX_TIME too); a code is checked and consumed
+  in one locked update, together with the Settings change it authorizes
+  and the completed code-page marker it records; every write checks
+  MAX_FILE first (TooLarge, nothing written); changes write totp.json before
   ending sessions, which web.signed_in's re-read relies on; stdlib only,
   imported by the bare CLI for `controllerd totp`, so no threads or asyncio)
 - `src/controllerd/alerts.py`: sign-in alerts to Discord (escaping, one
   daemon sender thread behind a bounded queue, 20 delivery attempts per 10
-  minutes (summaries and their backed-off retries included), each send
-  bounded; the CLI's `totp` commands send synchronously; stdlib only, no
+  minutes counted by the sender when it sends (summaries and their
+  backed-off retries included), each send bounded and at most one in
+  flight; the CLI's `totp` commands send synchronously; stdlib only, no
   thread at import)
 - `src/controllerd/audit.py`: the audit log (`audit.log`, JSON lines through
   the data directory's checks, rotated to `audit.log.1` at 5 MiB; appends
-  hold `audit.log.lock` shared, the rotation exclusive, both bounded; the
+  and reads hold `audit.log.lock` shared, the rotation exclusive, all
+  bounded; an append flocks audit.log itself and starts on a new line
+  after a partial one; the
   console's daemon writer behind a bounded queue, the CLI's synchronous
   appends, and the reader for `controllerd audit` and Settings; stdlib only,
   no thread at import)

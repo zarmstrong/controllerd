@@ -133,7 +133,12 @@ def test_password_then_code_signs_in_and_the_pending_marker_is_not_a_session(app
     assert records(settings) == {}
     p = payload(c)
     assert "sid" not in p and "u" not in p and "fp" not in p
-    assert set(p["pending"]) == {"u", "fp", "id", "at", "csrf"} and p["pending"]["u"] == "zach"
+    # PR #44 review round 2: the marker also names the entry the password
+    # step decided on ("e": totp.ident, a digest, never the secret), so a
+    # code of a key replaced meanwhile doesn't complete it.
+    assert set(p["pending"]) == {"u", "fp", "id", "at", "csrf", "e"} and p["pending"]["u"] == "zach"
+    assert p["pending"]["e"] == totp.ident(totp.state(Store(settings.data_dir), "zach")[1])
+    assert secret not in json.dumps(p)
     assert not signed_in(c)  # the dashboard sends it to /login
     assert c.post("/api/check", headers={"X-CSRF-Token": p["pending"]["csrf"]}).status_code == 401
     assert c.get("/partials/repos").status_code == 401

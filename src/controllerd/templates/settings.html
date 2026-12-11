@@ -269,6 +269,9 @@
       </div>
     </header>
     <div class="settings-body">
+      {% if activity is not none and not activity.complete %}
+      <p class="alert" role="alert">The audit log was being rotated and was read without waiting for it: this list may be incomplete (entries missing or repeated). Reload to read it again.</p>
+      {% endif %}
       {% if activity is none %}
       <p class="alert" role="alert">The audit log couldn't be read.</p>
       {% elif not activity %}

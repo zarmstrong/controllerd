@@ -532,6 +532,12 @@ def test_r5_a_summary_that_timed_out_is_not_resent_as_it_was():
         settle(0.8)  # the deadline passed several times over: nothing resent
         assert len(calls) == 6
         now[0] += alerts.SUMMARY_RETRY
+        # PR #44 review round 2: at most one send in flight. The retry is
+        # due, but the first summary's send is still running (no answer):
+        # no second send starts until it ends (it used to start at once).
+        settle(0.5)
+        assert len(calls) == 6
+        hold.set()
         assert wait_until(lambda: len(calls) == 7)
         second = calls[-1]
         assert second != first and "1 more sign-in alert weren't sent" in second

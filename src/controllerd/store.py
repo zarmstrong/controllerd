@@ -31,6 +31,12 @@ class Busy(Exception):
     """Another controllerd run holds the lock."""
 
 
+def dumps(data: Any) -> str:
+    """A data file's text as Store.write writes it (callers that bound a
+    file's size measure this)."""
+    return json.dumps(data, indent=2, sort_keys=True)
+
+
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     """Replace path with text (a temp file in the same directory, renamed
     over it). The directory must exist; what path holds now must be a
@@ -287,7 +293,7 @@ class Store:
             return default
 
     def _write(self, name: str, data: Any) -> None:
-        atomic_write(self.dir / name, json.dumps(data, indent=2, sort_keys=True))
+        atomic_write(self.dir / name, dumps(data))
 
     def update(self, name: str, default: Any, fn: Callable[[Any], Any], timeout: Optional[float] = None) -> Any:
         """Locked read-modify-write. timeout: how long to wait for the lock

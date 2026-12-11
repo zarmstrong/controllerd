@@ -5,14 +5,18 @@ The console sends through one AlertSender: a daemon thread fed by a bounded
 queue, so a slow or unreachable Discord never holds a request or the
 shutdown. A full queue drops the alert and counts it (the count goes out
 with the next message). At most PER_WINDOW delivery attempts per WINDOW
-seconds: every request to Discord counts (an alert, a summary, a retry,
-the shutdown's last summary); alerts over the cap are counted and
-summarized once the window has passed. A summary that fails is retried
-with a backoff (SUMMARY_RETRY seconds, doubling, at most WINDOW) and still
-within the cap; one whose send got no answer in time (it may still arrive)
-is never resent as it was: its count goes into the next summary, which
-says it may repeat. Each send is bounded by SEND_DEADLINE seconds, the
-whole request included.
+seconds, counted by the sender thread when it makes them (in the window it
+sends in, not the one an alert was queued in): every request to Discord
+counts (an alert, a summary, a retry, the shutdown's last summary); alerts
+over the cap are never sent, only counted and summarized once the window
+has passed. A summary that fails is retried with a backoff (SUMMARY_RETRY
+seconds, doubling, at most WINDOW) and still within the cap; one whose send
+got no answer in time (it may still arrive) is never resent as it was: its
+count goes into the next summary, which says it may repeat. Each send is
+waited for at most SEND_DEADLINE seconds, the whole request included; at
+most one send is in flight: while a send given up on is still running (a
+webhook that trickles its answer), no other starts, and an alert that
+can't start within a deadline is counted as suppressed.
 
 Every user-controlled value (username, user agent) is cut to a fixed length
 and has Discord's markdown escaped; messages never hold passwords, codes,
@@ -37,10 +41,14 @@ WINDOW = 600.0  # seconds
 SEND_DEADLINE = 15.0  # seconds for one send, the whole request included
 SUMMARY_RETRY = 30.0  # seconds before a failed summary is tried again (doubling, at most WINDOW)
 FLUSH_WAIT = 3.0  # seconds the shutdown waits for queued alerts
+STOP_GRACE = 0.5  # seconds a send still gets once the shutdown's flush began (then given up on)
 NAME_MAX = 64  # characters of a username shown
 UA_MAX = 60  # characters of a user agent shown (when it isn't recognised)
 CLIENT_MAX = 64  # characters of a client address shown
 MESSAGE_MAX = 1900  # Discord allows 2000
+
+# The sender thread's queue item for flush()'s last summary.
+_FINAL = object()
 
 # Characters Discord reads as markdown, mentions, links, headings or lists.
 _MARKDOWN = frozenset("\\*_~`|>#-[]()<@:!")
@@ -153,9 +161,13 @@ def deliver(url: str, text: str, sender: Optional[Callable[[str, str], None]] = 
 
 
 def _attempt(url: str, text: str, sender: Optional[Callable[[str, str], None]],
-             deadline: float) -> Tuple[Optional[str], bool]:
+             deadline: float, started: Optional[Callable[[threading.Thread], None]] = None,
+             stop: Optional[threading.Event] = None) -> Tuple[Optional[str], bool]:
     """deliver()'s work: (why not, or None; whether the outcome is unknown,
-    i.e. the send was given up on and may still arrive)."""
+    i.e. the send was given up on and may still arrive). started(thread):
+    told the helper thread once it runs (AlertSender keeps it, so that it
+    starts no other send while this one is still alive). stop: once set
+    (the shutdown's flush), the wait ends early, as at the deadline."""
     send = sender if sender is not None else notify.send_discord
     done = threading.Event()
     failure: list = []
@@ -173,8 +185,15 @@ def _attempt(url: str, text: str, sender: Optional[Callable[[str, str], None]],
         thread.start()
     except RuntimeError:
         return "no thread to send from", False
-    if not done.wait(deadline):
-        return f"no answer within {deadline:.0f} s", True
+    if started is not None:
+        started(thread)
+    end = time.monotonic() + deadline
+    while not done.wait(max(0.0, min(0.05, end - time.monotonic())) if stop is not None else deadline):
+        now = time.monotonic()
+        if stop is None or now >= end:
+            return f"no answer within {deadline:.0f} s", True
+        if stop.is_set():
+            end = min(end, now + STOP_GRACE)  # a send finishing right now still counts as sent
     return (describe(failure[0]) if failure else None), False
 
 
@@ -227,12 +246,14 @@ class AlertSender:
         self.sender = sender
         self._clock = clock
         self.per_window, self.window, self.deadline, self.tick = per_window, window, deadline, tick
-        self._queue: "queue.Queue[str]" = queue.Queue(maxsize=queue_max)
+        self._queue: "queue.Queue[object]" = queue.Queue(maxsize=queue_max)
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
+        self._helper: Optional[threading.Thread] = None  # the last send's helper thread (sender thread only)
+        self._stopping = threading.Event()  # flush() at shutdown: stop waiting for a stuck helper
         self._window_start = clock()
-        self._count = 0  # delivery attempts in this window: alerts queued, summaries of their own, the last one
-        self._suppressed = 0  # over the window's cap
+        self._count = 0  # delivery attempts in this window, counted when they are made (sender thread)
+        self._suppressed = 0  # over the window's cap, or no send possible: summarized later
         self._summary_due = 0  # suppressed in a window that has ended: the thread reports it
         self._summary_maybe = False  # some of _summary_due were in a summary that got no answer (may repeat)
         self._summary_next = 0.0  # clock() before which no summary of its own is tried (backoff)
@@ -253,14 +274,13 @@ class AlertSender:
         self._window_start = now
 
     def send(self, text: str) -> None:
+        """Queue an alert (never blocks). The window's cap is applied when
+        the sender thread gets to it, in the window it is sent in: an
+        alert queued in one window and sent in the next counts in the
+        next."""
         if not self.enabled:
             return
-        now = self._clock()
         with self._lock:
-            self._roll(now)
-            if self._count >= self.per_window:
-                self._suppressed += 1
-                return
             if not self._ensure_thread():
                 self._dropped += 1
                 return
@@ -268,8 +288,6 @@ class AlertSender:
                 self._queue.put_nowait(text)
             except queue.Full:
                 self._dropped += 1
-                return
-            self._count += 1
 
     def _ensure_thread(self) -> bool:
         if self._thread is not None:
@@ -288,26 +306,69 @@ class AlertSender:
         block_stop_signals()  # stops go to the main thread
         while True:
             try:
-                item: Optional[str] = self._queue.get(timeout=self.tick)
+                item: object = self._queue.get(timeout=self.tick)
             except queue.Empty:
                 item = None
             try:
-                self._one(item)
+                if item is _FINAL:
+                    self._final()
+                else:
+                    self._one(item)  # type: ignore[arg-type]
             except Exception:  # noqa: BLE001 - the thread must outlive any one alert
                 pass
             finally:
                 if item is not None:
                     self._queue.task_done()
 
+    def _helper_free(self, wait: float) -> bool:
+        """At most ONE send in flight: whether the previous send's helper
+        thread has ended, waiting for it at most `wait` seconds (cut short
+        once flush() has begun: the shutdown doesn't wait for a stuck one).
+        A helper given up on (its send got no answer in time) may still be
+        alive, e.g. on a webhook that trickles its answer: no other send
+        starts until it ends, so stuck sends never pile up threads."""
+        helper = self._helper
+        if helper is None:
+            return True
+        end = time.monotonic() + wait
+        stop_end = None
+        while helper.is_alive():
+            now = time.monotonic()
+            if self._stopping.is_set() and stop_end is None:
+                stop_end = now + 0.1  # a helper finishing right now still ends
+            if now >= end or (stop_end is not None and now >= stop_end):
+                return False
+            helper.join(min(0.05, end - now))
+        self._helper = None
+        return True
+
+    def _started(self, thread: threading.Thread) -> None:
+        self._helper = thread
+
     def _one(self, item: Optional[str]) -> None:
-        """One delivery: a queued alert (its attempt was counted when it
-        was queued; a due summary rides along at no extra attempt), or on
-        an idle tick a due summary of its own, only once its backoff has
-        passed and while the window has an attempt left (counted here)."""
+        """One delivery, in the window it is made in: a queued alert (its
+        attempt counted now; over the window's cap it is suppressed and
+        summarized later, never sent; a due summary rides along at no extra
+        attempt), or on an idle tick a due summary of its own, only once its
+        backoff has passed and while the window has an attempt left. No
+        attempt starts while the previous send's helper is still alive: an
+        alert waits for it (at most a send's deadline) and is suppressed if
+        it is still running; a summary of its own is tried on a later tick."""
+        if not self._helper_free(self.deadline if item is not None else 0.0):
+            if item is not None:
+                with self._lock:
+                    self._roll(self._clock())
+                    self._suppressed += 1  # no send possible: summarized later
+            return
         summary, maybe = 0, False
         with self._lock:
             now = self._clock()
             self._roll(now)
+            if item is not None:
+                if self._count >= self.per_window:
+                    self._suppressed += 1  # over the cap: summarized once the window has passed
+                    return
+                self._count += 1  # the attempt, counted in the window it is made in
             if self._summary_due:
                 take = item is not None
                 if not take and now >= self._summary_next and self._count < self.per_window:
@@ -328,7 +389,8 @@ class AlertSender:
             return
         if dropped:
             parts.append(f"({dropped} earlier sign-in alert{'s' if dropped != 1 else ''} couldn't be sent)")
-        why, unknown = _attempt(self.url, "\n".join(parts), self.sender, self.deadline)
+        why, unknown = _attempt(self.url, "\n".join(parts), self.sender, self.deadline, self._started,
+                                self._stopping)
         if why is None:
             self.sent += 1
             if summary:
@@ -350,29 +412,56 @@ class AlertSender:
             self.log.event("alerts", "send", f"couldn't send a sign-in alert ({why})")
 
     def flush(self, timeout: float = FLUSH_WAIT) -> bool:
-        """At shutdown (off the event loop): what is counted but unsent goes
-        out as one last summary (if the window has an attempt left), and
-        queued alerts get at most timeout seconds. False if some were still
-        waiting then."""
+        """At shutdown (off the event loop): queued alerts get at most
+        timeout seconds, then what is counted but unsent goes out as one
+        last summary (if its window has an attempt left when the sender
+        gets to it). A send still stuck from before isn't waited for: no
+        other starts while it runs, so what is queued behind it is counted
+        as suppressed. False if some were still waiting then."""
+        self._stopping.set()
+        try:
+            with self._lock:
+                pending = self._suppressed + self._summary_due + self._dropped
+                if self._thread is not None and (pending or self._queue.unfinished_tasks):
+                    try:
+                        self._queue.put_nowait(_FINAL)
+                    except queue.Full:
+                        pass
+            end = time.monotonic() + timeout
+            while self._queue.unfinished_tasks:
+                if time.monotonic() >= end:
+                    return False
+                time.sleep(0.02)
+            return True
+        finally:
+            self._stopping.clear()
+
+    def _final(self) -> None:
+        """flush()'s last summary, on the sender thread: counted as an
+        attempt in the window it is made in, and only while that window has
+        one left and no earlier send is still running."""
+        if not self._helper_free(self.deadline):
+            return
         with self._lock:
             self._roll(self._clock())
             pending = self._suppressed + self._summary_due + self._dropped
-            if pending and self._thread is not None and self._count < self.per_window:
-                maybe = " Some may repeat an earlier summary that got no answer." if self._summary_maybe else ""
-                try:
-                    self._queue.put_nowait(f"**controllerd: {pending} sign-in alert{'s' if pending != 1 else ''} "
-                                           f"weren't sent** (too many at once).{maybe} See `controllerd audit`.")
-                    self._count += 1
-                    self._suppressed = self._summary_due = self._dropped = 0
-                    self._summary_maybe = False
-                except queue.Full:
-                    pass
-        end = time.monotonic() + timeout
-        while self._queue.unfinished_tasks:
-            if time.monotonic() >= end:
-                return False
-            time.sleep(0.02)
-        return True
+            if not pending or self._count >= self.per_window:
+                return
+            self._count += 1
+            maybe = " Some may repeat an earlier summary that got no answer." if self._summary_maybe else ""
+            taken = (self._suppressed, self._summary_due, self._dropped, self._summary_maybe)
+            self._suppressed = self._summary_due = self._dropped = 0
+            self._summary_maybe = False
+        text = (f"**controllerd: {pending} sign-in alert{'s' if pending != 1 else ''} weren't sent** "
+                f"(too many at once).{maybe} See `controllerd audit`.")
+        why, unknown = _attempt(self.url, text, self.sender, self.deadline, self._started, self._stopping)
+        if why is None:
+            self.sent += 1
+            return
+        with self._lock:  # still counted: for a later summary, if there is one
+            self._summary_due += taken[0] + taken[1]
+            self._dropped += taken[2]
+            self._summary_maybe = self._summary_maybe or taken[3] or unknown
 
 
 def summary_text(count: int, per_window: int, window: float, may_repeat: bool = False) -> str:

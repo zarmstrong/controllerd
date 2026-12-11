@@ -502,6 +502,13 @@ def cmd_unlock(settings: Settings, store: Store, args) -> int:
 # -- two-factor sign-in ---------------------------------------------------------------
 
 def _totp_problem(exc: BaseException) -> int:
+    from . import totp
+
+    if isinstance(exc, totp.TooLarge):
+        # Nothing written: totp.json would be larger than every reader takes.
+        print(f"controllerd: too many users with two-factor sign-in: {exc}. Turn it off for users who no longer "
+              "need it (`controllerd totp disable --username NAME`), then try again.", file=sys.stderr)
+        return 1
     print(f"controllerd: {exc}. Nothing was changed. Fix or remove totp.json in the data directory "
           "(removing it turns two-factor sign-in off for every user).", file=sys.stderr)
     return 1
@@ -668,7 +675,10 @@ def cmd_totp_status(settings: Settings, store: Store, args) -> int:
         elif state[0] == totp.MALFORMED:
             line = f"DAMAGED entry: can't sign in; fix with `controllerd totp enable --replace --username {name}`"
         else:
-            since = time.strftime(" since %Y-%m-%d", time.localtime(state[2])) if state[2] else ""
+            try:  # totp.entry_of bounds enabled_at to 0..MAX_TIME, which formats; never raise on output anyway
+                since = time.strftime(" since %Y-%m-%d", time.localtime(state[2])) if state[2] else ""
+            except (TypeError, ValueError, OverflowError, OSError):
+                since = ""
             line = f"on{since}, {state[1]} recovery code{'s' if state[1] != 1 else ''} left"
         if Users(store).fingerprint(name) is None:
             line += " (no such user)"
@@ -687,6 +697,8 @@ def cmd_audit(settings: Settings, store: Store, args) -> int:
     except OSError as exc:  # the data directory's own refusals are StorageError (main)
         print(f"controllerd: couldn't read the audit log: {type(exc).__name__}", file=sys.stderr)
         return 1
+    if not getattr(found, "complete", True):
+        print(f"controllerd: warning: {audit.INCOMPLETE}", file=sys.stderr)
     if args.json:
         for item in found:
             print(json.dumps(item, ensure_ascii=True))

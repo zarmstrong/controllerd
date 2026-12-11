@@ -225,10 +225,19 @@ def test_an_unusable_file_fails_closed_and_is_never_rewritten(store, content):
     assert path.read_bytes() == before
 
 
-def test_a_missing_file_or_an_object_without_users_means_nobody(store):
+def test_a_missing_file_means_nobody_but_an_object_without_users_is_unreadable(store):
+    # PR #44 review round 2: only a MISSING totp.json means nobody has
+    # two-factor sign-in. An existing object without a "users" object ({}
+    # included: every write here stores "users") is damage and fails closed
+    # (it used to read as "nobody", so password-only sign-in was allowed).
     assert totp.state(store, "zach") == (totp.NONE, None) and totp.status(store) == {}
-    (store.dir / totp.FILE).write_text("{}")
-    assert totp.state(store, "zach") == (totp.NONE, None)
+    for content in ("{}", '{"user": {}}', '{"users": null}'):
+        (store.dir / totp.FILE).write_text(content)
+        with pytest.raises(totp.Unreadable):
+            totp.state(store, "zach")
+        with pytest.raises(totp.Unreadable):
+            totp.disable(store, "zach")
+        assert (store.dir / totp.FILE).read_text() == content
 
 
 @pytest.mark.parametrize("entry", [

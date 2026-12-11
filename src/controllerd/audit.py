@@ -16,18 +16,27 @@ replacing the previous one) under `audit.log.lock` held exclusive; every
 append opens and writes audit.log under that lock held shared, so no entry
 lands on a file rotated away meanwhile. Both waits are bounded: a rotation
 that can't get the lock is skipped (the next append tries again), an
-append that can't get it raises Busy and its entries count as dropped.
+append that can't get it raises Busy and its entries count as dropped. An
+append also flocks audit.log itself (bounded) while it looks at the last
+byte and writes: a file left without a final newline by a write cut short
+gets one first, so an entry never merges with a partial line. Readers
+hold audit.log.lock shared across both files (bounded; past the wait they
+read anyway and say the result may be incomplete). A line whose "t" is
+outside 0..MAX_TIME (sessions.MAX_TIME) is malformed and skipped.
 
 The console writes through AuditLog: a daemon writer thread fed by a bounded
 queue, so a request never waits for the disk; a full queue or a failed
 write drops the entry and counts it, and the count is written as a
-`dropped` entry when a write next succeeds. The log is not tamper-proof:
-whoever can write the data directory can change it.
+`dropped` entry when a write next succeeds (it stays counted until that
+line is written whole). The log is not tamper-proof: whoever can write the
+data directory can change it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import fcntl
 import json
 import os
 import queue
@@ -36,6 +45,7 @@ import time
 from typing import Callable, List, Optional
 
 from . import storage
+from .sessions import MAX_TIME
 from .store import Busy as StoreBusy
 
 FILE = "audit.log"
@@ -43,6 +53,7 @@ OLD = "audit.log.1"
 ROTATE_AT = 5 * 1024 * 1024  # bytes
 ROTATE_LOCK_WAIT = 2.0  # seconds a rotation waits for audit.log.lock (else it appends and tries next time)
 APPEND_LOCK_WAIT = 2.0  # seconds an append waits for audit.log.lock shared (else its entries count as dropped)
+READ_LOCK_WAIT = 2.0  # seconds a read waits for audit.log.lock shared (else it reads anyway: may be incomplete)
 QUEUE_MAX = 1000  # entries waiting for the writer; more are dropped and counted
 FLUSH_WAIT = 3.0  # seconds the shutdown waits for queued entries
 READ_MAX = 6 * 1024 * 1024  # bytes read from the end of each file
@@ -73,13 +84,59 @@ def _open_dir(store) -> int:
 
 
 def _open_log(dfd: int) -> int:
-    return storage.open_file(FILE, os.O_WRONLY | os.O_APPEND, f"{FILE} in the data directory", create=True,
+    # Read and write: the append looks at the file's last byte (pread).
+    return storage.open_file(FILE, os.O_RDWR | os.O_APPEND, f"{FILE} in the data directory", create=True,
                              dir_fd=dfd)
 
 
 class Busy(OSError):
-    """audit.log.lock was held (by a rotation) past APPEND_LOCK_WAIT: the
-    entries weren't written (the caller counts them as dropped)."""
+    """audit.log.lock was held (by a rotation) past APPEND_LOCK_WAIT, or
+    audit.log itself by another append that long: the entries weren't
+    written (the caller counts them as dropped)."""
+
+
+class ShortWrite(OSError):
+    """An append failed after `written` entries were written whole: the
+    next line was written only in part (a full disk, a size limit) or not
+    at all, and the rest weren't. A partial line never merges with the next
+    append's entry (that one starts on a new line)."""
+
+    def __init__(self, written: int) -> None:
+        super().__init__(errno.EIO, "short write to the audit log")
+        self.written = written
+
+
+class Entries(list):
+    """What read() found, newest first. complete: False when audit.log.lock
+    stayed held past READ_LOCK_WAIT and the files were read anyway (a
+    rotation meanwhile can repeat or leave out entries)."""
+
+    complete = True
+
+
+def _lock_tail(fd: int) -> None:
+    """flock audit.log's open description exclusively (each append opens
+    its own, so this excludes other threads and processes), bounded by
+    APPEND_LOCK_WAIT: the look at the last byte and the writes are one step
+    against other appends. Busy when it stays held."""
+    deadline = time.monotonic() + APPEND_LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                raise
+        if time.monotonic() >= deadline:
+            raise Busy(errno.EAGAIN, f"{FILE} was held by another append past {APPEND_LOCK_WAIT:g} s; "
+                                     "the entries weren't written")
+        time.sleep(0.01)
+
+
+def _ends_mid_line(fd: int) -> bool:
+    """Whether audit.log ends without a newline (a write cut short)."""
+    size = os.fstat(fd).st_size
+    return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
 
 
 def _rotate(store, dfd: int) -> None:
@@ -120,10 +177,14 @@ def append(store, items: List[dict]) -> None:
     under audit.log.lock held SHARED (appends from the console and the CLI
     at once; a rotation takes it exclusive): no rotation can move audit.log
     away between the open and the write, so a written entry is never left
-    on an unlinked file by two rotations meanwhile. Raises OSError
-    (storage.StorageError included; Busy when the lock stayed held past
-    APPEND_LOCK_WAIT) when it can't: the caller counts the entries as
-    dropped or says so, never loses them silently."""
+    on an unlinked file by two rotations meanwhile. An entry never merges
+    with a line an earlier write left incomplete: with audit.log itself
+    flocked (other appends wait, bounded), a file that doesn't end in a
+    newline gets one before the first entry. Raises OSError
+    (storage.StorageError included; Busy when a lock stayed held past
+    APPEND_LOCK_WAIT; ShortWrite, which says how many entries were written
+    whole) when it can't: the caller counts the entries as dropped or says
+    so, never loses them silently."""
     if not items:
         return
     dfd = _open_dir(store)
@@ -134,10 +195,19 @@ def append(store, items: List[dict]) -> None:
             with store.lock(FILE, timeout=APPEND_LOCK_WAIT, shared=True):
                 fd = _open_log(dfd)
                 try:
-                    for item in items:
-                        data = line_of(item)
-                        if os.write(fd, data) != len(data):
-                            raise OSError(errno.EIO, "short write to the audit log")
+                    lines = [line_of(item) for item in items]
+                    _lock_tail(fd)  # released with the descriptor
+                    for i, data in enumerate(lines):
+                        if i == 0 and _ends_mid_line(fd):
+                            data = b"\n" + data
+                        try:
+                            n = os.write(fd, data)
+                        except OSError as exc:
+                            if i == 0:
+                                raise
+                            raise ShortWrite(i) from exc  # the earlier ones are written whole
+                        if n != len(data):
+                            raise ShortWrite(i)
                 finally:
                     os.close(fd)
         except StoreBusy:
@@ -175,8 +245,9 @@ def parse(raw: bytes) -> Optional[dict]:
     if not isinstance(value, dict):
         return None
     t, event = value.get("t"), value.get("event")
-    if isinstance(t, bool) or not isinstance(t, int) or not isinstance(event, str) or not event:
-        return None
+    if isinstance(t, bool) or not isinstance(t, int) or not 0 <= t <= MAX_TIME or not isinstance(event, str) \
+            or not event:
+        return None  # a time outside 0..MAX_TIME is malformed (it may not even format as a date)
     out = {"t": t, "event": _text(event, EVENT_MAX)}
     for name, limit in (("user", USER_MAX), ("client", CLIENT_MAX), ("detail", DETAIL_MAX)):
         v = value.get(name)
@@ -186,30 +257,50 @@ def parse(raw: bytes) -> Optional[dict]:
     return out
 
 
-def read(store, limit: int = 50, user: Optional[str] = None) -> List[dict]:
+def read(store, limit: int = 50, user: Optional[str] = None) -> Entries:
     """The newest entries first (audit.log, then audit.log.1), at most
-    limit, only user's if given; malformed lines are skipped."""
-    out: List[dict] = []
+    limit, only user's if given; malformed lines are skipped. Both files
+    are read under audit.log.lock held SHARED (as appends hold it), so no
+    rotation moves audit.log to audit.log.1 between the two reads (which
+    would show one generation twice and leave out the one before). If the
+    lock stays held past READ_LOCK_WAIT (a rotation stuck elsewhere), or
+    can't be opened, the files are read anyway and the result's
+    `complete` is False: callers say it may be incomplete."""
+    out = Entries()
     if limit <= 0:
         return out
     dfd = _open_dir(store)
     try:
-        for name in (FILE, OLD):
-            for raw in reversed(_tail(store, dfd, name)):
-                item = parse(raw)
-                if item is None or (user is not None and item["user"] != user):
-                    continue
-                out.append(item)
-                if len(out) >= limit:
-                    return out
+        with contextlib.ExitStack() as stack:
+            try:
+                stack.enter_context(store.lock(FILE, timeout=READ_LOCK_WAIT, shared=True))
+            except storage.StorageError:
+                raise  # an unsafe lock entry: refused, as every data file is
+            except (StoreBusy, OSError):
+                out.complete = False
+            for name in (FILE, OLD):
+                for raw in reversed(_tail(store, dfd, name)):
+                    item = parse(raw)
+                    if item is None or (user is not None and item["user"] != user):
+                        continue
+                    out.append(item)
+                    if len(out) >= limit:
+                        return out
     finally:
         os.close(dfd)
     return out
 
 
+INCOMPLETE = ("audit.log.lock was held by another process (a rotation), so the log was read without it: "
+              "entries may be missing or repeated")
+
+
 def format_entry(item: dict) -> str:
     """One entry as the CLI prints it (the values are printable already)."""
-    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["t"]))
+    try:  # parse() bounds t to 0..MAX_TIME, which formats; never raise on output anyway
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["t"]))
+    except (TypeError, ValueError, OverflowError, OSError):
+        when = str(item.get("t"))
     parts = [when, item["event"]]
     if item.get("user") is not None:
         parts.append(f"user={item['user']}")
@@ -284,8 +375,12 @@ class AuditLog:
                 self._queue.task_done()
 
     def _one(self, item: Optional[dict]) -> None:
+        """One write: the entry, after a `dropped` line for what is counted.
+        The count is taken off only once its line was written whole (a
+        write that failed part-way says how many lines were: ShortWrite);
+        entries counted meanwhile stay counted."""
         with self._lock:
-            dropped, self._dropped = self._dropped, 0
+            dropped = self._dropped
         batch = [] if item is None else [item]
         if dropped:
             batch.insert(0, entry("dropped", detail=f"{dropped} entries", t=self._clock()))
@@ -293,13 +388,18 @@ class AuditLog:
             return
         try:
             self._write(batch)
+            done, failure = len(batch), None
         except Exception as exc:  # noqa: BLE001 - counted, never raised
-            with self._lock:
-                self._dropped += dropped + (0 if item is None else 1)
-            if self.log is not None:
-                self.log.event("audit", "write", f"couldn't write {FILE} ({type(exc).__name__}); entries counted as dropped")
-            return
-        self.written += len(batch)
+            done, failure = (exc.written if isinstance(exc, ShortWrite) else 0), exc
+        with self._lock:
+            if dropped and done >= 1:
+                self._dropped -= dropped  # its line is in the file
+            if item is not None and done < len(batch):
+                self._dropped += 1  # the entry (the batch's last line) isn't
+        self.written += done
+        if failure is not None and self.log is not None:
+            self.log.event("audit", "write", f"couldn't write {FILE} ({type(failure).__name__}); entries counted "
+                                              "as dropped")
 
     def flush(self, timeout: float = FLUSH_WAIT) -> bool:
         """Wait at most timeout seconds for the queued entries (and a
@@ -319,4 +419,5 @@ class AuditLog:
         return True
 
 
-__all__ = ["AuditLog", "Busy", "FILE", "OLD", "ROTATE_AT", "append", "entry", "format_entry", "parse", "read"]
+__all__ = ["AuditLog", "Busy", "Entries", "FILE", "INCOMPLETE", "OLD", "ROTATE_AT", "ShortWrite", "append", "entry",
+           "format_entry", "parse", "read"]

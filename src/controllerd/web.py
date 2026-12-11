@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request
@@ -47,9 +47,12 @@ SAVE_WAIT = 3.0
 FLUSH_WAIT = 2.5
 # Two-factor sign-in: how long the code page's pending marker (after the
 # password) and a console enrolment's new secret (in the cookie) last.
-PENDING_MAX_AGE = 300
+PENDING_MAX_AGE = totp.PENDING_MAX_AGE
 ENROL_MAX_AGE = 600
 UNREADABLE = "unreadable"  # totp.json couldn't be read (a sign-in that needs it is refused)
+TOO_LARGE = "too large"  # a code's acceptance couldn't be written: totp.json would be over totp.MAX_FILE
+TOO_LARGE_TEXT = ("Too many users have two-factor sign-in: the two-factor settings (totp.json) would be larger than "
+                  "the server reads, so nothing changed (the code wasn't used).")
 
 
 class ConsoleLog(ReportLog):
@@ -286,9 +289,14 @@ def parse_json_object(body: bytes) -> dict:
 
 
 def reltime(ts: Optional[float]) -> str:
+    """How long ago ts was. Never raises: the readers bound saved times
+    (0..sessions.MAX_TIME), and anything else shows as "" here."""
     if not ts:
         return "never"
-    delta = max(0, int(time.time() - ts))
+    try:
+        delta = max(0, int(time.time() - ts))
+    except (TypeError, ValueError, OverflowError):
+        return ""
     if delta < 60:
         return "just now"
     for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
@@ -298,7 +306,13 @@ def reltime(ts: Optional[float]) -> str:
 
 
 def clocktime(ts: Optional[float]) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+    """ts as a local date and time. Never raises (as reltime)."""
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
 
 
 def duration(seconds: int) -> str:
@@ -349,9 +363,9 @@ class Console:
         # with a webhook). One lockout alert per limit key per window.
         self.alerts = alerts.AlertSender(settings.discord_webhook_url if settings.signin_alerts_on() else "", self.log)
         self.lockouts = alerts.OncePerKey(self.limits.window)
-        # Pending two-factor sign-ins already completed (their ids), so a
-        # copied cookie can't complete one twice; kept past their lifetime.
-        self.pending_used = alerts.OncePerKey(PENDING_MAX_AGE + 60)
+        # Pending two-factor sign-ins already completed are recorded in
+        # totp.json, in the update that accepts their code (totp.verify):
+        # a copied cookie can't complete one twice, across restarts too.
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
@@ -929,7 +943,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # client key). A refusal hashed nothing: the attempt is given back
         # (refund) and the answer is 429.
         try:
-            fingerprint, configured, second = await console.hash_gate.run(
+            fingerprint, configured, second, entry_ident = await console.hash_gate.run(
                 client.key, check_password, username, password, refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
             response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
@@ -969,21 +983,29 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # until a code is accepted, so a stolen password can't reset the
         # limits between code guesses. A pending marker goes in the signed
         # cookie, nested so that it is never read as a session (here, or by
-        # an older image), then the code page.
+        # an older image), then the code page. "e": the entry the password
+        # step decided on (totp.ident); a code of any other entry (the key
+        # replaced meanwhile) doesn't complete it.
         console.limits.refund(held)
         request.session.clear()
         now = int(time.time())
         request.session.update({
             "pending": {"u": username, "fp": fingerprint, "id": secrets.token_urlsafe(18), "at": now,
-                        "csrf": secrets.token_urlsafe(24)},
+                        "csrf": secrets.token_urlsafe(24), "e": entry_ident},
             "t": now,
         })
         return RedirectResponse("/login/code", status_code=303)
 
     def problem_detail(state: str) -> str:
+        if state == TOO_LARGE:
+            return "two-factor data full"
         return "two-factor data unreadable" if state == UNREADABLE else "two-factor entry damaged"
 
     def two_factor_problem(state: str, username: str) -> str:
+        if state == TOO_LARGE:
+            return ("The password was right, but the server's two-factor settings (totp.json) are full (too many "
+                    "users with two-factor sign-in), so the code wasn't checked and you aren't signed in. Check "
+                    "`controllerd totp status` on the host.")
         if state == UNREADABLE:
             return ("The password was right, but the server can't read its two-factor settings (totp.json), so "
                     "you aren't signed in. Check `controllerd totp status` on the host.")
@@ -1007,19 +1029,19 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             console.alerts.send(alerts.lockout_text(kind, shown, limiter.limit, limiter.window))
 
     def live_pending(request: Request) -> Optional[dict]:
-        """The cookie's pending two-factor sign-in, if it is well formed,
-        less than PENDING_MAX_AGE old and not completed already (the cookie
-        and memory only: no file read). A dead one is dropped."""
+        """The cookie's pending two-factor sign-in, if it is well formed and
+        less than PENDING_MAX_AGE old (the cookie only: no file read). A
+        dead one is dropped. Whether it completed already is decided in the
+        code's own locked update of totp.json (totp.verify's pending), not
+        here: that record survives restarts and is shared by processes."""
         pending = request.session.get("pending")
         if pending is None:
             return None
         ok = isinstance(pending, dict) and all(isinstance(pending.get(k), str) and pending.get(k)
-                                               for k in ("u", "fp", "id", "csrf"))
+                                               for k in ("u", "fp", "id", "csrf", "e"))
         at = pending.get("at") if isinstance(pending, dict) else None
-        if ok and isinstance(at, int) and not isinstance(at, bool):
-            age = int(time.time()) - at
-            if 0 <= age < PENDING_MAX_AGE and not console.pending_used.seen(pending["id"]):
-                return pending
+        if ok and isinstance(at, int) and not isinstance(at, bool) and totp.pending_live(at, time.time()):
+            return pending
         request.session.pop("pending", None)
         return None
 
@@ -1072,22 +1094,40 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return await too_many(request, wait, shown)
         try:
             state, found = await console.hash_gate.run(client.key, check_code, username, pending["fp"], code,
+                                                       (pending["id"], pending["at"]), pending["e"],
                                                        refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
             response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
             return response
-        if state in ("stale", totp.NONE):
+        if state in ("stale", totp.NONE) or (found is not None and found.pending == "changed"):
             # The password changed (or the user went), or two-factor sign-in
-            # was turned off, since the password was checked: no code was
-            # checked, and the password step must be done again.
+            # was turned off or its key replaced, since the password was
+            # checked: no code was checked, and the password step must be
+            # done again.
             console.limits.refund(held)
             request.session.pop("pending", None)
             return await refusal_page(request, "Your sign-in changed meanwhile. Sign in again.", 400, shown)
-        if state in (UNREADABLE, totp.MALFORMED):
-            console.limits.refund(held)  # no code was checked
+        if state in (UNREADABLE, totp.MALFORMED, TOO_LARGE):
+            console.limits.refund(held)  # no code was checked (or accepted: nothing was written)
             console.audit.record("signin_failed", shown, who.client, problem_detail(state))
             return await asyncio.to_thread(code_page, request, two_factor_problem(state, username), 503)
+        if found.pending:
+            # Refused before the code was looked at (nothing consumed):
+            # this marker completed a sign-in already (a copy of the cookie,
+            # here or before a restart), it timed out meanwhile, or too many
+            # of the user's sign-ins completed in its lifetime.
+            console.limits.refund(held)
+            if found.pending == "full":
+                response = await refusal_page(request, "Too many sign-ins for this user in the last few minutes. "
+                                              "Try again in a few minutes.", 429, shown)
+                response.headers["Retry-After"] = str(PENDING_MAX_AGE)
+                return response
+            request.session.pop("pending", None)
+            if found.pending == "used":
+                console.audit.record("signin_failed", shown, who.client, "sign-in completed already (copied cookie)")
+                return await refusal_page(request, "This sign-in was completed already. Sign in again.", 400, shown)
+            return await refusal_page(request, "Your sign-in timed out. Sign in again.", 400, shown)
         if not found.ok:
             # A wrong code keeps its attempt counted, as a wrong password
             # does (password steps and codes share the limits).
@@ -1099,10 +1139,6 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             # Spent whatever happens next.
             console.audit.record("recovery_used", shown, who.client, alerts.recovery_detail("signin", found.left))
             console.alerts.send(alerts.recovery_text(username, who.client, found.left, "signin"))
-        if not console.pending_used.first(pending["id"]):
-            # Completed already, from a copy of this cookie: never twice.
-            request.session.pop("pending", None)
-            return await refusal_page(request, "This sign-in was completed already. Sign in again.", 400, shown)
         console.limits.succeeded(held)
         how = "password and authenticator code" if found.kind == "totp" else "password and recovery code"
         # Decided on the entry whose code was accepted (found.ident):
@@ -1133,35 +1169,45 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
     def check_password(username: str, password: str):
         """On a hash worker: (fingerprint or None, whether users exist, the
-        user's two-factor state or None). The failure page needs the
-        second; reading it and totp.json here keeps every data file read of
-        the sign-in route inside the hash gate."""
+        user's two-factor state or None, the entry's totp.ident() or "").
+        The failure page needs the second; reading it and totp.json here
+        keeps every data file read of the sign-in route inside the hash
+        gate."""
         fingerprint = console.users.authenticate(username, password)
         if not fingerprint:
-            return None, console.users.configured(), None
-        return fingerprint, True, totp_state(username)
+            return None, console.users.configured(), None, ""
+        return (fingerprint, True) + totp_state(username)
 
-    def totp_state(username: str) -> str:
-        """totp.NONE, totp.ON, totp.MALFORMED, or UNREADABLE (logged): a
-        totp.json that can't be read is never "no two-factor sign-in"."""
+    def totp_state(username: str) -> Tuple[str, str]:
+        """(totp.NONE, totp.ON, totp.MALFORMED or UNREADABLE (logged), the
+        entry's totp.ident() or ""): a totp.json that can't be read is never
+        "no two-factor sign-in"."""
         try:
-            found, _entry = totp.state(console.store, username)
+            found, entry = totp.state(console.store, username)
         except Exception as exc:  # noqa: BLE001 - fail closed
             console.log.event("totp", "read", f"couldn't read {totp.FILE} ({type(exc).__name__}); refusing the "
                                               "sign-ins that need it")
-            return UNREADABLE
-        return found
+            return UNREADABLE, ""
+        return found, totp.ident(entry)
 
-    def check_code(username: str, fingerprint: str, code: str):
+    def check_code(username: str, fingerprint: str, code: str, pending: Tuple[str, int], entry_ident: str):
         """On a hash worker: the pending sign-in's code. ("stale", None) if
         the password changed (or the user is gone) since it was checked;
-        else (the user's two-factor state, its totp.Check or None). The check
-        and the code's consumption are one locked update of totp.json."""
+        else (the user's two-factor state, TOO_LARGE or UNREADABLE, its
+        totp.Check or None). The check, the code's consumption and the
+        pending sign-in's completion (pending: its id and issue time; a
+        marker that completed already is refused, and so is one decided on
+        another entry than entry_ident) are one locked update of
+        totp.json."""
         current = console.users.fingerprint(username)
         if current is None or not sessions.same(current, fingerprint):
             return "stale", None
         try:
-            found = totp.verify(console.store, username, code)
+            found = totp.verify(console.store, username, code, pending=pending, entry_ident=entry_ident)
+        except totp.TooLarge as exc:  # nothing written, the code not accepted
+            console.log.event("totp", "write", f"couldn't write {totp.FILE} ({exc}); refusing the sign-ins that "
+                                               "need it")
+            return TOO_LARGE, None
         except Exception as exc:  # noqa: BLE001 - fail closed
             console.log.event("totp", "read", f"couldn't use {totp.FILE} ({type(exc).__name__}); refusing the "
                                               "sign-ins that need it")
@@ -1534,6 +1580,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 data["codes"], _replaced = totp.enable(console.store, user, secret or "", step, replace=False)
             except totp.Exists:
                 return "state", {"error": "Two-factor sign-in was set up meanwhile (elsewhere): reload the page."}
+            except totp.TooLarge:
+                return "unreadable", {"error": TOO_LARGE_TEXT}
             except Exception as exc:  # noqa: BLE001 - nothing stored
                 return "unreadable", {"error": f"Couldn't save the two-factor settings ({type(exc).__name__}); "
                                                "nothing changed."}
@@ -1545,6 +1593,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             change = totp.disable_with_code if kind == "disable" else totp.new_recovery_with_code
             try:
                 found = change(console.store, user, code)
+            except totp.TooLarge:
+                return "unreadable", {"error": TOO_LARGE_TEXT}
             except Exception as exc:  # noqa: BLE001 - nothing changed
                 return "unreadable", {"error": f"The two-factor settings can't be read ({type(exc).__name__})."}
             if found.state == totp.NONE:

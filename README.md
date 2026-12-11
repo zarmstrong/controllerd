@@ -526,8 +526,14 @@ its own, no session id) and the browser goes to `/login/code`. The marker
 lasts 5 minutes, and only while the user's password is still the one given.
 It is never a session: no page or action accepts it. An accepted code
 creates the session as a password-only sign-in does and removes the
-marker, and one marker completes one sign-in only (a copy of the cookie
-can't complete a second one; a new password step replaces it). A wrong code
+marker, and one marker completes one sign-in only: a copy of the cookie
+can't complete a second one, after a restart either, because the marker is
+recorded in `totp.json` in the same locked update that accepts its code
+(see below), with an authenticator code and with a recovery code alike. A
+new password step replaces the marker. The marker also names the two-factor
+entry the password step found: if the key is replaced from the host before
+the code is entered, the code step refuses it ("Your sign-in changed
+meanwhile") without using the code. A wrong code
 answers `401` on the code page, where you can try again. After a sign-in
 with a recovery code, the dashboard says how many are left.
 
@@ -557,7 +563,8 @@ directory's checks (mode 0600):
 
 ```json
 {"users": {"zach": {"secret": "<base32 key>", "last_step": 59012345,
-                    "recovery": ["<sha256 hex>", "..."], "enabled_at": 1765400000}}}
+                    "recovery": ["<sha256 hex>", "..."], "enabled_at": 1765400000,
+                    "completed": [["<sha256 hex>", 1765400100]]}}}
 ```
 
 The key itself is stored (the server needs it to check codes), so whoever
@@ -566,21 +573,33 @@ as the SHA-256 of the normalized code. Checking a code and recording it
 (the new last step, or the recovery code removed) is one locked update of
 the file, so two sign-ins with the same code at the same moment can't both
 pass. The checks run on the bounded password-hashing workers, never on the
-event loop.
+event loop. `completed` (optional) lists the console's code-page markers
+that completed a sign-in, as the SHA-256 of the marker's id and the time
+the marker was issued; each is kept for the marker's 5 minutes, at most 128
+per user. If 128 of a user's sign-ins completed within 5 minutes, the next
+code is refused (`429`) without being used.
 
-It fails closed. A missing file means no user has two-factor sign-in. A
+It fails closed. Only a missing file means no user has two-factor sign-in. A
 file that is there but can't be read, isn't JSON, or isn't an object with a
-`users` object refuses every sign-in whose password was right (`503`;
-never read as "no two-factor sign-in"), and the `totp` commands refuse to
-change it: fix it, or remove it (which turns two-factor sign-in off for
-everyone). Only a username with no key under `users` has no two-factor
-sign-in. Anything else under a user's key that isn't a well-formed entry
-(`null`, a list, a string, a number, an object with missing or wrong
-fields) is a damaged entry, for the sign-in, the code step, Settings and
-the `totp` commands alike: it refuses that user's sign-in (`503`) until it
-is fixed from the host (`controllerd totp enable --replace --username
-NAME`, or `disable`); other users are unaffected, and writes keep a damaged
-entry as it is.
+`users` object (`{}` included: the server always writes `users`) refuses
+every sign-in whose password was right (`503`; never read as "no two-factor
+sign-in"), and the `totp` commands refuse to change it: fix it, or remove
+it (which turns two-factor sign-in off for everyone). Only a username with
+no key under `users` has no two-factor sign-in. Anything else under a
+user's key that isn't a well-formed entry (`null`, a list, a string, a
+number, an object with missing or wrong fields, an `enabled_at` or a
+`completed` time outside 0 to 2^33) is a damaged entry, for the sign-in, the
+code step, Settings and the `totp` commands alike: it refuses that user's
+sign-in (`503`) until it is fixed from the host (`controllerd totp enable
+--replace --username NAME`, or `disable`); other users are unaffected, and
+writes keep a damaged entry as it is.
+
+The server reads at most 1 MiB of `totp.json`. A change that would make it
+larger (too many users with two-factor sign-in) is refused and nothing is
+written: `controllerd totp`
+prints "too many users with two-factor sign-in" and exits 1, Settings
+answers `503` with the same reason, and a code step whose record wouldn't
+fit is refused (`503`) without using the code.
 
 **What it doesn't cover.** There's no QR code (the console runs no
 third-party code and uses no CDN under its CSP), no passkeys or WebAuthn,
@@ -621,15 +640,21 @@ Sending never holds up a request or the shutdown. One background thread
 sends them from a queue of at most 50 (when it is full an alert is dropped
 and counted, and the count goes out with the next message), and each send
 is given up on after 15 seconds (one given up on may still arrive later).
-At most 20 requests go to Discord per 10 minutes, whatever they carry
-(alerts, summaries, retries, the shutdown's last summary); alerts over that
-are counted and summarised in one message once those 10 minutes have
-passed. A summary that fails is tried again after 30 seconds, then 60,
-doubling up to 10 minutes, and only while the 10 minutes still have
-requests left. One that got no answer within 15 seconds may still arrive,
-so it isn't resent as it was: its count goes into the next summary, which
-says some of it may repeat an earlier one. At shutdown, queued alerts get
-at most 3 seconds. A failed send logs one line with the
+At most one send is in flight: while a send that was given up on is still
+running (a webhook that answers very slowly), no other starts; the next
+alert waits for it up to 15 seconds and is otherwise counted and
+summarised later. At most 20 requests go to Discord per 10 minutes,
+whatever they carry (alerts, summaries, retries, the shutdown's last
+summary), counted when they are sent, in the 10 minutes they are sent in
+(an alert queued before a new period starts counts in the new one); alerts
+over that are never sent: they are counted and summarised in one message
+once those 10 minutes have passed. A summary that fails is tried again
+after 30 seconds, then 60, doubling up to 10 minutes, and only while the 10
+minutes still have requests left. One that got no answer within 15 seconds
+may still arrive, so it isn't resent as it was: its count goes into the
+next summary, which says some of it may repeat an earlier one. At
+shutdown, queued alerts get at most 3 seconds, and a send still running
+from before isn't waited for. A failed send logs one line with the
 error's type and HTTP status only, never its message (it can carry the
 webhook URL).
 
@@ -650,7 +675,7 @@ passwords, codes, keys, cookies or setting values. The events:
 | Event | When |
 |---|---|
 | `signin` | a sign-in; detail: `password only`, `password and authenticator code` or `password and recovery code` |
-| `signin_failed` | a wrong password, `CONTROLLERD_REQUIRE_TOTP` refusing a user without it, a `totp.json` (or entry) that can't be read, a session that couldn't be recorded, or a sign-in withdrawn because the user's two-factor sign-in changed meanwhile (`two-factor sign-in changed meanwhile`) |
+| `signin_failed` | a wrong password, `CONTROLLERD_REQUIRE_TOTP` refusing a user without it, a `totp.json` (or entry) that can't be read, a `totp.json` too full to record the code (`two-factor data full`), a code-page marker that completed a sign-in already (`sign-in completed already (copied cookie)`), a session that couldn't be recorded, or a sign-in withdrawn because the user's two-factor sign-in changed meanwhile (`two-factor sign-in changed meanwhile`) |
 | `signin_locked` | a client or username reaching its sign-in limit, once per key per 15 minutes |
 | `code_failed` | a wrong code at sign-in, or a wrong password or code in Settings → Two-factor sign-in |
 | `recovery_used` | a recovery code used; detail: what for (`to sign in; N left`, `to turn off two-factor sign-in`, `to make new recovery codes`) |
@@ -678,12 +703,21 @@ shared while they open and write the file, and the rotation holds it
 exclusive, so an entry is never written to a file that was rotated away
 meanwhile. Both wait at most 2 seconds: a rotation that can't get the lock
 is skipped until the next write, and a write that can't get it counts its
-entries as dropped (the console) or prints a warning (the CLI).
+entries as dropped (the console) or prints a warning (the CLI). A write
+cut short (a full disk) can leave part of a line at the end of the file;
+the next write then starts on a new line, so the partial line is skipped
+when reading and never takes the next entry with it. A `dropped` count is
+kept until its own line has been written whole.
 
 `controllerd audit` prints the newest entries first from both files (`--limit
 N`, default 50; `--user NAME`; `--json` for one object per line), reading at
-most the last 6 MiB of each and skipping lines that aren't well formed.
-Settings → Recent activity shows the newest 50, everyone's.
+most the last 6 MiB of each and skipping lines that aren't well formed
+(including a `t` outside 0 to 2^33). Settings → Recent activity shows the
+newest 50, everyone's. Both read the two files while holding
+`audit.log.lock` shared, so a rotation can't happen between the two reads.
+If the lock stays held for 2 seconds (a rotation stuck in another process),
+they read anyway and say the list may be incomplete: `controllerd audit`
+prints a warning on stderr, and Settings shows a note.
 
 It records what the console and the CLI do, not every request: page loads,
 polls and attempts refused while a client is locked out aren't in it. It
