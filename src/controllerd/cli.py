@@ -509,7 +509,11 @@ def _totp_problem(exc: BaseException) -> int:
 
 def _sign_out_for_totp(store: Store, username: str) -> None:
     """Enabling, replacing or disabling two-factor sign-in changes how a
-    user's sessions were signed in: they all end."""
+    user's sessions were signed in: they all end. Called only AFTER
+    totp.json was written (totp.json first, sessions second): a console
+    sign-in recording its session meanwhile is then either deleted here,
+    or re-reads totp.json after its record exists and sees the change
+    (web.signed_in). Never call it before the totp.json write."""
     from .sessions import Sessions
 
     try:

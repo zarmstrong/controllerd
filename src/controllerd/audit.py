@@ -12,7 +12,11 @@ data directory's checks (the directory opened and checked, the file opened
 in it with O_NOFOLLOW, this user's, made 0600), appended with one write per
 line (O_APPEND: lines from the console and the CLI don't mix within a line).
 At ROTATE_AT bytes the file becomes `audit.log.1` (one older generation,
-replacing the previous one) under `audit.log.lock`.
+replacing the previous one) under `audit.log.lock` held exclusive; every
+append opens and writes audit.log under that lock held shared, so no entry
+lands on a file rotated away meanwhile. Both waits are bounded: a rotation
+that can't get the lock is skipped (the next append tries again), an
+append that can't get it raises Busy and its entries count as dropped.
 
 The console writes through AuditLog: a daemon writer thread fed by a bounded
 queue, so a request never waits for the disk; a full queue or a failed
@@ -32,12 +36,13 @@ import time
 from typing import Callable, List, Optional
 
 from . import storage
-from .store import Busy
+from .store import Busy as StoreBusy
 
 FILE = "audit.log"
 OLD = "audit.log.1"
 ROTATE_AT = 5 * 1024 * 1024  # bytes
 ROTATE_LOCK_WAIT = 2.0  # seconds a rotation waits for audit.log.lock (else it appends and tries next time)
+APPEND_LOCK_WAIT = 2.0  # seconds an append waits for audit.log.lock shared (else its entries count as dropped)
 QUEUE_MAX = 1000  # entries waiting for the writer; more are dropped and counted
 FLUSH_WAIT = 3.0  # seconds the shutdown waits for queued entries
 READ_MAX = 6 * 1024 * 1024  # bytes read from the end of each file
@@ -72,10 +77,16 @@ def _open_log(dfd: int) -> int:
                              dir_fd=dfd)
 
 
+class Busy(OSError):
+    """audit.log.lock was held (by a rotation) past APPEND_LOCK_WAIT: the
+    entries weren't written (the caller counts them as dropped)."""
+
+
 def _rotate(store, dfd: int) -> None:
-    """audit.log -> audit.log.1 (replacing it), under audit.log.lock, if
-    audit.log is still over the size once the lock is held. A busy lock
-    skips the rotation (the next append tries again)."""
+    """audit.log -> audit.log.1 (replacing it), under audit.log.lock held
+    EXCLUSIVE (no append is between opening audit.log and writing to it
+    meanwhile), if audit.log is still over the size once the lock is held.
+    A busy lock skips the rotation (the next append tries again)."""
     try:
         with store.lock(FILE, timeout=ROTATE_LOCK_WAIT):
             try:
@@ -92,32 +103,46 @@ def _rotate(store, dfd: int) -> None:
                 storage.check_stat(old, f"{OLD} in the data directory", storage.FILE)
             storage.check_stat(st, f"{FILE} in the data directory", storage.FILE)
             os.replace(FILE, OLD, src_dir_fd=dfd, dst_dir_fd=dfd)
-    except Busy:
+    except StoreBusy:
         return
+
+
+def _size(dfd: int) -> int:
+    try:
+        return os.lstat(FILE, dir_fd=dfd).st_size
+    except FileNotFoundError:
+        return 0
 
 
 def append(store, items: List[dict]) -> None:
     """Append entries to audit.log (one write per line), rotating it first
-    when it has reached ROTATE_AT. Raises OSError (storage.StorageError
-    included) when it can't."""
+    when it has reached ROTATE_AT. The descriptor is opened and written
+    under audit.log.lock held SHARED (appends from the console and the CLI
+    at once; a rotation takes it exclusive): no rotation can move audit.log
+    away between the open and the write, so a written entry is never left
+    on an unlinked file by two rotations meanwhile. Raises OSError
+    (storage.StorageError included; Busy when the lock stayed held past
+    APPEND_LOCK_WAIT) when it can't: the caller counts the entries as
+    dropped or says so, never loses them silently."""
     if not items:
         return
     dfd = _open_dir(store)
     try:
-        fd = _open_log(dfd)
+        if _size(dfd) >= ROTATE_AT:
+            _rotate(store, dfd)  # exclusive, bounded; a busy lock skips it
         try:
-            if os.fstat(fd).st_size >= ROTATE_AT:
-                os.close(fd)
-                fd = -1
-                _rotate(store, dfd)
+            with store.lock(FILE, timeout=APPEND_LOCK_WAIT, shared=True):
                 fd = _open_log(dfd)
-            for item in items:
-                data = line_of(item)
-                if os.write(fd, data) != len(data):
-                    raise OSError(errno.EIO, "short write to the audit log")
-        finally:
-            if fd >= 0:
-                os.close(fd)
+                try:
+                    for item in items:
+                        data = line_of(item)
+                        if os.write(fd, data) != len(data):
+                            raise OSError(errno.EIO, "short write to the audit log")
+                finally:
+                    os.close(fd)
+        except StoreBusy:
+            raise Busy(errno.EAGAIN, f"{FILE}.lock was held past {APPEND_LOCK_WAIT:g} s; "
+                                     "the entries weren't written") from None
     finally:
         os.close(dfd)
 
@@ -294,4 +319,4 @@ class AuditLog:
         return True
 
 
-__all__ = ["AuditLog", "FILE", "OLD", "ROTATE_AT", "append", "entry", "format_entry", "parse", "read"]
+__all__ = ["AuditLog", "Busy", "FILE", "OLD", "ROTATE_AT", "append", "entry", "format_entry", "parse", "read"]

@@ -20,11 +20,21 @@ is stored; a used one is removed.
 
 Fail closed: a missing file means nobody has two-factor sign-in; a file
 that is there but can't be read, isn't JSON, or isn't an object with a
-"users" object is Unreadable (every sign-in that needs it is refused); a
-malformed entry is MALFORMED for that user (the user's sign-in is refused
-until it is fixed from the CLI). Writes keep every other user's entry as it
-was, malformed ones included: a write never turns anyone's two-factor
-sign-in off by dropping an entry it couldn't read.
+"users" object is Unreadable (every sign-in that needs it is refused). Only
+a user with no key under "users" has no two-factor sign-in: any value under
+the user's key that isn't a well-formed entry (null, a list, a string, a
+number, an object with missing or wrong fields) is MALFORMED for every
+reader (sign-in, the code step, Settings, the CLI), and the user's sign-in
+is refused until it is fixed from the CLI. Writes keep every other user's
+entry as it was, malformed ones included: a write never turns anyone's
+two-factor sign-in off by dropping an entry it couldn't read.
+
+Changing a user's two-factor sign-in (enable, replace, disable) writes
+totp.json FIRST and ends the user's sessions SECOND, on every path (the
+CLI's and the console's). The console relies on that order: a sign-in
+records its session, then reads this file again and withdraws the session
+if the state isn't the one it decided on (ident()); so either the change's
+session delete removes the new record, or the re-read sees the change.
 
 An enrolment in progress is never stored here: the console keeps the new
 secret in the signed session cookie until a code confirms it, and the CLI
@@ -243,14 +253,31 @@ def users_of(doc: dict) -> dict:
     return doc.get("users", {}) if doc else {}
 
 
+def ident(entry: Optional[dict]) -> str:
+    """Which entry this is: "" for none, else a digest of its secret and
+    enabled_at (never the secret). A sign-in decided on one entry is
+    withdrawn when the user's entry is another one by the time its session
+    is recorded (the key replaced, or turned off and on again)."""
+    if not entry:
+        return ""
+    text = f"{entry['secret']}:{entry['enabled_at']}"
+    return hashlib.sha256(text.encode("ascii")).hexdigest()[:32]
+
+
+def _lookup(users: dict, user: str) -> Tuple[str, Optional[dict]]:
+    """The user's state in a users object: NONE only when the key is
+    missing; any value there that isn't a well-formed entry (null
+    included) is MALFORMED."""
+    if user not in users:
+        return NONE, None
+    entry = entry_of(users[user])
+    return (ON, entry) if entry is not None else (MALFORMED, None)
+
+
 def state(store, user: str) -> Tuple[str, Optional[dict]]:
     """(NONE, None), (ON, entry) or (MALFORMED, None) for user. Raises
     Unreadable (and storage.StorageError) as read_doc."""
-    raw = users_of(read_doc(store)).get(user)
-    if raw is None:
-        return NONE, None
-    entry = entry_of(raw)
-    return (ON, entry) if entry is not None else (MALFORMED, None)
+    return _lookup(users_of(read_doc(store)), user)
 
 
 def status(store) -> Dict[str, Tuple[str, int, Optional[int]]]:
@@ -286,12 +313,46 @@ def _update(store, fn: Callable[[dict], Tuple[bool, object]]):
 class Check:
     """What verify() found. state: NONE, ON or MALFORMED (Unreadable is
     raised). ok: the code was accepted (and consumed); kind: "totp" or
-    "recovery"; left: recovery codes left."""
+    "recovery"; left: recovery codes left; ident: the ident() of the entry
+    the code was checked against ("" without one); codes: the new recovery
+    codes of new_recovery_with_code()."""
 
     state: str
     ok: bool = False
     kind: str = ""
     left: int = 0
+    ident: str = ""
+    codes: Optional[List[str]] = None
+
+
+def _check(users: dict, user: str, code: str, at: float) -> Tuple[bool, Check]:
+    """verify()'s check inside a locked update: (changed, Check). An
+    accepted code is consumed in users (last_step moved, or the recovery
+    code removed)."""
+    found, entry = _lookup(users, user)
+    if entry is None:
+        return False, Check(found)
+    raw = users[user]
+    left, which = len(entry["recovery"]), ident(entry)
+    if digits_of(code) is not None:
+        step = matching_step(entry["secret"], code, at, entry["last_step"])
+        if step is None:
+            return False, Check(ON, left=left, ident=which)
+        users[user] = dict(raw, last_step=step)
+        return True, Check(ON, True, "totp", left, which)
+    norm = normalize_recovery(code)
+    if norm is None:
+        return False, Check(ON, left=left, ident=which)
+    wanted = hashlib.sha256(norm.encode("ascii")).hexdigest().encode("ascii")
+    hit = -1
+    for i, stored in enumerate(entry["recovery"]):  # every one compared, in constant time
+        if hmac.compare_digest(stored.encode("ascii"), wanted) and hit < 0:
+            hit = i
+    if hit < 0:
+        return False, Check(ON, left=left, ident=which)
+    kept = entry["recovery"][:hit] + entry["recovery"][hit + 1:]
+    users[user] = dict(raw, recovery=kept)
+    return True, Check(ON, True, "recovery", len(kept), which)
 
 
 def verify(store, user: str, code: str, now: Optional[float] = None) -> Check:
@@ -299,34 +360,41 @@ def verify(store, user: str, code: str, now: Optional[float] = None) -> Check:
     authenticator code moves last_step to its step, a recovery code is
     removed. Two concurrent checks of one code can't both pass."""
     at = time.time() if now is None else now
+    return _update(store, lambda users: _check(users, user, code, at))
+
+
+def disable_with_code(store, user: str, code: str, now: Optional[float] = None) -> Check:
+    """Turn user's two-factor sign-in off if code is right for the entry as
+    it is under the lock: the check, the code's use and the removal are one
+    locked update (a key replaced meanwhile is never removed by a code of
+    the old one). Check.ok: removed. The caller ends the user's other
+    sessions afterwards (totp.json first, sessions second)."""
+    at = time.time() if now is None else now
 
     def fn(users):
-        raw = users.get(user)
-        if raw is None:
-            return False, Check(NONE)
-        entry = entry_of(raw)
-        if entry is None:
-            return False, Check(MALFORMED)
-        left = len(entry["recovery"])
-        if digits_of(code) is not None:
-            step = matching_step(entry["secret"], code, at, entry["last_step"])
-            if step is None:
-                return False, Check(ON, left=left)
-            users[user] = dict(raw, last_step=step)
-            return True, Check(ON, True, "totp", left)
-        norm = normalize_recovery(code)
-        if norm is None:
-            return False, Check(ON, left=left)
-        wanted = hashlib.sha256(norm.encode("ascii")).hexdigest().encode("ascii")
-        hit = -1
-        for i, stored in enumerate(entry["recovery"]):  # every one compared, in constant time
-            if hmac.compare_digest(stored.encode("ascii"), wanted) and hit < 0:
-                hit = i
-        if hit < 0:
-            return False, Check(ON, left=left)
-        kept = entry["recovery"][:hit] + entry["recovery"][hit + 1:]
-        users[user] = dict(raw, recovery=kept)
-        return True, Check(ON, True, "recovery", len(kept))
+        changed, found = _check(users, user, code, at)
+        if found.ok:
+            del users[user]
+        return changed, found
+
+    return _update(store, fn)
+
+
+def new_recovery_with_code(store, user: str, code: str, now: Optional[float] = None) -> Check:
+    """New recovery codes for user if code is right for the entry as it is
+    under the lock, in one locked update with the code's use (a recovery
+    code given is spent, and the new set replaces the rest). Check.ok:
+    replaced; Check.codes: the new codes as shown; Check.left: what was
+    left of the old set after the code's use."""
+    at = time.time() if now is None else now
+    codes = new_recovery_codes()
+
+    def fn(users):
+        changed, found = _check(users, user, code, at)
+        if found.ok:
+            users[user] = dict(users[user], recovery=[recovery_hash(c) for c in codes])
+            found.codes = list(codes)
+        return changed, found
 
     return _update(store, fn)
 
@@ -371,12 +439,12 @@ def replace_recovery(store, user: str) -> List[str]:
     codes = new_recovery_codes()
 
     def fn(users):
-        raw = users.get(user)
-        if raw is None:
+        found, _entry = _lookup(users, user)
+        if found == NONE:
             raise NotEnabled(user)
-        if entry_of(raw) is None:
+        if found == MALFORMED:
             raise Damaged(user)
-        users[user] = dict(raw, recovery=[recovery_hash(c) for c in codes])
+        users[user] = dict(users[user], recovery=[recovery_hash(c) for c in codes])
         return True, None
 
     _update(store, fn)
@@ -384,6 +452,7 @@ def replace_recovery(store, user: str) -> List[str]:
 
 
 __all__ = ["Check", "Damaged", "Exists", "FILE", "MALFORMED", "NONE", "NotEnabled", "ON", "Unreadable",
-           "code_at", "digits_of", "disable", "enable", "entry_of", "grouped", "hotp", "matching_step",
-           "new_recovery_codes", "new_secret", "normalize_recovery", "otpauth_uri", "read_doc",
-           "recovery_hash", "replace_recovery", "secret_key", "state", "status", "step_at", "verify"]
+           "code_at", "digits_of", "disable", "disable_with_code", "enable", "entry_of", "grouped", "hotp",
+           "ident", "matching_step", "new_recovery_codes", "new_recovery_with_code", "new_secret",
+           "normalize_recovery", "otpauth_uri", "read_doc", "recovery_hash", "replace_recovery", "secret_key",
+           "state", "status", "step_at", "verify"]

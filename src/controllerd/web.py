@@ -960,7 +960,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return await asyncio.to_thread(
                     login_page, request, "Two-factor sign-in is required. Set it up on the host with "
                     f"`controllerd totp enable --username {shown}`.", 403, shown, True)
-            return await signed_in(request, username, fingerprint, who.client, "password only")
+            # Decided on "no two-factor sign-in" (ident ""): signed_in()
+            # re-reads totp.json once the record is written.
+            return await signed_in(request, username, fingerprint, who.client, "password only", decided="")
         # Two-factor sign-in: no session yet. The right password gives back
         # only its own attempt (refund); it doesn't clear the keys as a
         # sign-in does: earlier failures, and failed codes, stay counted
@@ -1095,15 +1097,17 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                                            "your app, or a recovery code.", 401)
         if found.kind == "recovery":
             # Spent whatever happens next.
-            console.audit.record("recovery_used", shown, who.client, f"{found.left} left")
-            console.alerts.send(alerts.recovery_text(username, who.client, found.left))
+            console.audit.record("recovery_used", shown, who.client, alerts.recovery_detail("signin", found.left))
+            console.alerts.send(alerts.recovery_text(username, who.client, found.left, "signin"))
         if not console.pending_used.first(pending["id"]):
             # Completed already, from a copy of this cookie: never twice.
             request.session.pop("pending", None)
             return await refusal_page(request, "This sign-in was completed already. Sign in again.", 400, shown)
         console.limits.succeeded(held)
         how = "password and authenticator code" if found.kind == "totp" else "password and recovery code"
-        response = await signed_in(request, username, pending["fp"], who.client, how)
+        # Decided on the entry whose code was accepted (found.ident):
+        # signed_in() re-reads totp.json once the record is written.
+        response = await signed_in(request, username, pending["fp"], who.client, how, decided=found.ident)
         if found.kind == "recovery" and response.status_code == 303:
             request.session["flash"] = (
                 f"You signed in with a recovery code. {found.left} recovery code{'s' if found.left != 1 else ''} "
@@ -1164,12 +1168,31 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return UNREADABLE, None
         return found.state, found
 
-    async def signed_in(request: Request, username: str, fingerprint: str, client: str, how: str = "password only"):
+    def two_factor_as_decided(username: str, decided: str) -> bool:
+        """On a worker thread, after the session's record is written:
+        whether the user's two-factor state is still the one the sign-in was
+        decided on (decided: "" for none, else the accepted entry's
+        totp.ident()). A damaged entry or an unreadable totp.json is never
+        "as decided" (fail closed)."""
+        try:
+            found, entry = totp.state(console.store, username)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            console.log.event("totp", "read", f"couldn't read {totp.FILE} ({type(exc).__name__}); refusing the "
+                                              "sign-ins that need it")
+            return False
+        return found != totp.MALFORMED and totp.ident(entry) == decided
+
+    async def signed_in(request: Request, username: str, fingerprint: str, client: str, how: str = "password only",
+                        decided: str = ""):
         """The session's record first (sessions.json, off the event loop),
-        then the cookie. A record that can't be written fails the sign-in
-        (503) with no signed-in cookie. The limiter already counted the
-        password check (and code) as the success it was (its keys cleared).
-        Audited and alerted (both queued) once signed in."""
+        then totp.json read again, then the cookie. A record that can't be
+        written fails the sign-in (503) with no signed-in cookie. decided:
+        the two-factor state the sign-in was decided on ("" for none, else
+        the accepted entry's totp.ident()); if the re-read finds another,
+        the record is deleted again and the sign-in refused (409, no
+        signed-in cookie). The limiter already counted the password check
+        (and code) as the success it was (its keys cleared). Audited and
+        alerted (both queued) once signed in."""
         request.session.clear()
         ua = request.headers.get("user-agent", "")
         try:
@@ -1186,6 +1209,24 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return await asyncio.to_thread(
                 login_page, request, "The password was right, but the server couldn't record the session, so you "
                 "aren't signed in. Try again in a moment.", 503, username[:MAX_USERNAME], True)
+        # Re-check after acting. Turning two-factor sign-in on, replacing
+        # its key or turning it off writes totp.json FIRST and deletes the
+        # user's sessions SECOND (cli.cmd_totp_*, totp_work below; totp.py's
+        # docstring). This sign-in decided on what it read earlier, then
+        # wrote its record; reading totp.json now, after the write, either
+        # sees such a change (and withdraws the record here), or the change
+        # wrote totp.json after this read, so its session delete runs after
+        # this record exists and removes it.
+        if not await asyncio.to_thread(two_factor_as_decided, username, decided):
+            try:
+                await asyncio.to_thread(console.sessions.delete_id, sid)
+            except Exception as exc:  # noqa: BLE001 - the id never reaches the browser
+                console.log.event("sessions", "delete", "couldn't delete a withdrawn sign-in's session "
+                                                        f"({type(exc).__name__}); its id was never handed out")
+            console.audit.record("signin_failed", username[:MAX_USERNAME], client,
+                                 "two-factor sign-in changed meanwhile")
+            return await refusal_page(request, "Two-factor sign-in for this user changed while you were signing "
+                                      "in, so you aren't signed in. Sign in again.", 409, username[:MAX_USERNAME])
         # The keys the previous image reads (u, fp; csrf, t) stay as they
         # were; sid names the record (only its hash is stored).
         request.session.update({
@@ -1449,9 +1490,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return JSONResponse({"error": "Wrong password or code."}, status_code=403)
         console.limits.succeeded(held)  # the password (and code, where checked) were right
         if isinstance(data, dict) and data.get("recovery_used") is not None:
+            # What the recovery code was used for, never "to sign in" here.
+            use = "disable" if kind == "disable" else "recovery"
             left = data["recovery_used"]
-            console.audit.record("recovery_used", user, who.client, f"{left} left ({kind})")
-            console.alerts.send(alerts.recovery_text(user, who.client, left))
+            console.audit.record("recovery_used", user, who.client, alerts.recovery_detail(use, left))
+            console.alerts.send(alerts.recovery_text(user, who.client, left, use))
         if outcome != "ok":
             return JSONResponse({"error": data["error"]}, status_code=409 if outcome == "state" else 503)
         others = data.get("signed_out")
@@ -1484,6 +1527,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             step = totp.matching_step(secret or "", code, time.time(), -1)
             if step is None:
                 return "wrong", None
+            # replace=False: whether the user still has no entry (a damaged
+            # one counts as one) is checked in the same locked update that
+            # stores the new key; one set up meanwhile is never replaced.
             try:
                 data["codes"], _replaced = totp.enable(console.store, user, secret or "", step, replace=False)
             except totp.Exists:
@@ -1492,8 +1538,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return "unreadable", {"error": f"Couldn't save the two-factor settings ({type(exc).__name__}); "
                                                "nothing changed."}
         else:
+            # The code's check, its use and the change are ONE locked update
+            # of totp.json, against the entry as it is under the lock: a key
+            # the CLI replaced after this request was sent is never removed
+            # (or given new recovery codes) by a code of the old one.
+            change = totp.disable_with_code if kind == "disable" else totp.new_recovery_with_code
             try:
-                found = totp.verify(console.store, user, code)
+                found = change(console.store, user, code)
             except Exception as exc:  # noqa: BLE001 - nothing changed
                 return "unreadable", {"error": f"The two-factor settings can't be read ({type(exc).__name__})."}
             if found.state == totp.NONE:
@@ -1505,18 +1556,15 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return "wrong", None
             if found.kind == "recovery":
                 data["recovery_used"] = found.left
-            try:
-                if kind == "disable":
-                    totp.disable(console.store, user)
-                else:
-                    data["codes"] = totp.replace_recovery(console.store, user)
-            except (totp.NotEnabled, totp.Damaged):
-                return "state", dict(data, error="Two-factor sign-in changed meanwhile: reload the page.")
-            except Exception as exc:  # noqa: BLE001 - nothing (more) changed
-                return "unreadable", dict(data, error=f"Couldn't save the two-factor settings ({type(exc).__name__}).")
+            if kind == "recovery":
+                data["codes"] = found.codes
         if kind in ("confirm", "disable"):
             # The sign-in assurance changed: the user's other sessions end;
             # this one (which just gave the password and a code) stays.
+            # totp.json was written above, FIRST; the sessions go SECOND, so
+            # a sign-in recording its session meanwhile is either deleted
+            # here or sees the change when it re-reads totp.json
+            # (signed_in()).
             try:
                 data["signed_out"] = console.sessions.delete_user_except(
                     user, getattr(request.state, "session_key", None))
