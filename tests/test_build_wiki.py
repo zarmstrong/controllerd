@@ -74,3 +74,44 @@ def test_links_inside_code_fences_are_left_alone(tmp_path):
     docs = _docs(tmp_path, {"README.md": "# Index\n\n[a](a.md)\n", "a.md": "# A\n"})
     text = "# T\n\n[a](a.md)\n```\n[a](a.md)\n```\n"
     assert docs.rewrite(text, "o/r", "main") == "[a](A)\n```\n[a](a.md)\n```\n"
+
+
+def test_links_inside_inline_code_are_neither_rewritten_nor_checked(tmp_path):
+    """Review r1: `[Configuration](configuration.md)` in an inline code span is
+    an example to copy; the wiki must show it as written, and GitHub renders
+    no link there, so it isn't checked either."""
+    docs = _docs(tmp_path, {"README.md": "# Index\n\n[a](a.md)\n", "a.md": "# A\n"})
+    text = "# T\n\nLink as `[a](a.md)` or ``[x](gone.md)``, like [a](a.md).\n"
+    assert docs.rewrite(text, "o/r", "main") == "Link as `[a](a.md)` or ``[x](gone.md)``, like [a](A).\n"
+    (tmp_path / "docs" / "b.md").write_text("# B\n\nWrite `[x](gone.md#nope)` like this.\n")
+    assert bw.Docs(tmp_path / "docs").errors() == []
+
+
+def test_the_published_development_page_keeps_its_link_example(tmp_path):
+    bw.Docs().build(tmp_path, "owner/repo", "main")
+    dev = (tmp_path / "Development.md").read_text()
+    assert "`[Configuration](configuration.md)`" in dev
+
+
+def test_the_wiki_workflow_publishes_the_default_branch_head():
+    """Review r1: a delayed or re-run older run must not restore stale docs, so
+    the workflow checks out the default branch's newest commit, not the
+    triggering SHA."""
+    wf = (REPO / ".github" / "workflows" / "wiki.yml").read_text()
+    assert "ref: ${{ github.event.repository.default_branch }}" in wf
+    assert "GITHUB_SHA" not in wf
+    assert "cancel-in-progress: false" in wf
+
+
+def test_the_layout_guide_says_self_updates_need_opt():
+    """Review r1: the self-update helper mounts /opt only (ops.HELPER_VOLUMES),
+    so the alternate-layout guide must say self-updates don't work there."""
+    import sys
+    sys.path.insert(0, str(REPO / "src"))
+    from controllerd import ops
+
+    assert "/opt:/opt" in ops.HELPER_VOLUMES
+    text = (REPO / "docs" / "getting-started.md").read_text()
+    guide = " ".join(" ".join(line.removeprefix(">") for line in text.split("\n")).split())
+    assert "Self-updates need `/opt`." in guide
+    assert "Update controllerd by hand in that layout" in guide

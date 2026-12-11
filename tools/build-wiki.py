@@ -39,6 +39,28 @@ HOME = "Home"
 LINK = re.compile(r"(!?\[[^\]]*\]\()([^)\s]+)(\))")
 FENCE = re.compile(r"^(```|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+# An inline code span: a run of backticks, then the same run again. GitHub
+# renders no link inside one, so links there are neither checked nor rewritten.
+CODE_SPAN = re.compile(r"(`+)(?:.+?)\1")
+
+
+def prose_links(line: str):
+    """The LINK matches of a line that lie outside inline code spans."""
+    spans = [m.span() for m in CODE_SPAN.finditer(line)]
+    for m in LINK.finditer(line):
+        if not any(start <= m.start() < end for start, end in spans):
+            yield m
+
+
+def rewrite_links(line: str, fn) -> str:
+    """line with each link outside inline code spans replaced by fn(match)."""
+    out, last = [], 0
+    for m in prose_links(line):
+        out.append(line[last:m.start()])
+        out.append(fn(m))
+        last = m.end()
+    out.append(line[last:])
+    return "".join(out)
 
 
 def slug(heading: str) -> str:
@@ -145,7 +167,7 @@ class Docs:
         for source in sources:
             text = source.read_text(encoding="utf-8")
             for n, line in outside_fences(text):
-                for m in LINK.finditer(line):
+                for m in prose_links(line):
                     err = self.check_link(source.resolve(), m.group(2))
                     if err:
                         problems.append(f"{shown(source)}:{n}: {err}")
@@ -165,7 +187,7 @@ class Docs:
             if FENCE.match(line.strip()):
                 fenced = not fenced
             if not fenced:
-                line = LINK.sub(lambda m: m.group(1) + self.wiki_target(m.group(2), repo, ref) + m.group(3), line)
+                line = rewrite_links(line, lambda m: m.group(1) + self.wiki_target(m.group(2), repo, ref) + m.group(3))
             out.append(line)
         return "\n".join(out)
 
@@ -186,7 +208,7 @@ class Docs:
         """Docs files in the order the index links them, then the rest."""
         ordered = [INDEX]
         for _, line in outside_fences(self.texts[INDEX]):
-            for m in LINK.finditer(line):
+            for m in prose_links(line):
                 path = m.group(2).partition("#")[0]
                 if path in self.pages and path not in ordered:
                     ordered.append(path)

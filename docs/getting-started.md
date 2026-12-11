@@ -283,7 +283,8 @@ controllerd shows up as one of its own managed repos. **Pull & build** on its
 row fast-forwards `/opt/controllerd` and hands the rebuild to a short-lived
 helper container started from the console's image, so the build survives the
 console's own restart. The helper's log is in
-`/opt/controllerd/data/logs/self-update-*.log`.
+`/opt/controllerd/data/logs/self-update-*.log`. This needs the standard
+`/opt` layout ([A different layout](#a-different-layout)).
 
 By hand:
 
@@ -311,8 +312,18 @@ bind mounts on the host.
 - In `compose.yaml`, change the `/opt:/opt` volume to mount the directory
   holding all of these at the same path.
 
-Set the first three in `.env` and rebuild. These settings are passed on to the
-self-update helper.
+Set the first three in `.env` and rebuild.
+
+> [!IMPORTANT]
+> **Self-updates need `/opt`.** The helper container that rebuilds the
+> console mounts `/opt`, the Docker socket and `/root/.ssh`, whatever the
+> settings say. If controllerd's checkout, its data directory or the compose
+> directory lives outside `/opt`, **Pull & build** on controllerd's own row
+> starts the helper but it can't reach those paths, and the console isn't
+> rebuilt (the helper's log can't even be written). Update controllerd by hand
+> in that layout: `git pull --ff-only` in its checkout, then
+> `docker compose up -d --build controllerd` in the compose directory. The
+> other repos update from the console as usual.
 
 ## Next steps
 
