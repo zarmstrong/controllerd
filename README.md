@@ -395,7 +395,11 @@ signed in only while all of these hold:
   effectively the lifetime). Only page loads (the dashboard and Settings)
   and actions count as activity. Background refreshes, job logs, the live
   log stream and static files don't, so a tab left open still times out.
-  Last activity is written at most once a minute per session.
+  Last activity is written at most once a minute per session. The idle
+  timeout still counts from the latest activity, which the console keeps in
+  memory until it is written. After a restart, activity from the last
+  minute that wasn't written yet is lost, so a session can then lapse up to a
+  minute early.
 
 Otherwise the request is signed out, and a lapsed record is deleted.
 Deleting a record ends its session everywhere, including in a browser the

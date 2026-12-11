@@ -264,6 +264,7 @@ class Console:
         self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle(),
                                           lock_wait=sessions.LOCK_WAIT)
         self.seen = sessions.SeenThrottle()
+        self.sessions.recent = self.seen.latest
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))

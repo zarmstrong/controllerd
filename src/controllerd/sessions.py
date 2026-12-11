@@ -127,12 +127,26 @@ class Sessions:
         self.max_age = max_age
         self.idle = min(idle, max_age)
         self._clock = clock  # None: time.time(), looked up at each call
+        # key -> the session's latest activity not yet written (the console's
+        # SeenThrottle.latest): `seen` is written at most once a minute, so
+        # the idle timeout counts from the newer of the two, never early.
+        self.recent: Optional[Callable[[str], Optional[float]]] = None
 
     def now(self) -> int:
         return int(self._clock() if self._clock is not None else time.time())
 
-    def expired(self, rec: Record, now: int) -> bool:
-        return now - int(rec["created"]) >= self.max_age or now - int(rec["seen"]) >= self.idle
+    def last_active(self, key: Optional[str], rec: Record) -> int:
+        """rec's last activity: its written `seen`, or a newer one the
+        console saw but hasn't written yet (self.recent)."""
+        seen = int(rec["seen"])
+        if key is not None and self.recent is not None:
+            pending = self.recent(key)
+            if pending is not None and pending > seen:
+                return int(pending)
+        return seen
+
+    def expired(self, rec: Record, now: int, key: Optional[str] = None) -> bool:
+        return now - int(rec["created"]) >= self.max_age or now - self.last_active(key, rec) >= self.idle
 
     # -- reads ----------------------------------------------------------------------
     def _load(self) -> Dict[str, Record]:
@@ -149,14 +163,17 @@ class Sessions:
         rec = self._load().get(key)
         if rec is None or not same(str(rec["u"]), user) or not same(str(rec["fp"]), fp):
             return MISSING, key, None
-        if self.expired(rec, self.now()):
+        if self.expired(rec, self.now(), key):
             return EXPIRED, key, None
         return OK, key, rec
 
     def for_user(self, user: str) -> List[Tuple[str, Record]]:
         """user's live sessions, the most recently active first."""
         now = self.now()
-        found = [(k, r) for k, r in self._load().items() if r["u"] == user and not self.expired(r, now)]
+        found = []
+        for k, r in self._load().items():
+            if r["u"] == user and not self.expired(r, now, k):
+                found.append((k, dict(r, seen=self.last_active(k, r))))
         found.sort(key=lambda kr: (int(kr[1]["seen"]), int(kr[1]["created"])), reverse=True)
         return found
 
@@ -271,30 +288,37 @@ class Sessions:
 
 
 class SeenThrottle:
-    """When each session's last activity was last written, so one session
-    writes it at most once per `every` seconds. Bounded: at most max_keys
-    sessions, the least recently written forgotten first (a forgotten one
-    may be written once more early). Thread-safe."""
+    """Each session's latest activity, and when it was last written, so one
+    session writes `seen` at most once per `every` seconds while its idle
+    timeout still counts from the latest activity (Sessions.recent). Bounded:
+    at most max_keys sessions, the least recently active forgotten first (a
+    forgotten one may be written once more early, and its unwritten activity
+    of under `every` seconds is lost). Thread-safe."""
 
     def __init__(self, every: int = SEEN_EVERY, max_keys: int = SEEN_KEYS) -> None:
         self.every = every
         self.max_keys = max_keys
-        self._last: "OrderedDict[str, float]" = OrderedDict()
+        # key -> (when last written or None, latest activity)
+        self._last: "OrderedDict[str, Tuple[Optional[float], float]]" = OrderedDict()
         self._lock = threading.Lock()
 
     def due(self, key: str, seen: int, now: float) -> bool:
-        """Whether to write now (and if so, counted as written)."""
-        if now - seen < self.every:
-            return False
+        """Note activity at `now`; whether to write it now (and if so,
+        counted as written)."""
         with self._lock:
-            last = self._last.get(key)
-            if last is not None and now - last < self.every:
-                return False
-            self._last[key] = now
+            last, _ = self._last.get(key, (None, 0.0))
+            write = now - seen >= self.every and (last is None or now - last >= self.every)
+            self._last[key] = (now if write else last, now)
             self._last.move_to_end(key)
             while len(self._last) > self.max_keys:
                 self._last.popitem(last=False)
-            return True
+            return write
+
+    def latest(self, key: str) -> Optional[float]:
+        """The latest activity noted for key, or None."""
+        with self._lock:
+            entry = self._last.get(key)
+        return None if entry is None else entry[1]
 
     def forget(self, key: str) -> None:
         with self._lock:

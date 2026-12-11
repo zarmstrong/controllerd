@@ -1,7 +1,8 @@
-"""Regressions from review rounds 1-2 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-3 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
+import dataclasses
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -155,3 +156,24 @@ def test_the_cold_app_has_the_same_server_error_page(settings):
     checker = readiness.Checker(lambda cancel: None, log=lambda line: None)
     app = web.create_cold_app(settings, checker)
     assert Exception in app.exception_handlers
+
+
+# r3#1: `seen` is written at most once a minute, and the idle timeout
+# counted only from the written value: a session could lapse up to a
+# minute early.
+def test_the_idle_timeout_counts_from_activity_not_yet_written(settings, monkeypatch):
+    from test_sessions import Clock, sign_in, signed_in
+
+    s = dataclasses.replace(settings, session_idle_timeout=300)
+    Users(Store(s.data_dir)).set_password("zach", PASSWORD)
+    app = web.create_app(s, start_scheduler=False)
+    clock = Clock(monkeypatch)
+    c = sign_in(app)
+    clock.advance(59)
+    assert signed_in(c)  # a page load 59 s in: too soon to be written
+    clock.advance(291)  # 350 s after sign-in, 291 s idle
+    assert signed_in(c)
+    rows = app.state.console.session_rows("zach", None)
+    assert rows and rows[0]["seen"] == int(clock.now)  # the list shows the latest activity too
+    clock.advance(300)  # now really idle for the whole timeout
+    assert not signed_in(c)
