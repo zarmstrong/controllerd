@@ -4,7 +4,9 @@ Every controllerd process runs as `python -m controllerd` with an
 environment built from scratch (nothing inherited): temporary data, compose
 and repo dirs, a git config of its own, the fake docker
 (tests/fakes/fake_docker.py) first on PATH, an invalid DOCKER_HOST, no
-credentials or proxies, and the network guard (guard/sitecustomize.py).
+credentials or proxies, and the site guard (guard/sitecustomize.py: the
+network guard, and the host seen as outside a container, so the suite gives
+the same results when it runs inside one; BARE_IN_CONTAINER=1 opts out).
 """
 
 from __future__ import annotations
@@ -34,6 +36,9 @@ class Sandbox:
         self.gitconfig = self.home / ".gitconfig"
         self.gitconfig.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
         self.data = self.tmp / "data"
+        # Stage 3b: the CLI refuses a missing data directory (created once at
+        # install, `install -d -m 700`).
+        self.data.mkdir(mode=0o700)
         self.compose = self.tmp / "compose"
         self.compose.mkdir()
         self.opt = self.tmp / "opt"

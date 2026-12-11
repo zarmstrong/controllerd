@@ -378,6 +378,55 @@ def _await_reap(proc: subprocess.Popen) -> None:
             time.sleep(0.05)
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+class _stops_unblocked:
+    """Around a Popen in a thread that blocked SIGTERM/SIGINT
+    (block_stop_signals): the child inherits the spawning thread's signal
+    mask, so a wrapper `docker` (a shell or Python script) would ignore the
+    cancel's SIGTERM until the SIGKILL after the grace. The stops are
+    unblocked for the fork and blocked again after; a stop arriving in
+    between goes to the main thread's handler as usual. The re-exec never
+    overlaps this: it happens only after the check thread has finished."""
+
+    def __enter__(self):
+        self._blocked = ()
+        if threading.current_thread() is threading.main_thread():
+            return self
+        try:
+            current = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            self._blocked = tuple(s for s in STOP_SIGNALS if s in current)
+            if self._blocked:
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, self._blocked)
+        except (AttributeError, OSError, ValueError):
+            self._blocked = ()
+        return self
+
+    def __exit__(self, *exc):
+        if self._blocked:
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK, self._blocked)
+            except (AttributeError, OSError, ValueError):
+                pass
+        return False
+
+
+def block_stop_signals() -> None:
+    """In a helper thread, at its start: SIGTERM/SIGINT are never delivered
+    to it. Python runs signal handlers on the main thread anyway, so this
+    changes nothing for them, except that the kernel no longer hands a stop
+    to this thread: once the main thread blocks them too (serve's re-exec,
+    cli._restart), a stop stays pending (seen there, or carried across the
+    exec) instead of being taken by a helper thread and lost with it."""
+    if threading.current_thread() is threading.main_thread():
+        return
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    except (AttributeError, OSError, ValueError):  # no pthread_sigmask (not POSIX)
+        pass
+
+
 class CancelToken:
     """Shared between a job and the commands it runs, so cancel() can stop them."""
 
@@ -388,14 +437,26 @@ class CancelToken:
         # (thread, proc) of each stop started by cancel(), for wait_stopped().
         self._stops: list = []
         self.grace = grace
+        self._requested = False  # request(): seen by check() at once
 
     @property
     def cancelled(self) -> bool:
-        return self._event.is_set()
+        return self._requested or self._event.is_set()
 
     def check(self) -> None:
-        if self._event.is_set():
+        if self._requested or self._event.is_set():
             raise Cancelled()
+
+    def request(self) -> None:
+        """Mark the token cancelled for check() and cancelled, at once and
+        signal-safely (one attribute store, no lock): a signal handler calls
+        this, then has cancel() (which takes locks and stops commands) run
+        on another thread. Code that checks in between sees the stop."""
+        self._requested = True
+
+    def wait(self, timeout: float) -> bool:
+        """Pause up to timeout seconds, ending at once on cancel(); True if cancelled."""
+        return self._event.wait(timeout)
 
     def attach(self, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -573,7 +634,7 @@ def run(
     try:
         # Signals are deferred until proc is set, so cleanup below always
         # knows the child; the try covers every instruction after Popen.
-        with _Starting():
+        with _Starting(), _stops_unblocked():
             try:
                 proc = subprocess.Popen(
                     list(cmd),
@@ -952,7 +1013,7 @@ def stream(
         cancel.check()
     proc: Optional[subprocess.Popen] = None
     try:
-        with _Starting():  # see run()
+        with _Starting(), _stops_unblocked():  # see run()
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=cwd,

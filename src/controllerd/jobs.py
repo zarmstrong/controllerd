@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import threading
 import time
@@ -50,7 +51,10 @@ class JobContext:
     def __init__(self, manager: "JobManager", job: Job) -> None:
         self.job = job
         self.cancel = CancelToken()
-        self._fh = open(manager.log_path(job.id), "a", buffering=1, errors="replace")
+        # logs/job-<id>.log, opened as every data file is (storage.open_file:
+        # no link, this user's; made 0600 if new).
+        fd = manager.store.open_log(manager.log_path(job.id).name, os.O_WRONLY | os.O_APPEND, create=True)
+        self._fh = os.fdopen(fd, "a", buffering=1, errors="replace")
         self._lock = threading.Lock()
 
     def log(self, line: str) -> None:
@@ -105,7 +109,9 @@ class JobManager:
         self.store.write("jobs.json", [j.to_dict() for j in jobs])
         for job in dropped:
             try:
-                self.log_path(job.id).unlink(missing_ok=True)
+                # Through the checked logs/ descriptor, never a link
+                # swapped in for logs/ (stage 3b).
+                self.store.remove_log(f"job-{job.id}.log")
             except OSError:
                 pass
 
@@ -220,11 +226,12 @@ class JobManager:
 
     def read_log(self, job_id: str, offset: int = 0) -> tuple:
         try:
-            with open(self.log_path(job_id), "rb") as fh:
-                fh.seek(offset)
-                data = fh.read()
+            fd = self.store.open_log(self.log_path(job_id).name, os.O_RDONLY)
         except FileNotFoundError:
             return "", offset
+        with os.fdopen(fd, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read()
         # Only hand out complete lines, so a stream never splits one.
         cut = data.rfind(b"\n") + 1
         return data[:cut].decode("utf-8", "replace"), offset + cut

@@ -104,7 +104,7 @@ class CliDispatch(SandboxTest):
 
     def test_pull(self):
         snapshot = json.loads((REPO / "tests" / "compat" / "fixtures" / "snapshot.json").read_text())
-        self.box.data.mkdir()
+        # The sandbox made it already (stage 3b: the CLI never creates it).
         (self.box.data / "snapshot.json").write_text(json.dumps(snapshot))
         res = self.box.run("pull", "db", "--changelog")
         self.assertOk(res)
@@ -237,7 +237,7 @@ class RunLock(SandboxTest):
 
     def test_actions_refuse_while_another_run_holds_the_lock(self):
         co = self.box.upstream()
-        self.box.data.mkdir()
+        # The sandbox made it already (stage 3b: the CLI never creates it).
         (self.box.data / "run.lock").touch()
         self.box.push("app/x.txt", "new\n")
         head = self.box.git(co, "rev-parse", "HEAD")
@@ -253,6 +253,42 @@ class RunLock(SandboxTest):
         self.assertEqual(self.box.docker_calls(), [])
         # Released: the same command goes through.
         self.assertOk(self.box.run("build", "stack", "--services", "app"))
+
+
+class StorageChecks(SandboxTest):
+    """Stage 3b on a bare interpreter: every command checks the data
+    directory first and refuses (exit 2, named) before writing anything;
+    outside a container nothing asks Docker."""
+
+    def listing(self):
+        import os
+
+        root = self.box.data
+        return {str(p.relative_to(root)): (os.lstat(p).st_mode, os.lstat(p).st_ino, os.lstat(p).st_mtime_ns)
+                for p in [root, *sorted(root.rglob("*"))]}
+
+    def test_unsafe_or_missing_data_directory_refuses_before_any_write(self):
+        import os
+
+        (self.box.data / "state.json").write_text("{}")
+        os.chmod(self.box.data, 0o770)
+        before = self.listing()
+        for args in (["status", "--no-fetch"], ["set-password", "--username", "x"], ["build", "stack"]):
+            with self.subTest(cmd=args[0]):
+                res = self.box.run(*args, input="")
+                self.assertOk(res, 2)
+                self.assertIn("group- or world-writable", res.stderr)
+        self.assertEqual(self.listing(), before)
+        os.chmod(self.box.data, 0o700)
+        os.symlink(self.box.data / "state.json", self.box.data / "users.json")
+        res = self.box.run("set-password", "--username", "x", input="")
+        self.assertOk(res, 2)
+        self.assertIn("users.json in the data directory is a symbolic link", res.stderr)
+        res = self.box.run("status", "--no-fetch", CONTROLLERD_DATA_DIR=str(self.box.tmp / "missing" / "data"))
+        self.assertOk(res, 2)
+        self.assertIn("install -d -m 700", res.stderr)
+        self.assertFalse((self.box.tmp / "missing").exists())
+        self.assertEqual(self.box.docker_calls(), [])
 
 
 if __name__ == "__main__":

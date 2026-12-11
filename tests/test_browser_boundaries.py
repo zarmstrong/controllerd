@@ -264,6 +264,41 @@ def test_healthz_touches_no_session_store_or_lock(enforce_app, monkeypatch):
     assert (status, body) == (200, "ok") and "set-cookie" not in hdrs
 
 
+@pytest.mark.parametrize("mode", ["enforce", "report"])
+@pytest.mark.parametrize("ready", [True, False])
+def test_readyz_is_exempt_with_any_or_no_host(settings, mode, ready):
+    """Stage 3b: GET /readyz is exempt exactly as GET /healthz: answered by
+    the boundary from the readiness flag alone, fixed bodies."""
+    async def inner(scope, receive, send):
+        raise AssertionError("GET /readyz went past the boundary")
+
+    lines = Lines()
+    lines.report = ReportLog(write=lines)
+    s = dataclasses.replace(settings, allowed_hosts=None, host_check_mode=mode)
+    app = boundary.BrowserBoundary(inner, settings=s, gate=boundary.BodyGate(), report=lines.report,
+                                   ready=lambda: ready)
+    for headers in ([], [(b"host", b"elsewhere.example")], [(b"host", b"a"), (b"host", b"b")], [(b"host", b"*bad*")],
+                    [(b"host", PUBLIC.encode()), (b"cookie", b"controllerd_session=garbage")]):
+        status, hdrs, body = run(call(app, "GET", "/readyz", headers, scheme="http"))
+        assert (status, body) == ((200, "ready") if ready else (503, "not ready"))
+        assert "set-cookie" not in hdrs and (ready or hdrs["retry-after"] == "5")
+    assert lines == []
+    # Not exempt: other methods on the path, and other spellings of it.
+    for method, path in (("HEAD", "/readyz"), ("POST", "/readyz"), ("GET", "/readyz/"), ("GET", "/Readyz")):
+        assert run(call(app, method, path, []))[0] == 400
+
+
+def test_readyz_touches_no_session_store_or_lock(enforce_app, monkeypatch):
+    def boom(*a, **kw):
+        raise AssertionError("readyz touched the store")
+
+    for name in ("read", "snapshot", "run_lock", "session_secret"):
+        monkeypatch.setattr(Store, name, boom)
+    status, hdrs, body = run(call(enforce_app, "GET", "/readyz",
+                                  [(b"cookie", b"controllerd_session=garbage")], scheme="http"))
+    assert (status, body) == (200, "ready") and "set-cookie" not in hdrs and hdrs["cache-control"] == "no-store"
+
+
 # -- a real server ---------------------------------------------------------------------------------
 
 def _raw(port, data: bytes, timeout=10.0) -> bytes:
@@ -310,6 +345,8 @@ def test_real_server_healthz_without_host_and_host_checks(real_server):
     port = real_server
     ok = _raw(port, b"GET /healthz HTTP/1.0\r\n\r\n")
     assert ok.startswith(b"HTTP/1.1 200 ") and ok.endswith(b"\r\n\r\nok")
+    ready = _raw(port, b"GET /readyz HTTP/1.0\r\n\r\n")  # stage 3b: exempt the same way
+    assert ready.startswith(b"HTTP/1.1 200 ") and ready.endswith(b"\r\n\r\nready")
     unlisted = _raw(port, b"GET /login HTTP/1.1\r\nHost: elsewhere.example\r\nConnection: close\r\n\r\n")
     assert unlisted.startswith(b"HTTP/1.1 400 ") and unlisted.endswith(b"Unknown host")
     twice = _raw(port, b"GET /login HTTP/1.1\r\nHost: controllerd.example\r\nHost: controllerd.example\r\n"
@@ -489,8 +526,10 @@ def test_mutating_routes_are_post_only(enforce_app):
     gets = {path for methods, path in routes if methods == ("GET",)}
     assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
                      "/api/summarize", "/api/settings", "/api/settings/models", "/api/jobs/{job_id}/cancel"}
-    assert gets == {"/healthz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}", "/api/jobs/{job_id}",
-                    "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
+    # /readyz: stage 3b's readiness route (every GET is answered by the
+    # boundary, Host-exempt like /healthz; other methods get 405 as there).
+    assert gets == {"/healthz", "/readyz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}",
+                    "/api/jobs/{job_id}", "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
     assert {path for methods, path in routes} == posts | gets  # no other methods anywhere
 
 
@@ -820,6 +859,9 @@ def test_app_js_sets_no_href_or_src_from_data():
 # -- login page text -------------------------------------------------------------------------------
 
 def test_login_page_is_generic(settings, tmp_path):
+    # A fresh install: an empty data directory. Stage 3b: it must exist
+    # (`install -d -m 700`); the console no longer creates a missing one.
+    (tmp_path / "fresh").mkdir(mode=0o700)
     app = create_app(dataclasses.replace(settings, data_dir=tmp_path / "fresh"), start_scheduler=False)
     with TestClient(app, base_url="http://testserver") as c:
         page = c.get("/login").text

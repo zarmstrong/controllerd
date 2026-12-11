@@ -234,4 +234,6 @@ def test_self_update_logs_are_capped(settings, tmp_path):
     for i in range(15):
         (settings.data_dir / "logs" / f"self-update-2026010{i:02d}.log").write_text("x")
     assert ops.build(ops.find("controllerd"))
-    assert len(list((settings.data_dir / "logs").glob("self-update-*.log"))) == ops_mod.SELF_UPDATE_LOGS - 1
+    # SELF_UPDATE_LOGS - 1 old ones kept, plus the new helper's, which the
+    # console now creates itself before the launch (stage 3b, review r1 #2).
+    assert len(list((settings.data_dir / "logs").glob("self-update-*.log"))) == ops_mod.SELF_UPDATE_LOGS

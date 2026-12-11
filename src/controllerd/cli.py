@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import json
 import os
 import signal
 import sys
+import threading
+import time
 from typing import Callable, List, Optional
 
-from . import __version__, engine, images, procs, notify, summary
+from . import __version__, engine, images, procs, notify, storage, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -416,42 +419,432 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
 GRACEFUL_SHUTDOWN = 15
 
 
-def console_server(config):
-    """A uvicorn server that starts the console's shutdown on the first signal."""
+def console_server(config, early: Optional["_EarlyStop"] = None):
+    """A uvicorn server that starts the console's shutdown on the first signal.
+
+    early: serve's provisional signal handlers, still installed while
+    server.run() sets up its event loop (uvicorn installs its own only in
+    serve(), Server.capture_signals). A stop they caught sets should_exit,
+    and uvicorn checks that only after its startup (lifespan startup, the
+    listening socket, "Uvicorn running"), so startup() here does nothing
+    then: the server never listens and run() returns.
+
+    request_restart(): cold mode's check passed (readiness.Checker, from
+    its thread): the server exits as on a stop (should_exit, a plain
+    attribute uvicorn's main loop polls) and serve re-execs itself, unless
+    a stop was requested (stop_signal: the signal uvicorn's handler got)."""
     import uvicorn
 
     class Server(uvicorn.Server):
+        restart_requested = False
+        stop_signal: Optional[int] = None
+        _signalled = False
+
+        def request_restart(self) -> None:
+            # Thread-safe: two attribute stores, restart first, so a signal
+            # handler that sees should_exit set by this sees why.
+            self.restart_requested = True
+            self.should_exit = True
+
+        async def startup(self, sockets=None) -> None:
+            # Runs inside capture_signals: uvicorn's handlers are in, and it
+            # restores (then re-raises into) whatever it replaced, i.e. the
+            # provisional ones, which from now on act as the previous handlers.
+            if early is not None:
+                early.handoff()
+            if self.should_exit:
+                # Stopped (or a restart requested) before the handoff: never
+                # listen. The lifespan never runs either, so the cold app's
+                # shutdown (stopping the check thread and its docker inspect)
+                # is done here, bounded, before uvicorn re-raises the stop.
+                checker = getattr(self.config.app.state, "checker", None)
+                if checker is not None:
+                    import asyncio
+
+                    await asyncio.to_thread(_stop_checker, checker, early.token if early is not None else None)
+                return
+            await super().startup(sockets=sockets)
+
         def handle_exit(self, sig, frame) -> None:
             # Uvicorn waits for open responses (log streams follow the running
             # job) before lifespan shutdown, so cancel the job right away. Runs
             # in signal context: only poke the watcher thread, take no locks.
-            self.config.app.state.console.request_shutdown()
-            if self.should_exit:
+            console = getattr(self.config.app.state, "console", None)  # none in cold mode
+            if console is not None:
+                console.request_shutdown()
+            self.stop_signal = sig  # a stop: serve never re-execs after it
+            if self.should_exit and (self._signalled or not self.restart_requested):
                 # A repeat would make uvicorn force-exit, skipping the lifespan
                 # shutdown that waits for a merge/switch to finish. Docker's
-                # SIGKILL after stop_grace_period remains the hard stop.
+                # SIGKILL after stop_grace_period remains the hard stop. (Also
+                # a stop the provisional handlers already caught.)
                 return
+            self._signalled = True
+            # The first signal, possibly after a restart request set
+            # should_exit: uvicorn records it (and re-raises it after run(),
+            # as on any stop) as the first one, which never force-exits,
+            # also if the check thread sets should_exit meanwhile.
+            self.should_exit = False
             super().handle_exit(sig, frame)
+            self.force_exit = False
 
     return Server(config)
 
 
-def cmd_serve(settings: Settings, store: Store, args) -> int:
+class _EarlyStop:
+    """serve's SIGTERM/SIGINT before uvicorn installs its own handlers: serve
+    waits for the first storage check (readiness.Checker; a docker inspect,
+    up to identity.TIMEOUT plus the kill grace, waited for at most
+    readiness.FIRST_CHECK_WAIT), does the writes it allows and builds the
+    console, then server.run() sets up its event loop. Without these, SIGTERM is lost when serve is PID 1 with no
+    init (the kernel drops signals PID 1 has no handler for) and kills the
+    process mid-check otherwise. A signal is recorded (`requested`), stops
+    the server once there is one (attach(): should_exit, before it listens)
+    and cancels `token` (the check's: its docker inspect is stopped, and a
+    wait for session.key.lock ends) from a watcher thread: the handler itself takes no locks, it only sets flags
+    and writes a byte to a pipe.
+
+    They stay installed through the handoff to uvicorn, which saves them as
+    the handlers to restore after run() and re-raises the signals it caught
+    into them. After handoff() a signal therefore gets exactly the previous
+    handlers' behaviour (they are put back and the signal raised again):
+    a SIGTERM while serving ends the process as it did before these
+    existed."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+    def __init__(self) -> None:
+        self.token = procs.CancelToken()
+        self.requested = False
+        self._previous: dict = {}
+        self._r = self._w = -1
+        self._thread: Optional[threading.Thread] = None
+        self._server = None
+        self._handed_off = False
+
+    def attach(self, server) -> None:
+        """The uvicorn server: a stop from now on also sets its should_exit."""
+        self._server = server
+
+    def handoff(self) -> None:
+        """uvicorn's handlers are installed (console_server's startup())."""
+        self._handed_off = True
+
+    def install(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return  # handlers can only be set there (a test calling serve off it)
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._w, False)
+        self._thread = threading.Thread(target=self._watch, args=(self._r,), name="serve-early-stop", daemon=True)
+        self._thread.start()
+        for sig in self.SIGNALS:
+            self._previous[sig] = signal.signal(sig, self._handle)
+
+    def _handle(self, signum, _frame) -> None:
+        if self._handed_off:
+            # uvicorn restored us after serving and re-raises what it caught
+            # (or a signal came after that): what the previous handler does.
+            # Recorded first: where that is to ignore it (PID 1 without an
+            # init), serve goes on, and must still know a stop came (no re-exec).
+            server = self._server
+            if server is not None:
+                server.stop_signal = signum
+            self._put_back()
+            signal.raise_signal(signum)
+            return
+        self.requested = True
+        # Seen by the startup's cancel checks at once, before the watcher
+        # thread below gets to run cancel() (which stops the docker inspect).
+        self.token.request()
+        server = self._server
+        if server is not None:
+            server.should_exit = True
+        if self._w >= 0:
+            try:
+                os.write(self._w, b"x")
+            except OSError:
+                pass
+
+    def _watch(self, r: int) -> None:
+        procs.block_stop_signals()  # stops go to the main thread (and survive a re-exec)
+        try:
+            got = os.read(r, 1)
+        except OSError:
+            return
+        if got:  # b"": restore() closed the pipe, no signal came
+            self.token.cancel()
+
+    def _put_back(self) -> None:
+        for sig, previous in self._previous.items():
+            signal.signal(sig, previous if previous is not None else signal.SIG_DFL)
+        self._previous = {}
+
+    def restore(self) -> None:
+        """The previous handlers back (once the server has run, or serve
+        stops); the pipe and its watcher closed. `requested` stays as it is."""
+        self._put_back()
+        if self._w >= 0:
+            os.close(self._w)  # the watcher reads the byte a signal wrote, or EOF
+            self._w = -1
+        if self._thread is not None:
+            self._thread.join(1.0)
+            self._thread = None
+        if self._r >= 0:
+            os.close(self._r)
+            self._r = -1
+
+
+# How long serve's early stop waits for its last log line to be written: a
+# stderr that doesn't drain (a full pipe, a stalled log driver) drops it.
+STOP_LOG_WAIT = 1.0
+
+
+def _stop_checker(checker, token: Optional[procs.CancelToken]) -> None:
+    """Stop the check thread and the docker inspect it may be running,
+    waited for at most procs.GRACE + 1 s. The thread is joined first: a
+    docker inspect it spawned just before the cancel is registered (and
+    stopped) only when that thread reaches cancel.attach(); waiting on the
+    token alone could return before then and leave the client running. Past
+    the bound serve goes on regardless (a bounded stop comes first; the
+    client is a read-only inspect that ends on its own)."""
+    checker.stop()
+    deadline = time.monotonic() + procs.GRACE + 1.0
+    checker.join(max(0.0, deadline - time.monotonic()))
+    if token is not None:
+        token.wait_stopped(deadline)
+
+
+def _stopped_before_start(checker, early: _EarlyStop) -> int:
+    """A stop requested before the server ran: the check thread is stopped
+    (its docker inspect cancelled, and waited for, bounded), nothing more
+    is written or built, and serve exits 0 without starting the server.
+    The last line goes through the check's log (a daemon writer behind a
+    bounded queue, after its earlier lines), never a synchronous write to
+    stderr, and is waited for at most STOP_LOG_WAIT: a stuck stderr can't
+    hold the exit."""
+    _stop_checker(checker, early.token)
+    try:
+        checker.log("controllerd: stopped before start (a stop was requested during the startup check)")
+    except Exception:  # noqa: BLE001 - logging never fails the stop
+        pass
+    flush = getattr(checker.log, "flush", None)
+    if flush is not None:
+        flush(STOP_LOG_WAIT)
+    return 0
+
+
+# How long the restart waits for its log line, and then for stdout/stderr,
+# to be written: a stderr that doesn't drain doesn't hold the restart.
+RESTART_FLUSH_WAIT = 1.0
+# serve's exit status when it can't re-exec itself: Docker's restart policy
+# starts it again (EX_TEMPFAIL, as for "Docker didn't answer").
+RESTART_FAILED = 75
+
+
+def _flush_streams(timeout: float) -> None:
+    """stdout and stderr flushed from a daemon thread, waited for at most
+    timeout: a thread stuck in a write is dropped by the exec anyway."""
+    def flush() -> None:
+        procs.block_stop_signals()
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001 - a closed or broken stream
+                pass
+
+    thread = threading.Thread(target=flush, name="restart-flush", daemon=True)
+    thread.start()
+    thread.join(timeout)
+
+
+def _restart(log, stopped: Callable[[], Optional[int]] = lambda: None, argv: Optional[List[str]] = None) -> int:
+    """Cold mode's check passed and the server has stopped with no stop
+    requested: exec this same command line (sys.orig_argv, run by
+    sys.executable). The same PID, a fresh interpreter, which starts the
+    normal way (or goes cold again). Every descriptor controllerd opens is
+    close-on-exec (Python's default, O_CLOEXEC in storage.py); the
+    listening socket is closed by uvicorn's shutdown.
+
+    A stop still wins here: SIGTERM/SIGINT are recorded from now on, then
+    blocked just before the exec. One recorded, or pending once blocked,
+    means no exec: the previous handlers are put back and the signal raised
+    again, ending the process as that stop would have. One arriving after
+    that last look stays pending across the exec (the blocked mask and
+    pending signals survive it), and the new process's serve takes it as a
+    stop before start (it unblocks them once its own handlers are in). If
+    the exec itself fails, the reason is logged and serve exits
+    RESTART_FAILED (Docker's restart policy starts it again)."""
+    from .readiness import RESTART_LINE
+
+    signals = _EarlyStop.SIGNALS
+    main = threading.current_thread() is threading.main_thread()
+    stops: List[int] = []
+    previous: dict = {}
+    blocked = False
+    failure: Optional[OSError] = None
+
+    def record(signum, _frame) -> None:
+        stops.append(signum)  # no locks in a handler: a list append
+
+    flush = getattr(log, "flush", None)
+    try:
+        if main:
+            for sig in signals:
+                previous[sig] = signal.signal(sig, record)
+        # A stop the previous (serve's provisional) handlers took just before
+        # these were in: recorded there (stopped()), it is one here too.
+        earlier = stopped()
+        if earlier is not None:
+            stops.append(earlier)
+        # Everything logged so far reaches stderr first (bounded), then the
+        # restart line, unless a stop came meanwhile.
+        if flush is not None:
+            flush(RESTART_FLUSH_WAIT)
+        _flush_streams(RESTART_FLUSH_WAIT)
+        if not stops:
+            try:
+                log(RESTART_LINE)
+            except Exception:  # noqa: BLE001 - logging never stops the restart
+                pass
+            if flush is not None:
+                flush(RESTART_FLUSH_WAIT)
+        pending: set = set()
+        if main:
+            signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+            blocked = True
+            pending = set(signal.sigpending()) & set(signals)
+        if not stops and not pending:
+            try:
+                os.execv(sys.executable, list(sys.orig_argv) if argv is None else argv)
+            except OSError as exc:  # not found, not executable, E2BIG...
+                failure = exc
+    finally:
+        # Reached only when the exec didn't happen. A stop pending while
+        # blocked is delivered to record() as they are unblocked.
+        if blocked:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, signals)
+        for sig, handler in previous.items():
+            signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+    if stops:
+        signal.raise_signal(stops[0])  # the previous handler: SIGTERM ends the process, SIGINT raises
+        return 0  # ignored (PID 1 without a handler): serve ends as on main
+    reason = errno.errorcode.get(failure.errno, type(failure).__name__) if failure is not None else "unknown"
+    try:
+        log(f"controllerd: the restart failed ({reason}): exiting so that Docker starts the console again")
+    except Exception:  # noqa: BLE001 - logging never fails the exit
+        pass
+    if flush is not None:
+        flush(RESTART_FLUSH_WAIT)
+    # Straight out: a flush thread stuck in a write holds its stream's lock,
+    # which interpreter shutdown would wait for forever.
+    _hard_exit(RESTART_FAILED)
+    return RESTART_FAILED  # reached only where _hard_exit is replaced (tests)
+
+
+_hard_exit = os._exit
+
+
+def cmd_serve(settings: Settings, store: Optional[Store], args) -> int:
+    """store: unused (None): serve checks and opens the data directory
+    itself (readiness.py). The first check runs on the check thread, waited
+    for at most readiness.FIRST_CHECK_WAIT. Passed: the writes it allows
+    and the console are done here, before the server listens, and the
+    console serves as it always did. Failed, too slow, or the writes
+    failed: cold mode (web.create_cold_app: /healthz 200, everything else
+    503, nothing built or written), whose check thread retries; once a
+    check passes, the server stops and serve re-execs itself (_restart),
+    unless a stop was requested."""
     import uvicorn
 
-    from .web import create_app
+    from . import readiness
+    from .web import create_app, create_cold_app
 
     problems = settings.serve_problems()
     if problems:
         raise ConfigError("; ".join(problems))
-    app = create_app(settings)
-    app.state.console.install_shutdown_watcher()
-    config = uvicorn.Config(
-        app, host=args.host, port=args.port, proxy_headers=False, access_log=False,
-        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN,
-    )
-    console_server(config).run()
+    # Provisional SIGTERM/SIGINT handlers for the first storage check, the
+    # writes and the handoff, until uvicorn's own are installed inside
+    # server.run(); they are put back once it returns.
+    early = _EarlyStop()
+    early.install()
+    if threading.current_thread() is threading.main_thread():
+        # A stop that arrived during a restart's exec (_restart blocked
+        # them) is pending: delivered now, to the handlers above.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, _EarlyStop.SIGNALS)
+    checker = readiness.Checker(lambda cancel: readiness.check_storage(settings, cancel), token=early.token)
+    server = None
+    try:
+        checker.start()
+        wait = readiness.first_check_wait(getattr(args, "first_check_wait", None))
+        first = checker.first(wait, stopped=lambda: early.requested)
+        if early.requested:
+            return _stopped_before_start(checker, early)
+        app, retry = None, readiness.RETRY_FIRST
+        if first is not None and first.passed:
+            # The writes and the console, here on the main thread, before
+            # the server listens: nothing can interleave with them.
+            try:
+                app = create_app(settings, opened=readiness.open_storage(settings, first.value, early.token),
+                                 cancel=early.token)
+            except procs.Cancelled:
+                return _stopped_before_start(checker, early)
+            except Exception as exc:  # noqa: BLE001 - cold mode, retried
+                checker.failed(readiness.failure_reason(exc))
+                # The read-only check would pass again at once: wait the
+                # longest before the restart that tries these writes again.
+                retry = readiness.RETRY_MAX
+        if early.requested:
+            return _stopped_before_start(checker, early)
+        cold = app is None
+        if cold:
+            app = create_cold_app(settings, checker)
+        else:
+            checker.started()
+            app.state.console.install_shutdown_watcher()
+        config = uvicorn.Config(
+            app, host=args.host, port=args.port, proxy_headers=False, access_log=False,
+            timeout_graceful_shutdown=GRACEFUL_SHUTDOWN,
+        )
+        server = console_server(config, early)
+        early.attach(server)  # a stop from now on also keeps the server from listening
+        if cold:
+            def on_pass() -> bool:
+                if readiness.restart_would_loop(checker.passed_in):
+                    # The restarted process would time out on the same check
+                    # and restart again: not this pass; keep checking (a
+                    # faster one restarts) and say why.
+                    checker.log(f"controllerd: the storage check passed but took {checker.passed_in:.0f} s, more "
+                                f"than a restarted console waits for it ({readiness.FIRST_CHECK_WAIT_MAX:.0f} s at "
+                                "most): still not ready, checking again")
+                    return False
+                server.request_restart()
+                return True
+
+            checker.go_cold(on_pass, retry)
+        if not early.requested:
+            server.run()
+    finally:
+        # Kept through the restart: put back before _restart installs its
+        # own, a stop in between would meet the previous disposition, which
+        # for PID 1 without an init ignores it, unrecorded (then re-exec).
+        if not _restart_pending(server, early):
+            early.restore()
+    if early.requested:  # arrived before uvicorn's handlers were in
+        return _stopped_before_start(checker, early)
+    # Explicit, although uvicorn re-raised any stop it caught (normally
+    # ending the process above): after a stop, never an exec.
+    if _restart_pending(server, early):
+        try:
+            return _restart(checker.log, stopped=lambda: server.stop_signal,
+                            argv=readiness.restart_argv(list(sys.orig_argv), checker.passed_in))
+        finally:
+            early.restore()
     return 0
+
+
+def _restart_pending(server, early: "_EarlyStop") -> bool:
+    return (server is not None and server.restart_requested and server.stop_signal is None
+            and not early.requested)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,21 +923,77 @@ def _config_error(exc: ConfigError) -> int:
     return 2
 
 
+def _storage_error(exc: storage.StorageError) -> int:
+    """75: the data directory's mount couldn't be verified now (Docker
+    didn't answer; try again later). 2: it, or an entry in it, refuses to
+    be used (named, with the fix)."""
+    print(f"controllerd: {exc}", file=sys.stderr, flush=True)
+    return 75 if isinstance(exc, storage.Unverified) else 2
+
+
+# Added by serve's own re-exec only (readiness.restart_argv): how long the
+# restarted process waits for its first storage check. Taken off before
+# parsing, so the CLI's parser (a frozen contract) doesn't change.
+FIRST_CHECK_WAIT_ARG = "--first-check-wait="
+
+
+def _take_first_check_wait(argv: List[str]):
+    """argv without serve's re-exec argument, and its value (None if absent
+    or not a number)."""
+    if "serve" not in argv:
+        return argv, None
+    value = None
+    kept = []
+    for item in argv:
+        if item.startswith(FIRST_CHECK_WAIT_ARG):
+            try:
+                value = float(item[len(FIRST_CHECK_WAIT_ARG):])
+            except ValueError:
+                value = None
+            continue
+        kept.append(item)
+    return kept, value
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    argv, first_check_wait = _take_first_check_wait(list(sys.argv[1:] if argv is None else argv))
     args = build_parser().parse_args(argv)
+    args.first_check_wait = first_check_wait
     try:
         settings = Settings.from_env()
     except ConfigError as exc:
         return _config_error(exc)
-    store = Store(settings.data_dir)
-    if args.cmd != "serve":  # uvicorn installs its own handlers
-        signal.signal(signal.SIGTERM, _on_sigterm)
-        signal.signal(signal.SIGHUP, _on_sigterm)
-        signal.signal(signal.SIGINT, _on_sigint)
+    if args.cmd == "serve":
+        # uvicorn installs its own handlers; serve checks the data directory
+        # itself, answering 503 until it passes (readiness.py).
+        try:
+            return cmd_serve(settings, None, args)
+        except ConfigError as exc:
+            return _config_error(exc)
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGHUP, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigint)
     try:
+        # Before anything is written (stage 3b): the data directory exists,
+        # is this user's and private, its entries are safe, and in a
+        # container it is on a persistent mount (storage.py).
+        try:
+            checked = storage.preflight_checked(settings)
+        except storage.StorageError as exc:
+            return _storage_error(exc)
+        data_dir = checked.path
+        # The resolved directory for everything from now on (Store, the
+        # settings' readers, the self-update helper's CONTROLLERD_DATA_DIR):
+        # a configured link retargeted later can't split the state.
+        settings.data_dir = data_dir
+        # Gone or replaced since the check (another directory there now):
+        # refused, never recreated or used.
+        store = Store(data_dir, create=False, ident=checked.ident)
         return args.fn(settings, store, args)
     except ConfigError as exc:
         return _config_error(exc)
+    except storage.StorageError as exc:  # an entry refused when it was opened
+        return _storage_error(exc)
     except Busy as exc:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import FakeDocker, commit, git
+from conftest import CHILD_PYTHONPATH, FakeDocker, commit, git
 
 from controllerd import engine, notify
 from controllerd.dockerignore import DockerIgnore
@@ -37,8 +37,8 @@ settings = Settings.from_env()
 Users(Store(settings.data_dir)).set_password("zach", "a long enough test password")
 orig = web.create_app
 
-def create_app(s):
-    app = orig(s)
+def create_app(s, **kw):
+    app = orig(s, **kw)
     console = app.state.console
     def fn(ctx):
         procs.stream(["sh", "-c", f"echo $$ > {PIDFILE}; exec sleep 120"], ctx.log, cancel=ctx.cancel)
@@ -70,7 +70,7 @@ sys.exit(cli.main(["serve", "--host", "127.0.0.1", "--port", str(PORT)]))
 
 def test_serve_sigterm_cancels_job_with_open_stream(tmp_path):
     pidfile, flag = tmp_path / "pid", tmp_path / "stream-open"
-    env = {**os.environ, "PYTHONPATH": SRC, "CONTROLLERD_DATA_DIR": str(tmp_path / "data"),
+    env = {**os.environ, "PYTHONPATH": CHILD_PYTHONPATH, "CONTROLLERD_DATA_DIR": str(tmp_path / "data"),
            "CONTROLLERD_CHECK_INTERVAL": "0", "CONTROLLERD_COOKIE_SECURE": "0",
            "CONTROLLERD_ALLOWED_HOSTS": '["127.0.0.1:18731"]'}  # the Host urllib sends below
     proc = subprocess.Popen([sys.executable, "-c", SERVE_SCRIPT, str(pidfile), "18731", str(flag)], env=env,

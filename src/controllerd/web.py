@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, hashgate, images, notify, settings_page, summary
+from . import __version__, engine, hashgate, images, notify, readiness, settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
@@ -103,12 +103,15 @@ def clocktime(ts: Optional[float]) -> str:
 class Console:
     """Everything the routes share."""
 
-    def __init__(self, settings: Settings, ops_factory=None, proxy_trust: Optional[ProxyTrust] = None) -> None:
+    def __init__(self, settings: Settings, ops_factory=None, proxy_trust: Optional[ProxyTrust] = None,
+                 store: Optional[Store] = None) -> None:
         self.settings = settings
         # Who a login comes from (CONTROLLERD_TRUSTED_PROXIES): the raw peer,
         # or the X-Real-IP of a trusted proxy.
         self.proxy = proxy_trust or ProxyTrust(settings)
-        self.store = Store(settings.data_dir)
+        # store: the checked data directory's (serve: readiness.open_storage,
+        # before the server listens); default: a Store of settings.data_dir.
+        self.store = store if store is not None else Store(settings.data_dir)
         self.users = Users(self.store)
         self.jobs = JobManager(self.store)
         # Sign-in limits (auth.py): 5 attempts per client key, 10 per
@@ -374,13 +377,63 @@ def asset_version() -> str:
     return digest.hexdigest()[:12]
 
 
+def create_cold_app(settings: Settings, checker: readiness.Checker,
+                    report_log: Optional[ReportLog] = None) -> FastAPI:
+    """serve's cold mode (readiness.py): the data directory couldn't be
+    used at startup, so nothing is built and nothing written there (no
+    Store, session key, users, jobs or scheduler). GET /healthz answers 200
+    and GET /readyz 503 (the boundary), every other request 503 with
+    Retry-After (readiness.ColdGate) before any session decoding. checker
+    is the check thread already running (serve's); the lifespan's shutdown
+    stops it (its docker inspect cancelled, joined at most
+    readiness.JOIN_WAIT). Once a check passes, serve restarts itself
+    (cli.cmd_serve)."""
+    report = report_log or ReportLog()
+    gate = BodyGate()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        checker.stop()
+        # Off the event loop: the join and the flushes wait (bounded).
+        await asyncio.to_thread(checker.join)
+        await asyncio.to_thread(report.flush)
+        flush = getattr(checker.log, "flush", None)
+        if flush is not None:
+            await asyncio.to_thread(flush)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.checker = checker
+    app.state.body_gate = gate
+    app.state.report_log = report
+    app.add_middleware(readiness.ColdGate)
+    app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report, ready=lambda: False)
+    app.add_middleware(SecurityHeaders)
+    return app
+
+
 def create_app(settings: Optional[Settings] = None, ops_factory=None, start_scheduler: bool = True,
-               report_log: Optional[ReportLog] = None, proxy_trust: Optional[ProxyTrust] = None) -> FastAPI:
+               report_log: Optional[ReportLog] = None, proxy_trust: Optional[ProxyTrust] = None,
+               opened: Optional[readiness.Opened] = None, cancel: Optional[CancelToken] = None) -> FastAPI:
+    """The console, built now (serve: before the server listens, so no
+    request or shutdown can interleave with it), ready from its first
+    request. opened: the data directory serve already checked and wrote
+    (readiness.open_storage: its Store and session key); default: checked
+    and opened here, synchronously (raises storage.StorageError, Busy or,
+    once cancel is cancelled, procs.Cancelled, with the console unbuilt).
+    A console that can't use its data directory is serve's cold mode
+    instead (create_cold_app)."""
     settings = settings or Settings.from_env()
     problems = settings.serve_problems()
     if problems:
         raise ConfigError("; ".join(problems))
-    console = Console(settings, ops_factory, proxy_trust)
+    if opened is None:
+        token = cancel or CancelToken()
+        opened = readiness.open_storage(settings, readiness.check_storage(settings, token), token)
+    settings.apply_saved()  # the Settings page's values (from_env applied them already)
+    if cancel is not None:
+        cancel.check()  # a stop during that read: no console (its JobManager writes jobs.json)
+    console = Console(settings, ops_factory, proxy_trust, store=opened.store)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
@@ -395,7 +448,6 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # old app.css would render the new markup unstyled.
     templates.env.globals["asset_version"] = asset_version()
     templates.env.globals["labels"] = engine.STATE_LABELS
-    settings.apply_saved()  # the Settings page's values (from_env applied them already)
 
     report = report_log or ReportLog()
     gate = BodyGate()
@@ -418,7 +470,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     app.state.report_log = report
     app.add_middleware(
         SessionMiddleware,
-        secret_key=console.store.session_secret(),
+        secret_key=opened.secret,
         session_cookie="controllerd_session",
         max_age=settings.session_max_age,
         same_site="strict",
@@ -480,6 +532,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     @app.get("/healthz")
     def healthz():
         return PlainTextResponse("ok")
+
+    @app.get("/readyz")
+    def readyz():
+        # The boundary answers every GET /readyz (Host-exempt, like
+        # /healthz; "ready" in a console built at startup); this route makes
+        # the path's other methods answer as /healthz's do (405).
+        return PlainTextResponse("ready")
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():

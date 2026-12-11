@@ -182,7 +182,30 @@ docstrings.
    variable set only in the console's process environment did not reach
    compose's interpolation (`QUAL_PROCESS_ONLY=unset`) while the one named in
    `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` did; the others untouched.
-10. `teardown_scope` (always, last): after the teardown nothing with the run's
+10. `storage_readiness` (issue #12 stage 3b): console containers from the
+   run's console image (`docker run`, run-labelled, the fixture network and
+   the console's `.env`): with a data directory in the container's own
+   filesystem, `/healthz` 200 (with and without Host), `/readyz` 503, pages
+   503 with `Retry-After` and no cookie, the log names the mount, nothing is
+   written there, and Docker shows it `unhealthy` (the image's `HEALTHCHECK`
+   checks `/readyz`); with its data directory on a bind mount but Docker
+   unreachable (`DOCKER_HOST` names a socket in a bind-mounted scratch
+   directory where nothing listens), the same 503s and nothing written; then
+   a unix-socket forwarder to the daemon starts there (Docker coming back) and
+   within 120 s `/readyz` is 200 after the console re-exec'd itself (the
+   container's `StartedAt`, `RestartCount` and PID unchanged, the restart
+   line logged once), `set-password` works and a sign-in reaches the
+   dashboard. Last, the fixture console's own `data/` is set to the
+   owner's legacy modes (locks and logs `0644`, `logs/` `0755`, no
+   `cancelled-helpers/`) and the console recreated: ready, every entry's
+   inode and mode and `session.key` unchanged (`jobs.json` aside, which every
+   start rewrites, `0600`), the earlier session still signed in.
+   "New console launches new helper" is `self_update_helper`: the console
+   built from the revision launches its helper from that same image, whose
+   `controllerd build` runs the new storage check (identity role helper, by
+   runtime ID and the `/opt` bind) before it builds; a refusal there leaves
+   no "Built and restarted" in the helper's log and fails that scenario.
+11. `teardown_scope` (always, last): after the teardown nothing with the run's
    labels (or a helper, or an image the run recorded) remains as of the
    check, and every resource that predates the run still exists.
 

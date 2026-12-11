@@ -2070,7 +2070,7 @@ def test_results_file_is_created_exclusively(tmp_path):
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
     assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "proxy_trust", "status",
-                     "update_service", "self_update_helper", "compose_target_env"]
+                     "update_service", "self_update_helper", "compose_target_env", "storage_readiness"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
     # Stage 2b: right after browser_boundaries, needing only a healthy
@@ -2084,6 +2084,10 @@ def test_registry_is_ordered_documented_and_validated():
     target_env = next(s for s in scenarios.REGISTRY if s.name == "compose_target_env")
     assert target_env.requires == ("status", "update_service")
     assert names.index("compose_target_env") > names.index("self_update_helper")
+    # Stage 3b: last; it recreates the console (legacy modes) and needs a
+    # signed-in session to check it survives.
+    storage = next(s for s in scenarios.REGISTRY if s.name == "storage_readiness")
+    assert storage.requires == ("health", "bootstrap_login") and names[-1] == "storage_readiness"
     reg = []
 
     def a(c):
@@ -2287,3 +2291,173 @@ def test_proxy_trust_restores_the_console_env_after_a_failure(tmp_path, monkeypa
     assert f"CONTROLLERD_TRUSTED_PROXIES='[\"{selector}\"]'".encode() in seen[0]
     assert seen[-1] == original
     assert not any(a[1:2] == ["run"] for a in d.calls)  # no probe was started
+
+
+# -- stage 3b: storage_readiness's helpers ---------------------------------------------------------
+
+def test_tree_state_sees_writes_chmods_replacements_and_new_entries(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir(mode=0o700)
+    (root / "run.lock").write_text("")
+    (root / "jobs.json").write_text("[]")
+    (root / "logs").mkdir()
+    before = scenarios.tree_state(root, skip=("jobs.json",))
+    assert set(before) == {".", "run.lock", "logs"}
+    (root / "jobs.json").write_text("[1]")  # skipped
+    assert scenarios.tree_changes(before, scenarios.tree_state(root, skip=("jobs.json",))) == []
+    os.chmod(root / "run.lock", stat.S_IMODE(os.stat(root / "run.lock").st_mode) ^ 0o040)
+    (root / "logs" / "new.log").write_text("x")
+    assert scenarios.tree_changes(before, scenarios.tree_state(root, skip=("jobs.json",))) == [
+        "logs", "logs/new.log", "run.lock"]
+    os.symlink("/nonexistent", root / "link")  # links are listed, never followed
+    assert "link" in scenarios.tree_state(root)
+
+
+def test_unix_forwarder_relays_and_stops_cleanly(tmp_path, monkeypatch):
+    import socket
+
+    from qualkit.sockfwd import UnixForwarder
+
+    monkeypatch.chdir(tmp_path)  # relative socket names: the temp path is too long for AF_UNIX
+    target = "daemon.sock"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(target)
+    server.listen(4)
+
+    def echo():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                while True:
+                    data = conn.recv(4096)
+                    if not data:
+                        break
+                    conn.sendall(data.upper())
+
+    threading.Thread(target=echo, daemon=True).start()
+    path = "fwd.sock"
+    fwd = UnixForwarder(path, target).start()
+    try:
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        for word in (b"ping", b"again"):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(5)
+                c.connect(path)
+                c.sendall(word)
+                c.shutdown(socket.SHUT_WR)
+                assert c.recv(4096) == word.upper()
+        held = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        held.settimeout(5)
+        held.connect(path)  # left open: stop() must cut it
+        end = time.monotonic() + 5
+        while fwd.accepted < 3:
+            assert time.monotonic() < end, "the forwarder did not accept the third connection"
+            time.sleep(0.02)
+    finally:
+        fwd.stop()
+        server.close()
+    assert fwd.accepted == 3 and fwd.alive() == 0 and not os.path.exists(path)
+    assert held.recv(10) == b""
+    held.close()
+
+
+def test_unix_forwarder_without_a_daemon_closes_the_connection(tmp_path, monkeypatch):
+    import socket
+
+    from qualkit.sockfwd import UnixForwarder
+
+    monkeypatch.chdir(tmp_path)
+    path = "fwd.sock"
+    fwd = UnixForwarder(path, "nothing.sock", connect_timeout=1).start()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(5)
+            c.connect(path)
+            assert c.recv(10) == b""
+    finally:
+        fwd.stop()
+    assert fwd.alive() == 0
+
+
+def test_readiness_probes_against_the_real_console(settings, monkeypatch):
+    """expect_not_ready/expect_ready against a real uvicorn serving the
+    console in a cold outage, then a console started normally (stage 3b:
+    recovery re-execs (owner decision): the cold process itself never turns
+    ready, its restarted self starts normally)."""
+    import dataclasses
+
+    import uvicorn
+
+    from controllerd import readiness, storage
+    from controllerd.web import create_app, create_cold_app
+
+    s = dataclasses.replace(settings, allowed_hosts=[scenarios.HOST_HEADER])
+
+    def check(cancel):
+        raise storage.Unverified("could not verify the data directory's mount: test; try again when Docker answers")
+
+    def serving(app):
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, proxy_headers=False, access_log=False,
+                                               log_level="warning", timeout_graceful_shutdown=5))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        end = time.monotonic() + 20
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < end
+            time.sleep(0.02)
+        return server, thread, server.servers[0].sockets[0].getsockname()[1]
+
+    checker = readiness.Checker(check, log=lambda line: None)
+    checker.start()
+    assert checker.first(10) == readiness.First(False)
+    server, thread, port = serving(create_cold_app(s, checker))
+    try:
+        assert "/readyz 503" in scenarios.expect_not_ready("127.0.0.1", port, "cold")
+        with pytest.raises(errors.ScenarioFailed):
+            scenarios.expect_ready("127.0.0.1", port, "cold")
+    finally:
+        server.should_exit = True
+        thread.join(15)
+    assert not thread.is_alive()
+    server, thread, port = serving(create_app(s, start_scheduler=False))
+    try:
+        assert scenarios.expect_ready("127.0.0.1", port, "warm") == "warm ready"
+        with pytest.raises(errors.ScenarioFailed):
+            scenarios.expect_not_ready("127.0.0.1", port, "warm")
+    finally:
+        server.should_exit = True
+        thread.join(15)
+    assert not thread.is_alive()
+
+
+def test_restart_line_matches_the_consoles():
+    from controllerd import readiness
+
+    assert scenarios.RESTART_LINE == readiness.RESTART_LINE
+
+
+def test_run_state_and_its_changes():
+    info = {"Id": "c" * 64, "RestartCount": 0,
+            "State": {"Status": "running", "Running": True, "StartedAt": "2026-12-10T10:00:00.1Z",
+                      "FinishedAt": "0001-01-01T00:00:00Z", "ExitCode": 0, "Pid": 4242, "Health": {"x": 1}}}
+    state = scenarios.run_state(info)
+    assert state == {"Status": "running", "Running": True, "StartedAt": "2026-12-10T10:00:00.1Z",
+                     "FinishedAt": "0001-01-01T00:00:00Z", "ExitCode": 0, "Pid": 4242, "RestartCount": 0}
+    assert scenarios.run_state_changes(state, dict(state)) == []  # re-exec'd in place
+    restarted = scenarios.run_state({**info, "RestartCount": 1,
+                                     "State": {**info["State"], "StartedAt": "2026-12-10T10:01:00Z", "Pid": 5000}})
+    assert scenarios.run_state_changes(state, restarted) == [
+        "Pid: 4242 -> 5000", "RestartCount: 0 -> 1",
+        "StartedAt: '2026-12-10T10:00:00.1Z' -> '2026-12-10T10:01:00Z'"]
+    assert scenarios.run_state_changes(state, scenarios.run_state({})) != []  # a failed inspect: not "unchanged"
+
+
+def test_count_lines():
+    line = scenarios.RESTART_LINE
+    logs = f"INFO: x\n{line}\nINFO: Started server process [1]\n"
+    assert scenarios.count_lines(logs, line) == 1
+    assert scenarios.count_lines(logs + line + "\n", line) == 2
+    assert scenarios.count_lines("", line) == 0

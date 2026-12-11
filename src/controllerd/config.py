@@ -165,10 +165,17 @@ def _read_settings_text(path: Path) -> str:
     """The file's text, strictly: FileNotFoundError if there is none; any
     other OSError, a special file (never blocked on) or bytes that aren't
     UTF-8 raise too, so a damaged file is never half-read."""
-    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    # Never through a link, and only this user's file that nobody else can
+    # write (storage.check_stat, as every data file; stage 3b): otherwise
+    # it is "broken" (an OSError here).
+    from .storage import FILE, check_stat
+
+    fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise ValueError("not a regular file")
+        check_stat(st, f"{SETTINGS_FILE} in the data directory", FILE)
         os.set_blocking(fd, True)
         with os.fdopen(fd, "rb") as fh:
             fd = -1

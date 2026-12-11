@@ -1,17 +1,26 @@
-"""On-disk state shared by the CLI and the web console (data_dir)."""
+"""On-disk state shared by the CLI and the web console (data_dir).
+
+Every entry point checks the directory first (storage.preflight, or
+serve's startup) and builds a Store only once it passed. Each file is
+checked again as it is opened (storage.open_file: no links, this user's,
+not group- or world-writable), so a swap after the check is refused too.
+"""
 
 from __future__ import annotations
 
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import json
 import os
-import secrets
+import stat
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, Tuple
+
+from . import storage
 
 
 class Busy(Exception):
@@ -19,71 +28,237 @@ class Busy(Exception):
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    """Replace path with text (a temp file in the same directory, renamed
+    over it). The directory must exist; what path holds now must be a
+    regular file of this user's (storage.replaceable), never a link."""
+    path = Path(path)
+    storage.replaceable(path, f"{path.name} in the data directory")
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".")
     try:
-        with os.fdopen(fd, "w") as fh:
+        os.fchmod(fd, mode)
+        # A chmod some filesystems report as done but ignore (CIFS without
+        # Unix extensions): never write a file looser than asked.
+        got = stat.S_IMODE(os.fstat(fd).st_mode)
+        if got != mode:
+            raise storage.StorageError(f"{path.name} in the data directory would be mode {got:04o}, not "
+                                       f"{mode:04o} (the filesystem ignored chmod)")
+        fh = os.fdopen(fd, "w")
+        fd = -1  # fh owns (and closes) it now
+        with fh:
             fh.write(text)
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
+        if fd >= 0:  # failed before fh owned it: never leak the descriptor
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
 
 
+@contextlib.contextmanager
+def _flock_at(path: str, label: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
+    """Store._flock's lock (path: the lock file), without a Store."""
+    fd = storage.open_file(path, os.O_RDWR, label, create=True)
+    try:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EACCES):
+                    raise
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise Busy("another controllerd run is in progress") from None
+                if cancel is not None:
+                    cancel.check()
+                pause = 0.25 if deadline is None else max(0.0, min(0.25, deadline - time.monotonic()))
+                wait = getattr(cancel, "wait", None)
+                if wait is not None:
+                    wait(pause)  # a cancel ends the pause at once (checked above next round)
+                else:
+                    time.sleep(pause)
+        if cancel is not None and cancel.cancelled:
+            # Cancelled while waiting, and the holder let go before the next
+            # try: the lock is ours, but the caller must not go on (shutdown
+            # began). Released (here, and by the close below) as the wait would.
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            cancel.check()
+        yield
+    finally:
+        os.close(fd)
+
+
+KEY_LOCK_BUSY = "session.key.lock is held by another process; the session key can't be created yet"
+
+
+@contextlib.contextmanager
+def session_key_lock(data_dir, timeout: Optional[float] = None, cancel=None) -> Iterator[None]:
+    """session.key.lock in data_dir, held (no Store, so nothing else is
+    created: serve's startup takes it before storage.prepare() writes
+    anything). Opening it creates the file only when it is missing, and
+    then nobody holds it. Past timeout: StorageError (KEY_LOCK_BUSY);
+    cancel ends the wait with procs.Cancelled, also when the lock was got
+    after the cancel (released again, the body never runs)."""
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_flock_at(os.path.join(os.fspath(data_dir), "session.key.lock"),
+                                         "session.key.lock in the data directory", timeout, cancel))
+        except Busy:
+            raise storage.StorageError(KEY_LOCK_BUSY) from None
+        yield
+
+
 class Store:
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, create: bool = True, ident: Tuple[int, int] = (0, 0)) -> None:
         self.dir = Path(data_dir)
         self.logs = self.dir / "logs"
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self.logs.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(PermissionError):
-            os.chmod(self.dir, 0o700)
+        # The entry points refuse a missing data directory before a Store
+        # exists (storage.preflight), and build theirs with create=False: a
+        # directory gone since the check (renamed during a restore) is
+        # refused, never recreated empty. A Store built directly (tests,
+        # tools) still gets the last component, never its parents (stage 3b).
+        if not create:
+            # lstat, not isdir: the checked (resolved) path replaced since by
+            # a link, or by a directory that isn't this user's private one,
+            # is refused, never followed (stage 3b). Whoever can replace it
+            # controls its parent; this narrows the window to the open below.
+            try:
+                st = os.lstat(self.dir)
+            except FileNotFoundError:
+                raise storage.StorageError(storage.missing_message(str(self.dir))) from None
+            storage.check_stat(st, f"the data directory {self.dir}", storage.DIR)
+            if ident != (0, 0) and (st.st_dev, st.st_ino) != ident:
+                raise storage.StorageError(f"the data directory {self.dir} was replaced since it was checked "
+                                           "(another directory is there now)")
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise storage.StorageError(f"the data directory {self.dir} is no longer private "
+                                           f"(mode {stat.S_IMODE(st.st_mode):04o}) since it was checked")
+        else:
+            try:
+                os.mkdir(self.dir, storage.DIR_MODE)
+                os.chmod(self.dir, storage.DIR_MODE)
+            except FileExistsError:
+                pass
+            except FileNotFoundError:
+                raise storage.StorageError(storage.missing_message(str(self.dir))) from None
+        os.close(storage.ensure_dir(self.dir, "logs", "logs/ in the data directory"))
+
+    def _path(self, name: str) -> str:
+        return os.path.join(str(self.dir), name)
+
+    @staticmethod
+    def _label(name: str) -> str:
+        return f"{name} in the data directory"
 
     # -- locks --------------------------------------------------------------
-    @contextlib.contextmanager
-    def _flock(self, name: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
+    def _flock(self, name: str, timeout: Optional[float], cancel=None):
         """timeout None = wait forever, 0 = fail at once. cancel (a CancelToken)
-        ends the wait with Cancelled."""
-        fh = open(self.dir / name, "a+")
-        try:
-            deadline = None if timeout is None else time.monotonic() + timeout
-            while True:
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EAGAIN, errno.EACCES):
-                        raise
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise Busy("another controllerd run is in progress") from None
-                    if cancel is not None:
-                        cancel.check()
-                    time.sleep(0.25)
-            yield
-        finally:
-            fh.close()
+        ends the wait with Cancelled. The lock file is opened in place (made
+        0600 if missing), never replaced or removed."""
+        return _flock_at(self._path(name), self._label(name), timeout, cancel)
 
     def lock(self, name: str, timeout: Optional[float] = None, cancel=None):
         """A named cross-process lock (waits by default; cancel ends the wait)."""
         return self._flock(f"{name}.lock", timeout, cancel)
 
+    # -- logs --------------------------------------------------------------------
+    def open_log(self, name: str, flags: int, create: bool = False) -> int:
+        """A descriptor of logs/<name> (checked as every entry; made 0600 if
+        create and missing). FileNotFoundError if missing and not created."""
+        dfd = storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+        try:
+            return storage.open_file(os.path.basename(name), flags, f"logs/{os.path.basename(name)} in the data directory",
+                                     create=create, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
+    def open_logs(self) -> int:
+        """The checked descriptor of logs/ (made if missing; never through a
+        link, this user's and private, as every entry). The caller closes it."""
+        return storage.ensure_dir(self.dir, "logs", "logs/ in the data directory")
+
+    def remove_log(self, name: str) -> None:
+        """Remove logs/<name> if it is a regular file, through the checked
+        logs/ descriptor (open_logs): a logs/ replaced by a link is refused,
+        and nothing is removed through it; anything but a regular file under
+        that name is left alone."""
+        dfd = self.open_logs()
+        try:
+            name = os.path.basename(name)
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISREG(st.st_mode):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
+    def create_log(self, name: str, dir_fd: Optional[int] = None) -> None:
+        """Create logs/<name> empty, mode 0600 whatever the umask, exclusively:
+        FileExistsError if the name holds anything (a file, a link), which is
+        left as it is. dir_fd: logs/ as already opened (open_logs), so the
+        file lands in the directory the caller checked and listed."""
+        dfd = self.open_logs() if dir_fd is None else dir_fd
+        try:
+            name = os.path.basename(name)
+            os.close(storage.create_file(name, f"logs/{name} in the data directory", dfd))
+        finally:
+            if dir_fd is None:
+                os.close(dfd)
+
+    @staticmethod
+    def prune_logs(dir_fd: int, pattern: str, keep: int) -> None:
+        """Remove all but the last `keep` names (sorted) matching pattern in
+        dir_fd (logs/ as opened by open_logs): only regular files, looked at
+        and unlinked relative to dir_fd, never through a link (anything else
+        under such a name is left alone, though it still counts)."""
+        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern))
+        for name in names[:max(0, len(names) - keep)]:
+            try:
+                st = os.lstat(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=dir_fd)
+
     # -- self-update helpers -----------------------------------------------------
     def cancel_helper(self, name: str) -> None:
         """Mark a self-update helper as called off (see helper_cancelled)."""
-        path = self.dir / "cancelled-helpers"
-        path.mkdir(parents=True, exist_ok=True)
-        (path / os.path.basename(name)).touch()
+        dfd = storage.ensure_dir(self.dir, "cancelled-helpers", "cancelled-helpers/ in the data directory")
+        try:
+            marker = os.path.basename(name)
+            fd = storage.open_file(marker, os.O_WRONLY, f"cancelled-helpers/{marker} in the data directory",
+                                   create=True, dir_fd=dfd)
+            os.close(fd)
+        finally:
+            os.close(dfd)
 
     def helper_cancelled(self, name: str) -> bool:
         """Whether the console called this helper off (checked, and the
         marker cleared, once the helper holds the run lock)."""
-        path = self.dir / "cancelled-helpers" / os.path.basename(name)
-        if path.exists():
-            path.unlink(missing_ok=True)
+        label = "cancelled-helpers/ in the data directory"
+        try:
+            dfd = storage.open_dir(self._path("cancelled-helpers"), label)
+        except FileNotFoundError:
+            return False  # never one called off (a legacy directory has none)
+        try:
+            marker = os.path.basename(name)
+            try:
+                st = os.lstat(marker, dir_fd=dfd)
+            except FileNotFoundError:
+                return False
+            storage.check_stat(st, f"cancelled-helpers/{marker} in the data directory", storage.FILE)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(marker, dir_fd=dfd)
             return True
-        return False
+        finally:
+            os.close(dfd)
 
     def run_lock(self, timeout: Optional[float] = 0):
         """Serializes every git/compose operation across the CLI and the console."""
@@ -92,10 +267,14 @@ class Store:
     # -- JSON documents -------------------------------------------------------
     def _read(self, name: str, default: Any) -> Any:
         try:
-            return json.loads((self.dir / name).read_text())
+            fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
         except FileNotFoundError:
             return default
-        except json.JSONDecodeError:
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read()
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:  # not JSON (or not UTF-8): as if missing
             return default
 
     def _write(self, name: str, data: Any) -> None:
@@ -165,11 +344,29 @@ class Store:
         return self.read("snapshot.json", None)
 
     # -- secrets ---------------------------------------------------------------
-    def session_secret(self) -> str:
-        path = self.dir / "session.key"
-        with self._flock("session.key.lock", None):
-            if path.exists():
-                return path.read_text().strip()
-            key = secrets.token_urlsafe(48)
-            atomic_write(path, key + "\n")
+    def session_secret(self, timeout: Optional[float] = None, cancel=None) -> str:
+        """The session signing key. An existing session.key is used as it is
+        (never replaced or regenerated), and refused (StorageError, with the
+        repair) when it is a link, not this user's, unreadable or shorter
+        than storage.SESSION_KEY_MIN characters. Only a missing one is
+        generated, created exclusively (storage.create_session_key). An
+        existing key is read without the lock (it is never replaced), so a
+        refused one writes nothing, not even session.key.lock.
+
+        timeout/cancel bound the wait for session.key.lock (serve's startup:
+        readiness.KEY_LOCK_WAIT and its cancel token): another process
+        holding it past timeout refuses with StorageError (nothing written;
+        serve runs cold and restarts once its check passes again), a cancel
+        raises procs.Cancelled."""
+        key = storage.read_session_key(self.dir)
+        if key is not None:
             return key
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(self._flock("session.key.lock", timeout, cancel))
+            except Busy:
+                raise storage.StorageError(KEY_LOCK_BUSY) from None
+            key = storage.read_session_key(self.dir)
+            if key is not None:
+                return key
+            return storage.create_session_key(self.dir)
