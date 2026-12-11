@@ -292,6 +292,11 @@ class Console:
             # Not counted as built: the helper builds once this job is over.
             started = handoff[0] == "console rebuild started"
             summary += "; console rebuild " + ("started in the background (see its log)" if started else "not started")
+        stopped = getattr(ops, "stopped", "")
+        if stopped:
+            # A recheck refusal stopped the run (review round 5): where, and
+            # what was rebuilt before it.
+            summary += ". " + stopped
         ok = all(r in ("built", "pulled; nothing to rebuild", "console rebuild started") for _, r in results)
         return JobResult(ok, summary)
 

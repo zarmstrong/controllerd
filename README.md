@@ -975,7 +975,14 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   and `env_file` entries are relative to the project's working directory
   (the first file's directory); in an included file, to its include
   entry's project directory (`project_directory`, else the directory of
-  the entry's first path). Each entry's effective project directory is
+  the entry's first path). Paths and project directories are lexical, as
+  Compose computes them (`..` drops the element before it; no symlink is
+  resolved): a file reached through a link and through its real path is
+  two files to Compose, each with its own relative includes, and both are
+  followed (an include path that a link makes another one has its target
+  recorded beside it). Includes that come back to a file on their own
+  include chain are Compose's "include cycle detected" error, so they
+  can't be verified. Each entry's effective project directory is
   recorded, and so is the `.env` there that an entry without `env_file`
   reads (whether it exists or not: creating it is a selection change);
   `env_file: /dev/null` is skipped, and a named env file that is missing
@@ -1004,8 +1011,11 @@ target as not verifiable), naming the file, the line and the construct:
 keys in the include section, a top-level `<<` merge key, block scalars,
 several documents (`---` after content, `...`), tabs, unknown or repeated
 keys, nested lists, values that continue on the next line, plain values
-YAML doesn't read as strings (quote them), a line less indented than the
-first key. Write the include list in block style with literal paths.
+YAML doesn't read as strings (as compose-go's go.yaml.in/yaml/v4 v4.0.0
+resolves them: `null`, `~`, `true`/`false`, numbers such as `1`, `1.5`,
+`1e3`, `0x1F`, `0o17`, `.inf`, `.nan`, and dates such as `2026-01-02`:
+quote them; `1.yml`, `2026/compose.yml` or `yes` are strings and need no
+quotes), a line less indented than the first key. Write the include list in block style with literal paths.
 An include of a remote reference (a `path` containing `://`, or starting
 with `git@` or `oci:`) can't be verified either, naming the file and the
 entry: controllerd doesn't fetch it, and an unchanged git ref or OCI tag can
@@ -1026,8 +1036,12 @@ include list, or the env-file set (say, a `.env` created in the project
 directory). `controllerd adopt --show` lists the differences.
 
 **Checked again before Compose acts.** The comparison runs first in every
-check and action, before any git change, and again, read fresh, right
-before each of an action's Compose steps: before the no-cache `build` (for
+check and action, before any git change; again, read fresh, right after
+each git step that moves a checkout (an update's fast-forward, a switch,
+the fast-forward after a switch, whether or not anything is rebuilt
+afterwards: an included file or override outside every service's build
+inputs changes the selection too); and again right before each of an
+action's Compose steps: before the no-cache `build` (for
 services with build secrets) and again before the `docker compose up
 --build` that follows it, or before that `up --build` alone, of a build,
 update or switch; before the `docker compose pull` of a pull and again
@@ -1038,14 +1052,17 @@ after it, right before the helper's log is created and the helper started
 switch's merge, or anything during a long pull or build, can change the
 selection (an `include:` entry or override file added, `COMPOSE_FILE`
 changed in a tracked file); then that step refuses, naming the
-differences: the git change was already applied and stays (so do images
-already pulled or built without the cache), but no container was
-recreated, no build record changes, and the job (or the CLI) reports a
+differences and what it means for that repo: its git change was already
+applied and stays (so do images already pulled or built without the
+cache), but nothing was built or started for it (or no container was
+recreated), no build record changes, and the job (or the CLI) reports a
 failure as for any failed build. From then on the run is blocked, as if
-its first check had found the mismatch: an update all's remaining repos
-are refused before any fetch or merge (a deferred self-update too), no
-after-action refresh saves the snapshot, and the console's banner shows
-the mismatch once the job ends. Review it with `controllerd adopt --show`,
+its first check had found the mismatch: an update all (or the CLI's
+`update`) stops there, its remaining repos not fetched, merged or built (a
+deferred self-update isn't handed off either), and its summary says where
+it stopped and which repos were rebuilt before; no after-action refresh
+saves the snapshot, and the console's banner shows the mismatch once the
+job ends. Review it with `controllerd adopt --show`,
 adopt it, then build. Each recheck costs one more read of the target
 (about 5 s: `docker info`, the compose config reads, the files).
 
@@ -1125,9 +1142,12 @@ the run lock, which then runs as usual.
 `target-binding.json` and no `instance.json`, holds build records or a
 snapshot from before this stage, runs `CONTROLLERD_COMPOSE_ENV_MODE=inherit`
 without `CONTROLLERD_COMPOSE_FILES`, and the target checks an update runs
-pass against a local daemon, the first check or action that holds the run
-lock adopts the target as it is (`how: auto-legacy`), logs one line and
-goes on as matched. Never at startup, never by `serve`'s readiness check,
+pass against a local daemon (the live labels of the project's
+Compose-managed containers, for every service `docker compose config`
+reports; no repo is discovered or read for them, so a check whose
+adoption fails is blocked having run no git command), the first check or
+action that holds the run lock adopts the target as it is (`how:
+auto-legacy`), logs one line and goes on as matched. Never at startup, never by `serve`'s readiness check,
 `tools/owner-audit.py` or `adopt --show`. Anything else stays unbound until
 `controllerd adopt`.
 

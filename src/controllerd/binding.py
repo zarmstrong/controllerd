@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -197,6 +198,18 @@ def _entry(path: str) -> dict:
     return {"path": canonical(path), "kind": "remote" if _remote(path) else kind_of(path)}
 
 
+def _lexical_entry(path: str) -> dict:
+    """An include path or project directory as Compose computes it (lexical:
+    filepath.Join/Abs, no link followed; review round 5), with what it is
+    and, when a link makes it another one, its canonical path ("real"):
+    recorded facts, never used to resolve or deduplicate."""
+    out = {"path": path, "kind": kind_of(path)}
+    real = os.path.realpath(path)
+    if real != path:
+        out["real"] = real
+    return out
+
+
 def _parse_bool(value: str) -> Optional[bool]:
     """Go's strconv.ParseBool (how compose-go reads COMPOSE_DISABLE_ENV_FILE,
     cli/options.go WithEnvFiles); None for anything else (Compose fails)."""
@@ -234,7 +247,7 @@ def _expand_user(path: str, home: str) -> str:
 # its top-level `include:` section. It reads a strict subset of YAML for
 # certain, and refuses (naming the line and the construct) everything else,
 # so that what it returns is exactly what compose-go's YAML decoder
-# (yaml.v3) would hand loadIncludeConfig (loader/include.go).
+# (go.yaml.in/yaml/v4 v4.0.0) would hand loadIncludeConfig (loader/include.go).
 #
 # The document: an optional leading `---`, then a block mapping whose keys
 # sit at the indentation of the first content line (the root may be
@@ -255,7 +268,8 @@ def _expand_user(path: str, home: str) -> str:
 # anchors, aliases, tags, merge keys, complex keys, block scalars, flow
 # mappings, nested lists, escapes in double quotes, values that continue on
 # the next line, tabs, unknown or repeated keys, and plain values YAML
-# doesn't read as strings (null, booleans, numbers: quote them).
+# doesn't read as strings (null, booleans, numbers, timestamps: quote them;
+# _resolves_non_string).
 
 class _Refuse(Exception):
     """read_includes: a construct the reader doesn't follow for certain."""
@@ -268,7 +282,7 @@ class _Row(NamedTuple):
 
 
 INCLUDE_KEYS = ("path", "env_file", "project_directory")
-# Line breaks yaml.v3 reads besides LF (and CRLF): a line this reader would
+# Line breaks the YAML decoder reads besides LF (and CRLF): a line this reader would
 # take as one could be two there.
 _ODD_BREAKS = {"\r": "a carriage return", "\x85": "a NEL character (U+0085)",
                " ": "a line separator (U+2028)", " ": "a paragraph separator (U+2029)"}
@@ -279,10 +293,226 @@ _INDICATORS = {
     ":": "a value starting with :", ",": "an empty value", "#": "an empty value", "%": "a directive (%)",
     "@": "a reserved indicator (@)", "`": "a reserved indicator (`)", "<": "a value starting with <",
 }
-# Plain scalars yaml.v3 doesn't decode as strings (null, booleans in either
-# YAML version, numbers, infinities): loadIncludeConfig would get no string.
-_NOT_STRING = re.compile(r"~|null|Null|NULL|true|True|TRUE|false|False|FALSE|y|Y|yes|Yes|YES|n|N|no|No|NO"
-                         r"|on|On|ON|off|Off|OFF|[-+]?\.?[0-9].*|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+# -- which plain scalars YAML decodes as something other than a string -------------------
+#
+# compose-go v2.17.0 decodes with go.yaml.in/yaml/v4 v4.0.0; an untagged
+# plain scalar gets the tag resolve() (internal/libyaml/resolver.go) gives
+# it, and only a !!str one reaches loadIncludeConfig as a string (anything
+# else makes Compose fail or read another path: refused, review round 5).
+# _resolves_non_string ports resolve("", in) for plain scalars:
+#
+#     hint := byte('N')
+#     if in != "" { hint = resolveTable[in[0]] }
+#     if hint != 0 && tag != strTag && tag != binaryTag {
+#         if item, ok := resolveMap[in]; ok { return item.tag, item.value }
+#         switch hint {
+#         case 'M':
+#             // We've already checked the map above.
+#         case '.':
+#             floatv, err := strconv.ParseFloat(in, 64)
+#             if err == nil { return floatTag, floatv }
+#         case 'D', 'S':
+#             if tag == "" || tag == timestampTag {
+#                 t, ok := parseTimestamp(in)
+#                 if ok { return timestampTag, t }
+#             }
+#             plain := strings.ReplaceAll(in, "_", "")
+#             intv, err := strconv.ParseInt(plain, 0, 64)
+#             if err == nil { ... return intTag, ... }
+#             uintv, err := strconv.ParseUint(strings.TrimPrefix(plain, "+"), 0, 64)
+#             if err == nil { return intTag, uintv }
+#             if yamlStyleFloat.MatchString(plain) {
+#                 floatv, err := strconv.ParseFloat(plain, 64)
+#                 if err == nil { return floatTag, floatv }
+#             }
+#         }
+#     }
+#     return strTag, in
+#
+# resolveTable: '+' '-' -> 'S'; digits -> 'D'; "yYnNtTfFoO~<" -> 'M'; '.' -> '.'.
+# resolveMap: true/True/TRUE, false/False/FALSE, ""/~/null/Null/NULL,
+# .nan/.NaN/.NAN, [+-].inf/.Inf/.INF, -0, -0.0, << (YAML 1.1's yes/no/on/off
+# are strings here).
+
+_RESOLVE_MAP = frozenset({
+    "true", "True", "TRUE", "false", "False", "FALSE", "", "~", "null", "Null", "NULL",
+    ".nan", ".NaN", ".NAN", ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf", "-.Inf", "-.INF",
+    "-0", "-0.0", "<<",
+})
+_YAML_STYLE_FLOAT = re.compile(r"[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?")
+# strconv.ParseFloat's decimal syntax for a value starting with '.' (readFloat:
+# underscores anywhere in the digits, checked by underscoreOK afterwards; a
+# second '.' or anything else ends the number: a syntax error).
+_DOT_FLOAT = re.compile(r"\.[0-9_]*(?:[eE][-+]?[0-9][0-9_]*)?")
+_TIMESTAMP_LAYOUTS = ("2006-1-2T15:4:5.999999999Z07:00", "2006-1-2t15:4:5.999999999Z07:00",
+                      "2006-1-2 15:4:5.999999999", "2006-1-2")
+
+
+def _go_underscore_ok(s: str) -> bool:
+    """strconv.underscoreOK: underscores only between digits (or a base
+    prefix and a digit)."""
+    saw, i = "^", 0
+    if s[:1] in ("+", "-"):
+        s = s[1:]
+    hexa = False
+    if len(s) >= 2 and s[0] == "0" and s[1].lower() in "box":
+        i, saw, hexa = 2, "0", s[1].lower() == "x"
+    while i < len(s):
+        c = s[i]
+        if "0" <= c <= "9" or (hexa and "a" <= c.lower() <= "f"):
+            saw = "0"
+        elif c == "_":
+            if saw != "0":
+                return False
+            saw = "_"
+        elif saw == "_":
+            return False
+        else:
+            saw = "!"
+        i += 1
+    return saw != "_"
+
+
+def _go_parse_uint(s: str) -> Optional[int]:
+    """strconv.ParseUint(s, 0, 64) for s without underscores: the value, or
+    None on a syntax or range error."""
+    if not s:
+        return None
+    base = 10
+    if s[0] == "0":
+        if len(s) >= 3 and s[1].lower() in "box":
+            base, s = {"b": 2, "o": 8, "x": 16}[s[1].lower()], s[2:]
+        else:
+            base, s = 8, s[1:]
+    n = 0
+    for c in s:
+        if "0" <= c <= "9":
+            d = ord(c) - ord("0")
+        elif "a" <= c.lower() <= "z":
+            d = ord(c.lower()) - ord("a") + 10
+        else:
+            return None
+        if d >= base:
+            return None
+        n = n * base + d
+    return n if n < 1 << 64 else None
+
+
+def _go_parse_int(s: str) -> bool:
+    """strconv.ParseInt(s, 0, 64) succeeds (s without underscores)."""
+    if not s:
+        return False
+    neg = s[0] == "-"
+    if s[0] in "+-":
+        s = s[1:]
+    n = _go_parse_uint(s)
+    if n is None:
+        return False
+    return n <= 1 << 63 if neg else n < 1 << 63
+
+
+def _go_getnum(s: str, fixed: bool) -> Tuple[Optional[int], str]:
+    """time.getnum: one or two leading digits (two when fixed)."""
+    if not s[:1].isdigit() or not s[:1].isascii():
+        return None, s
+    if not (s[1:2].isdigit() and s[1:2].isascii()):
+        return (None, s) if fixed else (int(s[0]), s[1:])
+    return int(s[:2]), s[2:]
+
+
+def _go_time_parse(layout: str, value: str) -> bool:
+    """time.Parse(layout, value) succeeds, for the four layouts
+    parseTimestamp tries (their elements only: 2006, 1, 2, 15, 4, 5,
+    .999999999, Z07:00 and literal text)."""
+    year = month = day = 0
+    chunks = re.findall(r"2006|\.999999999|Z07:00|15|[1245]|[^21549.Z]+|.", layout)
+    for chunk in chunks:
+        if chunk == "2006":
+            if len(value) < 4 or not value[:4].isdigit() or not value[:4].isascii():
+                return False
+            year, value = int(value[:4]), value[4:]
+        elif chunk in ("1", "2", "15", "4", "5"):
+            n, value = _go_getnum(value, False)
+            if n is None:
+                return False
+            limit = {"1": (1, 12), "2": (0, 99), "15": (0, 23), "4": (0, 59), "5": (0, 59)}[chunk]
+            if not limit[0] <= n <= limit[1]:
+                return False
+            if chunk == "1":
+                month = n
+            elif chunk == "2":
+                day = n
+        elif chunk == ".999999999":
+            # Optional: a ',' or '.' and any number of digits (the first
+            # one required), else omitted.
+            if len(value) >= 2 and value[0] in ",." and "0" <= value[1] <= "9":
+                i = 1
+                while i < len(value) and "0" <= value[i] <= "9":
+                    i += 1
+                value = value[i:]
+        elif chunk == "Z07:00":
+            if value[:1] == "Z":
+                value = value[1:]
+                continue
+            if len(value) < 6 or value[3] != ":" or value[0] not in "+-":
+                return False
+            hh, _ = _go_getnum(value[1:3], True)
+            mm, _ = _go_getnum(value[4:6], True)
+            if hh is None or mm is None or hh > 24 or mm > 60:
+                return False
+            value = value[6:]
+        else:  # literal text (time.skip: a space matches one or more)
+            for ch in chunk:
+                if ch == " ":
+                    if value and value[0] != " ":
+                        return False
+                    value = value.lstrip(" ")
+                elif not value or value[0] != ch:
+                    return False
+                else:
+                    value = value[1:]
+    if value:
+        return False
+    days = [31, 29 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 28, 31, 30, 31, 30, 31, 31,
+            30, 31, 30, 31][month - 1]
+    return 1 <= day <= days
+
+
+def _go_parse_timestamp(s: str) -> bool:
+    """yaml's parseTimestamp: four digits, a '-', then one of the layouts."""
+    i = 0
+    while i < len(s) and "0" <= s[i] <= "9":
+        i += 1
+    if i != 4 or i == len(s) or s[i] != "-":
+        return False
+    return any(_go_time_parse(layout, s) for layout in _TIMESTAMP_LAYOUTS)
+
+
+def _finite(text: str) -> bool:
+    """strconv.ParseFloat's err == nil for syntactically valid decimal text:
+    only an overflow (±Inf, ErrRange) fails."""
+    return not math.isinf(float(text))
+
+
+def _resolves_non_string(value: str) -> bool:
+    """yaml/v4's resolve("", value) gives a tag other than !!str for this
+    plain scalar (see the port above)."""
+    if value in _RESOLVE_MAP:
+        return True
+    hint = value[:1]
+    if hint == ".":
+        return (bool(_DOT_FLOAT.fullmatch(value)) and any("0" <= c <= "9" for c in value.split("e")[0].split("E")[0])
+                and _go_underscore_ok(value) and _finite(value.replace("_", "")))
+    if hint and (hint in "+-" or "0" <= hint <= "9"):
+        if _go_parse_timestamp(value):
+            return True
+        plain = value.replace("_", "")
+        if _go_parse_int(plain):
+            return True
+        if _go_parse_uint(plain[1:] if plain.startswith("+") else plain) is not None:
+            return True
+        return bool(_YAML_STYLE_FLOAT.fullmatch(plain)) and _finite(plain)
+    return False
 
 
 def _is_item(text: str) -> bool:
@@ -366,7 +596,7 @@ def _checked(value: str, plain: bool, no: int) -> str:
         raise _Refuse(f"line {no}: interpolation ($) in {value!r}")
     if not value:
         raise _Refuse(f"line {no}: an empty value")
-    if plain and _NOT_STRING.fullmatch(value):
+    if plain and _resolves_non_string(value):
         raise _Refuse(f"line {no}: {value!r} isn't read as a string by YAML (quote it)")
     return value
 
@@ -704,51 +934,67 @@ def _include_entry(item: Dict[str, List[str]], project: str) -> Tuple[dict, List
                 raise BindingError(f"the include of {item['path'][0]} names the env file {f}, which is {kind}: "
                                    "Compose fails on it, so the target can't be verified")
             env.append(_entry(f))
-    recorded = {"path": [_entry(p) for p in paths], "project_directory": None if pd is None else _entry(pd),
-                "env_file": env}
+    # The paths and project directory as Compose computes them (lexical),
+    # their canonical path beside them when a link makes it another one
+    # (_lexical_entry; review round 5). A remote one can't reach here
+    # (include_closure refuses it first).
+    recorded = {"path": [_lexical_entry(p) for p in paths],
+                "project_directory": None if pd is None else _lexical_entry(pd), "env_file": env}
     local = [p for p in paths if not _remote(p)] if pd is not None else []
     return recorded, local, pd
 
 
 def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Dict[str, Any]:
-    """canonical file -> {"project_directory": the directory its relative
-    include paths resolve against, "include": its entries resolved
+    """file -> {"project_directory": the directory its relative include
+    paths resolve against, "include": its entries resolved
     (_include_entry)}, for the top-level files (top, absolute as Compose
     names them) and, recursively, every included file that exists (at most
     MAX_DEPTH levels and MAX_FILES files: past that, BindingError). An
     include of a remote reference (git, OCI) is a BindingError naming the
     file and the entry.
 
+    Files and project directories are lexical, as compose-go v2.17.0
+    computes them (filepath.Join / Abs / Dir, no EvalSymlinks:
+    loader/include.go, loader.go localResourceLoader): with /alias/p a
+    link to /real/p, /alias/p/child.yml's `../extra.yml` is
+    /alias/extra.yml and /real/p/child.yml's is /real/extra.yml, two files
+    Compose loads. Canonical paths are only recorded beside them
+    (_lexical_entry), never used to resolve or deduplicate (review round
+    5: they were, and the second context was skipped).
+
     working_dir: the main project's working directory (Compose's
     GetWorkingDir: the first file's directory by default); every top-level
     file's includes resolve against it, whichever directory the file is in
     (loader.go loadYamlModel loads every config file with the one
     config.WorkingDir). An included file's includes resolve against its
-    entry's project directory. A file met again with the same project
-    directory is read once; with another one, it is read again (its key
-    then names that directory). An include section read_includes refuses
-    makes the inputs uncomputable (BindingError naming the file)."""
+    entry's project directory. Followed depth first, in the order written,
+    as Compose loads them. A file met again with the same project
+    directory (the lexical pair) is read once; with another one, it is
+    read again (its key then names that directory).
+
+    An include cycle is Compose's error (includer.checkCycle: an entry's
+    first path, as loaded, equal to a file on the include stack of the file
+    declaring it, its top-level file first; compared as strings, so
+    lexically): BindingError, as for an include section read_includes
+    refuses (naming the file)."""
     if working_dir is None:
         working_dir = _dir(top[0]) if top else "."
     out: Dict[str, Any] = {}
-    todo = [(path, working_dir, 0) for path in top]
-    while todo:
-        path, project, depth = todo.pop(0)
-        if _remote(path) or kind_of(path) != "file":
-            continue
-        real, real_project = os.path.realpath(path), os.path.realpath(project)
-        key = real
-        if key in out and out[key]["project_directory"] != real_project:
-            key = f"{real} (project directory {real_project})"
-        if key in out:
-            continue
+    seen = set()  # (file, project directory), lexical
+
+    def visit(path: str, project: str, depth: int, stack: Tuple[str, ...]) -> None:
+        if _remote(path) or kind_of(path) != "file" or (path, project) in seen:
+            return
+        seen.add((path, project))
         if len(out) >= MAX_FILES:
             raise BindingError(f"the compose files include more than {MAX_FILES} files; controllerd can't follow them")
+        key = path if path not in out else f"{path} (project directory {project})"
+        entries: List[dict] = []
+        out[key] = {"project_directory": project, "include": entries}
         how, found = read_includes(_read_text(path))
         if how == "refuse":
             raise BindingError(f"controllerd can't tell what {path} includes ({found}), so the target can't be "
                                f"verified; {SUPPORTED_INCLUDE}")
-        entries = []
         for item in found or []:
             remote = [p for p in item["path"] if _remote(p)]
             if remote:
@@ -760,12 +1006,22 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
                                    "include a local copy instead")
             recorded, local, pd = _include_entry(item, project)
             entries.append(recorded)
+            if not local:
+                continue
+            if local[0] in stack:
+                chain = " includes ".join(stack[stack.index(local[0]):] + (local[0],))
+                raise BindingError(f"the compose files include each other in a cycle ({chain}): Compose fails on "
+                                   "it (include cycle detected), so the target can't be verified")
+            if depth + 1 > MAX_DEPTH:
+                raise BindingError(f"the compose files nest includes deeper than {MAX_DEPTH} levels; "
+                                   "controllerd can't follow them")
             for p in local:
-                if depth + 1 > MAX_DEPTH:
-                    raise BindingError(f"the compose files nest includes deeper than {MAX_DEPTH} levels; "
-                                       "controllerd can't follow them")
-                todo.append((p, pd, depth + 1))
-        out[key] = {"project_directory": real_project, "include": entries}
+                # loadYamlFile: each file of the entry goes on the include
+                # stack of the file declaring it.
+                visit(p, pd, depth + 1, stack + (p,))
+
+    for path in top:
+        visit(path, working_dir, 0, (path,))
     return out
 
 
@@ -1000,9 +1256,11 @@ def _list_of(v: Any, ok: Callable[[Any], bool]) -> bool:
 
 
 def _path_entry(e: Any) -> bool:
-    """_entry's shape: {"path": str, "kind": str}, maybe "default"/"implicit": bool."""
+    """_entry's shape: {"path": str, "kind": str}, maybe "default"/"implicit":
+    bool; _lexical_entry's maybe "real": str."""
     return (isinstance(e, dict) and _str(e.get("path")) and _str(e.get("kind"))
-            and all(isinstance(e[k], bool) for k in ("default", "implicit") if k in e))
+            and all(isinstance(e[k], bool) for k in ("default", "implicit") if k in e)
+            and ("real" not in e or _str(e["real"])))
 
 
 def _include_item(item: Any) -> bool:
@@ -1414,7 +1672,10 @@ def apply(store, p: Plan) -> dict:
 
 
 def _describe_entry(e: Any) -> str:
-    return f"{e.get('path')} [{e.get('kind')}]" if isinstance(e, dict) else str(e)
+    if not isinstance(e, dict):
+        return str(e)
+    real = f" (-> {e['real']})" if isinstance(e.get("real"), str) else ""
+    return f"{e.get('path')}{real} [{e.get('kind')}]"
 
 
 def _describe_inputs(inputs: dict) -> List[str]:

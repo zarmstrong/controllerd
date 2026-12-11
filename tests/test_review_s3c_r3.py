@@ -69,7 +69,9 @@ def _add_an_include(upstream) -> None:
 
 def _assert_refused_after_the_merge(exc, checkout, docker, built_before, store):
     msg = str(exc.value)
-    assert "checked again right before it" in msg and "doesn't match its binding" in msg
+    # Review round 5: checked right after the merge or switch (whether or
+    # not a build follows), no longer first right before Compose.
+    assert "checked again right after its git step" in msg and "doesn't match its binding" in msg
     assert f"{checkout / 'extra.yml'} is now read for includes" in msg  # names the difference
     assert "git change was already applied" in msg and "nothing was built or started" in msg
     assert "controllerd adopt --show" in msg and "then build" in msg

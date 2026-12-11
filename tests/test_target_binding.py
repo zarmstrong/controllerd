@@ -145,7 +145,10 @@ def test_closure_resolves_relative_paths_recursively_and_handles_cycles(tmp_path
     # Review round 2 (s3c): a remote include (oci://, git) is no longer
     # recorded as an opaque entry; it refuses (test_review_s3c_r2.py).
     top.write_text("include:\n  - path: sub/a.yml\n    env_file: a.env\n  - missing.yml\n")
-    (tmp_path / "sub" / "a.yml").write_text("include:\n  - ../top.yml\n  - b.yml\n")  # a cycle back
+    # Review round 5: a cycle back to top.yml is Compose's "include cycle
+    # detected" error, so it can't be verified (asserted at the end); the
+    # closure is read without it.
+    (tmp_path / "sub" / "a.yml").write_text("include:\n  - b.yml\n")
     (tmp_path / "sub" / "b.yml").write_text("services: {}\n")
     (tmp_path / "a.env").write_text(f"KEY={SECRET}\n")
     (tmp_path / "sub" / "a.env").write_text(f"KEY={SECRET}\n")
@@ -160,6 +163,9 @@ def test_closure_resolves_relative_paths_recursively_and_handles_cycles(tmp_path
     assert entries[1]["path"] == [{"path": real(tmp_path / "missing.yml"), "kind": "missing"}]
     assert len(entries) == 2
     assert SECRET not in json.dumps(found)  # paths and kinds only
+    (tmp_path / "sub" / "a.yml").write_text("include:\n  - ../top.yml\n  - b.yml\n")  # a cycle back
+    with pytest.raises(binding.BindingError, match="include cycle detected"):
+        binding.include_closure([str(top)])
 
 
 def test_closure_bounds_depth_and_count(tmp_path, monkeypatch):

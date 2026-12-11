@@ -17,7 +17,7 @@ from . import __version__, binding, engine, images, procs, notify, storage, summ
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
-from .ops import ActionError, CheckBlocked, Ops, require_actions
+from .ops import ActionError, CheckBlocked, Ops, require_actions, stop_summary
 from .store import Busy, Store
 
 COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -174,18 +174,32 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
             print()
             if not auto:
                 print("Nothing to build on main/master.")
-            for st in auto:
+            done: list = []  # (name, result) of the repos updated, for a stop's summary
+            for n, st in enumerate(auto):
                 print(c(f"== {st.name}: {st.label.lower()}", "1"))
                 if args.dry_run:
                     what = f"pull {st.behind} commit(s) and rebuild" if st.behind else "rebuild " + ", ".join(st.stale_services)
                     print(f"   would {what}")
                     continue
+                ops.begin_repo()
+                ops.nothing_built = False
                 try:
-                    if not ops.update(ops.find(st.path)):
+                    ok = ops.update(ops.find(st.path))
+                    if not ok:
                         failures += 1
+                    done.append((st.name, ("pulled; nothing to rebuild" if ops.nothing_built else "built")
+                                 if ok else "failed"))
                 except (ActionError, GitError) as exc:
                     print(c(f"   skipped: {exc}", "31"))
                     failures += 1
+                    done.append((st.name, "skipped"))
+                if ops.binding_refused:
+                    # A recheck found the target changed: stop here (as
+                    # Ops.update_all; review round 5).
+                    rest = [s.name for s in auto[n + 1:]]
+                    failures += len(rest)
+                    print(c(stop_summary(st.name, done, rest), "31"))
+                    break
 
             blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
             attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]

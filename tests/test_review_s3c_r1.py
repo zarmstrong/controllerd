@@ -95,7 +95,9 @@ REFUSED = [
     ("include:\n  - 'a.yml\n    b.yml'\n", "continues on the next line"),
     ("include:\n  - path: a.yml\n    project_directory: [x, y]\n", "project_directory takes one path"),
     ("include:\n  - path:\n  - x\n", "path has no value"),
-    ("include:\n  - 1.yml\n", "isn't read as a string"),
+    # Review round 5: `1.yml` is a string to yaml/v4's resolver (accepted,
+    # test_review_s3c_r5.py); a bare number isn't.
+    ("include:\n  - 1\n", "isn't read as a string"),
     ("include:\n  - null\n", "isn't read as a string"),
     ("include:\n  - ''\n", "an empty value"),
     ("include:\n  - env_file: e.env\n", "without a path"),
