@@ -465,8 +465,9 @@ def cmd_unlock(settings: Settings, store: Store, args) -> int:
               file=sys.stderr)
         return 1
     what = "every username and client" if kind == "all" else key.partition(":")[2]
-    print(f"Unlock recorded for {what}. A running console applies it within about {int(SAVE_EVERY)} seconds; "
-          "a stopped one when it starts.")
+    print(f"Unlock recorded for {what}. A running console normally applies it within about {int(SAVE_EVERY)} "
+          "seconds (one that logged it couldn't start its saver thread: when it next starts); a stopped one when it "
+          "starts.")
     return 0
 
 

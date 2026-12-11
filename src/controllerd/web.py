@@ -112,12 +112,12 @@ class LimitSaver:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         # False when the saved counts couldn't be read at the start
-        # (LimitsRead): nothing is saved then, so they aren't overwritten.
+        # (LimitsRead): nothing is saved then, so they aren't overwritten;
+        # the thread still applies unlock requests (controllerd unlock),
+        # reading the file only.
         self.enabled = True
 
     def start(self) -> None:
-        if not self.enabled:
-            return
         thread = threading.Thread(target=self._run, name="limits-saver", daemon=True)
         try:
             thread.start()
@@ -129,8 +129,23 @@ class LimitSaver:
     def _run(self) -> None:
         procs.block_stop_signals()  # stops go to the main thread
         while not self._stop.wait(self.every):
-            self.save()
-        self.save()  # the final save, once stopped
+            if self.enabled:
+                self.save()
+            else:
+                self.apply_unlocks()
+        if self.enabled:
+            self.save()  # the final save, once stopped
+
+    def apply_unlocks(self) -> None:
+        """Without saving (enabled off): unlock requests waiting in the file
+        are applied in memory, the file left as it is. Each is applied once
+        (the limiter remembers those still waiting), so leaving them there
+        is harmless; the next run that saves drops them."""
+        try:
+            doc = self.store.read(auth.LIMITS_FILE, None)
+            self.limits.apply_unlocks(auth.saved_unlocks(doc))
+        except Exception as exc:  # noqa: BLE001 - tried again next time
+            self.log.event("sign-in limits", "unlock", f"couldn't read unlock requests ({type(exc).__name__})")
 
     def save(self) -> bool:
         try:

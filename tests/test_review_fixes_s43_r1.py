@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-14 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-15 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -728,3 +728,34 @@ def test_a_revoked_session_stays_refused_when_the_needless_write_would_fail(sett
     monkeypatch.setattr(Store, "_write", no_space)
     assert s.touch(key, s.now() + 5) is False  # gone, said so, nothing written
     assert s.delete_expired(key) is False and s.delete_for_user(key, "zach") is False
+
+
+# r15#1: a run whose startup read was abandoned had no saver at all, so a
+# `controllerd unlock` it was told about waited for the next start while
+# the user stayed locked out. The saver now applies unlock requests in
+# that run too, without writing the counts.
+def test_unlock_works_in_a_run_that_doesnt_save_counts(settings, monkeypatch):
+    release = threading.Event()
+    store, _saved = _stalled_limits(settings, monkeypatch, release)
+    try:
+        app = web.create_app(settings, start_scheduler=False)
+        console = app.state.console
+        console.saver.every = 0.1
+        release.set()
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                lim = console.limits
+                for _ in range(5):
+                    lim.reserve(lim.client("192.0.2.9"), lim.user("zach"))
+                assert "ip:192.0.2.9" in lim.clients._hits
+                auth.request_unlock(store, "client", auth.unlock_key("client", "192.0.2.9"))
+                deadline = time.monotonic() + 5
+                while "ip:192.0.2.9" in lim.clients._hits and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                assert "ip:192.0.2.9" not in lim.clients._hits
+
+        asyncio.run(run())
+    finally:
+        release.set()
+    assert "saved" not in store.read(auth.LIMITS_FILE, {})  # the counts were never written by this run
