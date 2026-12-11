@@ -286,7 +286,8 @@ class Console:
         finally:
             self._note_target(ops)
             # Also after a failure part-way: earlier repos may be updated.
-            if refresh:
+            # Never after the target gate refused (stage 3c): nothing ran.
+            if refresh and not getattr(ops, "binding_refused", False):
                 self._refresh_after(ctx, ops, None)
         if not results:
             return JobResult(True, "nothing to update")
@@ -318,7 +319,7 @@ class Console:
                 raise
             finally:
                 self._note_target(ops)
-                if refresh:
+                if refresh and not getattr(ops, "binding_refused", False):  # (as job_update_all)
                     self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
 
@@ -340,7 +341,7 @@ class Console:
                 raise
             finally:
                 self._note_target(ops)
-                if refresh:
+                if refresh and not getattr(ops, "binding_refused", False):  # (as job_update_all)
                     self._refresh_images_after(ctx, ops)
             return ok if not ok else None
 

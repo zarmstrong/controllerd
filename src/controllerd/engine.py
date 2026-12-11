@@ -542,7 +542,7 @@ def check_all(
     """Inspect every repo and return a JSON-able snapshot (also saved to the store).
 
     read_only (stage 3c: the Compose target isn't adopted, or doesn't match
-    its binding): nothing is fetched (ValueError if asked to), git runs
+    its binding): no git fetch (ValueError if asked to), git runs
     with GIT_OPTIONAL_LOCKS=0, no assumed build record is written and the
     snapshot is only returned, never saved: the store is read, not written.
 

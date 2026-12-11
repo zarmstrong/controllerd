@@ -134,8 +134,9 @@ def _read_only_note(ops: Ops) -> None:
     and what to run. Nothing when the target matched."""
     verdict = ops.binding_verdict
     if verdict is not None and not verdict.matched:
-        print(f"controllerd: read-only: {verdict.describe()}; nothing was fetched or saved. Run `controllerd adopt "
-              "--show` to review the target, then adopt it.", file=sys.stderr, flush=True)
+        print(f"controllerd: read-only: {verdict.describe()}; no git fetch ran and nothing was saved (Docker and "
+              "Compose were read, with Compose's remote loaders off). Run `controllerd adopt --show` to review the "
+              "target, then adopt it.", file=sys.stderr, flush=True)
 
 
 def cmd_status(settings: Settings, store: Store, args) -> int:
@@ -253,7 +254,14 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
     notify write (notified.json stays as it was). Once a step was attempted:
     after Ctrl-C or SIGTERM only the bounded notify write (_outdate_quickly:
     no new git or compose work once asked to stop, and a busy notify lock
-    must not hold up the exit), else the full refresh."""
+    must not hold up the exit), else the full refresh.
+
+    Nor when the target gate didn't match (stage 3c, Ops.binding_refused):
+    the action was refused before any step, or the run (`update
+    --dry-run`) was a read-only check, which fetches, saves and resolves
+    nothing, so no snapshot, notify or other write follows either."""
+    if ops.binding_refused:
+        return
     if raised is not None and not ops.attempted():
         return
     if isinstance(raised, (KeyboardInterrupt, SystemExit)):
@@ -264,6 +272,8 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
 
 def _refresh_images(ops: Ops, store: Store) -> None:
     """cmd_pull's after-action refresh: the image rows (no registry requests)."""
+    if ops.binding_refused:
+        return  # nothing ran (_end_action)
     try:
         ops.refresh_images()
     except Exception:  # noqa: BLE001 - the pull's own outcome stands
@@ -284,6 +294,8 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
     """Like the console after an action: drop notice records of what the
     action resolved (so a relapse is news), and outdate checks that started
     earlier. targets: repo arguments, or None for every repo."""
+    if ops.binding_refused:
+        return  # nothing ran (_end_action)
     try:
         repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
         previous = {r["path"]: r for r in (store.snapshot() or {}).get("repos", [])}

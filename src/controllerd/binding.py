@@ -12,7 +12,7 @@ first, under the run lock it already holds (Ops.target_gate):
   (a field differs), damaged (target-binding.json unreadable) or unverified
   (the target's inputs couldn't be read: Docker down, compose config
   failing, an include section the reader doesn't follow): actions refuse
-  before any git or compose change, and checks run read-only (no fetch,
+  before any git or compose change, and checks run read-only (no git fetch,
   GIT_OPTIONAL_LOCKS=0, GIT_NO_LAZY_FETCH=1, nothing saved).
 
 What is bound (the "inputs"; README.md, "Target binding"): the daemon ID

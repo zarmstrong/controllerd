@@ -121,11 +121,13 @@ def test_compose_environment_never_has_the_private_names(mode, tmp_path, monkeyp
     assert not set(PRIVATE.values()) & set(env)
     if mode == "inherit":
         pwd = os.path.realpath(tmp_path)
-        assert env == {**{k: v for k, v in procs.base_env().items() if k not in PRIVATE.values()}, "PWD": pwd}
+        assert env == {**{k: v for k, v in procs.base_env().items() if k not in PRIVATE.values()}, "PWD": pwd,
+                       **composeenv.NO_REMOTE_LOADERS}
         for private in PRIVATE.values():
             monkeypatch.delenv(private)
         # The console's: base_env() with PWD set to the compose directory.
-        assert composeenv.environment(mode, compose_dir=str(tmp_path)) == {**procs.base_env(), "PWD": pwd}
+        assert composeenv.environment(mode, compose_dir=str(tmp_path)) == {**procs.base_env(), "PWD": pwd,
+                                                                           **composeenv.NO_REMOTE_LOADERS}
 
 
 INTERPOLATED = "services:\n  app:\n    image: x/app:${CONTROLLERD_COMPOSE_PROJECT:-fallback}\n"

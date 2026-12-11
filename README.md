@@ -717,6 +717,16 @@ process environment). Values are never logged or stored.
   reads its own `.env` (and `COMPOSE_ENV_FILES`); controllerd's `.env` is
   never exported to it (it only configures controllerd), and pass-through
   values come from the process environment only.
+- Both modes: `COMPOSE_EXPERIMENTAL_GIT_REMOTE=false` and
+  `COMPOSE_EXPERIMENTAL_OCI_REMOTE=false`, over any value in the process
+  environment or a pass-through name. Compose's git and OCI remote loaders
+  are then off: a remote `include:` or `COMPOSE_FILE` entry (`git@...`,
+  `https://...git`, `oci://...`) fails to load before anything is fetched
+  (Compose checks both variables before it fetches; a `.env` file doesn't
+  set them). controllerd can't bind a remote reference ("Target binding"),
+  so it reports the failure as "can't verify: the compose files use a
+  remote reference, which controllerd can't bind" (`adopt --show`, checks
+  and actions). Include a local copy instead.
 
 The self-update helper gets the console's variables by name (`docker run -e
 NAME`, no value on the command line), these settings included, and applies
@@ -986,6 +996,11 @@ An include of a remote reference (a `path` containing `://`, or starting
 with `git@` or `oci:`) can't be verified either, naming the file and the
 entry: controllerd doesn't fetch it, and an unchanged git ref or OCI tag can
 resolve to a file whose own includes changed. Include a local copy instead.
+Compose doesn't fetch it either: its remote loaders are off in every
+compose command controllerd runs ("Compose target and environment"), so
+`docker compose config` fails on a remote include or `COMPOSE_FILE` entry
+before it fetches, and the target reads as "can't verify: the compose files
+use a remote reference, which controllerd can't bind".
 
 **What needs adopting again, and what doesn't.** Editing a compose file's
 contents (services, images, build settings, environment values) needs
@@ -995,6 +1010,22 @@ environment mode or pass-through names, files added, removed or reordered
 (a new override file in the compose directory, `COMPOSE_FILE`), the
 include list, or the env-file set (say, a `.env` created in the project
 directory). `controllerd adopt --show` lists the differences.
+
+**Checked again before Compose acts.** The comparison runs first in every
+check and action, before any git change, and once more, read fresh, right
+before an action's Compose commands: before the `docker compose up
+--build` (and the no-cache `build` before it) of a build, update or switch,
+before the `docker compose pull` of a pull, and before the self-update
+hand-off (also when it is deferred to the end of an update all). An
+update's or switch's merge can change the selection (an `include:` entry
+or override file added, `COMPOSE_FILE` changed in a tracked file); then
+that step refuses, naming the differences: the git change was already
+applied and stays, but nothing was built or started, no build record
+changes, and the job (or the CLI) reports a failure as for any failed
+build. Review it with `controllerd adopt --show`, adopt it, then build.
+This costs one more read of the target (about 5 s: `docker info`, the
+compose config reads, the files) per action that reaches Compose, one more
+for a self-update hand-off.
 
 **Adopting.**
 
@@ -1031,7 +1062,10 @@ checkouts or containers; to go back to an older selection, restore the
 settings and files too.
 
 **Unadopted or mismatched: read-only.** Checks still run (CLI `status` and
-`check`, the console's scheduled and manual checks): without fetching, git
+`check`, the console's scheduled and manual checks, `update --dry-run`):
+no git fetch (Docker and Compose are still read, as every check reads
+them, with Compose's remote loaders off: no remote compose file is
+fetched; no registry is asked), git
 (submodules included) with `GIT_OPTIONAL_LOCKS=0`,
 `diff.autoRefreshIndex=false` (`git diff` writes a refreshed index
 otherwise), `GIT_NO_LAZY_FETCH=1` and tracing off, a partial clone reported
@@ -1046,8 +1080,9 @@ one (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_GLOBAL`, process config such
 as `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_COUNT`, `GIT_ATTR_*`, unknown
 ones; `GIT_CONFIG_NOSYSTEM` excepted) makes every repo an error naming it
 (never its value): unset it. No assumed build records, no snapshot, no
-image or changelog cache, no Discord notice, no AI summaries, no binding
-written. The CLI prints the result and says why on stderr (exit 0); the
+image or changelog cache, no Discord notice or `notified.json` write, no AI
+summaries, no binding written: nothing in the data directory changes (a
+refused action writes nothing either). The CLI prints the result and says why on stderr (exit 0); the
 console keeps it in memory and shows it under a banner naming the state and
 `controllerd adopt --show`; its rows' buttons answer with the refusal the
 action would give. The console has no adopt button: adoption is a

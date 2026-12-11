@@ -2,7 +2,7 @@
 <div class="alert target-banner" role="alert" data-target-state="{{ target.state }}">
   <strong>Read-only: the Compose target {% if target.state == "unbound" %}isn't adopted{% elif target.state == "mismatched" %}doesn't match its binding{% elif target.state == "damaged" %}can't be compared with its binding{% else %}can't be verified{% endif %}.</strong>
   {% if target.reason %}<span class="target-reason">{{ target.reason }}</span>{% endif %}
-  Checks run without fetching and save nothing (what is shown is the last check's, from memory); updates, builds, switches and pulls are refused.
+  Checks run without a git fetch and save nothing (what is shown is the last check's, from memory); updates, builds, switches and pulls are refused.
   On the host, run <code>controllerd adopt --show</code>, review it, then <code>controllerd adopt --confirm &lt;digest&gt;</code>.
 </div>
 {% endif %}

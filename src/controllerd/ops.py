@@ -207,6 +207,36 @@ class Ops:
         Runs the gate if it hasn't run yet."""
         return not self.target_gate(action=False).matched
 
+    @property
+    def binding_refused(self) -> bool:
+        """Whether target_gate ran and didn't match: this Ops' checks ran
+        read-only and its actions were refused before any step, so it did
+        nothing and resolved nothing (no after-action refresh or notify
+        write). False when the gate hasn't run."""
+        return self.binding_verdict is not None and not self.binding_verdict.matched
+
+    def recheck_binding(self, step: str, then: str = "build") -> None:
+        """Right before an action's compose pull/build/up (or the self-update
+        hand-off): compare the Compose target with its binding again, fresh
+        (binding.evaluate with the inputs read now, never target_gate's
+        cached verdict, no legacy adoption). An update's or switch's merge
+        can change the selection (an include, an override file,
+        COMPOSE_FILE in a tracked file) after the gate passed. Not matched:
+        a TargetRefusal naming the differences, before compose or the helper
+        runs (step: what is refused, as "building"; then: what to run once
+        adopted). One more target read (a few seconds) per call."""
+        self.cancel.check()
+        verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=False)
+        if verdict.matched:
+            return
+        moved = any(kind == GIT for kind, _ in self._done)
+        raise self._refusal(
+            f"not {step}: checked again right before it, {verdict.describe()}; "
+            + ("this action's git change was already applied and stays, but nothing was built or started"
+               if moved else "nothing was built or started")
+            + f". Run `controllerd adopt --show` to review the selection, adopt it (`controllerd adopt "
+              f"--confirm <digest>`), then {then}")
+
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
         """require_actions() for this Ops' settings (see there)."""
@@ -454,14 +484,14 @@ class Ops:
     def check(self, fetch: bool = True) -> dict:
         """Check every repo (and image); saved as the dashboard's snapshot.
         While the target isn't adopted or doesn't match its binding
-        (target_gate), read-only: nothing fetched, git with
+        (target_gate), read-only: no git fetch, git with
         GIT_OPTIONAL_LOCKS=0, no assumed build record, nothing saved (the
         snapshot is only returned)."""
         verdict = self.target_gate(action=False)
         read_only = not verdict.matched
         if read_only:
             fetch = False
-            self.log(f"Read-only check: {verdict.describe()}. Nothing is fetched or saved; "
+            self.log(f"Read-only check: {verdict.describe()}. No git fetch runs and nothing is saved; "
                      f"{binding.SHOW_HINT} to review and adopt it.")
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
@@ -588,6 +618,7 @@ class Ops:
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         # The containers compose recreates after the pull must be this selection's.
         self._verify_target(names)
+        self.recheck_binding("pulling", then="pull again")  # fresh, right before compose (stage 3c)
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
@@ -1023,6 +1054,9 @@ class Ops:
             # recreate (these, and dependencies it starts along) must be the
             # selection's. Before the markers below, so a refusal writes nothing.
             self._verify_target([*others, *deps])
+            # The binding again, fresh: a merge or switch this action made
+            # may have changed the selection since its gate (stage 3c).
+            self.recheck_binding("building")
             # Until _record replaces them, the services compose may recreate
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
@@ -1190,6 +1224,10 @@ class Ops:
         # below) and checks again before its compose up; refused here,
         # nothing is launched or written.
         self._verify_target(self._closure([self.settings.self_service]))
+        # The binding again, fresh (a merge or switch this action made may
+        # have changed the selection since its gate): before the probe,
+        # the log or the launch.
+        self.recheck_binding("handing off the console's rebuild")
         stamp = time.strftime("%Y%m%d-%H%M%S")
         # Unique: a retry within the same second must not inherit the
         # called-off marker (or the log) of the launch before it.

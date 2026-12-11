@@ -8,7 +8,8 @@ Settings (config.py) choose:
   directory; `isolated` hands it only the names in ISOLATED_NAMES, the
   values the policy forces (FORCED, and PWD) and the names listed in
   CONTROLLERD_COMPOSE_ENV_PASSTHROUGH, all taken from the process
-  environment (os.environ). PWD is the directory every compose command runs
+  environment (os.environ). Both modes turn Compose's git and OCI remote
+  loaders off (NO_REMOTE_LOADERS: nothing remote is fetched). PWD is the directory every compose command runs
   in (compose_pwd), the value Compose would use itself when PWD is unset,
   whatever PWD controllerd's own process has (none in the console, the
   helper shell's in a self-update helper). controllerd's own .env file is
@@ -63,6 +64,16 @@ NO_ORPHAN_REMOVAL = "--remove-orphans=false"
 # Set by the policy itself, exactly as procs.base_env() sets them (a C
 # locale; git and ssh never prompt); never taken from the pass-through list.
 FORCED: Tuple[str, ...] = ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
+# Set to "false" in every docker/compose command's environment, both modes,
+# over any inherited or passed-through value. docker/compose v5.8.0
+# pkg/remote/git.go and oci.go: Load checks COMPOSE_EXPERIMENTAL_GIT_REMOTE /
+# COMPOSE_EXPERIMENTAL_OCI_REMOTE (os.Getenv, the process environment; a
+# .env file doesn't set them) before fetching, and fails with
+# `git remote resource is disabled by "COMPOSE_EXPERIMENTAL_GIT_REMOTE"` (or
+# `OCI remote resource ...`): a remote include or COMPOSE_FILE entry is then
+# never fetched (dockerctl.compose_failure maps that error).
+NO_REMOTE_LOADERS: Dict[str, str] = {"COMPOSE_EXPERIMENTAL_GIT_REMOTE": "false",
+                                     "COMPOSE_EXPERIMENTAL_OCI_REMOTE": "false"}
 
 # Compose's container labels.
 PROJECT_LABEL = "com.docker.compose.project"
@@ -112,6 +123,11 @@ def environment(mode: str, passthrough: Iterable[str] = (),
     env["PWD"] = compose_pwd(compose_dir)
     for name in PRIVATE_NAMES:  # a helper's own (see PRIVATE_NAMES)
         env.pop(name, None)
+    # Compose's git and OCI remote loaders are off (whatever the process
+    # environment or a pass-through name says): controllerd can't bind a
+    # remote reference (binding.py), and those loaders fetch while the
+    # files load, before its own reader could refuse one.
+    env.update(NO_REMOTE_LOADERS)
     return env
 
 

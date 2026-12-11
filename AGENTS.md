@@ -27,7 +27,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   host/origin/link parsing they share with the console (stdlib only)
 - `src/controllerd/composeenv.py`: the Compose target and environment every
   docker/compose command uses (isolated allowlist or inherit, `-p`/`-f`,
-  the live-label checks before pull/build/up; stdlib only).
+  the live-label checks before pull/build/up; Compose's git/OCI remote
+  loaders off in both modes, `NO_REMOTE_LOADERS`; stdlib only).
   `dockerctl.Docker.from_settings()` is the only production constructor.
   Without `CONTROLLERD_COMPOSE_FILES` it doesn't predict Compose's file
   selection (no port of compose-go's discovery, env-file parsing or remote

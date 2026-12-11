@@ -106,6 +106,24 @@ def _env_args(args) -> List[str]:
     return []
 
 
+REMOTE_REFUSAL = "can't verify: the compose files use a remote reference, which controllerd can't bind"
+# Compose's own error when a remote loader is off (composeenv.NO_REMOTE_LOADERS):
+# docker/compose v5.8.0 pkg/remote/git.go / oci.go Load.
+_REMOTE_DISABLED = re.compile(r'(git|OCI) remote resource is disabled by "COMPOSE_EXPERIMENTAL_(GIT|OCI)_REMOTE"')
+
+
+def compose_failure(what: str, stderr: str) -> str:
+    """The message of a failed compose read (what: the command): its last
+    stderr line, or, when Compose refused to load a remote reference
+    (git or OCI; its loaders are off in controllerd's environment), that
+    controllerd can't bind it (REMOTE_REFUSAL), naming which kind."""
+    text = (stderr or "").strip()
+    found = _REMOTE_DISABLED.search(text)
+    if found:
+        return f"{REMOTE_REFUSAL} (`{what}`: Compose's {found.group(1)} remote loader is off, so nothing was fetched)"
+    return f"{what} failed: " + (text.splitlines() or ["?"])[-1]
+
+
 def launch_env(args: Sequence[str], policy_env: Dict[str, str], target: Optional[ComposeTarget]) -> Dict[str, str]:
     """Docker.launch_env, for the policy environment policy_env and target."""
     args = list(args)
@@ -341,8 +359,9 @@ class Docker:
         """`config --format json`, checked: {name, services: {...}}."""
         res = self._compose("config", "--format", "json")
         if res.returncode != 0:
-            raise TargetRefused("can't verify the Compose target: docker compose config failed: "
-                                + (res.stderr.strip().splitlines() or ["?"])[-1])
+            failed = compose_failure("docker compose config", res.stderr)
+            raise TargetRefused(failed if failed.startswith(REMOTE_REFUSAL)
+                                else "can't verify the Compose target: " + failed)
         try:
             data = json.loads(res.stdout)
         except (ValueError, RecursionError):
@@ -426,8 +445,7 @@ class Docker:
             text = res.stderr.strip()
             if "unknown flag" in text and "--no-env-resolution" in text:
                 return None
-            raise DockerError("docker compose config --no-env-resolution failed: "
-                              + (text.splitlines() or ["?"])[-1])
+            raise DockerError(compose_failure("docker compose config --no-env-resolution", text))
         try:
             data = json.loads(res.stdout)
         except (ValueError, RecursionError):
@@ -478,7 +496,7 @@ class Docker:
         or none with COMPOSE_DISABLE_ENV_FILE) under the process environment."""
         res = self._compose("config", "--environment")
         if res.returncode != 0:
-            raise DockerError("docker compose config --environment failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+            raise DockerError(compose_failure("docker compose config --environment", res.stderr))
         env: dict = {}
         last = None
         for line in res.stdout.split("\n"):
@@ -506,7 +524,7 @@ class Docker:
         """Every service: name -> {build: {context, dockerfile, extra_contexts} | None, depends_on: [...]}."""
         res = self._compose("config", "--format", "json")
         if res.returncode != 0:
-            raise DockerError("docker compose config failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+            raise DockerError(compose_failure("docker compose config", res.stderr))
         data = json.loads(res.stdout)
         services = data.get("services", {})
         top_secrets = data.get("secrets") or {}
@@ -607,7 +625,7 @@ class Docker:
         # One-off containers are listed only with --all.
         res = self._compose("ps", *(["--all"] if oneoff else []), "--format", "json")
         if res.returncode != 0:
-            raise DockerError("docker compose ps failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+            raise DockerError(compose_failure("docker compose ps", res.stderr))
         result = {}
         for row in _json_lines(res.stdout):
             labels = row.get("Labels")
