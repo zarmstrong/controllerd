@@ -420,8 +420,12 @@ cookie was copied to:
 Each user keeps at most 20 sessions and the file at most 2,000 records; a
 new sign-in removes the least recently active ones beyond that, and lapsed
 ones. If the record can't be written, the sign-in fails (`503`) and the
-browser isn't signed in; the attempt still counts as a successful sign-in
-for the limits, so it isn't held against the user. A failed write of last
+browser isn't signed in. That includes waiting more than 5 seconds for the
+file's lock, which only happens when the disk stalls or another process is
+stuck holding it. That bounds the wait for the lock, so it can't hold up
+shutdown. A write already stuck on a stalled disk still can, until Docker's
+stop timeout ends the process. The attempt still counts as a successful
+sign-in for the limits, so it isn't held against the user. A failed write of last
 activity keeps the session signed in and logs one line.
 
 **Upgrading and rolling back.** Cookies from before server-side sessions

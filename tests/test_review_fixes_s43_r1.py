@@ -1,5 +1,5 @@
-"""Regressions from review round 1 of PR #43 (server-side sessions,
-persistent sign-in limits)."""
+"""Regressions from review rounds 1-2 of PR #43 (server-side sessions,
+persistent sign-in limits, HSTS)."""
 
 import asyncio
 import threading
@@ -8,7 +8,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from controllerd import auth, cli, web
+from fastapi.testclient import TestClient
+
+from controllerd import auth, cli, readiness, web
 from controllerd.auth import LoginLimiter, Users
 from controllerd.store import Store
 
@@ -96,3 +98,60 @@ def test_the_saver_fallback_survives_when_no_thread_can_start(settings, monkeypa
     saver.start()  # must not raise: the limits stay in memory only
     monkeypatch.undo()
     assert saver.stop(timeout=0.1)
+
+
+# r2#1: a session write waited for sessions.json.lock without end on the
+# default executor, whose threads the process waits for at exit.
+def test_a_sign_in_stuck_on_the_sessions_lock_gives_up(settings):
+    Users(Store(settings.data_dir)).set_password("zach", PASSWORD)
+    app = web.create_app(settings, start_scheduler=False)
+    c = TestClient(app, base_url="http://testserver")
+    csrf = c.get("/login").text.split('name="csrf" value="')[1].split('"')[0]
+    holder = Store(settings.data_dir).lock("sessions.json")  # sessions.json.lock, as Store.update takes it
+    holder.__enter__()
+    once = threading.Lock()
+    held = [True]
+
+    def release():
+        with once:
+            if held[0]:
+                held[0] = False
+                holder.__exit__(None, None, None)
+
+    timer = threading.Timer(20, release)  # bounds the old code's wait
+    timer.start()
+    try:
+        started = time.monotonic()
+        r = c.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": csrf}, follow_redirects=False)
+        elapsed = time.monotonic() - started
+    finally:
+        timer.cancel()
+        release()
+    assert elapsed < 12
+    assert r.status_code == 503
+    assert c.get("/", follow_redirects=False).status_code == 303  # not signed in
+
+
+# r2#2: an unhandled exception's 500 came from Starlette's error middleware,
+# outside SecurityHeaders: no HSTS (nor CSP) on it.
+def test_a_server_error_page_carries_hsts_and_the_security_headers(settings):
+    assert settings.hsts() > 0
+    Users(Store(settings.data_dir)).set_password("zach", PASSWORD)
+    app = web.create_app(settings, start_scheduler=False)
+
+    @app.get("/boom")
+    def boom():
+        raise RuntimeError("boom")
+
+    r = TestClient(app, base_url="http://testserver", raise_server_exceptions=False).get("/boom")
+    assert r.status_code == 500
+    assert r.headers.get("strict-transport-security") == f"max-age={settings.hsts()}"
+    assert "content-security-policy" in r.headers and r.headers.get("cache-control") == "no-store"
+
+
+def test_the_cold_app_has_the_same_server_error_page(settings):
+    # The cold gate answers every route with 503 itself; only its own code
+    # failing reaches the 500 page, so this checks the page is installed.
+    checker = readiness.Checker(lambda cancel: None, log=lambda line: None)
+    app = web.create_cold_app(settings, checker)
+    assert Exception in app.exception_handlers

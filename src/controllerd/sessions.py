@@ -106,14 +106,24 @@ def records(doc) -> Dict[str, Record]:
     return out
 
 
+# The console's wait for sessions.json.lock (seconds): its writers hold it
+# for one small read-modify-write, so a longer wait means a stalled disk or
+# a stuck process, and the request fails (store.Busy) instead of waiting.
+LOCK_WAIT = 5.0
+
 class Sessions:
     """The session records of one data directory. max_age: the absolute
     lifetime (seconds from sign-in); idle: the idle timeout (never longer
     than max_age in effect)."""
 
     def __init__(self, store, max_age: int = 7 * 24 * 3600, idle: int = 12 * 3600,
-                 clock: Optional[Callable[[], float]] = None) -> None:
+                 clock: Optional[Callable[[], float]] = None, lock_wait: Optional[float] = None) -> None:
         self.store = store
+        # How long a write waits for sessions.json.lock (None: as long as it
+        # takes, as the CLI does). The console passes LOCK_WAIT: its writes
+        # run on the event loop's default executor, whose threads the
+        # process waits for at exit, so none may wait unbounded.
+        self.lock_wait = lock_wait
         self.max_age = max_age
         self.idle = min(idle, max_age)
         self._clock = clock  # None: time.time(), looked up at each call
@@ -161,7 +171,7 @@ class Sessions:
             # malformed records are dropped.
             return {"sessions": recs}
 
-        self.store.update(FILE, {}, apply)
+        self.store.update(FILE, {}, apply, timeout=self.lock_wait)
         return result[0]
 
     def _prune(self, recs: Dict[str, Record], now: int) -> None:

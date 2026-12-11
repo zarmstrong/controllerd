@@ -26,7 +26,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, auth, engine, hashgate, images, notify, procs, readiness, sessions, settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
-from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
+from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
 from .ops import Ops
@@ -58,6 +58,17 @@ class ConsoleLog(ReportLog):
 
     def _summary_line(self, count: int, when: str) -> str:
         return f"controllerd: {count} more session or sign-in limit warning(s) not logged{when}"
+
+
+def add_server_error_page(app: FastAPI, hsts: int) -> None:
+    """The 500 page for an unhandled exception, with the security headers
+    (HSTS included): Starlette's error middleware sends it from outside
+    every added middleware, SecurityHeaders too."""
+
+    async def server_error(_request, _exc):
+        return PlainTextResponse("Internal Server Error", status_code=500, headers=security_headers(hsts))
+
+    app.add_exception_handler(Exception, server_error)
 
 
 async def shutdown_step(fn, wait: float) -> bool:
@@ -250,7 +261,8 @@ class Console:
         self.saver = LimitSaver(self.store, self.limits, self.log)
         # Server-side session records (sessions.json) and the throttle of
         # their last-activity writes.
-        self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle())
+        self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle(),
+                                          lock_wait=sessions.LOCK_WAIT)
         self.seen = sessions.SeenThrottle()
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
@@ -597,6 +609,7 @@ def create_cold_app(settings: Settings, checker: readiness.Checker,
     app.add_middleware(readiness.ColdGate)
     app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report, ready=lambda: False)
     app.add_middleware(SecurityHeaders, hsts=settings.hsts())
+    add_server_error_page(app, settings.hsts())
     return app
 
 
@@ -684,6 +697,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # is decoded, and every response (refusals too) gets the security headers.
     app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report)
     app.add_middleware(SecurityHeaders, hsts=settings.hsts())
+    add_server_error_page(app, settings.hsts())
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
     # -- auth helpers ----------------------------------------------------------

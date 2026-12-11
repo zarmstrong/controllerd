@@ -42,6 +42,22 @@ CSP = (
 )
 
 
+def security_headers(hsts: int = 0, static: bool = False) -> dict:
+    """The headers SecurityHeaders adds (for responses it can't see: the
+    500 page Starlette's error middleware sends outside it)."""
+    headers = {
+        "Content-Security-Policy": CSP,
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "same-origin",
+    }
+    if hsts and hsts > 0:
+        headers["Strict-Transport-Security"] = f"max-age={int(hsts)}"
+    if not static:
+        headers["Cache-Control"] = "no-store"
+    return headers
+
+
 class SecurityHeaders:
     """CSP and the other security headers on every response (refusals by
     the boundary included), unless the response set its own. hsts > 0:
@@ -50,7 +66,7 @@ class SecurityHeaders:
 
     def __init__(self, app, hsts: int = 0) -> None:
         self.app = app
-        self.hsts = f"max-age={int(hsts)}" if hsts and hsts > 0 else ""
+        self.hsts = int(hsts) if hsts and hsts > 0 else 0
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -61,14 +77,8 @@ class SecurityHeaders:
         async def send_with_headers(message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                headers.setdefault("Content-Security-Policy", CSP)
-                headers.setdefault("X-Content-Type-Options", "nosniff")
-                headers.setdefault("X-Frame-Options", "DENY")
-                headers.setdefault("Referrer-Policy", "same-origin")
-                if self.hsts:
-                    headers.setdefault("Strict-Transport-Security", self.hsts)
-                if not static:
-                    headers.setdefault("Cache-Control", "no-store")
+                for name, value in security_headers(self.hsts, static).items():
+                    headers.setdefault(name, value)
             await send(message)
 
         await self.app(scope, receive, send_with_headers)

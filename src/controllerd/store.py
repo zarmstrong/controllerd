@@ -280,8 +280,10 @@ class Store:
     def _write(self, name: str, data: Any) -> None:
         atomic_write(self.dir / name, json.dumps(data, indent=2, sort_keys=True))
 
-    def update(self, name: str, default: Any, fn: Callable[[Any], Any]) -> Any:
-        with self._flock(name + ".lock", None):
+    def update(self, name: str, default: Any, fn: Callable[[Any], Any], timeout: Optional[float] = None) -> Any:
+        """Locked read-modify-write. timeout: how long to wait for the lock
+        (None: as long as it takes; Busy once it passes)."""
+        with self._flock(name + ".lock", timeout):
             data = self._read(name, default)
             new = fn(data)
             data = data if new is None else new
