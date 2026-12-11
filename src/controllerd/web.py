@@ -147,6 +147,71 @@ class LimitSaver:
         return not thread.is_alive()
 
 
+LIMITS_LOAD_WAIT = 5.0  # seconds the start waits for login_limits.json
+
+
+class LimitsRead:
+    """read_limits on a daemon thread, so a stalled read can't hold the
+    console's start: start() it, wait() a bounded time, then apply_to() the
+    console's limiter, which loads the counts at once if the read is done,
+    or when it finishes (LoginLimiter.restore merges with what was counted
+    meanwhile)."""
+
+    def __init__(self, store: Store, log: ConsoleLog) -> None:
+        self.store, self.log = store, log
+        self._done = threading.Event()
+        self._lock = threading.Lock()
+        self._doc = None
+        self._target: Optional[LoginLimiter] = None
+        self._applied = False
+
+    def start(self) -> None:
+        try:
+            threading.Thread(target=self._run, name="limits-load", daemon=True).start()
+        except RuntimeError:
+            self._run()  # no thread to be had: read here
+
+    def _run(self) -> None:
+        try:
+            doc = read_limits(self.store, self.log)
+        except Exception:  # noqa: BLE001 - read_limits logs its own failures
+            doc = None
+        with self._lock:
+            self._doc = doc
+            self._done.set()
+        self._apply()
+
+    def wait(self, timeout: float, cancel=None) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self._done.wait(0.1):
+            if cancel is not None:
+                cancel.check()
+            if time.monotonic() >= deadline:
+                self.log.event("sign-in limits", "load", f"{auth.LIMITS_FILE} is slow to read; starting with no "
+                                                         "counted attempts and adding the saved ones when it's read")
+                return False
+        return True
+
+    def apply_to(self, limiter: LoginLimiter) -> None:
+        with self._lock:
+            self._target = limiter
+        self._apply()
+
+    def _apply(self) -> None:
+        with self._lock:
+            if self._applied or self._target is None or not self._done.is_set():
+                return
+            self._applied = True
+            doc, limiter = self._doc, self._target
+        if doc is None:
+            return
+        try:
+            auth.load_limits(limiter, doc, time.time())
+        except Exception as exc:  # noqa: BLE001 - never stops the console starting (saved_* skip bad parts)
+            self.log.event("sign-in limits", "load", f"couldn't use {auth.LIMITS_FILE} ({type(exc).__name__}); "
+                                                     "starting with no counted attempts")
+
+
 def read_limits(store: Store, log: ConsoleLog):
     """login_limits.json as saved (create_app, before the server listens);
     None, with one log line, when it is missing, malformed or unreadable:
@@ -636,18 +701,18 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     settings.apply_saved()  # the Settings page's values (from_env applied them already)
     if cancel is not None:
         cancel.check()  # a stop during that read: no read of the limits either
-    # The sign-in limits as last saved (read only; applied below, in memory).
+    # The sign-in limits as last saved (read only; applied below, in memory),
+    # read on a helper thread and waited for at most LIMITS_LOAD_WAIT: a
+    # stalled read must not hold the start (nor a stop) of a console whose
+    # counts are optional.
     log = ConsoleLog()
-    saved_limits = read_limits(opened.store, log)
+    loading = LimitsRead(opened.store, log)
+    loading.start()
+    loading.wait(LIMITS_LOAD_WAIT, cancel)  # raises Cancelled on a stop meanwhile
     if cancel is not None:
         cancel.check()  # a stop during those reads: no console (its JobManager writes jobs.json)
     console = Console(settings, ops_factory, proxy_trust, store=opened.store, log=log)
-    if saved_limits is not None:
-        try:
-            auth.load_limits(console.limits, saved_limits, time.time())
-        except Exception as exc:  # noqa: BLE001 - never stops the console starting (saved_* skip bad parts)
-            log.event("sign-in limits", "load", f"couldn't use {auth.LIMITS_FILE} ({type(exc).__name__}); "
-                                                "starting with no counted attempts")
+    loading.apply_to(console.limits)  # now, or when the read finishes
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
@@ -1246,6 +1311,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 job = await asyncio.to_thread(console.jobs.get, job_id)
                 finished = job is None or job.status in FINISHED
                 text, _ = await asyncio.to_thread(console.jobs.read_log, job_id, offset)
+                # Those reads may have been slow: the session is checked
+                # again before anything they returned is sent.
+                if time.monotonic() >= expires:
+                    return
+                if time.monotonic() - vetted >= AUTH_RECHECK:
+                    vetted = time.monotonic()
+                    if not await still_signed_in():
+                        return
                 for line in text.splitlines(keepends=True):
                     offset += len(line.encode("utf-8"))
                     yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"

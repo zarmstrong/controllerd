@@ -561,7 +561,9 @@ console reads them back before it listens. Times outside the window are
 dropped; a time in the future (the clock was set back) counts as now. At
 most 10,000 keys per kind are read, the most recent first. A missing,
 malformed or unreadable file starts with no counts and logs one line; it
-never stops the console from starting. Fallback buckets aren't saved: their
+never stops the console from starting. A read that takes longer than 5
+seconds (a stalled disk) doesn't hold the start either: the console starts
+with no counts and adds the saved ones when the read finishes. Fallback buckets aren't saved: their
 slots come from a random per-process key, so they mean nothing to the next
 process. Refused sign-ins never read or write the file; only the saver does.
 

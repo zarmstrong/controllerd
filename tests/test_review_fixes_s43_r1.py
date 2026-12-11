@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-8 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-9 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -438,3 +438,61 @@ def test_activity_of_the_same_second_writes_once(settings, monkeypatch):
     at = s.now() + 5
     assert s.touch(key, at) and s.touch(key, at) and s.touch(key, at - 1)
     assert writes == ["sessions.json"]
+
+
+# r9#1: the stream checked the session only at the top of its loop, so
+# lines a slow read returned after a revoke were still sent.
+def test_lines_read_while_the_session_was_revoked_are_not_sent(settings, monkeypatch):
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    monkeypatch.setattr(web, "AUTH_RECHECK", 0.2)
+    c = sign_in(app)
+    console = app.state.console
+    done = threading.Event()
+    job = console.jobs.submit("check", "Long", "zach", lambda ctx: done.wait(20) and "done")
+    key = next(iter(console.sessions._load()))
+    real = console.jobs.read_log
+
+    def slow_read(job_id, offset):
+        time.sleep(0.3)  # a slow disk
+        console.sessions.delete(key)  # revoked meanwhile
+        text, rest = real(job_id, offset)
+        return "SECRET LINE\n" + text, rest
+
+    monkeypatch.setattr(console.jobs, "read_log", slow_read)
+    try:
+        with c.stream("GET", f"/api/jobs/{job.id}/stream") as resp:
+            body = "".join(resp.iter_text())
+    finally:
+        done.set()
+    assert "SECRET LINE" not in body
+
+
+# r9#2: login_limits.json was read on the main thread before serving,
+# unbounded: a stalled read held the whole start.
+def test_a_stalled_limits_read_doesnt_hold_the_start_and_lands_later(settings, monkeypatch):
+    store = Store(settings.data_dir)
+    Users(store).set_password("zach", PASSWORD)
+    now = time.time()
+    store.write(auth.LIMITS_FILE, {"version": 1, "clients": {"ip:192.0.2.7": [now - 5]}, "users": {}, "cleared": []})
+    release = threading.Event()
+    real = web.read_limits
+
+    def stalled(store_, log):
+        release.wait(10)  # bounded for the old code
+        return real(store_, log)
+
+    monkeypatch.setattr(web, "read_limits", stalled)
+    monkeypatch.setattr(web, "LIMITS_LOAD_WAIT", 0.3, raising=False)
+    started = time.monotonic()
+    try:
+        app = web.create_app(settings, start_scheduler=False)
+        took = time.monotonic() - started
+    finally:
+        release.set()
+    assert took < 3
+    deadline = time.monotonic() + 5
+    while "ip:192.0.2.7" not in app.state.console.limits.clients._hits and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert "ip:192.0.2.7" in app.state.console.limits.clients._hits  # the saved counts, once read
