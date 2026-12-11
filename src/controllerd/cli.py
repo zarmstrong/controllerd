@@ -421,8 +421,33 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     except (OSError, storage.StorageError) as exc:
         print(f"controllerd: the old session records weren't deleted ({type(exc).__name__}); "
               "they no longer sign in and expire on their own", file=sys.stderr)
+    _audit(store, "password_set", username)
     print(f"Saved. Existing sessions for {username} are signed out.")
     return 0
+
+
+def _audit(store: Store, event: str, user: Optional[str] = None, detail: Optional[str] = None) -> None:
+    """An audit entry from the CLI (client "cli"), written now. A failure
+    only prints a warning: it never fails the command."""
+    from . import audit
+
+    try:
+        audit.append(store, [audit.entry(event, user, "cli", detail)])
+    except Exception as exc:  # noqa: BLE001 - the command's own outcome stands
+        print(f"controllerd: warning: the audit log wasn't written ({type(exc).__name__})", file=sys.stderr)
+
+
+def _alert(settings: Settings, text: str) -> None:
+    """A sign-in alert from the CLI, sent now (bounded like the console's);
+    a failure only prints a warning (the exception's type and HTTP status,
+    never its message, which can carry the webhook URL)."""
+    if not settings.signin_alerts_on():
+        return
+    from . import alerts
+
+    why = alerts.deliver(settings.discord_webhook_url, text)
+    if why is not None:
+        print(f"controllerd: warning: the Discord alert wasn't sent ({why})", file=sys.stderr)
 
 
 def cmd_sign_out(settings: Settings, store: Store, args) -> int:
@@ -437,6 +462,8 @@ def cmd_sign_out(settings: Settings, store: Store, args) -> int:
               file=sys.stderr)
         return 1
     whose = "every user" if args.all else args.username
+    _audit(store, "signout_everywhere", None if args.all else args.username,
+           f"{'all users, ' if args.all else ''}{count} session{'s' if count != 1 else ''}")
     print(f"Signed out {count} session{'s' if count != 1 else ''} of {whose}.")
     return 0
 
@@ -465,8 +492,205 @@ def cmd_unlock(settings: Settings, store: Store, args) -> int:
               file=sys.stderr)
         return 1
     what = "every username and client" if kind == "all" else key.partition(":")[2]
+    _audit(store, "unlock", key.partition(":")[2] if kind == "user" else None,
+           "all" if kind == "all" else f"{kind} {key.partition(':')[2]}")
     print(f"Unlock recorded for {what}. A running console applies it within about {int(SAVE_EVERY)} seconds; "
           "a stopped one when it starts.")
+    return 0
+
+
+# -- two-factor sign-in ---------------------------------------------------------------
+
+def _totp_problem(exc: BaseException) -> int:
+    print(f"controllerd: {exc}. Nothing was changed. Fix or remove totp.json in the data directory "
+          "(removing it turns two-factor sign-in off for every user).", file=sys.stderr)
+    return 1
+
+
+def _sign_out_for_totp(store: Store, username: str) -> None:
+    """Enabling, replacing or disabling two-factor sign-in changes how a
+    user's sessions were signed in: they all end."""
+    from .sessions import Sessions
+
+    try:
+        count = Sessions(store).delete_user(username)
+    except OSError as exc:
+        print(f"controllerd: warning: {username}'s sessions weren't signed out ({type(exc).__name__}); "
+              f"run `controllerd sign-out --username {username}`", file=sys.stderr)
+        return
+    print(f"Signed out {count} session{'s' if count != 1 else ''} of {username}.")
+
+
+def _read_code(prompt: str) -> Optional[str]:
+    try:
+        return input(prompt)
+    except EOFError:
+        return None
+
+
+def cmd_totp(settings: Settings, store: Store, args) -> int:
+    return args.totp_fn(settings, store, args)
+
+
+def cmd_totp_enable(settings: Settings, store: Store, args) -> int:
+    """Generate a secret, show it, and enable it only once a code from the
+    app verifies (an unverified secret is never stored); then the recovery
+    codes, once."""
+    from . import alerts, totp
+    from .auth import Users
+
+    username = args.username
+    if Users(store).fingerprint(username) is None:
+        print(f"controllerd: there is no user {username!r} (create one with `controllerd set-password`)",
+              file=sys.stderr)
+        return 2
+    if args.code is not None and args.secret is None:
+        print("controllerd: --code needs --secret (a code can only match a key you already know)", file=sys.stderr)
+        return 2
+    try:
+        found = totp.status(store).get(username)
+    except totp.Unreadable as exc:
+        return _totp_problem(exc)
+    if found is not None and not args.replace:
+        print(f"controllerd: {username} has two-factor sign-in already; --replace makes a new key "
+              "(the old one, and its recovery codes, stop working)", file=sys.stderr)
+        return 2
+    if args.secret is not None:
+        if totp.secret_key(args.secret) is None:
+            print("controllerd: --secret must be a base32 key of at least 16 characters", file=sys.stderr)
+            return 2
+        secret = "".join(args.secret.split()).upper()
+    else:
+        secret = totp.new_secret()
+        print(f"Add this key to your authenticator app for {username} (time-based, 6 digits, 30 seconds):")
+        print()
+        print(f"    {totp.grouped(secret)}")
+        print()
+        print("Or the setup link, for apps that take one (there's no QR code):")
+        print(f"    {totp.otpauth_uri(username, secret)}")
+        print(flush=True)
+    step = None
+    tries = 1 if args.code is not None else 3
+    for _ in range(tries):
+        code = args.code if args.code is not None else _read_code("Code the app shows now: ")
+        if code is None:
+            break
+        step = totp.matching_step(secret, code, time.time(), -1)
+        if step is not None:
+            break
+        if args.code is None:
+            print("That code doesn't match. Check the key and the device's clock, then try the next code.",
+                  flush=True)
+    if step is None:
+        print("controllerd: no matching code: two-factor sign-in was NOT turned on (nothing was saved)",
+              file=sys.stderr)
+        return 1
+    try:
+        codes, replaced = totp.enable(store, username, secret, step, replace=args.replace)
+    except totp.Exists:
+        print(f"controllerd: {username} got two-factor sign-in meanwhile; run again with --replace", file=sys.stderr)
+        return 1
+    except totp.Unreadable as exc:
+        return _totp_problem(exc)
+    what = "replaced" if replaced else "turned on"
+    print(f"Two-factor sign-in {what} for {username}.")
+    _sign_out_for_totp(store, username)
+    print()
+    print("Recovery codes (each works once in place of a code; they aren't shown again):")
+    for c in codes:
+        print(f"    {c}")
+    _audit(store, "totp_enabled", username, "replaced" if replaced else None)
+    _alert(settings, alerts.totp_text(username, what, "from the host CLI"))
+    return 0
+
+
+def cmd_totp_disable(settings: Settings, store: Store, args) -> int:
+    from . import alerts, totp
+
+    try:
+        removed = totp.disable(store, args.username)
+    except totp.Unreadable as exc:
+        return _totp_problem(exc)
+    if not removed:
+        print(f"{args.username} has no two-factor sign-in; nothing changed.")
+        return 0
+    print(f"Two-factor sign-in turned off for {args.username}.")
+    if settings.require_totp:
+        print(f"CONTROLLERD_REQUIRE_TOTP is on: {args.username} can't sign in until it is set up again.")
+    _sign_out_for_totp(store, args.username)
+    _audit(store, "totp_disabled", args.username)
+    _alert(settings, alerts.totp_text(args.username, "turned off", "from the host CLI"))
+    return 0
+
+
+def cmd_totp_recovery_codes(settings: Settings, store: Store, args) -> int:
+    from . import totp
+
+    try:
+        codes = totp.replace_recovery(store, args.username)
+    except totp.Unreadable as exc:
+        return _totp_problem(exc)
+    except totp.NotEnabled:
+        print(f"controllerd: {args.username} has no two-factor sign-in", file=sys.stderr)
+        return 2
+    except totp.Damaged:
+        print(f"controllerd: {args.username}'s two-factor entry is damaged; replace it with "
+              f"`controllerd totp enable --replace --username {args.username}`", file=sys.stderr)
+        return 1
+    print(f"New recovery codes for {args.username} (the old ones no longer work; they aren't shown again):")
+    for c in codes:
+        print(f"    {c}")
+    _audit(store, "recovery_codes_new", args.username)
+    return 0
+
+
+def cmd_totp_status(settings: Settings, store: Store, args) -> int:
+    """Users and their two-factor state, never secrets."""
+    from . import totp
+    from .auth import Users
+
+    try:
+        found = totp.status(store)
+    except totp.Unreadable as exc:
+        print(f"controllerd: {exc}: nobody can sign in until it is fixed or removed", file=sys.stderr)
+        return 1
+    names = sorted(set(Users(store)._load()) | set(found))
+    if not names:
+        print("No users.")
+    for name in names:
+        state = found.get(name)
+        if state is None:
+            line = "off"
+        elif state[0] == totp.MALFORMED:
+            line = f"DAMAGED entry: can't sign in; fix with `controllerd totp enable --replace --username {name}`"
+        else:
+            since = time.strftime(" since %Y-%m-%d", time.localtime(state[2])) if state[2] else ""
+            line = f"on{since}, {state[1]} recovery code{'s' if state[1] != 1 else ''} left"
+        if Users(store).fingerprint(name) is None:
+            line += " (no such user)"
+        print(f"{name}: {line}")
+    if settings.require_totp:
+        print("CONTROLLERD_REQUIRE_TOTP is on: users without two-factor sign-in can't sign in.")
+    return 0
+
+
+def cmd_audit(settings: Settings, store: Store, args) -> int:
+    """The audit log, newest first (audit.log, then audit.log.1)."""
+    from . import audit
+
+    try:
+        found = audit.read(store, args.limit, args.user)
+    except OSError as exc:  # the data directory's own refusals are StorageError (main)
+        print(f"controllerd: couldn't read the audit log: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    if args.json:
+        for item in found:
+            print(json.dumps(item, ensure_ascii=True))
+        return 0
+    if not found:
+        print("No audit entries.")
+    for item in found:
+        print(audit.format_entry(item))
     return 0
 
 
@@ -904,6 +1128,12 @@ def _restart_pending(server, early: "_EarlyStop") -> bool:
             and not early.requested)
 
 
+def _positive(text: str) -> int:
+    if not text.strip().isdigit() or not 1 <= int(text) <= 100_000:
+        raise argparse.ArgumentTypeError("must be a whole number from 1 to 100000")
+    return int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="controllerd", description=__doc__)
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -969,6 +1199,35 @@ def build_parser() -> argparse.ArgumentParser:
                      help="forget this client's failed sign-ins (an IP address; IPv6: its CONTROLLERD_LOGIN_IPV6_PREFIX network)")
     who.add_argument("--all", action="store_true", help="forget every counted sign-in attempt")
     sp.set_defaults(fn=cmd_unlock)
+
+    sp = add("totp", "Two-factor sign-in for console users: enable, disable, recovery-codes, status", lock=False)
+    sp.set_defaults(fn=cmd_totp)
+    tsub = sp.add_subparsers(dest="totp_cmd", required=True, metavar="{enable,disable,recovery-codes,status}")
+    tp = tsub.add_parser("enable", help="set up two-factor sign-in for a user (shows a new key, asks for a code)",
+                         description="Generate a key, show it, and turn two-factor sign-in on once a code from the "
+                                     "app matches; then show the recovery codes once. Signs the user's sessions out.")
+    tp.add_argument("--username", required=True)
+    tp.add_argument("--replace", action="store_true", help="replace an existing key (and its recovery codes)")
+    tp.add_argument("--code", help="the app's current code, instead of asking (needs --secret)")
+    tp.add_argument("--secret", metavar="KEY",
+                    help="use this base32 key instead of a new one (e.g. one already in your app; visible to other "
+                         "local users in the process list)")
+    tp.set_defaults(totp_fn=cmd_totp_enable)
+    tp = tsub.add_parser("disable", help="turn two-factor sign-in off for a user (signs its sessions out)")
+    tp.add_argument("--username", required=True)
+    tp.set_defaults(totp_fn=cmd_totp_disable)
+    tp = tsub.add_parser("recovery-codes", help="make a user's recovery codes anew (the old ones stop working)")
+    tp.add_argument("--username", required=True)
+    tp.set_defaults(totp_fn=cmd_totp_recovery_codes)
+    tp = tsub.add_parser("status", help="which users have two-factor sign-in, and recovery codes left (no secrets)")
+    tp.set_defaults(totp_fn=cmd_totp_status)
+
+    sp = add("audit", "Show the audit log (sign-ins, sign-outs, two-factor changes, settings, actions), newest first",
+             lock=False)
+    sp.add_argument("--limit", type=_positive, default=50, metavar="N", help="at most N entries (default 50)")
+    sp.add_argument("--user", metavar="NAME", help="only this user's entries")
+    sp.add_argument("--json", action="store_true", help="one JSON object per line")
+    sp.set_defaults(fn=cmd_audit)
 
     sp = add("serve", "Run the web console", lock=False)
     sp.add_argument("--host", default="0.0.0.0")

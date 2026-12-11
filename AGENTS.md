@@ -57,7 +57,20 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   imported by the bare CLI for sign-out and set-password, so no threads or
   asyncio), `hashgate.py` (bounded password hashing:
   2 dedicated hash threads, 8 FIFO waiters holding no thread, 5 s; serve
-  only), `templates/`, `static/`: console
+  only; two-factor code checks run on it too), `templates/`, `static/`: console
+- `src/controllerd/totp.py`: two-factor sign-in (RFC 6238 codes, one-time
+  recovery codes, `totp.json`, which fails closed: unreadable is never "no
+  2FA"; a code is checked and consumed in one locked update; stdlib only,
+  imported by the bare CLI for `controllerd totp`, so no threads or asyncio)
+- `src/controllerd/alerts.py`: sign-in alerts to Discord (escaping, one
+  daemon sender thread behind a bounded queue, 20 per 10 minutes, each send
+  bounded; the CLI's `totp` commands send synchronously; stdlib only, no
+  thread at import)
+- `src/controllerd/audit.py`: the audit log (`audit.log`, JSON lines through
+  the data directory's checks, rotated to `audit.log.1` at 5 MiB; the
+  console's daemon writer behind a bounded queue, the CLI's synchronous
+  appends, and the reader for `controllerd audit` and Settings; stdlib only,
+  no thread at import)
 - `src/controllerd/identity.py`: verified self identity (the console's own
   container from `/proc/self/mountinfo`, checked with a read-only `docker
   inspect` through the Compose policy; without a runtime ID, found by
@@ -104,7 +117,9 @@ Tests must never run real `docker compose` commands or touch `/opt` checkouts.
   session cookie, state.json, snapshot.json, jobs.json, notified.json),
   hashes and fingerprints, and the CLI/self-update-helper contracts of the
   baseline in `tests/compat/BASELINE`: the previous image must read what a new
-  one writes, for rollback. Never regenerate a golden to make a test pass;
+  one writes, for rollback. (The CLI golden records one level of
+  subcommands: the nested `totp enable|disable|recovery-codes|status`
+  options aren't in it; tests/bare covers them.) Never regenerate a golden to make a test pass;
   a deliberate change goes through `tests/compat/make_fixtures.py --rewrite`
   and needs an explicit compatibility note in the PR (`tests/compat/README.md`).
 - `tests/bare/` is stdlib-only (no pytest import): the CLI's commands on an

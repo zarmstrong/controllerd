@@ -5,6 +5,7 @@
 
 <main class="layout">
   <section class="main-col">
+    {% if flash %}<p class="alert flash" role="status">{{ flash }}</p>{% endif %}
     <div id="tabs">{% include "_tabs.html" %}</div>
 
     <div class="toolbar">

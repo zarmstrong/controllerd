@@ -311,6 +311,17 @@ class Sessions:
 
         return self._update(fn)
 
+    def delete_user_except(self, user: str, keep: Optional[str]) -> int:
+        """Delete every record of user but `keep` (a record key: the session
+        that made the change); how many were deleted."""
+        def fn(recs):
+            gone = [k for k, r in recs.items() if r["u"] == user and k != keep]
+            for k in gone:
+                del recs[k]
+            return len(gone)
+
+        return self._update(fn)
+
     def delete_all(self) -> int:
         def fn(recs):
             count = len(recs)

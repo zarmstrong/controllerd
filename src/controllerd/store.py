@@ -300,6 +300,19 @@ class Store:
     def read(self, name: str, default: Any) -> Any:
         return self._read(name, default)
 
+    def read_bytes(self, name: str, limit: int) -> Optional[bytes]:
+        """A data file's raw bytes, checked as every entry (storage.open_file);
+        None if it is missing. At most limit + 1 bytes are read, so a caller
+        can tell a file over its limit. For readers that must tell "missing"
+        from "unreadable" (Store.read reads a file that isn't JSON as
+        missing): totp.json fails closed."""
+        try:
+            fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read(limit + 1)
+
     def write(self, name: str, data: Any) -> None:
         self._write(name, data)
 

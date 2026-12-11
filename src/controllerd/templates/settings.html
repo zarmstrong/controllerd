@@ -141,6 +141,79 @@
     </footer>
   </form>
 
+  {# Two-factor sign-in. The new secret is shown only while an enrolment
+     is in progress (it lives in the signed session cookie until a code
+     confirms it); recovery codes are shown once, by settings.js, from the
+     answer that made them. #}
+  <section class="panel settings-panel" id="totp" aria-labelledby="totp-title">
+    <header class="panel-head">
+      <div>
+        <h2 id="totp-title"><span class="h-icon">{{ icon("check") }}</span>Two-factor sign-in</h2>
+        <p class="muted settings-status">
+          {%- if totp.state == "on" %}On for {{ user }}{% if totp.since %} since {{ totp.since|clocktime }}{% endif %}: sign-in asks for a code from your authenticator app after the password. {{ totp.left }} recovery code{{ "s" if totp.left != 1 }} left.
+          {%- elif totp.state == "malformed" %}Your two-factor entry on the server is damaged, so you can't sign in again until it is fixed on the host: <code>controllerd totp enable --replace --username {{ user }}</code>.
+          {%- elif totp.state == "unreadable" %}The server can't read its two-factor settings (<code>totp.json</code>), so nobody can sign in until it is fixed on the host (<code>controllerd totp status</code>).
+          {%- else %}Off for {{ user }}: sign-in needs only the password.{% if totp.required %} This console requires it (<code>CONTROLLERD_REQUIRE_TOTP</code>): set it up on the host with <code>controllerd totp enable --username {{ user }}</code>.{% endif %}{% endif -%}
+        </p>
+      </div>
+    </header>
+    <div class="settings-body">
+      {% if totp.state == "none" and totp.new %}
+      <p>Add this key to your authenticator app (most authenticator apps and password managers accept a key typed or pasted in: choose "enter a setup key"). It's a time-based key with 6 digits every 30 seconds. There's no QR code.</p>
+      <div class="set-field">
+        <span class="set-label">Key</span>
+        <code class="totp-secret" id="totp-secret">{{ totp.new.secret }}</code>
+      </div>
+      <div class="set-field">
+        <span class="set-label">Or the whole setup link (otpauth URI), for apps that take one</span>
+        <code class="totp-uri" id="totp-uri">{{ totp.new.uri }}</code>
+      </div>
+      <p class="hint muted">This setup ends in {{ totp.minutes }} minutes, and nothing is saved until you confirm it below. Confirming signs out your other sessions.</p>
+      <form id="totp-confirm" class="totp-form" novalidate autocomplete="off">
+        <div class="set-field">
+          <label for="totp-confirm-password">Your password</label>
+          <input id="totp-confirm-password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="set-field">
+          <label for="totp-confirm-code">The code your app shows now</label>
+          <input id="totp-confirm-code" autocomplete="one-time-code" inputmode="numeric" maxlength="16" required>
+        </div>
+        <div class="totp-actions">
+          <button type="button" class="btn btn-ghost" id="totp-cancel">{{ icon("close") }}<span>Cancel</span></button>
+          <button type="submit" class="btn btn-primary">{{ icon("check") }}<span>Turn on</span></button>
+        </div>
+      </form>
+      {% elif totp.state == "none" %}
+      <p class="muted">With it on, signing in also asks for a code from an authenticator app, or one of 10 one-time recovery codes.</p>
+      <div class="totp-actions"><button type="button" class="btn btn-primary" id="totp-setup">{{ icon("check") }}<span>Set up</span></button></div>
+      {% elif totp.state == "on" %}
+      <form id="totp-manage" class="totp-form" novalidate autocomplete="off">
+        <p class="muted">Both need your password and a current code (or a recovery code, which is then used up).{% if totp.required %} Turning it off isn't possible here: this console requires it.{% endif %}</p>
+        <div class="set-field">
+          <label for="totp-manage-password">Your password</label>
+          <input id="totp-manage-password" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="set-field">
+          <label for="totp-manage-code">Code from your app, or a recovery code</label>
+          <input id="totp-manage-code" autocomplete="one-time-code" maxlength="64" required>
+        </div>
+        <div class="totp-actions">
+          <button type="submit" class="btn" data-action="recovery">{{ icon("refresh") }}<span>New recovery codes</span></button>
+          {% if not totp.required %}<button type="submit" class="btn btn-danger" data-action="disable">{{ icon("close") }}<span>Turn off</span></button>{% endif %}
+        </div>
+      </form>
+      {% endif %}
+      <div class="totp-codes" id="totp-codes" hidden>
+        <p><strong>Your recovery codes.</strong> Each works once, in place of a code from your app. Keep them somewhere safe: they aren't shown again.</p>
+        <ol class="totp-code-list" id="totp-code-list"></ol>
+        <div class="totp-actions"><button type="button" class="btn btn-primary" id="totp-done">{{ icon("check") }}<span>I've saved them</span></button></div>
+      </div>
+    </div>
+    <footer class="settings-foot">
+      <p class="alert" id="totp-error" role="alert" hidden></p>
+    </footer>
+  </section>
+
   {# Server-side sessions: everything here is escaped (the user agent and
      address come from the client). #}
   <section class="panel settings-panel" id="sessions" aria-labelledby="sessions-title">
@@ -184,6 +257,41 @@
       <button type="button" class="btn btn-danger" id="revoke-all"
               data-confirm="Sign out every session of {{ user }}, this one included? Each browser has to sign in again.">{{ icon("logout") }}<span>Sign out everywhere</span></button>
     </footer>
+  </section>
+
+  {# The audit log's newest entries (every user's), escaped: usernames and
+     details can come from the client. #}
+  <section class="panel settings-panel" id="activity" aria-labelledby="activity-title">
+    <header class="panel-head">
+      <div>
+        <h2 id="activity-title"><span class="h-icon">{{ icon("notes") }}</span>Recent activity</h2>
+        <p class="muted">The last 50 entries of the audit log: sign-ins, sign-outs, two-factor changes, settings and actions. More on the host with <code>controllerd audit</code>.</p>
+      </div>
+    </header>
+    <div class="settings-body">
+      {% if activity is none %}
+      <p class="alert" role="alert">The audit log couldn't be read.</p>
+      {% elif not activity %}
+      <p class="muted">Nothing recorded yet.</p>
+      {% else %}
+      <div class="sessions-wrap">
+        <table class="sessions-table activity-table">
+          <thead><tr><th scope="col">When</th><th scope="col">What</th><th scope="col">User</th><th scope="col">Client</th><th scope="col">Detail</th></tr></thead>
+          <tbody>
+          {% for e in activity %}
+            <tr>
+              <td><time data-ts="{{ e.t }}" title="{{ e.t|clocktime }}">{{ e.t|reltime }}</time></td>
+              <td><code>{{ e.event }}</code></td>
+              <td>{{ e.user if e.user is not none else "" }}</td>
+              <td>{% if e.client is not none %}<code>{{ e.client }}</code>{% endif %}</td>
+              <td class="session-ua">{{ e.detail if e.detail is not none else "" }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
   </section>
 </main>
 <div class="toast" id="toast" role="status" hidden></div>
