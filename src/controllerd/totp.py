@@ -460,9 +460,15 @@ def verify(store, user: str, code: str, now: Optional[float] = None,
     (id, issued at) of the console's pending sign-in this code completes,
     recorded in the same update (only its id's hash) and refused
     (Check.pending) once it completed, by any process, restarts included;
-    entry_ident: the entry it was decided on (_check)."""
-    at = time.time() if now is None else now
-    return _update(store, lambda users: _check(users, user, code, at, pending, entry_ident))
+    entry_ident: the entry it was decided on (_check). The time is read
+    under the lock, so a check that waited for it judges markers, codes
+    and records by the time it really acts at."""
+    return _update(store, lambda users: _check(users, user, code, _now(now), pending, entry_ident))
+
+
+def _now(now: Optional[float]) -> float:
+    """now, or the time this moment (called inside a locked update)."""
+    return time.time() if now is None else now
 
 
 def disable_with_code(store, user: str, code: str, now: Optional[float] = None) -> Check:
@@ -471,10 +477,9 @@ def disable_with_code(store, user: str, code: str, now: Optional[float] = None) 
     locked update (a key replaced meanwhile is never removed by a code of
     the old one). Check.ok: removed. The caller ends the user's other
     sessions afterwards (totp.json first, sessions second)."""
-    at = time.time() if now is None else now
 
     def fn(users):
-        changed, found = _check(users, user, code, at)
+        changed, found = _check(users, user, code, _now(now))  # the time under the lock
         if found.ok:
             del users[user]
         return changed, found
@@ -488,11 +493,10 @@ def new_recovery_with_code(store, user: str, code: str, now: Optional[float] = N
     code given is spent, and the new set replaces the rest). Check.ok:
     replaced; Check.codes: the new codes as shown; Check.left: what was
     left of the old set after the code's use."""
-    at = time.time() if now is None else now
     codes = new_recovery_codes()
 
     def fn(users):
-        changed, found = _check(users, user, code, at)
+        changed, found = _check(users, user, code, _now(now))  # the time under the lock
         if found.ok:
             users[user] = dict(users[user], recovery=[recovery_hash(c) for c in codes])
             found.codes = list(codes)

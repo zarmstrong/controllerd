@@ -298,9 +298,11 @@ def test_f5_the_dropped_summary_survives_a_half_written_line_and_counts_once(set
     monkeypatch.setattr(audit, "os", CutWrites('"first"', '"second"'))
     log = audit.AuditLog(s, clock=lambda: 5)
     log.record("first")  # half written: counted as dropped
-    assert log.flush(5) and log.dropped == 1
-    log.record("second")  # the dropped line is written whole, "second" half
-    # flush() then writes a dropped line for "second" (it was counted).
+    # PR #44 review round 4: flush() itself now writes the dropped line for
+    # a write that failed while it waited (shutdown flushes once), so the
+    # count is 0 here, not 1 until a later flush.
+    assert log.flush(5) and log.dropped == 0
+    log.record("second")  # half written: counted, and its dropped line written by the same flush
     assert log.flush(5) and log.dropped == 0
     log.record("third")
     assert log.flush(5) and log.dropped == 0
@@ -497,3 +499,94 @@ def test_r3_a_delayed_check_keeps_a_later_markers_completion(store, clock, secre
     assert a.ok
     replay = totp.verify(store, "zach", secret.codes[2], now=t + 30, pending=("marker-b", t - 1))
     assert not replay.ok and replay.pending == "used"
+
+
+# PR #44 review round 4 -----------------------------------------------------------------------------------------
+
+# r4#1: verify() read the time BEFORE waiting for the lock: a check that
+# waited past its marker's lifetime, while a later check pruned the
+# marker's completion record, completed the same marker a second time.
+def test_r4_a_check_judges_by_the_time_it_holds_the_lock(store, secret, monkeypatch):
+    t = int(time.time())
+    now = [t + 10]
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        @staticmethod
+        def time():
+            return now[0]
+
+    monkeypatch.setattr(totp, "time", Clock())
+    assert totp.verify(store, "zach", secret.codes[0], pending=("marker-m", t)).ok  # B completes m
+    now[0] = t + 301
+    assert totp.verify(store, "zach", secret.codes[1], pending=("marker-n", t + 300)).ok  # C prunes m's record
+    now[0] = t + 299  # A reads the clock here, then waits for the lock until t + 301
+    real_lock = Store.lock
+
+    def waited(self, *a, **k):  # totp._update takes totp.json's lock through Store.lock
+        now[0] = t + 301
+        return real_lock(self, *a, **k)
+
+    monkeypatch.setattr(Store, "lock", waited)
+    again = totp.verify(store, "zach", secret.codes[2], pending=("marker-m", t))
+    assert not again.ok
+
+
+# r4#2: `totp enable` printed before signing the user's sessions out, so a
+# closed stdout (BrokenPipeError) left them signed in.
+def test_r4_a_closed_stdout_doesnt_skip_the_sign_out(settings, monkeypatch):
+    from controllerd.auth import Users
+    from controllerd.sessions import Sessions
+
+    s = Store(settings.data_dir)
+    Users(s).set_password("owner", "a long enough password")
+    Sessions(s).create("owner", Users(s).fingerprint("owner"), "192.0.2.1", "UA")
+    key = totp.new_secret()
+
+    class Closed:
+        def write(self, _text):
+            raise BrokenPipeError(32, "Broken pipe")
+
+        def flush(self):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr("sys.stdout", Closed())
+    args = cli.build_parser().parse_args(["totp", "enable", "--username", "owner", "--secret", key,
+                                          "--code", totp.code_at(key, time.time())])
+    try:
+        cli.cmd_totp_enable(settings, s, args)
+    except BrokenPipeError:
+        pass
+    assert totp.state(s, "owner")[0] == totp.ON
+    assert Sessions(s).for_user("owner") == []
+
+
+# r4#3: flush() looked for dropped entries only before waiting: a write
+# failing during the wait counted a drop that shutdown then lost.
+def test_r4_a_write_failing_during_the_flush_still_gets_its_dropped_line(settings, monkeypatch):
+    s = Store(settings.data_dir)
+    started, release = threading.Event(), threading.Event()
+    real_os = audit.os
+
+    class Os:
+        def __getattr__(self, name):
+            return getattr(real_os, name)
+
+        @staticmethod
+        def write(fd, data):
+            if b'"last"' in bytes(data):
+                started.set()
+                release.wait(5)
+                raise OSError(28, "No space left on device")
+            return real_os.write(fd, data)
+
+    monkeypatch.setattr(audit, "os", Os())
+    log = audit.AuditLog(s, clock=lambda: 5)
+    log.record("last")
+    assert started.wait(5)
+    threading.Timer(0.2, release.set).start()  # the write fails while flush() waits
+    assert log.flush(5)
+    assert log.dropped == 0
+    assert ("dropped", "1 entries") in [(e["event"], e["detail"]) for e in audit.read(s)]

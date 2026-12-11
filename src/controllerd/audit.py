@@ -405,17 +405,25 @@ class AuditLog:
         """Wait at most timeout seconds for the queued entries (and a
         `dropped` line for any counted) to be written; at shutdown, off the
         event loop. False if the writer is still busy then."""
-        with self._lock:
-            if self._dropped and self._thread is not None:
-                try:
-                    self._queue.put_nowait(None)  # the dropped line, when it can be written
-                except queue.Full:
-                    pass
         end = time.monotonic() + timeout
-        while self._queue.unfinished_tasks:
-            if time.monotonic() >= end:
-                return False
-            time.sleep(0.01)
+        # Twice: a write that fails while the first pass waits counts a drop
+        # the first pass couldn't see; the second pass writes its line.
+        for _ in range(2):
+            with self._lock:
+                if self._dropped and self._thread is not None:
+                    try:
+                        self._queue.put_nowait(None)  # the dropped line, when it can be written
+                    except queue.Full:
+                        pass
+            while self._queue.unfinished_tasks:
+                if time.monotonic() >= end:
+                    return False
+                time.sleep(0.01)
+            with self._lock:
+                if not self._dropped:
+                    return True
+        # Drained: False is only for a writer still busy. A count left here
+        # (the writes keep failing) is still reported when one succeeds.
         return True
 
 

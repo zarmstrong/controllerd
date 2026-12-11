@@ -514,22 +514,28 @@ def _totp_problem(exc: BaseException) -> int:
     return 1
 
 
-def _sign_out_for_totp(store: Store, username: str) -> None:
+def _sign_out_for_totp(store: Store, username: str) -> str:
     """Enabling, replacing or disabling two-factor sign-in changes how a
     user's sessions were signed in: they all end. Called only AFTER
     totp.json was written (totp.json first, sessions second): a console
     sign-in recording its session meanwhile is then either deleted here,
     or re-reads totp.json after its record exists and sees the change
-    (web.signed_in). Never call it before the totp.json write."""
+    (web.signed_in). Never call it before the totp.json write. Prints
+    nothing (a closed stdout must not stop the sign-out, the audit entry or
+    the alert, so callers do those first and print afterwards): returns the
+    line to show, a warning starting "controllerd: warning:" when it failed."""
     from .sessions import Sessions
 
     try:
         count = Sessions(store).delete_user(username)
     except OSError as exc:
-        print(f"controllerd: warning: {username}'s sessions weren't signed out ({type(exc).__name__}); "
-              f"run `controllerd sign-out --username {username}`", file=sys.stderr)
-        return
-    print(f"Signed out {count} session{'s' if count != 1 else ''} of {username}.")
+        return (f"controllerd: warning: {username}'s sessions weren't signed out ({type(exc).__name__}); "
+                f"run `controllerd sign-out --username {username}`")
+    return f"Signed out {count} session{'s' if count != 1 else ''} of {username}."
+
+
+def _show_sign_out(line: str) -> None:
+    print(line, file=sys.stderr if line.startswith("controllerd: warning:") else sys.stdout)
 
 
 def _read_code(prompt: str) -> Optional[str]:
@@ -604,14 +610,16 @@ def cmd_totp_enable(settings: Settings, store: Store, args) -> int:
     except totp.Unreadable as exc:
         return _totp_problem(exc)
     what = "replaced" if replaced else "turned on"
+    # Everything that must happen runs before anything is printed.
+    signed_out = _sign_out_for_totp(store, username)
+    _audit(store, "totp_enabled", username, "replaced" if replaced else None)
+    _alert(settings, alerts.totp_text(username, what, "from the host CLI"))
     print(f"Two-factor sign-in {what} for {username}.")
-    _sign_out_for_totp(store, username)
+    _show_sign_out(signed_out)
     print()
     print("Recovery codes (each works once in place of a code; they aren't shown again):")
     for c in codes:
         print(f"    {c}")
-    _audit(store, "totp_enabled", username, "replaced" if replaced else None)
-    _alert(settings, alerts.totp_text(username, what, "from the host CLI"))
     return 0
 
 
@@ -625,12 +633,14 @@ def cmd_totp_disable(settings: Settings, store: Store, args) -> int:
     if not removed:
         print(f"{args.username} has no two-factor sign-in; nothing changed.")
         return 0
+    # Everything that must happen runs before anything is printed.
+    signed_out = _sign_out_for_totp(store, args.username)
+    _audit(store, "totp_disabled", args.username)
+    _alert(settings, alerts.totp_text(args.username, "turned off", "from the host CLI"))
     print(f"Two-factor sign-in turned off for {args.username}.")
     if settings.require_totp:
         print(f"CONTROLLERD_REQUIRE_TOTP is on: {args.username} can't sign in until it is set up again.")
-    _sign_out_for_totp(store, args.username)
-    _audit(store, "totp_disabled", args.username)
-    _alert(settings, alerts.totp_text(args.username, "turned off", "from the host CLI"))
+    _show_sign_out(signed_out)
     return 0
 
 
@@ -648,10 +658,10 @@ def cmd_totp_recovery_codes(settings: Settings, store: Store, args) -> int:
         print(f"controllerd: {args.username}'s two-factor entry is damaged; replace it with "
               f"`controllerd totp enable --replace --username {args.username}`", file=sys.stderr)
         return 1
+    _audit(store, "recovery_codes_new", args.username)  # before printing: a closed stdout can't skip it
     print(f"New recovery codes for {args.username} (the old ones no longer work; they aren't shown again):")
     for c in codes:
         print(f"    {c}")
-    _audit(store, "recovery_codes_new", args.username)
     return 0
 
 
