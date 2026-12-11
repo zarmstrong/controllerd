@@ -32,7 +32,7 @@
       </div>
     </header>
     <div class="settings-body">
-      <p class="muted">Only a compiled changelog is sent (release notes, commit subjects, versions and the project's name), never the compose file, <code>.env</code> or anything else from this host.</p>
+      <p class="muted">Only a compiled changelog is sent (release notes, commit messages, versions and the project's name), never the compose file, <code>.env</code> or anything else from this host.</p>
 
       <div class="set-field set-preset">
         <label for="ai_preset">Fill in for a service</label>
@@ -103,7 +103,7 @@
       <div class="set-field set-check">
         <label><input type="checkbox" id="ai_summarize_repos" name="ai_summarize_repos"{% if F.ai_summarize_repos.value %} checked{% endif %}>
           Also summarize source repos' incoming commits</label>
-        <p class="hint">Sends their commit subjects to the model, private repos included. Off: images only.</p>
+        <p class="hint">Sends their commit messages to the model, private repos included. Off: images only.</p>
         {{ origin(dict(F.ai_summarize_repos, name="ai_summarize_repos", env_text="1" if F.ai_summarize_repos.env else "0"), "on" if F.ai_summarize_repos.env else "off") }}
       </div>
 

@@ -54,6 +54,7 @@
       "incoming": [
         {
           "author": "Fixture",
+          "body": "",
           "sha": "8e1cc79202bf60a3e035af78c426705cb563a928",
           "subject": "Upstream change",
           "time": 1767323045

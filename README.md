@@ -291,7 +291,7 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   again once in the form it takes, with 25,000 tokens for its thinking and
   the answer (OpenAI's advice; only the tokens generated are billed).
 - **What's sent:** only the compiled changelog (release notes, commit
-  subjects, the two versions and the source repo's name), each release's
+  messages, the two versions and the source repo's name), each release's
   notes cut to `CONTROLLERD_AI_MAX_RELEASE_CHARS` (15,000) characters and the
   whole to `CONTROLLERD_AI_MAX_INPUT` (60,000, about 15k tokens); the model is
   told where anything was cut. Lower them for a local model with a small
@@ -300,7 +300,7 @@ one-line "safe to update?" hint (`yes`, `caution` or `no`). It's labelled
   bullets asks for every summary again; changing the two input limits asks
   again only for the changelogs whose sent text they change (one that already
   fits whole keeps its summary). Never the compose file, `.env` or anything else from the host.
-  Source repos' incoming commit subjects are sent only with
+  Source repos' incoming commit messages are sent only with
   `CONTROLLERD_AI_SUMMARIZE_REPOS=1`, since some repos are private.
 - **When:** by default only on demand, with a **Summarize** button on each
   changelog (new images, newer version tags, and repos when enabled). With
@@ -617,7 +617,7 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_AI_API_KEY` | empty | API key (optional for a local endpoint) |
 | `CONTROLLERD_AI_MODEL` | empty | model name, e.g. `gpt-4o-mini`; empty turns AI summaries off |
 | `CONTROLLERD_AI_AUTO_SUMMARIZE` | `0` | summarize at every check and show the summaries in Discord notices |
-| `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit subjects to the model |
+| `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit messages to the model |
 | `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
 | `CONTROLLERD_AI_MAX_ITEMS` | `10` | bullets per list in a summary (notable, breaking, security) |
 | `CONTROLLERD_AI_MAX_RELEASE_CHARS` | `15000` | characters of one release's notes sent to the model |

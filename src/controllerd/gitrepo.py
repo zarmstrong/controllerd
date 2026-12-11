@@ -27,6 +27,22 @@ DIFF_FLAGS = ("--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
 
 # Largest file raw_changed_after compares; bigger ones count as changed.
 RAW_COMPARE_MAX = 16 << 20
+# Characters of a commit's message body kept (engine.INCOMING_BODIES of a
+# repo's incoming commits carry one, for the AI summary of them).
+BODY_CHARS = 2000
+# A commit object larger than this (bytes, headers and signature included)
+# isn't read at all: its body says so. What one read of bodies may hold is
+# then bounded by count * BODY_MAX_BYTES, whatever the messages contain.
+BODY_MAX_BYTES = 64 * 1024
+BODY_TOO_LONG = "(this commit's message is too long; it wasn't read)"
+
+
+def clip_body(body: str, room: int = BODY_CHARS) -> str:
+    """A commit message body cut to room characters, saying so."""
+    body = body.strip()
+    if len(body) <= room:
+        return body
+    return body[:room].rstrip() + "\n(cut short)"
 
 def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     """Directories between each file and the input path containing it."""
@@ -639,7 +655,10 @@ class Git:
                     result[ref[len("refs/heads/"):]] = path
         return result
 
-    def log(self, rev_range: str, limit: int = 20) -> List[dict]:
+    def log(self, rev_range: str, limit: int = 20, bodies: int = 0) -> List[dict]:
+        """Commits in rev_range, newest first. bodies: the newest this many
+        also carry their message body ("body", cut to BODY_CHARS): where a
+        commit says what it changes (a BREAKING CHANGE footer, for one)."""
         sep = "\x1f"
         out = self.out("log", f"--max-count={limit}", f"--format=%H{sep}%s{sep}%an{sep}%ct", rev_range)
         commits = []
@@ -647,7 +666,44 @@ class Git:
             parts = line.split(sep)
             if len(parts) == 4:
                 commits.append({"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
+        if bodies and commits:
+            try:
+                found = self.bodies([c["sha"] for c in commits[:bodies]])
+            except GitError:
+                found = {}  # the bodies are extra: never a failed check, just not read
+            for commit in commits[:bodies]:
+                if commit["sha"] in found:
+                    # "" when read and empty; no key: not read (a reader
+                    # must say so, not take it for an empty message).
+                    commit["body"] = found[commit["sha"]]
         return commits
+
+    def bodies(self, shas: Sequence[str]) -> Dict[str, str]:
+        """sha -> message body (cut to BODY_CHARS, "" for none) of these
+        commits. Each commit's object size is asked first: one larger than
+        BODY_MAX_BYTES isn't read (BODY_TOO_LONG), so the output read here
+        is bounded in bytes. A body may hold any byte but NUL: each record
+        is NUL-terminated (-z) and starts with its sha on a line of its own."""
+        found: Dict[str, str] = {}
+        small = []
+        for sha in shas:
+            size = self.out("cat-file", "-s", sha)
+            if not size.isdigit():
+                continue
+            if int(size) > BODY_MAX_BYTES:
+                found[sha] = BODY_TOO_LONG
+            else:
+                small.append(sha)
+        if small:
+            # --no-show-signature: log.showSignature would print each
+            # signed commit's check ahead of its sha.
+            out = self.out("log", "-z", "--no-show-signature", "--no-walk=unsorted", "--format=%H%n%b", *small)
+            wanted = set(small)
+            for record in out.split("\0"):
+                sha, _, body = record.lstrip("\n").partition("\n")
+                if sha in wanted:
+                    found[sha] = clip_body(body)
+        return found
 
     def subject(self, ref: str) -> str:
         return self.out("log", "-1", "--format=%s", ref)

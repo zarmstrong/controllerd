@@ -226,6 +226,9 @@ def snapshot_and_notices(out: Path, tmp: Path) -> None:
         helper(out, settings, paths, root)
     (out / "snapshot.json").write_text(json.dumps(snap, indent=2, sort_keys=True) + "\n")
     old = {k: v for k, v in snap.items() if k not in ("images", "images_error")}
+    # Old-style: written before commits kept their message body either.
+    old["repos"] = [dict(r, incoming=[{k: v for k, v in c.items() if k != "body"} for c in r.get("incoming") or []])
+                    for r in old.get("repos") or []]
     (out / "snapshot_old.json").write_text(json.dumps(old, indent=2, sort_keys=True) + "\n")
     _, record = notify.pending(snap, {})
     record[notify.SEEN_AT] = snap["started_at"]

@@ -1,9 +1,9 @@
 """AI summaries of changelogs: a few bullets per image (or repo) update.
 
 Opt-in: off unless CONTROLLERD_AI_MODEL is set, plus an API key or a base
-URL (in .env, or on the console's Settings page: settings_page.py). The model only ever sees a compiled changelog (release notes, commit
-subjects, the versions and the source repo's name), never the compose file,
-.env or anything else from the host. Source repos' commit subjects are sent
+URL, or on the console's Settings page: settings_page.py). The model only ever sees a compiled changelog (release notes, commit
+messages, the versions and the source repo's name), never the compose file,
+.env or anything else from the host. Source repos' commit messages are sent
 only with CONTROLLERD_AI_SUMMARIZE_REPOS=1 (they may be private).
 
 Summaries are cached in data/summaries.json by a hash of exactly what the
@@ -34,7 +34,7 @@ from .registry import RegistryError, github_repo
 
 FILE = "summaries.json"
 SENT_FILE = "summaries-sent.json"  # row path -> cache key of the summary a notice carried
-PROMPT_VERSION = "5"  # part of the cache key (with the prompt itself): a new prompt summarizes again
+PROMPT_VERSION = "6"  # part of the cache key (with the prompt itself): a new prompt summarizes again
 ANTHROPIC_VERSION = "2023-06-01"
 # How much is sent and asked for: the Settings page's ai_max_input,
 # ai_release_chars and ai_max_items (config.AI_LIMITS has their defaults
@@ -79,6 +79,11 @@ SYSTEM_TEMPLATE = (
     "upgrade yet or report a serious regression.\n"
     "- hint: one line, at most 120 characters: whether it is safe to update and why.\n"
     "Each item is plain text under 120 characters. Don't invent changes the changelog doesn't mention.\n"
+    "List each change once: one under breaking or security isn't repeated under notable.\n"
+    "A commit's subject may be followed by its message body (indented): read it for what changed. "
+    'A subject marked breaking ("type!:") or a "BREAKING CHANGE:" footer is a breaking change; '
+    "say what breaks and what to do from the body, and only when it doesn't say, that it doesn't.\n"
+    "A number like (#30) names a pull request or issue, not a commit: never call it a commit.\n"
     "When the changelog says release notes are missing, cut short, couldn't be read or weren't looked up, "
     'or that it may be incomplete, say so in the hint and don\'t answer "yes": what is missing may hold a breaking change.'
 )
@@ -142,7 +147,7 @@ def _limits(settings: Optional[Settings]) -> Tuple[int, int]:
 
 def _changelog_text(cl: dict, settings: Optional[Settings] = None) -> str:
     """A compiled image changelog as plain text: versions, the source repo's
-    name, release notes and commit subjects. Nothing else of the row."""
+    name, release notes and commit messages. Nothing else of the row."""
     if not cl or not (cl.get("releases") or cl.get("commits")):
         return ""
     max_input, max_release = _limits(settings)
@@ -179,7 +184,7 @@ def _changelog_text(cl: dict, settings: Optional[Settings] = None) -> str:
     if cl.get("commits"):
         total = cl.get("total_commits") or len(cl["commits"])
         lines = [f"## Commits in the source ({total} total, newest first){_shown(len(cl['commits']), total)}"]
-        lines += [f"- {c.get('subject', '')}" for c in cl["commits"] if c.get("subject")]
+        lines += _commit_lines(cl["commits"])
         parts.append("\n".join(lines))
     return _cut("\n\n".join(parts), max_input)
 
@@ -191,6 +196,34 @@ def _cut(text: str, max_input: int = MAX_INPUT) -> str:
         return text
     mark = "\n(changelog cut short here; the rest wasn't sent)"
     return text[: max(0, max_input - len(mark))] + mark
+
+
+UNREAD = "(the commits below are listed by subject only; their messages weren't read)"
+
+
+def _commit_lines(commits: List[dict]) -> List[str]:
+    """One bullet per commit: its subject, then its message body, indented
+    so a heading in it can't pass for the changelog's own. A commit with no
+    "body" key had its message not read (older than the newest
+    engine.INCOMING_BODIES, or a row compiled before bodies were kept): the
+    model is told so where such commits start, since a missing body there is
+    unknown, not empty. "body": "" was read and is empty."""
+    out = []
+    unread = False
+    for c in commits:
+        if not c.get("subject"):
+            continue
+        if "body" not in c and not unread:
+            out.append(UNREAD)
+            unread = True
+        elif "body" in c and unread:
+            out.append("(the commits below carry their messages again)")
+            unread = False
+        out.append(f"- {c['subject']}")
+        body = str(c.get("body") or "").strip()
+        if body:
+            out += ["  " + line if line.strip() else "" for line in body.splitlines()]
+    return out
 
 
 def _shown(listed: int, total: int) -> str:
@@ -207,7 +240,7 @@ def _incoming_text(row: dict, settings: Optional[Settings] = None) -> str:
     lines = [f"Project: {os.path.basename(str(row.get('path') or '').rstrip('/')) or '?'}",
              f"## New commits on {row.get('default_branch') or 'the default branch'} "
              f"({total} total, newest first){_shown(len(commits), total)}"]
-    lines += [f"- {c.get('subject', '')}" for c in commits if c.get("subject")]
+    lines += _commit_lines(commits)
     return _cut("\n".join(lines), _limits(settings)[0])
 
 
@@ -365,8 +398,10 @@ def parse_answer(text: str, max_items: int = MAX_ITEMS) -> dict:
     if not isinstance(data, dict):
         raise SummaryError("the model's answer wasn't the JSON asked for")
     safe = str(data.get("safe") or "").strip().lower()
+    warned = {i.casefold() for i in _items(data.get("breaking"), max_items) + _items(data.get("security"), max_items)}
     out = {
-        "notable": _items(data.get("notable"), max_items),
+        # A change already listed as breaking or a security fix isn't repeated.
+        "notable": [i for i in _items(data.get("notable"), max_items) if i.casefold() not in warned],
         "breaking": _items(data.get("breaking"), max_items),
         "security": _items(data.get("security"), max_items),
         "safe": safe if safe in SAFE else "caution",

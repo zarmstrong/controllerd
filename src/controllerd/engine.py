@@ -52,6 +52,10 @@ CHANGED_DURING_BUILD = "changed-during-build"
 # Incoming commits kept per repo for the console, which pages through them.
 # A checkout further behind lists the newest ones and says how many in total.
 INCOMING_LIMIT = 300
+# The newest incoming commits that also keep their message body (cut to
+# gitrepo.BODY_CHARS), for the AI summary: what a fix! commit breaks is in its
+# body. Bounded, so snapshot.json stays small with hundreds of commits behind.
+INCOMING_BODIES = 50
 
 @dataclass
 class ServiceInfo:
@@ -475,7 +479,7 @@ def inspect_repo(
         st.behind = git.count(f"HEAD..{upstream}")
         st.ahead = git.count(f"{upstream}..HEAD")
         if st.behind:
-            st.incoming = git.log(f"HEAD..{upstream}", limit=INCOMING_LIMIT)
+            st.incoming = git.log(f"HEAD..{upstream}", limit=INCOMING_LIMIT, bodies=INCOMING_BODIES)
         stale, assume = stale_services(git, repo, st.head or "", built)
         st.stale_services = stale
         if not st.on_default:

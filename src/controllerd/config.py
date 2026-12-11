@@ -729,7 +729,7 @@ class Settings:
     # Summarize at check time (and put the summaries in Discord notices);
     # otherwise only when asked from the console.
     ai_auto: bool = False
-    # Also send source repos' incoming commit subjects (private repos included).
+    # Also send source repos' incoming commit messages (private repos included).
     ai_summarize_repos: bool = False
     # New summaries one check may ask for (the rest wait for the next check).
     ai_max_per_check: int = 10
