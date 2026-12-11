@@ -263,13 +263,19 @@ class Docker:
         self.on_command_start: Optional[Callable[[], None]] = None
         # Called right before a pull/build/up's process starts, after the
         # guard's reads (_guard) and every other step (Ops: the binding's
-        # last re-check, stage 3c, review round 6). What it raises ends the
-        # command before its process exists. None: nothing to call.
+        # last re-check, stage 3c, review round 6), and likewise right
+        # before run_detached's launch (the self-update hand-off, review
+        # round 9). What it raises ends the command before its process
+        # exists. None: nothing to call.
         self.before_start: Optional[Callable[[], None]] = None
 
     # Ops._compose_action hands its last re-check to before_start (a Docker
     # that doesn't say so, a test's fake, gets it called right before).
     CALLS_BEFORE_START = True
+    # Likewise Ops._hand_off, for run_detached (review round 9). Separate:
+    # a fake whose pull/build/up go through _stream but whose run_detached
+    # is its own says only CALLS_BEFORE_START, and keeps the call before.
+    DETACHED_CALLS_BEFORE_START = True
 
     @classmethod
     def from_settings(cls, settings) -> "Docker":
@@ -852,15 +858,24 @@ class Docker:
         self._run(["docker", "rm", "-f", name], timeout=10)
 
     def run_detached(self, args: Sequence[str], log: procs.LogFn) -> int:
+        """`docker run -d --rm` with args (the self-update helper): logged,
+        its environment made, then before_start, then the launch. As in
+        _stream, before_start (the binding's last re-check) comes after the
+        log line (a log write can block; review round 9), so only the
+        process spawn follows it; what it raises launches nothing (and
+        removes nothing: no container exists)."""
         cmd = ["docker", "run", "-d", "--rm", *args]
         log("$ " + " ".join(cmd))
         # Not cancellable (a half-made launch is worse than a finished one),
         # but bounded well inside the console's shutdown wait
         # (jobs.SHUTDOWN_WAIT), so a stalled docker can't outlive shutdown.
         name = args[list(args).index("--name") + 1] if "--name" in args else ""
+        env = self.launch_env(args)
+        cwd = str(self.compose_dir) if self.target is not None else None
+        if self.before_start is not None:
+            self.before_start()
         try:
-            res = procs.run(cmd, timeout=DETACHED_TIMEOUT, env=self.launch_env(args),
-                            cwd=str(self.compose_dir) if self.target is not None else None)
+            res = procs.run(cmd, timeout=DETACHED_TIMEOUT, env=env, cwd=cwd)
         except (KeyboardInterrupt, SystemExit):
             # Interrupted (CLI Ctrl-C/SIGTERM): the daemon may still start
             # it. It can't have built anything yet (it waits for the run

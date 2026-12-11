@@ -140,7 +140,7 @@ def _compose_phrase(fact: dict) -> str:
 
 
 def describe_steps(steps: Sequence[tuple], facts: Sequence[Optional[dict]], whose: str = "its",
-                   helper: Optional[str] = None) -> str:
+                   helper: Optional[str] = None, tail: bool = True) -> str:
     """What a repo's (or an action's) recorded steps did, as one clause, for
     every message that summarizes them (review round 7: a recheck counted
     only pulls and builds, and said "nothing was built or started" after
@@ -150,7 +150,9 @@ def describe_steps(steps: Sequence[tuple], facts: Sequence[Optional[dict]], whos
     controllerd's own rebuild was due and not started, and why (None: it
     wasn't due; '' no reason given):
     "its git change was already applied and stays; service a was rebuilt
-    and started, but controllerd's own rebuild was not started"."""
+    and started, but controllerd's own rebuild was not started". tail:
+    False leaves out what wasn't done ("but nothing further ...") when
+    something was and helper is None (stop_summary's list of what was)."""
     kinds = {kind for kind, _ in steps}
     git_steps = [text for kind, text in steps if kind == GIT]
     if git_steps and all(t.startswith(("fast-forwarded", "switched")) for t in git_steps):
@@ -160,6 +162,8 @@ def describe_steps(steps: Sequence[tuple], facts: Sequence[Optional[dict]], whos
     else:
         kept = []
     kept += [_compose_phrase(f) for f in facts if f is not None]
+    if kept and not tail and helper is None:
+        return "; ".join(kept)
     for_it = " for it" if whose == "its" else ""
     if UP in kinds:
         rest = f"nothing further was built or started{for_it}"
@@ -189,19 +193,44 @@ def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str],
     stopped run never hands it off (review round 6). Its repo's other
     services may have been rebuilt and started before it was queued: from
     steps (name -> (entries, facts), Ops.repo_steps_of), they are named
-    as describe_steps says (review round 7). Shared by update all and the
-    CLI's update."""
+    as describe_steps says (review round 7).
+
+    Review round 9: every earlier repo whose recorded steps include a
+    completed build or a started service (`up`, whatever its outcome) is
+    named with what they did, whatever its result: a repo whose
+    `up --build` restarted some services and then failed (or that was
+    skipped part-way) was a partial deployment, not "nothing was
+    rebuilt". Shared by update all and the CLI's update."""
     done = [(n, r) for n, r in results if n != at]
     steps = steps or {}
-    ups = {n for n, r in done if r == QUEUED and any(k == UP for k, _ in (steps.get(n) or ((), ()))[0])}
-    rebuilt = [n if n not in ups else f"{n} ({describe_steps(*steps[n], helper=' because the run stopped')})"
-               for n, r in done if r == "built" or n in ups]
+    rebuilt: List[str] = []
+    partial: List[str] = []
+    for n, r in done:
+        entries, facts = steps.get(n) or ((), ())
+        if not any(f is not None and (f["kind"] == UP or (f["kind"] == BUILD and f["outcome"] == "succeeded"))
+                   for f in facts):
+            if r == "built":  # (no steps recorded for it: named, as before)
+                rebuilt.append(n)
+            continue
+        what = describe_steps(entries, facts, helper=" because the run stopped" if r == QUEUED else None,
+                              tail=False)
+        if r in ("built", QUEUED):
+            rebuilt.append(f"{n} ({what})")
+        else:
+            ended = "failed" if r.startswith("failed") else "stopped with an error"
+            partial.append(f"{n} (its update {ended}; {what})")
     pulled = [n for n, r in done if r == "pulled; nothing to rebuild"]
     queued = [n for n, r in done if r == QUEUED]
     text = (f"Update all stopped at {at}" + (f", after {done[-1][0]}" if done else "")
             + ": the Compose target no longer matches its binding (see the refusal above), so no later repo was "
               "fetched, merged, built or started. ")
-    text += f"Rebuilt before that: {', '.join(rebuilt)}" if rebuilt else "Nothing was rebuilt before that"
+    said = []
+    if rebuilt:
+        said.append(f"Rebuilt before that: {', '.join(rebuilt)}")
+    if partial:
+        said.append(("partly" if rebuilt else "Partly") + " rebuilt or started before that, by an update that "
+                    f"didn't finish: {', '.join(partial)}")
+    text += "; ".join(said) if said else "Nothing was rebuilt before that"
     if pulled:
         text += f"; pulled with nothing to rebuild: {', '.join(pulled)}"
     if queued:
@@ -1552,32 +1581,57 @@ class Ops:
             *(["--require-clean", f"--expect-head={expected}"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
+        # The binding again, fresh, as the last step before the launch
+        # (review round 6: after the probe, the log and the git reads): by
+        # Docker right before it spawns `docker run`, after the command's log
+        # line, a write that can block (Docker.before_start, review round 9);
+        # with a Docker that doesn't call it (a test's fake), right before
+        # run_detached. checked: it passed, so the launch is attempted.
+        checked: List[bool] = []
+
+        def recheck() -> None:
+            self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
+            checked.append(True)
+
+        hooked = getattr(type(self.docker), "DETACHED_CALLS_BEFORE_START", False)
         try:
             self.cancel.check()
-            # The binding again, fresh, as the last step before the launch
-            # (review round 6: after the probe, the log and the git reads).
-            self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
+            if not hooked:
+                recheck()
         except BaseException:
             # Not launched: the log just created (empty) goes again.
             with contextlib.suppress(OSError):
                 self.store.remove_log(logfile)
             raise
+        if hooked:
+            self.docker.before_start = recheck
         try:
             code = self.docker.run_detached(args, self.log)
         except BaseException:
+            if not checked:
+                # Refused (or stopped) before the launch: nothing was
+                # started, so no helper to call off, and the log just
+                # created (empty) goes again; no old log is pruned below.
+                with contextlib.suppress(OSError):
+                    self.store.remove_log(logfile)
+                raise
             # Interrupted: run_detached tries to remove the helper, but that
             # can fail; the marker makes one that starts anyway stand down.
             self.store.cancel_helper(name)
             raise
         finally:
+            if hooked:
+                self.docker.before_start = None
             # Once the launch was attempted (whatever its outcome, as before
             # this moved here): the last SELF_UPDATE_LOGS - 1 old logs stay,
             # this one aside, so it and they make SELF_UPDATE_LOGS. Not
-            # before the last re-check (review round 8): a refusal there
-            # says nothing was changed, and no old log is gone.
-            with contextlib.suppress(OSError):
-                Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1,
-                                 spare=os.path.basename(logfile))
+            # before (or on a refusal of) the last re-check (review rounds 8
+            # and 9): a refusal there says nothing was changed, and no old
+            # log is gone.
+            if checked:
+                with contextlib.suppress(OSError):
+                    Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1,
+                                     spare=os.path.basename(logfile))
         if code != 0:
             # Reported as not started: one the daemon starts later must not
             # deploy behind that report.
