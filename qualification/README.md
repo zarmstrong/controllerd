@@ -156,7 +156,10 @@ docstrings.
    qproxy left running (on a new container). Every sign-in `429` in these
    checks must carry a valid `Retry-After` (whole seconds, at least 1;
    stage 2c).
-6. `status`: `status --json` and `check` inside the console list `qapp`,
+6. `status`: the fixture's fresh data directory is adopted first (issue
+   #12 stage 3c: `controllerd adopt --show`, then `--confirm` with the
+   digest it printed; until then checks are read-only and save nothing);
+   then `status --json` and `check` inside the console list `qapp`,
    `qproxy`, `controllerd`, up to date, no errors.
 7. `update_service`: a commit pushed to qapp's origin, `controllerd update
    --no-prompt`: fast-forward, qapp recreated on a new image, state.json
@@ -175,14 +178,31 @@ docstrings.
    update --no-prompt` in isolated mode without `CONTROLLERD_COMPOSE_FILES`
    refuses before the checkout moves; with a project name or an extra
    compose file (`/opt/docker/qual-extra.yml`) the live labels disagree with,
-   it refuses naming the label, checkout unmoved; through both, qapp, qjob,
-   qtfd, qproxy and the console keep their IDs, run state and labels. Then
-   in isolated mode with the fixture's project and top-level file it deploys
-   the commit: qapp recreated on a new image whose environment shows that a
+   `controllerd adopt --confirm` refuses naming the label (stage 3c: such a
+   selection can't be adopted) and the update is refused before anything,
+   checkout unmoved; through both, qapp, qjob, qtfd, qproxy and the console
+   keep their IDs, run state and labels. Then in isolated mode with the
+   fixture's project and top-level file, adopted first, it deploys the
+   commit: qapp recreated on a new image whose environment shows that a
    variable set only in the console's process environment did not reach
    compose's interpolation (`QUAL_PROCESS_ONLY=unset`) while the one named in
-   `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` did; the others untouched.
-10. `storage_readiness` (issue #12 stage 3b): console containers from the
+   `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` did; the others untouched. Last,
+   the owner's selection (inherit) is adopted again.
+10. `target_binding` (issue #12 stage 3c), with data directories of its own
+   under `/opt/qual-binding-<run>` (`CONTROLLERD_DATA_DIR` per command) on
+   the fixture's real stack: a fresh data directory's `check` runs
+   read-only (says so, saves nothing) and `build qapp` is refused naming
+   `controllerd adopt --show`, qapp untouched; `adopt --show` writes nothing,
+   `adopt --confirm <digest>` writes `target-binding.json` and
+   `instance.json` (`0600`) and the build then runs; a digest shown before
+   qtfd was stopped (then started again) is refused; an include added to
+   the top-level compose file makes the target mismatched (build refused)
+   until it is adopted again; a legacy data directory (the fixture's build
+   records, no binding) is adopted by its first `check` (`auto-legacy`), and
+   undoing that first adoption leaves builds refused with `instance.json`
+   kept. The compose file is put back byte for byte and the directories
+   removed.
+11. `storage_readiness` (issue #12 stage 3b): console containers from the
    run's console image (`docker run`, run-labelled, the fixture network and
    the console's `.env`): with a data directory in the container's own
    filesystem, `/healthz` 200 (with and without Host), `/readyz` 503, pages

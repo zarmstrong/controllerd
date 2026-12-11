@@ -63,11 +63,31 @@ class GitError(Exception):
     pass
 
 
+def read_only_env() -> dict:
+    """git's environment in read-only mode (stage 3c: a check while the
+    Compose target isn't adopted): procs.base_env() with
+    GIT_OPTIONAL_LOCKS=0, so `git status` and friends don't write the
+    index's refreshed stat data back."""
+    env = procs.base_env()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+
+
 class Git:
-    def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None) -> None:
+    def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None,
+                 read_only: bool = False) -> None:
         self.path = path
         self.timeout = timeout
         self.cancel = cancel
+        # read_only: every command runs with GIT_OPTIONAL_LOCKS=0, and
+        # fetch/mutate refuse (the check that uses it may not change the
+        # checkout or its refs). None: procs.base_env(), as always.
+        self.read_only = read_only
+        self._env = read_only_env() if read_only else None
+
+    def _refuse_writes(self, what: str) -> None:
+        if self.read_only:
+            raise GitError(f"git {what} refused: this is a read-only inspection of {self.path}")
 
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
@@ -76,6 +96,7 @@ class Git:
             timeout=timeout or self.timeout,
             cancel=self.cancel if cancellable else None,
             protect=not cancellable,
+            env=self._env,
         )
 
     def mutate(self, *args: str, timeout: Optional[float] = None) -> str:
@@ -85,6 +106,7 @@ class Git:
         can leave a half-updated tree and a stale index.lock. Bounded by
         MUTATE_TIMEOUT, which console shutdown waits out.
         """
+        self._refuse_writes(args[0] if args else "mutate")
         if self.cancel is not None:
             self.cancel.check()
         return self.out(*args, timeout=timeout or MUTATE_TIMEOUT, cancellable=False)
@@ -92,7 +114,8 @@ class Git:
     def zlist(self, *args: str) -> List[str]:
         """NUL-separated output (-z) as a list. Read as bytes and decoded with
         os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
-        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
+        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True,
+                         env=self._env)
         if res.returncode != 0:
             msg = (res.stderr or "").strip().splitlines()
             raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
@@ -110,13 +133,15 @@ class Git:
 
     # -- queries ------------------------------------------------------------
     @staticmethod
-    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> Optional[str]:
-        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
+    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None, read_only: bool = False) -> Optional[str]:
+        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel,
+                        env=read_only_env() if read_only else None)
         # Only drop git's line terminator: whitespace can be part of a path.
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
         return top if res.returncode == 0 and top else None
 
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
+        self._refuse_writes("fetch")
         args = ["fetch", "--quiet", "--prune", remote]
         res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
@@ -146,6 +171,7 @@ class Git:
         fetches keep it, so after upstream switches master -> main it would
         go on pointing at master; asking the remote avoids following that.
         """
+        self._refuse_writes("fetch")  # it may fetch the branch (and asks the remote)
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
         res = procs.run(
@@ -294,7 +320,7 @@ class Git:
         res = procs.run(
             ["git", "--glob-pathspecs", "-C", self.path, "ls-files", "-z", "--cached", "--others",
              "--", "**/.gitattributes"],
-            timeout=self.timeout, cancel=self.cancel,
+            timeout=self.timeout, cancel=self.cancel, env=self._env,
         )
         return res.returncode == 0 and bool(res.stdout.strip("\0"))
 
@@ -435,7 +461,7 @@ class Git:
         # U+FFFD, making different edits look the same.
         diff = procs.run(
             [*GIT, "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
-            timeout=120, cancel=self.cancel, binary=True,
+            timeout=120, cancel=self.cancel, binary=True, env=self._env,
         )
         if diff.returncode != 0:
             raise GitError((diff.stderr or "").strip() or "git diff failed")
@@ -553,7 +579,7 @@ class Git:
                 return True  # too big to compare in memory: can't vouch for it
             res = procs.run(
                 [*GIT, "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
-                timeout=self.timeout, cancel=self.cancel, binary=True,
+                timeout=self.timeout, cancel=self.cancel, binary=True, env=self._env,
             )
             if res.returncode != 0 or len(res.stdout) != st.st_size:
                 return True
@@ -584,7 +610,7 @@ class Git:
             res = procs.run(
                 [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
                  "working-tree-encoding", "--", *files[i:i + 200]],
-                timeout=self.timeout, cancel=self.cancel, binary=True,
+                timeout=self.timeout, cancel=self.cancel, binary=True, env=self._env,
             )
             # Bytes, decoded like the file names above: names that aren't
             # valid UTF-8 must still match.

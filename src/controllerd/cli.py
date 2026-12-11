@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-from . import __version__, engine, images, procs, notify, storage, summary
+from . import __version__, binding, engine, images, procs, notify, storage, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -129,15 +129,31 @@ def _ai_summaries(settings: Settings, store: Store, row: dict) -> dict:
             for which in (summary.CHANGELOG, summary.TAG_CHANGELOG)}
 
 
+def _read_only_note(ops: Ops) -> None:
+    """On stderr, after a check that ran read-only (Ops.target_gate): why,
+    and what to run. Nothing when the target matched."""
+    verdict = ops.binding_verdict
+    if verdict is not None and not verdict.matched:
+        print(f"controllerd: read-only: {verdict.describe()}; nothing was fetched or saved. Run `controllerd adopt "
+              "--show` to review the target, then adopt it.", file=sys.stderr, flush=True)
+
+
 def cmd_status(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log if not args.json else (lambda _l: None))
     with store.run_lock(timeout=args.wait_lock):
-        snap = ops.check(fetch=not args.no_fetch) if not args.json else engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
+        if args.json:
+            # The target first (stage 3c): unadopted, the check is read-only.
+            read_only = ops.read_only
+            snap = engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch and not read_only,
+                                    read_only=read_only)
+        else:
+            snap = ops.check(fetch=not args.no_fetch)
     if args.json:
         print(json.dumps(snap, indent=2))
     else:
         print()
         print_status(snap)
+    _read_only_note(ops)
     return 0
 
 
@@ -153,7 +169,8 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
         try:
             if not args.dry_run:
                 # The whole stack against the selection, before the check
-                # fetches, records or saves anything (Ops.update_all too).
+                # fetches, records or saves anything (Ops.update_all too);
+                # first, the target against its binding (stage 3c).
                 ops.verify_stack()
             snap = ops.check(fetch=True)
             statuses = [engine.status_from_dict(r) for r in snap["repos"]]
@@ -211,6 +228,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
+            _read_only_note(ops)  # (a dry run's read-only check)
         except BaseException as exc:
             raised = exc
             raise
@@ -297,6 +315,9 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             return 1
         require_actions(settings)  # before discovery (the self-update helper's build included)
         try:
+            # Stage 3c: the target against its binding, before anything else
+            # (the self-update helper validates it too, in its own process).
+            ops.target_gate(action=True)
             repo = ops.find_for_action(args.repo)
             services = args.services.split(",") if args.services else None
             try:
@@ -322,6 +343,7 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
     require_actions(settings)  # before the status's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
+            ops.target_gate(action=True)  # stage 3c: before anything else
             repo = ops.find_for_action(args.repo)
             ops.verify_repo(repo)  # before the status's fetch (switch checks again)
             st = ops.status(repo)
@@ -355,7 +377,8 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
             # snapshot), whether or not a snapshot exists: a selection naming
             # a project with no containers refuses here, unchanged, instead of
             # finding no service that runs the image. pull_images checks its
-            # services again.
+            # services again. (verify_stack checks the target against its
+            # binding first, stage 3c.)
             ops.verify_stack()
             if not store.snapshot():
                 ops.check(fetch=True)
@@ -380,6 +403,10 @@ def cmd_check(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     with store.run_lock(timeout=args.wait_lock):
         snap = ops.check(fetch=True)
+    if ops.binding_verdict is not None and not ops.binding_verdict.matched:
+        # Read-only (stage 3c): no AI summaries cached, no notice sent or recorded.
+        _read_only_note(ops)
+        return 0
     try:
         # With CONTROLLERD_AI_AUTO_SUMMARIZE=1 (outside the run lock: no git
         # or Compose), before the notice that shows them.
@@ -390,6 +417,67 @@ def cmd_check(settings: Settings, store: Store, args) -> int:
         log(f"AI summaries skipped: {type(exc).__name__}")
     if args.notify:
         notify.notify(settings, store, snap, log)
+    return 0
+
+
+def cmd_adopt(settings: Settings, store: Store, args) -> int:
+    """`controllerd adopt`: show the Compose target (and the digest of what
+    was shown), or confirm exactly that digest, binding the target
+    (target-binding.json; binding.py). --undo: put back the binding before
+    the current one. Under the run lock (Busy: exit 75); --show writes
+    nothing. Exit 1: a refusal (a digest that no longer matches, target
+    checks that fail, a daemon that isn't local, nothing to undo, inputs
+    that can't be computed); 2: a malformed digest."""
+    confirm = args.confirm
+    if confirm is not None and not binding.DIGEST_RE.match(confirm):
+        print("controllerd: --confirm takes the 64-character digest `controllerd adopt "
+              f"{'--undo ' if args.undo else ''}--show` printed", file=sys.stderr)
+        return 2
+    ops = Ops(settings, store, log)
+    with store.run_lock(timeout=args.wait_lock):
+        try:
+            p = binding.plan(settings, store, ops.docker, undo=args.undo)
+        except binding.BindingError as exc:
+            print(f"controllerd: {exc}", file=sys.stderr)
+            return 1
+        refused = ""
+        if p.action == binding.ADOPT and not p.remote:
+            # The target checks an update runs (read-only): adopt binds only
+            # a target whose live containers match the selection.
+            try:
+                ops.verify_stack_target()
+            except ActionError as exc:
+                refused = str(getattr(exc, "reason", "") or exc)
+        if confirm is None:
+            for line in binding.render(p, refused):
+                print(line)
+            return 0
+        if p.digest != confirm:
+            print("controllerd: not adopted: the digest doesn't match what controllerd reads now. The target, its "
+                  "containers or the binding changed since that `--show` (the target now is below). Run "
+                  f"`controllerd adopt {'--undo ' if args.undo else ''}--show` again and review it.", file=sys.stderr)
+            for line in binding.render(p, refused):
+                print(line)
+            return 1
+        if p.action == binding.ADOPT and p.remote:
+            print(f"controllerd: not adopted: Docker isn't reached through this host's unix socket ({p.remote}); "
+                  "controllerd binds local daemons only.", file=sys.stderr)
+            return 1
+        if p.action == binding.ADOPT and refused:
+            print(f"controllerd: not adopted: the target checks fail: {refused}", file=sys.stderr)
+            return 1
+        written = binding.apply(store, p)
+    if written["state"] == binding.BOUND and p.action == binding.ADOPT:
+        print(f"Adopted: generation {written['generation']} binds project {p.inputs['project']} in "
+              f"{p.inputs['compose_dir']} on daemon {p.inputs['daemon']}. Checks and actions use it from now on.")
+    elif written["state"] == binding.BOUND:
+        print(f"Undone: generation {written['generation']} puts back generation "
+              f"{(p.restore or {}).get('generation')}'s binding. `controllerd adopt --show` compares it with the "
+              "target now.")
+    else:
+        print(f"Undone: generation {written['generation']} leaves the data directory unbound. Checks are read-only "
+              "and actions are refused until the next `controllerd adopt` (there is no automatic adoption: "
+              "instance.json stays).")
     return 0
 
 
@@ -895,6 +983,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--notify", action="store_true")
     sp.set_defaults(fn=cmd_check)
 
+    sp = add("adopt", "Show the Compose target, or adopt exactly what --show printed (target-binding.json)")
+    which = sp.add_mutually_exclusive_group(required=True)
+    which.add_argument("--show", action="store_true", help="print the target, the current binding and a digest; "
+                                                           "writes nothing")
+    which.add_argument("--confirm", metavar="DIGEST", help="adopt what `--show` printed, if this digest still matches")
+    sp.add_argument("--undo", action="store_true", help="put back the binding before the current one "
+                                                        "(with --show, then --confirm)")
+    sp.set_defaults(fn=cmd_adopt)
+
     sp = add("set-password", "Create a console user or change its password", lock=False)
     sp.add_argument("--username")
     sp.set_defaults(fn=cmd_set_password)
@@ -997,7 +1094,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Busy as exc:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75
-    except (ActionError, GitError, DockerError) as exc:
+    except (ActionError, GitError, DockerError, binding.BindingError) as exc:
         print(f"controllerd: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

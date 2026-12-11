@@ -60,7 +60,7 @@ def test_linked_worktrees_share_a_fetch_lock(settings, checkout, tmp_path, monke
     seen = {}
     real = engine.inspect_repo
 
-    def spy(settings_, repo, built, fetch=True, cancel=None):
+    def spy(settings_, repo, built, fetch=True, cancel=None, **_kw):  # (stage 3c: read_only=)
         seen[repo.path] = repo.fetch_lock
         return real(settings_, repo, built, fetch=False, cancel=cancel)
 

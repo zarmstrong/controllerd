@@ -22,7 +22,9 @@ SRC = str(layout.HERE.parents[1] / "src")
 WEB_MODULES = ("fastapi", "uvicorn", "jinja2", "itsdangerous", "multipart", "python_multipart", "starlette")
 # Every subcommand that touches git or Compose (their options include --wait-lock).
 LOCKED = {"status": [], "update": ["--no-prompt"], "build": ["stack"], "switch": ["stack", "--yes"],
-          "pull": ["postgres:16", "--yes"], "check": []}
+          "pull": ["postgres:16", "--yes"], "check": [],
+          # Stage 3c: adopt reads (--show) and writes the binding under the run lock.
+          "adopt": ["--show"]}
 
 
 def test_cli_parser_contract():

@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
-from . import engine, helperenv, procs
+from . import binding, engine, helperenv, procs
 from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
@@ -179,6 +179,33 @@ class Ops:
         # written as its step starts and rewritten with its outcome.
         self._done: List[tuple] = []
         self._done_lock = threading.Lock()  # a check's fetches note theirs from its worker threads
+        # Stage 3c: what target_gate found (None: not run yet), once per Ops
+        # (one CLI command, one console job).
+        self.binding_verdict: Optional[binding.Verdict] = None
+
+    # -- the target binding (stage 3c) ----------------------------------------------
+    def target_gate(self, action: bool) -> binding.Verdict:
+        """Compare the Compose target now with its binding (binding.evaluate;
+        the caller holds the run lock), first thing in every check and
+        action, once per Ops. Legacy data may be adopted here
+        (binding.auto_eligible, then the target checks an update runs).
+        action: refuse (a TargetRefusal, before any git or compose change)
+        unless the target matches; a check instead runs read-only
+        (read_only)."""
+        if self.binding_verdict is None:
+            self.cancel.check()
+            self.binding_verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=True,
+                                                    verify=self.verify_stack_target)
+        verdict = self.binding_verdict
+        if action and not verdict.matched:
+            raise self._refusal(verdict.refusal())
+        return verdict
+
+    @property
+    def read_only(self) -> bool:
+        """Whether this Ops' checks run read-only (target_gate didn't match).
+        Runs the gate if it hasn't run yet."""
+        return not self.target_gate(action=False).matched
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
@@ -246,9 +273,17 @@ class Ops:
     def verify_repo(self, repo: RepoInfo) -> None:
         """The repo's services, and what compose starts or builds along, must
         match the selection: before an action on it fetches or changes anything."""
+        self.require_actions()  # the settings' own refusal first, as in every action
+        self.target_gate(action=True)
         self._verify_target(self._closure([s.name for s in repo.services]))
 
     def verify_stack(self) -> None:
+        """require_actions, target_gate (an action), then verify_stack_target."""
+        self.require_actions()  # the settings' own refusal first, as in every action
+        self.target_gate(action=True)
+        self.verify_stack_target()
+
+    def verify_stack_target(self) -> None:
         """Before update / update-all fetch: every service compose reports must
         match the selection (the project, working directory and label rules;
         with CONTROLLERD_COMPOSE_FILES, config_files too for every service an
@@ -314,7 +349,11 @@ class Ops:
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
             self._services = self.docker.compose_services()
-            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services, cancel=self.cancel)
+            # Read-only git once the gate found no match (not the gate itself:
+            # it runs this while it adopts legacy data).
+            verdict = self.binding_verdict
+            self._repos, _ = engine.discover(self.docker, str(self.settings.repo_root), self._services,
+                                             cancel=self.cancel, read_only=verdict is not None and not verdict.matched)
         return self._repos
 
     def find(self, ref: str) -> RepoInfo:
@@ -371,6 +410,8 @@ class Ops:
                 "(its outcome is unknown; some remote-tracking refs may have moved)")
 
     def status(self, repo: RepoInfo, fetch: bool = True) -> RepoStatus:
+        read_only = self.read_only  # (target_gate) unadopted: never a fetch
+        fetch = fetch and not read_only
         at: List[int] = []  # the fetch's entry in _done, once it started
 
         def fetching() -> None:
@@ -378,7 +419,7 @@ class Ops:
 
         st, _ = engine.inspect_repo(
             self.settings, repo, self.store.built(), fetch=fetch, cancel=self.cancel,
-            remote_default=self._remote_defaults.get(repo.path),
+            remote_default=self._remote_defaults.get(repo.path), read_only=read_only,
             **({"on_fetch": fetching} if fetch else {}),
         )
         if fetch and st.default_branch and not st.error:
@@ -411,6 +452,17 @@ class Ops:
         return self._fetch_errors.get(path, "")
 
     def check(self, fetch: bool = True) -> dict:
+        """Check every repo (and image); saved as the dashboard's snapshot.
+        While the target isn't adopted or doesn't match its binding
+        (target_gate), read-only: nothing fetched, git with
+        GIT_OPTIONAL_LOCKS=0, no assumed build record, nothing saved (the
+        snapshot is only returned)."""
+        verdict = self.target_gate(action=False)
+        read_only = not verdict.matched
+        if read_only:
+            fetch = False
+            self.log(f"Read-only check: {verdict.describe()}. Nothing is fetched or saved; "
+                     f"{binding.SHOW_HINT} to review and adopt it.")
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         built_before = self.store.built()
@@ -427,6 +479,7 @@ class Ops:
 
         try:
             snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
+                                    read_only=read_only,
                                     **({"on_fetch": fetching, "fetch_outcomes": outcomes} if fetch else {}))
         except BaseException:
             # Stopped part-way: the fetches that started keep their "outcome
@@ -452,8 +505,9 @@ class Ops:
                     *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
                     *failed, *unknown,
                 ]
-        self._note_assumed(built_before)
-        self._note_change(CHECK, "saved the status snapshot")
+        if not read_only:
+            self._note_assumed(built_before)
+            self._note_change(CHECK, "saved the status snapshot")
         counts: dict = {}
         for r in snap["repos"]:
             counts[r["state"]] = counts.get(r["state"], 0) + 1
@@ -512,6 +566,7 @@ class Ops:
         from . import images
 
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         services = self.docker.compose_services()
         self._services = services
@@ -676,6 +731,8 @@ class Ops:
         save it to the snapshot, as after a pull."""
         from . import notify
 
+        if self.read_only:
+            return  # unadopted (target_gate): nothing is saved, and no action ran
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -884,6 +941,7 @@ class Ops:
         deploys committed code; a manual rebuild may include local edits.
         """
         self.require_actions()
+        self.target_gate(action=True)
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -1072,6 +1130,8 @@ class Ops:
         meanwhile loses its row)."""
         from . import notify
 
+        if self.read_only:
+            return  # unadopted (target_gate): nothing is saved, and no action ran
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1120,6 +1180,7 @@ class Ops:
         require_clean carries an automatic action's rule over to the helper,
         which builds later: it refuses edits made in the meantime."""
         self.require_actions()
+        self.target_gate(action=True)
         image = self.docker.own_image()
         self.cancel.check()
         if not image:
@@ -1329,6 +1390,7 @@ class Ops:
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         # Before the fetch and merge: a selection that doesn't match the live
         # containers refuses with the checkout untouched (build checks again).
@@ -1377,6 +1439,7 @@ class Ops:
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         self.verify_repo(repo)  # as in update()
         st = self.status(repo)

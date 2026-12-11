@@ -291,6 +291,33 @@ class Store:
     def read(self, name: str, default: Any) -> Any:
         return self._read(name, default)
 
+    def read_bytes(self, name: str, limit: int = 4 << 20) -> Optional[bytes]:
+        """A data file's bytes as they are (checked as every entry), None
+        when it is missing; StorageError when it is larger than limit."""
+        try:
+            fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(limit + 1)
+        if len(raw) > limit:
+            raise storage.StorageError(f"{self._label(name)} is larger than {limit} bytes")
+        return raw
+
+    def exists(self, name: str) -> bool:
+        """Whether anything at all holds name in the data directory (lstat)."""
+        try:
+            os.lstat(self._path(name))
+        except FileNotFoundError:
+            return False
+        return True
+
+    def create(self, name: str, data: Any) -> bool:
+        """Write a new JSON document exclusively (storage.create_new_file:
+        whole or not at all, mode 0600, never replacing anything): False
+        when something already holds name."""
+        return storage.create_new_file(self.dir, name, json.dumps(data, indent=2, sort_keys=True))
+
     def write(self, name: str, data: Any) -> None:
         self._write(name, data)
 

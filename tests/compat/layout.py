@@ -218,6 +218,12 @@ class HelperDocker:
     def compose_services(self):
         return {"controllerd": {"build": None, "depends_on": []}}
 
+    def binding_facts(self):
+        """Stage 3c: the target this fake daemon reports (binding.py), which
+        helper_argv adopts before the self-update."""
+        return {"daemon": "compat-daemon-id", "project": "stack", "environment": {}, "service_env_files": [],
+                "containers": [], "remote": ""}
+
     def verify_target(self, services, also=()):
         """The console's live container matches the Compose selection (its
         refusals are covered by tests/test_compose_target_env.py)."""
@@ -255,6 +261,25 @@ class HelperDocker:
         return 0
 
 
+def adopt(settings, docker) -> None:
+    """Stage 3c: actions need an adopted Compose target. Bind settings'
+    target in its data directory as `controllerd adopt --show` then
+    `--confirm` do (binding.plan, binding.apply) against docker, unless it
+    is bound already; a native file selection gets a docker-compose.yml in
+    the compose directory first. Changes no argv or file the goldens pin."""
+    from controllerd import binding
+    from controllerd.store import Store
+
+    store = Store(settings.data_dir)
+    if binding.read_binding(store)[0] is not None:
+        return
+    compose = Path(settings.compose_dir)
+    if not settings.compose_files and not any((compose / n).is_file() for n in binding.DEFAULT_FILES):
+        compose.mkdir(parents=True, exist_ok=True)
+        (compose / "docker-compose.yml").write_text("services: {}" + "\n")
+    binding.apply(store, binding.plan(settings, store, docker))
+
+
 def helper_argv(settings, repo_path: str, require_clean: bool):
     """The self-update helper's `docker run` arguments, with the values that
     vary per run (name, log file, passed-through variable names) replaced by
@@ -264,6 +289,7 @@ def helper_argv(settings, repo_path: str, require_clean: bool):
     from controllerd.store import Store
 
     docker = HelperDocker()
+    adopt(settings, docker)
     ops = Ops(settings, Store(settings.data_dir), lambda _l: None, docker=docker)
     repo = engine.RepoInfo(repo_path)
     assert ops._self_update(repo, require_clean=require_clean)

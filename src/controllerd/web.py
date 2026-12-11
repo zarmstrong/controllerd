@@ -122,6 +122,11 @@ class Console:
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
+        # Stage 3c: (what the last job's run found of the Compose target
+        # against its binding (binding.Verdict.to_dict(); None: no job ran
+        # yet), the snapshot of the last read-only check, kept in memory
+        # only). One tuple, replaced whole by the job thread.
+        self.target_view: tuple = (None, None)
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
 
@@ -187,9 +192,31 @@ class Console:
         """Re-inspect repos after an action so the dashboard shows the result."""
         ops.refresh_snapshot(paths)
 
+    def _note_target(self, ops, snap: Optional[dict] = None) -> None:
+        """What ops' target gate found (stage 3c), for the banner; snap: a
+        check's result, kept in memory when it was read-only (never saved).
+        A run whose gate didn't run (refused before it) changes nothing."""
+        verdict = getattr(ops, "binding_verdict", None)
+        if verdict is None:
+            return
+        if verdict.matched:
+            self.target_view = (verdict.to_dict(), None)
+        else:
+            kept = snap if snap is not None else self.target_view[1]
+            self.target_view = (verdict.to_dict(), kept)
+
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
-        snap = ops.check(fetch=True)
+        try:
+            snap = ops.check(fetch=True)
+        finally:
+            self._note_target(ops)
+        verdict = getattr(ops, "binding_verdict", None)
+        if verdict is not None and not verdict.matched:
+            # Read-only (stage 3c): shown from memory; no AI summary cached,
+            # no notice sent or recorded.
+            self._note_target(ops, snap)
+            return f"read-only: {verdict.describe()}; run `controllerd adopt --show`"
         self._auto_summarize(ctx, snap)
         notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
         summary = f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
@@ -240,6 +267,7 @@ class Console:
             refresh = ops.attempted()
             raise
         finally:
+            self._note_target(ops)
             # Also after a failure part-way: earlier repos may be updated.
             if refresh:
                 self._refresh_after(ctx, ops, None)
@@ -261,7 +289,10 @@ class Console:
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
-            repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
+            try:
+                repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
+            finally:
+                self._note_target(ops)
             refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
@@ -269,6 +300,7 @@ class Console:
                 refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
+                self._note_target(ops)
                 if refresh:
                     self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
@@ -290,6 +322,7 @@ class Console:
                 refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
+                self._note_target(ops)
                 if refresh:
                     self._refresh_images_after(ctx, ops)
             return ok if not ok else None
@@ -642,7 +675,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return RedirectResponse("/login", status_code=303)
 
     def page_context(request: Request, user: str) -> dict:
-        snap = console.store.snapshot()
+        # Stage 3c: while the target isn't adopted (or doesn't match), the
+        # last read-only check's result, from memory, under a banner.
+        target, unsaved = console.target_view
+        snap = unsaved if target and target.get("state") != "matched" and unsaved is not None \
+            else console.store.snapshot()
         repos = snap["repos"] if snap else []
         image_rows = (snap or {}).get("images") or []
         image_updates = [r for r in image_rows if r["state"] in (images.UPDATE, images.RESTART)]
@@ -687,6 +724,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "csrf": request.session.get("csrf", ""),
             "self_service": settings.self_service,
             "check_interval": settings.check_interval,
+            "target": target,
             # As saved now: the file may have changed (repaired, removed) since
             # the console last applied it.
             "ai": summary.view(summary.current(settings), console.store, snap),

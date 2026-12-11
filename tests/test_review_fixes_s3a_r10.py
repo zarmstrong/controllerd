@@ -31,7 +31,7 @@ import sys
 from unittest import mock
 
 import pytest
-from test_compose_target_env import FILES, MODE, PASSTHROUGH, PROJECT
+from test_compose_target_env import FILES, MODE, PASSTHROUGH, PROJECT, adopt
 from test_review_fixes_s3a_helper import _stack
 from test_review_fixes_s3a_r9 import SHELL_NAMES, _launched_script
 
@@ -174,6 +174,7 @@ def test_the_helpers_compose_interpolates_what_the_consoles_did(mode, settings, 
     console_compose = target.environment(console.compose_dir)
     assert _interpolate(console_compose) == "services:\n  app:\n    image: x/app:fallback\n"
 
+    adopt(console, daemon)  # stage 3c: the settings read from the env file, adopted
     ops = Ops(console, Store(console.data_dir), lambda _l: None)
     assert ops._self_update(engine.RepoInfo(str(tmp_path / "controllerd"))) is True
     (run,) = [c for c in daemon.calls if c[0] == "run" and c[1][:3] == ["docker", "run", "-d"]]

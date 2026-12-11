@@ -332,7 +332,14 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
 /opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
 /opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
+/opt/controllerd/bin/controllerd adopt --show       # the Compose target, its binding, a digest
+/opt/controllerd/bin/controllerd adopt --confirm <digest>  # adopt exactly what --show printed
 ```
+
+Every check and action (`status`, `check`, `update`, `build`, `switch`,
+`pull`) first compares the Compose target with the one adopted for the data
+directory, under the run lock: unadopted or different, checks are read-only
+and actions refuse ("Target binding" under Deploy).
 
 `status` lists registry images below the repos; `pull` takes an image
 reference as written in the compose file, or a service name.
@@ -897,8 +904,133 @@ changed"):
 Setting `CONTROLLERD_COMPOSE_FILES` closes both: the files and their
 directory are then compared exactly.
 
+### Target binding (`controllerd adopt`)
+
+**Upgrading (breaking change).** Checks and actions now compare the
+Compose target they would use with the one adopted for this data directory
+(`data/target-binding.json`) first. Until a target is adopted, or while it
+doesn't match, nothing acts: `update`, `build`, `switch`, `pull`, the
+console's buttons and the self-update helper refuse (`run controllerd adopt
+--show`), and checks run read-only. An existing install with build records
+or a snapshot, `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and
+`CONTROLLERD_COMPOSE_FILES` unset is adopted automatically by its first
+check or action (below): it needs no `.env` change and no adopt step. Any
+other install (a fresh data directory, isolated mode, explicit files) runs
+`controllerd adopt` once.
+
+**What is bound.** One target per data directory:
+
+- the Docker daemon's ID (`docker info`; a daemon reached through anything
+  but this host's unix socket, a `tcp://` or `ssh://` `DOCKER_HOST` or
+  another context, can't be adopted);
+- the Compose project (as `docker compose config` names it) and the
+  canonical compose directory;
+- the environment mode and the pass-through variable *names* (never
+  values);
+- the file selection: `CONTROLLERD_COMPOSE_FILES` in order, or, without it,
+  Compose's native discovery: the selection controls Compose reports
+  (`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`,
+  `COMPOSE_DISABLE_ENV_FILE`; their values are stored, nothing else from
+  Compose's environment is) and every default-named file in the compose
+  directory (`compose.yaml`, `compose.yml`, `docker-compose.yml`,
+  `docker-compose.yaml` and their `.override` variants), or `COMPOSE_FILE`'s
+  entries when it is set. controllerd doesn't search parent directories as
+  Compose does: with no compose file in the compose directory, adopt
+  refuses and asks for `CONTROLLERD_COMPOSE_FILES`;
+- the closure of those files: each file's top-level `include:` list (paths,
+  `env_file` and `project_directory`, relative to the including file,
+  followed recursively up to 8 levels and 64 files), the env files Compose
+  interpolates with (the project directory's `.env`, or
+  `COMPOSE_ENV_FILES`' entries, none with `COMPOSE_DISABLE_ENV_FILE`) and
+  the services' `env_file` paths (`docker compose config
+  --no-env-resolution`; left out with a Compose that lacks the flag). Paths,
+  and whether each exists and is a file or a directory: never contents.
+
+The `include:` list is read by a small, conservative reader: block lists
+of paths, or of mappings with `path` (a path or a list), `env_file` and
+`project_directory`. When the section uses anything else (flow style
+`[...]`, anchors or aliases, `${...}` interpolation, tags, block scalars,
+tabs, odd indentation, unknown keys), its exact text is fingerprinted
+instead: then any edit to the include section needs adoption, and edits
+elsewhere in the file still don't. A file whose top level the reader can't
+follow at all (several documents, a flow or merged top-level mapping) is
+fingerprinted whole.
+
+**What needs adopting again, and what doesn't.** Editing a compose file's
+contents (services, images, build settings, environment values) needs
+nothing: config hashes still decide what is stale, as before. A change to
+the *selection* does: another daemon, project or compose directory, the
+environment mode or pass-through names, files added, removed or reordered
+(a new override file in the compose directory, `COMPOSE_FILE`), the
+include list, or the env-file set (say, a `.env` created in the project
+directory). `controllerd adopt --show` lists the differences.
+
+**Adopting.**
+
+```bash
+docker exec -it controllerd controllerd adopt --show        # or /opt/controllerd/bin/controllerd on the host
+docker exec -it controllerd controllerd adopt --confirm <digest>
+```
+
+`--show` takes the run lock (`--wait-lock SECONDS`, as every command),
+reads the target and prints it: daemon ID, project, compose directory,
+environment mode and pass-through names, files, includes and env files,
+the project's containers (running and exited, with both provenance labels,
+`working_dir` and `config_files`), the differences from the current
+binding (or "no binding yet"), whether `--confirm` would refuse, and a
+digest with the exact `controllerd adopt --confirm <digest>` line. It
+writes nothing. The digest (sha256 of what was shown: the inputs, the
+containers, the current binding's generation and the action) makes
+`--confirm` apply exactly what you reviewed: it reads everything again
+under the run lock and refuses if anything changed since (run `--show`
+again), if the target checks an update runs fail (the live containers'
+labels, "Compose target and environment"), or if the daemon isn't local.
+Then it writes `instance.json` (once) and the next generation of
+`target-binding.json`. Nothing else changes: no build, deploy, record,
+key or session.
+
+**Undo.** `controllerd adopt --undo --show`, then `adopt --undo --confirm
+<digest>` puts back the binding before the current one, as a new
+generation (nothing is ever deleted). Undoing the first adoption leaves the
+data directory unbound: actions stay refused until the next `adopt`, and
+legacy adoption never comes back (`instance.json` stays). Undo doesn't move
+checkouts or containers; to go back to an older selection, restore the
+settings and files too.
+
+**Unadopted or mismatched: read-only.** Checks still run (CLI `status` and
+`check`, the console's scheduled and manual checks): without fetching, git
+with `GIT_OPTIONAL_LOCKS=0`, no assumed build records, no snapshot, no
+image or changelog cache, no Discord notice, no AI summaries, no binding
+written. The CLI prints the result and says why on stderr (exit 0); the
+console keeps it in memory and shows it under a banner naming the state and
+`controllerd adopt --show`. The console has no adopt button: adoption is a
+CLI step. A target that can't be read now (Docker down, `docker compose
+config` failing) counts as not verified: actions refuse, checks fail or
+read as before. A damaged `target-binding.json` refuses too (restore it
+from a backup, or move it aside and adopt again).
+
+**Legacy data is adopted automatically.** When the data directory has no
+`target-binding.json` and no `instance.json`, holds build records or a
+snapshot from before this stage, runs `CONTROLLERD_COMPOSE_ENV_MODE=inherit`
+without `CONTROLLERD_COMPOSE_FILES`, and the target checks an update runs
+pass against a local daemon, the first check or action that holds the run
+lock adopts the target as it is (`how: auto-legacy`), logs one line and
+goes on as matched. Never at startup, never by `serve`'s readiness check,
+`tools/owner-audit.py` or `adopt --show`. Anything else stays unbound until
+`controllerd adopt`.
+
+**The files.** `data/target-binding.json` (`0600`, written atomically
+through the data directory checks): `schema`, `state` (`bound`/`unbound`),
+`generation`, `instance`, `how` (`confirm`, `auto-legacy`, `undo`), `at`,
+the `inputs` above, and `prior` (the binding it replaced, without its own
+prior). `data/instance.json` (`0600`, created once, never rewritten):
+`schema`, a random `instance` ID, `created`. No other file changes format.
+Older images ignore both files; after a rollback and a re-upgrade the
+binding is simply checked again.
+
 `data/` (git-ignored) holds users, the session key, build records, the last
-snapshot, AI summaries, Settings-page values and job logs. It must be the same path on the host and in the
+snapshot, AI summaries, Settings-page values, job logs and the adopted
+target (`target-binding.json`, `instance.json`). It must be the same path on the host and in the
 container (`/opt/controllerd/data`).
 
 ### Data directory checks
@@ -917,7 +1049,7 @@ and `serve`. `--help` and `--version` need nothing.
   path may be a symlink to the directory; it is resolved once.
 - **Its known entries must be safe.** `state.json`, `snapshot.json`,
   `users.json`, `session.key`, `settings.json`, `jobs.json`, `notified.json`,
-  `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
+  `target-binding.json`, `instance.json`, `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
   files in those two: of the right kind (file or directory), not symbolic
   links, owned by the same user and not group- or world-writable. Each is
   checked again whenever it is opened, so one swapped after the startup

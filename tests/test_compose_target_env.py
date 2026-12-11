@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 import fake_docker
-from conftest import FakeDocker, git
+from conftest import FakeDocker, adopt_fixture, adoption_kept, git
 
 from controllerd import cli, composeenv, config, dockerctl, procs
 from controllerd.composeenv import ComposeTarget
@@ -59,6 +59,19 @@ def restore_signals():
 
 def isolated(settings, **kw):
     return dataclasses.replace(settings, compose_env_mode="isolated", **kw)
+
+
+def adopt(settings, daemon=None):
+    """Stage 3c: bind settings' target in its data directory through the
+    real adopt path (conftest.adopt_fixture) against the Docker production
+    code builds (Docker.from_settings; daemon: the fake behind procs.run,
+    whose calls are then forgotten), so actions act as before."""
+    from conftest import adopt_fixture
+
+    written = adopt_fixture(settings, Docker.from_settings(settings))
+    if daemon is not None:
+        daemon.calls.clear()
+    return written
 
 
 def data_files(path: Path) -> dict:
@@ -126,6 +139,7 @@ class Daemon:
         self.run_code = 0  # of `docker run -d`
         self.probe_code = 0  # of the helper's environment probe (124: it timed out)
         self.interrupt_run = False
+        self.daemon_id = "fake-daemon-id"  # `docker info`'s ID (stage 3c, binding.py)
 
     def install(self, monkeypatch):
         monkeypatch.setattr(dockerctl.procs, "run", self.run)
@@ -151,7 +165,7 @@ class Daemon:
         ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
         if cmd[:2] == ["docker", "compose"]:
             sub = self.sub(cmd)
-            if sub == ["config", "--format", "json"]:
+            if sub in (["config", "--format", "json"], ["config", "--format", "json", "--no-env-resolution"]):
                 if self.config_code:
                     return subprocess.CompletedProcess(cmd, self.config_code, "", "no configuration file provided")
                 return ok(json.dumps({"name": self.project, "services": self.services}))
@@ -159,6 +173,8 @@ class Daemon:
                 return ok(self.environment)
             if sub[:1] == ["ps"]:
                 return ok("")
+        if cmd == ["docker", "info", "--format", "{{json .ID}}"]:
+            return ok(json.dumps(self.daemon_id) + "\n")
         if cmd[:3] == ["docker", "ps", "-a"]:
             filters = _label_filters(cmd)
 
@@ -444,6 +460,7 @@ def test_git_keeps_base_env(settings, checkout, monkeypatch):
     monkeypatch.setenv("TZ", "Europe/Paris")
     s = isolated(settings, compose_files=["/srv/stack/compose.yaml"], check_images=False)
     docker = FakeDocker({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
+    adopt_fixture(s, docker)  # stage 3c: this selection adopted, so the check fetches and saves as before
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker)
     ops.check(fetch=True)  # fetches and inspects the checkout
     Git(str(checkout)).rev("HEAD")
@@ -644,11 +661,21 @@ def test_isolated_without_files_refuses_before_any_git_or_compose_change(
 
 
 def test_isolated_without_files_still_reads(settings, checkout, docker_for):
+    """Stage 3c: rewritten to the new contract. Isolated without FILES may
+    not act, so `adopt --confirm` refuses it (its target checks refuse) and
+    it is never bound: the selection differs from the binding the fixture
+    adopted (inherit), and checks still read, read-only (nothing fetched or
+    saved; the snapshot only returned). Before 3c this check fetched and
+    saved its snapshot."""
     s = isolated(settings, check_images=False)
+    before = data_files(s.data_dir)
+    fetched = (checkout / ".git" / "FETCH_HEAD").exists()
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker_for())
     snap = ops.check(fetch=True)
     assert [r["path"] for r in snap["repos"]] == [str(checkout)]
-    assert Store(s.data_dir).snapshot()["repos"]
+    assert ops.binding_verdict.state == "mismatched"
+    assert data_files(s.data_dir) == before and Store(s.data_dir).snapshot() is None
+    assert (checkout / ".git" / "FETCH_HEAD").exists() == fetched
 
 
 def test_docker_refuses_compose_actions_without_files_even_if_called_directly(tmp_path, monkeypatch):
@@ -892,7 +919,8 @@ def test_update_checks_the_labels_before_fetching(settings, checkout, upstream, 
         ops.update(repo)
     assert exc.value.changed is False
     assert (git(checkout, "rev-parse", "HEAD"), git(checkout, "rev-parse", "refs/remotes/origin/main")) == (head, remote)
-    assert docker.builds == [] and data_files(settings.data_dir) == {}
+    # Nothing written (the binding the fixture adopted, stage 3c, unchanged).
+    assert docker.builds == [] and adoption_kept(settings.data_dir, data_files(settings.data_dir)) == {}
 
 
 def test_build_checks_selected_services_and_dependencies_before_any_record(settings, checkout, upstream, docker_for):

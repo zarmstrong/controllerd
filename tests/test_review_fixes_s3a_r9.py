@@ -29,7 +29,7 @@ import subprocess
 import sys
 
 import pytest
-from test_compose_target_env import FILES, MODE, PASSTHROUGH, PROJECT
+from test_compose_target_env import FILES, MODE, PASSTHROUGH, PROJECT, adopt
 from test_review_fixes_s3a_helper import _stack
 from test_review_fixes_s3a_r5 import _self_update_setup
 
@@ -112,6 +112,7 @@ def test_compose_settings_from_an_env_file_reach_the_helper(source, settings, tm
     target = ComposeTarget.from_settings(console)
     assert target == ComposeTarget("isolated", ("APP_ARG",), s.compose_project, tuple(s.compose_files))
 
+    adopt(console, daemon)  # stage 3c: the settings read from the env file (APP_ARG passed through), adopted
     lines = []
     ops = Ops(console, Store(console.data_dir), lines.append)
     assert ops._self_update(engine.RepoInfo(str(tmp_path / "controllerd"))) is True

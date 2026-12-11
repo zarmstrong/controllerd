@@ -78,6 +78,9 @@ checkout, data = sys.argv[1], sys.argv[2]
 
 class Docker:
     cancel = None
+    def binding_facts(self):  # stage 3c: the target adopted below
+        return {"daemon": "d", "project": "p", "environment": {}, "service_env_files": [], "containers": [],
+                "remote": ""}
     def compose_services(self):
         return {"app": {"build": {"context": checkout + "/app", "dockerfile": "Dockerfile", "extra_contexts": []}, "depends_on": []}}
     def build_services(self, services=None):
@@ -90,7 +93,16 @@ class Docker:
 
 signal.signal(signal.SIGTERM, cli._on_sigterm)
 settings = Settings.from_env()
-Ops(settings, Store(settings.data_dir), print, docker=Docker()).check(fetch=True)
+store = Store(settings.data_dir)
+# Stage 3c: a check fetches only once the target is adopted (binding.py's
+# real adopt path, against this Docker).
+import os
+from controllerd import binding
+os.makedirs(settings.compose_dir, exist_ok=True)
+with open(os.path.join(settings.compose_dir, "compose.yaml"), "w") as fh:
+    fh.write("services: {}\\n")
+binding.apply(store, binding.plan(settings, store, Docker()))
+Ops(settings, store, print, docker=Docker()).check(fetch=True)
 """
 
 

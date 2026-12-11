@@ -399,6 +399,79 @@ class Docker:
             raise TargetRefused("can't verify the Compose target: docker inspect failed: " + (errors or ["?"])[-1])
         return [item for item in items if isinstance(item, dict)]
 
+    # -- the target binding's facts (binding.py, stage 3c) --------------------------
+    def daemon_id(self) -> str:
+        """The ID of the daemon docker talks to (`docker info`), in the
+        policy's environment and directory like every docker command; bounded.
+        DockerError when it fails or reports none."""
+        res = self._run(["docker", "info", "--format", "{{json .ID}}"], timeout=30, cancel=self.cancel)
+        if res.returncode != 0:
+            raise DockerError("docker info failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
+        try:
+            found = json.loads(res.stdout.strip() or '""')
+        except (ValueError, RecursionError):
+            found = None
+        if not isinstance(found, str) or not found.strip():
+            raise DockerError("docker info reported no daemon ID")
+        return found.strip()
+
+    def service_env_files(self) -> Optional[List[str]]:
+        """The services' env_file paths as compose resolves them
+        (`config --format json --no-env-resolution`: paths only, sorted,
+        unique; never their contents). None when this compose doesn't know
+        the flag (then they are left out of the binding); any other failure
+        raises DockerError."""
+        res = self._compose("config", "--format", "json", "--no-env-resolution")
+        if res.returncode != 0:
+            text = res.stderr.strip()
+            if "unknown flag" in text and "--no-env-resolution" in text:
+                return None
+            raise DockerError("docker compose config --no-env-resolution failed: "
+                              + (text.splitlines() or ["?"])[-1])
+        try:
+            data = json.loads(res.stdout)
+        except (ValueError, RecursionError):
+            raise DockerError("docker compose config --no-env-resolution printed something other than JSON") from None
+        found = set()
+        services = data.get("services") if isinstance(data, dict) else None
+        for svc in (services or {}).values() if isinstance(services, dict) else []:
+            entries = svc.get("env_file") if isinstance(svc, dict) else None
+            if isinstance(entries, (str, dict)):
+                entries = [entries]
+            for entry in entries or []:
+                path = entry.get("path") if isinstance(entry, dict) else entry
+                if isinstance(path, str) and path:
+                    found.add(_unescape(path))
+        return sorted(found)
+
+    def binding_facts(self) -> dict:
+        """What binding.py computes the target's inputs and evidence from,
+        read now (read-only; every failure raises DockerError):
+
+        daemon: the daemon ID; project: `config --format json`'s name (as
+        the target checks read it); environment: `config --environment`
+        (binding.py keeps only the four file-selection controls from it,
+        never another value); service_env_files: see service_env_files();
+        containers: `docker inspect` items of the project's Compose-managed
+        containers (composeenv._managed: config-hash label, no one-offs),
+        running or not; remote: why docker may reach a daemon that isn't
+        this host's over its unix socket ('' when it doesn't;
+        identity.local_endpoint, no docker command)."""
+        from . import identity
+
+        daemon = self.daemon_id()
+        project = self._config_data()["name"]
+        environment = self.compose_env()
+        service_env_files = self.service_env_files()
+        containers = [item for item in self._labelled_containers()
+                      if ((item.get("Config") or {}).get("Labels") or {}).get(composeenv.PROJECT_LABEL) == project]
+        managed = {name for name, _service, _labels in composeenv._managed(containers)}
+        containers = [item for item in containers
+                      if str(item.get("Name") or item.get("Id") or "?").lstrip("/") in managed]
+        return {"daemon": daemon, "project": project, "environment": environment,
+                "service_env_files": service_env_files, "containers": containers,
+                "remote": identity.local_endpoint(self.env(), self.compose_dir)}
+
     def compose_env(self) -> dict:
         """The environment compose interpolates with, as compose itself reports
         it (`config --environment`): its env files (.env, COMPOSE_ENV_FILES,

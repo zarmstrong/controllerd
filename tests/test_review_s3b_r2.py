@@ -77,13 +77,13 @@ def test_r2_1a_create_app_is_bounded_while_another_process_holds_session_key_loc
 
 
 def test_r2_1a_serve_runs_cold_while_the_key_lock_is_held_and_retries_after_the_longest_wait(
-        settings, monkeypatch, lines):
+        pristine_settings, monkeypatch, lines):
     from test_readiness import Serve, assert_cold, wait_for
 
     monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 0.5, raising=False)
     monkeypatch.setattr(readiness, "RETRY_FIRST", 60.0)  # the usual first retry: never in time
     monkeypatch.setattr(readiness, "RETRY_MAX", 0.3)
-    data = settings.data_dir
+    data = pristine_settings.data_dir
     held = _hold(data / "session.key.lock")
     serve = Serve(monkeypatch)
     try:
@@ -93,7 +93,7 @@ def test_r2_1a_serve_runs_cold_while_the_key_lock_is_held_and_retries_after_the_
             assert not (data / "session.key").exists()
             wait_for(lambda: serve.server.restart_requested, what="the retry after RETRY_MAX")
 
-        serve.run(settings, drive)
+        serve.run(pristine_settings, drive)
     finally:
         _release(held)
     assert len(serve.execs) == 1
@@ -101,11 +101,11 @@ def test_r2_1a_serve_runs_cold_while_the_key_lock_is_held_and_retries_after_the_
     assert sorted(n for n in os.listdir(data)) == ["session.key.lock"]  # nothing else written
 
 
-def test_r2_1b_stop_while_serve_waits_for_session_key_lock_returns_promptly(settings, monkeypatch, lines):
+def test_r2_1b_stop_while_serve_waits_for_session_key_lock_returns_promptly(pristine_settings, monkeypatch, lines):
     from test_readiness import Serve, wait_for
 
     monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 60.0, raising=False)  # only the stop can end it in time
-    data = settings.data_dir
+    data = pristine_settings.data_dir
     waiting = threading.Event()
     real_lock = readiness.session_key_lock
 
@@ -124,7 +124,7 @@ def test_r2_1b_stop_while_serve_waits_for_session_key_lock_returns_promptly(sett
             timing["stop"] = time.monotonic()
             serve.earlies[0]._handle(signal.SIGTERM, None)  # what the handler does on SIGTERM
 
-        serve.run(settings, drive, timeout=30)
+        serve.run(pristine_settings, drive, timeout=30)
         timing["end"] = time.monotonic()
     finally:
         _release(held)

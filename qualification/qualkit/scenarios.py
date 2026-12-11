@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import tarfile
@@ -793,12 +794,43 @@ def snapshot_problems(snap: dict, expected: Tuple[str, ...], what: str) -> None:
         raise ScenarioFailed(f"{what} skipped services: " + ", ".join(str(s.get("service", "?")) for s in snap["skipped"]))
 
 
+# -- stage 3c: the target binding -------------------------------------------------
+
+ADOPT = ("controllerd", "adopt")
+DIGEST_LINE = re.compile(r"^Digest: ([0-9a-f]{64})$", re.M)
+
+
+def parse_digest(text: str) -> str:
+    """The digest `controllerd adopt --show` printed ('' if none, or several)."""
+    found = DIGEST_LINE.findall(text or "")
+    return found[0] if len(found) == 1 else ""
+
+
+def adopt(ctx: Context, env: Optional[Dict[str, str]] = None, undo: bool = False, what: str = "adopt") -> str:
+    """Stage 3c: `controllerd adopt [--undo] --show` in the console, then
+    `--confirm` with exactly the digest it printed (env: per command, as
+    console_exec takes it). Returns the digest."""
+    extra = ("--undo",) if undo else ()
+    show = ctx.must(console_exec(ctx, *ADOPT, *extra, "--show", "--wait-lock", "120", timeout=300, env=env),
+                    f"{what}: controllerd adopt --show")
+    digest = parse_digest(show.out)
+    if not digest:
+        raise ScenarioFailed(f"{what}: controllerd adopt --show printed no digest")
+    ctx.must(console_exec(ctx, *ADOPT, *extra, "--confirm", digest, "--wait-lock", "120", timeout=300, env=env),
+             f"{what}: controllerd adopt --confirm")
+    return digest
+
+
 @scenario("status")
 def status(ctx: Context) -> str:
-    """`controllerd status --json` and `controllerd check` inside the console
-    find the three source-built fixture repos (qapp, qproxy, controllerd),
-    each up to date with no error or blocker, and skip nothing; check writes
-    a new snapshot.json (the one the console shows) that says the same."""
+    """The fixture's fresh data directory is adopted first (stage 3c:
+    `controllerd adopt --show`, then `--confirm` with its digest; unadopted,
+    checks are read-only and save nothing). Then `controllerd status --json`
+    and `controllerd check` inside the console find the three source-built
+    fixture repos (qapp, qproxy, controllerd), each up to date with no error
+    or blocker, and skip nothing; check writes a new snapshot.json (the one
+    the console shows) that says the same."""
+    adopt(ctx, what="the fixture's target")  # stage 3c: a fresh data directory, adopted as an operator would
     res = ctx.must(console_exec(ctx, "controllerd", "status", "--json", "--wait-lock", "120", timeout=600),
                    "controllerd status --json")
     try:
@@ -1058,7 +1090,10 @@ def compose_target_env(ctx: Context) -> str:
     done = [expect_refusal(ctx, res, "isolated without files", (COMPOSE_FILES, f"{ENV_MODE}=inherit"))]
     unmoved("the isolated update without files")
 
-    # (b) selections that disagree with the live containers' labels.
+    # (b) selections that disagree with the live containers' labels. Stage
+    # 3c: such a selection can't be adopted (adopt --confirm runs these label
+    # checks and refuses, naming the label), and an update with it is
+    # refused before anything (it isn't the adopted target).
     fd = os.open(extra, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
     with os.fdopen(fd, "w") as fh:
         fh.write("# compose_target_env: a file no container was started with\nservices: {}\n")
@@ -1070,8 +1105,13 @@ def compose_target_env(ctx: Context) -> str:
         ("an extra file", {**selection, COMPOSE_FILES: json.dumps([top, str(extra)])},
          ("com.docker.compose.project.config_files", COMPOSE_FILES)),
     ):
+        show = ctx.must(console_exec(ctx, *ADOPT, "--show", "--wait-lock", "120", timeout=300, env=env),
+                        f"adopt --show with {what}")
+        res = console_exec(ctx, *ADOPT, "--confirm", parse_digest(show.out) or "0" * 64, "--wait-lock", "120",
+                           timeout=300, env=env)
+        done.append(expect_refusal(ctx, res, f"adopting {what}", needles))
         res = console_exec(ctx, *UPDATE, timeout=600, env=env)
-        done.append(expect_refusal(ctx, res, what, needles + ("nothing was changed",)))
+        done.append(expect_refusal(ctx, res, what, ("controllerd adopt --show", "nothing was changed")))
         unmoved(f"the update with {what}")
 
     # (a) isolated, matching selection, one variable passed through.
@@ -1082,6 +1122,9 @@ def compose_target_env(ctx: Context) -> str:
     env = {ENV_MODE: "isolated", COMPOSE_FILES: json.dumps([top]), COMPOSE_PROJECT: ctx.project,
            ENV_PASSTHROUGH: json.dumps([PASSTHROUGH_PROBE]),
            PROCESS_ONLY_PROBE: f"leaked-{token}", PASSTHROUGH_PROBE: f"passed-{token}"}
+    # Stage 3c: this selection (mode, project, file, pass-through names) is
+    # adopted first; then the update acts on it.
+    adopt(ctx, env=env, what="the isolated selection")
     ctx.must(console_exec(ctx, *UPDATE, timeout=1200, env=env), "controllerd update --no-prompt (isolated)")
     if ctx.head(repo) != new:
         raise ScenarioFailed(f"/opt/qapp is not at the pushed {new[:12]} after the isolated update")
@@ -1103,9 +1146,228 @@ def compose_target_env(ctx: Context) -> str:
         raise ScenarioFailed(f"state.json's qapp record is not the isolated build (sha {str(rec.get('sha'))[:12]})")
     served = retry(lambda: _expect_qapp(ctx.container_ip(after, ctx.default_network()), "3"), 30, ctx)
     check_bystanders(ctx, others, "the isolated update")
+    # Stage 3c: the owner's selection (the console's own .env: inherit, no
+    # files) adopted again for the scenarios after this one.
+    adopt(ctx, what="the owner's selection again")
     return (f"refused with the checkout unmoved and nothing touched: {'; '.join(done)}; isolated update with "
-            f"project and file deployed {new[:12]}: qapp recreated ({served}), pass-through variable reached "
-            "interpolation, process-only one did not; qjob, qtfd, qproxy, console untouched")
+            f"project and file (adopted first) deployed {new[:12]}: qapp recreated ({served}), pass-through "
+            "variable reached interpolation, process-only one did not; qjob, qtfd, qproxy, console untouched; "
+            "the owner's selection adopted again")
+
+
+# Data directories of the target_binding scenario: under /opt (the console
+# mounts it, so they are on a bind mount as the storage checks want), named
+# per run, removed afterwards.
+BINDING_ROOT = "qual-binding-"
+BINDING_INCLUDE = "qual-binding-include.yml"
+BUILD_QAPP = ("controllerd", "build", "qapp", "--services", "qapp", "--wait-lock", "120")
+DATA_DIR_ENV = "CONTROLLERD_DATA_DIR"
+
+
+def expect_refused(ctx: Context, res, what: str, needles: Tuple[str, ...]) -> str:
+    """A command that must have been refused (exit 1) with a message naming needles."""
+    text = res.out + "\n" + res.err
+    missing = [n for n in needles if n not in text]
+    if res.ok or res.code != 1 or missing:
+        raise ScenarioFailed(f"{what}: exit {res.code}; it must refuse (exit 1) naming "
+                             f"{', '.join(missing) or 'its reason'}: {res.tail(ctx.redact, 4)}")
+    return what
+
+
+def with_include(text: str, path: str) -> str:
+    """A top-level compose file's text with one more entry at the start of
+    its block-style `include:` list (ScenarioFailed if it has none)."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if line.rstrip() == "include:":
+            return "\n".join(lines[:i + 1] + [f"  - {path}"] + lines[i + 1:])
+    raise ScenarioFailed("the fixture's top-level compose file has no block-style include: list")
+
+
+def _new_data_dir(root: Path, name: str) -> Path:
+    path = root / name
+    os.mkdir(path, 0o700)
+    os.chmod(path, 0o700)  # whatever the umask: the storage checks want it private
+    return path
+
+
+def _binding(data: Path) -> dict:
+    try:
+        return json.loads((data / "target-binding.json").read_text())
+    except (OSError, ValueError) as exc:
+        raise ScenarioFailed(f"cannot read {data.name}/target-binding.json: {exc}") from None
+
+
+def _binding_fresh(ctx: Context, root: Path) -> str:
+    data = _new_data_dir(root, "fresh")
+    env = {DATA_DIR_ENV: str(data)}
+    qapp = ctx.service_container("qapp")
+    res = ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600, env=env),
+                   "controllerd check on a fresh data directory")
+    if "read-only" not in res.err:
+        raise ScenarioFailed(f"the check on a fresh data directory didn't say it was read-only: {res.tail(ctx.redact, 3)}")
+    wrote = [n for n in ("snapshot.json", "state.json", "target-binding.json", "instance.json") if (data / n).exists()]
+    if wrote:
+        raise ScenarioFailed(f"the read-only check wrote {', '.join(wrote)}")
+    before = tree_state(data)
+    res = console_exec(ctx, *BUILD_QAPP, timeout=600, env=env)
+    expect_refused(ctx, res, "build on a fresh data directory", ("controllerd adopt --show", "nothing was changed"))
+    if tree_changes(before, tree_state(data)):
+        raise ScenarioFailed(f"the refused build wrote {', '.join(tree_changes(before, tree_state(data)))}")
+    if ctx.service_container("qapp")["Id"] != qapp["Id"]:
+        raise ScenarioFailed("the refused build recreated qapp")
+    show = ctx.must(console_exec(ctx, *ADOPT, "--show", "--wait-lock", "120", timeout=300, env=env), "adopt --show")
+    if tree_changes(before, tree_state(data)):
+        raise ScenarioFailed(f"adopt --show wrote {', '.join(tree_changes(before, tree_state(data)))}")
+    digest = parse_digest(show.out)
+    if not digest or ctx.project not in show.out:
+        raise ScenarioFailed("adopt --show printed no digest, or not the fixture's project")
+    ctx.must(console_exec(ctx, *ADOPT, "--confirm", digest, "--wait-lock", "120", timeout=300, env=env),
+             "adopt --confirm")
+    for name in ("target-binding.json", "instance.json"):
+        mode = stat.S_IMODE(os.stat(data / name).st_mode)
+        if mode != 0o600:
+            raise ScenarioFailed(f"{name} was written with mode {oct(mode)}")
+    if _binding(data).get("how") != "confirm":
+        raise ScenarioFailed("the binding doesn't say it was confirmed")
+    ctx.must(console_exec(ctx, *BUILD_QAPP, timeout=1200, env=env), "build after adopting")
+    ctx.note_image(ctx.service_container("qapp").get("Image", ""))
+    return ("fresh data dir: check read-only (nothing saved), build refused (qapp untouched); adopt --show wrote "
+            "nothing; --confirm bound it (0600); the build then ran")
+
+
+def _binding_stale(ctx: Context, root: Path) -> str:
+    data = root / "fresh"
+    env = {DATA_DIR_ENV: str(data)}
+    show = ctx.must(console_exec(ctx, *ADOPT, "--show", "--wait-lock", "120", timeout=300, env=env), "adopt --show")
+    digest = parse_digest(show.out)
+    kept = file_state(data / "target-binding.json")
+    qtfd = ctx.service_container("qtfd")
+    # The evidence changes between show and confirm: qtfd stops (started
+    # again right after, whatever happens).
+    ctx.must(ctx.docker("stop", "-t", "5", qtfd["Id"], timeout=60), "stopping qtfd")
+    try:
+        res = console_exec(ctx, *ADOPT, "--confirm", digest, "--wait-lock", "120", timeout=300, env=env)
+        expect_refused(ctx, res, "a stale digest", ("digest doesn't match", "adopt --show` again"))
+        if file_state(data / "target-binding.json") != kept:
+            raise ScenarioFailed("the refused confirm changed target-binding.json")
+    finally:
+        ctx.must(ctx.docker("start", qtfd["Id"], timeout=60), "starting qtfd again")
+    return "a digest shown before qtfd stopped was refused, the binding unchanged (qtfd started again)"
+
+
+def _binding_include(ctx: Context, root: Path, top: Path, extra: Path, original: bytes) -> str:
+    data = root / "fresh"
+    env = {DATA_DIR_ENV: str(data)}
+    fd = os.open(extra, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "w") as fh:
+        fh.write("# target_binding: an included file (no services)\nservices: {}\n")
+    top.write_text(with_include(original.decode("utf-8"), str(extra)))
+    qapp = ctx.service_container("qapp")
+    res = console_exec(ctx, *BUILD_QAPP, timeout=600, env=env)
+    expect_refused(ctx, res, "build after an include was added",
+                   ("doesn't match its binding", "include section", "controllerd adopt --show"))
+    if ctx.service_container("qapp")["Id"] != qapp["Id"]:
+        raise ScenarioFailed("the refused build recreated qapp")
+    adopt(ctx, env=env, what="the added include")
+    ctx.must(console_exec(ctx, *BUILD_QAPP, timeout=1200, env=env), "build after adopting the include")
+    ctx.note_image(ctx.service_container("qapp").get("Image", ""))
+    return "an added include made it mismatched (build refused); adopted again, the build ran"
+
+
+def _binding_legacy_and_undo(ctx: Context, root: Path) -> str:
+    data = _new_data_dir(root, "legacy")
+    env = {DATA_DIR_ENV: str(data)}
+    # Data from before stage 3c: the fixture's own build records.
+    records = (ctx.layout.data / "state.json").read_bytes()
+    fd = os.open(data / "state.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(records)
+    res = ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600, env=env),
+                   "controllerd check on legacy data")
+    if "Adopted the Compose target automatically" not in res.out:
+        raise ScenarioFailed(f"the first check on legacy data didn't adopt it: {res.tail(ctx.redact, 3)}")
+    first = _binding(data)
+    if (first.get("how"), first.get("generation"), first.get("state")) != ("auto-legacy", 1, "bound"):
+        raise ScenarioFailed(f"the automatic binding is {first.get('how')}/{first.get('generation')}/{first.get('state')}")
+    if not (data / "snapshot.json").exists():
+        raise ScenarioFailed("the check that adopted legacy data saved no snapshot (it should run as matched)")
+    adopt(ctx, env=env, undo=True, what="undo of the first adoption")
+    undone = _binding(data)
+    if (undone.get("state"), undone.get("generation")) != ("unbound", 2) or not (data / "instance.json").exists():
+        raise ScenarioFailed("undoing the first adoption didn't leave it unbound with instance.json kept")
+    res = console_exec(ctx, *BUILD_QAPP, timeout=600, env=env)
+    expect_refused(ctx, res, "build after undoing the first adoption",
+                   ("the first adoption was undone", "controllerd adopt --show"))
+    return "legacy data adopted by its first check (auto-legacy); undoing it left actions refused"
+
+
+def _binding_cleanup(ctx: Context, root: Path, top: Path, extra: Path, original: bytes, failure) -> None:
+    """The top-level compose file put back byte for byte, the extra include
+    and the scenario's data directories removed; failures become notes."""
+    problems: List[str] = []
+    try:
+        if top.read_bytes() != original:
+            top.write_bytes(original)
+    except OSError as exc:
+        problems.append(f"restoring {top}: {_describe(exc)}")
+    try:
+        extra.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        problems.append(f"removing {extra}: {_describe(exc)}")
+    try:
+        shutil.rmtree(root)  # never follows a link
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        problems.append(f"removing {root}: {_describe(exc)}")
+    if problems:
+        ctx.runner.log("target_binding cleanup: " + "; ".join(problems))
+    if failure is not None:
+        _add_cleanup_notes(failure, problems)
+    elif problems:
+        raise ScenarioFailed("cleanup failed: " + "; ".join(problems))
+
+
+@scenario("target_binding", requires=("status", "update_service"))
+def target_binding(ctx: Context) -> str:
+    """Stage 3c (controllerd adopt, target-binding.json), with data
+    directories of its own under /opt (CONTROLLERD_DATA_DIR per command) and
+    the fixture's real stack: (1) a fresh data directory: `controllerd
+    check` runs read-only (says so; no snapshot, state or binding written),
+    `controllerd build qapp` is refused naming `controllerd adopt --show`
+    with nothing written and qapp untouched, `adopt --show` writes nothing,
+    `adopt --confirm <its digest>` writes target-binding.json and
+    instance.json 0600, and the build then runs; (2) a digest shown before
+    the evidence changed (qtfd stopped, then started again) is refused and
+    the binding is unchanged; (3) an include added to the top-level compose
+    file makes the target mismatched (the build refused, qapp untouched);
+    adopted again, the build runs; (4) a legacy data directory (the
+    fixture's build records, inherit, no FILES, no binding) is adopted by
+    its first `controllerd check` (auto-legacy, saved snapshot); undoing
+    that first adoption leaves it unbound with instance.json kept and the
+    build refused. The top-level file is put back byte for byte and the
+    directories removed afterwards."""
+    root = ctx.layout.opt / f"{BINDING_ROOT}{ctx.run_id}"
+    top = ctx.layout.compose_dir / "docker-compose.yml"
+    extra = ctx.layout.compose_dir / BINDING_INCLUDE
+    original = top.read_bytes()
+    os.mkdir(root, 0o700)
+    done: List[str] = []
+    failure = None
+    try:
+        done.append(_binding_fresh(ctx, root))
+        done.append(_binding_stale(ctx, root))
+        done.append(_binding_include(ctx, root, top, extra, original))
+        done.append(_binding_legacy_and_undo(ctx, root))
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _binding_cleanup(ctx, root, top, extra, original, failure)
+    return "; ".join(done)
 
 
 # -- stage 3b: storage checks, cold outage and readiness ----------------------------

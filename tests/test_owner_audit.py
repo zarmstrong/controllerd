@@ -187,6 +187,24 @@ def test_identical_revisions_exit_0_and_write_nothing(deploy):
     assert deploy.lock_free()
 
 
+def test_the_audit_never_adopts_the_target(deploy):
+    """Stage 3c: this deployment's data is what the first locked check or
+    action adopts automatically (a build record from before bindings,
+    inherit mode, CONTROLLERD_COMPOSE_FILES unset); the audit, which only
+    reads, never does: no target-binding.json, no instance.json, nothing
+    else written, and it never even asks for the daemon's ID."""
+    assert json.loads((deploy.data / "state.json").read_text())["built"]
+    assert os.environ.get("CONTROLLERD_COMPOSE_ENV_MODE") == "inherit"
+    assert "CONTROLLERD_COMPOSE_FILES" not in os.environ
+    before = deploy.state()
+    res = deploy.run()
+    assert res.returncode == 0, res.stderr
+    assert deploy.state() == before
+    assert not (deploy.data / "target-binding.json").exists() and not (deploy.data / "instance.json").exists()
+    calls = [json.loads(line)["argv"] for line in deploy.log.read_text().splitlines()]
+    assert not [c for c in calls if c[:1] == ["info"]]
+
+
 def test_changed_hash_function_shows_in_diff(deploy):
     path = deploy.cand / "src" / "controllerd" / "dockerctl.py"
     text = path.read_text()

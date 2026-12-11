@@ -55,6 +55,9 @@ class CliDispatch(SandboxTest):
     def setUp(self) -> None:
         super().setUp()
         self.co = self.box.upstream()
+        # Stage 3c: actions (and saved checks) need the target adopted,
+        # through the CLI on this interpreter (TargetBinding tests it).
+        self.box.adopt()
 
     def mutations(self):
         return [c for c in self.box.docker_calls() if c[:3] == ["compose", "--profile", "*"] and c[3:4] in (["up"], ["build"], ["pull"])]
@@ -193,8 +196,10 @@ class ComposeTargetEnv(SandboxTest):
 
     def test_isolated_update_with_project_and_files(self):
         sha = self.box.push("app/x.txt", "new\n")
-        res = self.box.run("update", "--no-prompt", CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]),
-                           CONTROLLERD_COMPOSE_PROJECT="stack", **self.isolated)
+        selection = dict(CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]), CONTROLLERD_COMPOSE_PROJECT="stack",
+                         **self.isolated)
+        self.box.adopt(**selection)  # stage 3c: this selection, adopted first
+        res = self.box.run("update", "--no-prompt", **selection)
         self.assertOk(res)
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), sha)
         calls = self.box.docker_calls()
@@ -212,21 +217,53 @@ class ComposeTargetEnv(SandboxTest):
         self.assertIn("Built and restarted: app", res.stdout)
 
     def test_labels_that_disagree_refuse(self):
+        """Stage 3c: rewritten to the new contract. A selection whose labels
+        disagree can't be adopted (adopt --confirm runs the target checks),
+        and is never acted on; an adopted selection whose containers were
+        recreated elsewhere since is refused by the same label checks before
+        the fetch. (Before 3c the update and build were refused by the label
+        checks directly.)"""
         head = self.box.git(self.co, "rev-parse", "HEAD")
         remote = self.box.git(self.co, "rev-parse", "refs/remotes/origin/main")
         self.box.push("app/x.txt", "new\n")
         elsewhere = str(self.box.tmp / "elsewhere" / "docker-compose.yml")
-        res = self.box.run("update", "--no-prompt", CONTROLLERD_COMPOSE_FILES=json.dumps([elsewhere]), **self.isolated)
+        wrong = dict(CONTROLLERD_COMPOSE_FILES=json.dumps([elsewhere]), **self.isolated)
+        show = self.box.run("adopt", "--show", **wrong)
+        self.assertOk(show)
+        self.assertIn("adopt --confirm would refuse", show.stdout)
+        self.assertIn("com.docker.compose.project.working_dir", show.stdout)
+        res = self.box.run("adopt", "--confirm", self.box.digest(show.stdout), **wrong)
+        self.assertOk(res, 1)
+        self.assertIn("com.docker.compose.project.working_dir", res.stderr)
+        self.assertFalse((self.box.data / "target-binding.json").exists())
+        res = self.box.run("update", "--no-prompt", **wrong)
+        self.assertOk(res, 1)
+        self.assertIn("run `controllerd adopt --show`", res.stderr)
+        self.assertIn("nothing was changed", res.stderr)
+        # Adopted while the labels matched; then recreated from elsewhere.
+        right = dict(CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]), **self.isolated)
+        self.box.adopt(**right)
+        original = (self.box.fake / "inspect.json").read_text()
+        inspect = json.loads(original)
+        for item in inspect:
+            item["Config"]["Labels"]["com.docker.compose.project.working_dir"] = str(self.box.tmp / "elsewhere")
+        (self.box.fake / "inspect.json").write_text(json.dumps(inspect))
+        res = self.box.run("update", "--no-prompt", **right)
         self.assertOk(res, 1)
         # The whole stack is checked before the fetch: the update itself is refused.
         self.assertIn("com.docker.compose.project.working_dir", res.stderr)
         self.assertIn("nothing was changed", res.stderr)
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), head)
         self.assertEqual(self.box.git(self.co, "rev-parse", "refs/remotes/origin/main"), remote)
-        res = self.box.run("build", "stack", "--services", "app", CONTROLLERD_COMPOSE_PROJECT="other",
-                           CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]), **self.isolated)
+        (self.box.fake / "inspect.json").write_text(original)  # the stack as it was started
+        other = dict(CONTROLLERD_COMPOSE_PROJECT="other", CONTROLLERD_COMPOSE_FILES=json.dumps([self.top]),
+                     **self.isolated)
+        show = self.box.run("adopt", "--show", **other)
+        self.assertOk(show)
+        self.assertIn("belongs to Compose project 'stack'", show.stdout)
+        res = self.box.run("build", "stack", "--services", "app", **other)
         self.assertOk(res, 1)
-        self.assertIn("belongs to Compose project 'stack'", res.stdout)
+        self.assertIn("run `controllerd adopt --show`", res.stderr)
         mutations = [c for c in self.box.docker_calls() if c[:1] == ["compose"] and
                      any(sub in c for sub in ("up", "build", "pull"))]
         self.assertEqual(mutations, [])
@@ -237,6 +274,7 @@ class RunLock(SandboxTest):
 
     def test_actions_refuse_while_another_run_holds_the_lock(self):
         co = self.box.upstream()
+        self.box.adopt()  # stage 3c: the released build below acts
         # The sandbox made it already (stage 3b: the CLI never creates it).
         (self.box.data / "run.lock").touch()
         self.box.push("app/x.txt", "new\n")
@@ -244,7 +282,7 @@ class RunLock(SandboxTest):
         with open(self.box.data / "run.lock") as held:
             fcntl.flock(held, fcntl.LOCK_EX)  # another controllerd run, as far as the CLI can tell
             for args in (["update", "--no-prompt"], ["build", "stack"], ["switch", "stack", "--yes"],
-                         ["pull", "db", "--yes"], ["check"], ["status"]):
+                         ["pull", "db", "--yes"], ["check"], ["status"], ["adopt", "--show"]):
                 with self.subTest(cmd=args[0]):
                     res = self.box.run(*args)
                     self.assertOk(res, 75)
@@ -253,6 +291,112 @@ class RunLock(SandboxTest):
         self.assertEqual(self.box.docker_calls(), [])
         # Released: the same command goes through.
         self.assertOk(self.box.run("build", "stack", "--services", "app"))
+
+
+class TargetBinding(SandboxTest):
+    """Stage 3c on a bare interpreter: `controllerd adopt` (--show writes
+    nothing, --confirm binds exactly what was shown, --undo), checks
+    read-only and actions refused until then, legacy data adopted by the
+    first check."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.co = self.box.upstream()
+
+    def listing(self):
+        import os
+
+        root = self.box.data
+        out = {}
+        for p in [root, *sorted(root.rglob("*"))]:
+            st = os.lstat(p)
+            out[str(p.relative_to(root))] = (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns,
+                                             p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+        return out
+
+    def mutations(self):
+        return [c for c in self.box.docker_calls() if c[:1] == ["compose"] and any(s in c for s in ("up", "build", "pull"))]
+
+    def test_unadopted_checks_read_only_and_actions_refuse_until_adopted(self):
+        self.assertOk(self.box.run("status", "--no-fetch"))  # the preflight's own first writes
+        remote = self.box.git(self.co, "rev-parse", "refs/remotes/origin/main")
+        self.box.push("app/x.txt", "new\n")
+        before = self.listing()
+        res = self.box.run("check")
+        self.assertOk(res)
+        self.assertIn("read-only: the Compose target isn't adopted", res.stderr)
+        self.assertFalse((self.box.data / "snapshot.json").exists())
+        res = self.box.run("build", "stack", "--services", "app")
+        self.assertOk(res, 1)
+        self.assertIn("run `controllerd adopt --show`", res.stderr)
+        self.assertEqual(self.listing(), before)
+        self.assertEqual(self.box.git(self.co, "rev-parse", "refs/remotes/origin/main"), remote)  # no fetch
+        self.assertEqual(self.mutations(), [])
+        # --show writes nothing; --confirm binds, 0600.
+        res = self.box.run("adopt", "--show")
+        self.assertOk(res)
+        self.assertIn("Docker daemon ID:  FAKE:DAEMON:0000", res.stdout)
+        self.assertIn("Current binding: no binding yet.", res.stdout)
+        self.assertIn("stack-app-1 (app, ?)", res.stdout)
+        self.assertEqual(self.listing(), before)
+        digest = self.box.digest(res.stdout)
+        res = self.box.run("adopt", "--confirm", digest)
+        self.assertOk(res)
+        self.assertIn("Adopted: generation 1", res.stdout)
+        for name in ("target-binding.json", "instance.json"):
+            self.assertEqual((self.box.data / name).stat().st_mode & 0o777, 0o600)
+        self.assertOk(self.box.run("build", "stack", "--services", "app"))
+        self.assertEqual(len(self.mutations()), 1)
+        self.assertOk(self.box.run("check"))
+        self.assertTrue((self.box.data / "snapshot.json").exists())
+
+    def test_a_stale_digest_refuses(self):
+        res = self.box.run("adopt", "--show")
+        self.assertOk(res)
+        (self.box.fake / "daemon-id").write_text("FAKE:DAEMON:1111")  # another daemon since
+        before = self.listing()
+        res = self.box.run("adopt", "--confirm", self.box.digest(res.stdout))
+        self.assertOk(res, 1)
+        self.assertIn("digest doesn't match", res.stderr)
+        self.assertEqual(self.listing(), before)
+
+    def test_undo_of_the_first_adoption_leaves_actions_refused(self):
+        self.box.adopt()
+        res = self.box.run("adopt", "--undo", "--show")
+        self.assertOk(res)
+        self.assertIn("leave the data directory unbound", res.stdout)
+        res = self.box.run("adopt", "--undo", "--confirm", self.box.digest(res.stdout))
+        self.assertOk(res)
+        doc = json.loads((self.box.data / "target-binding.json").read_text())
+        self.assertEqual((doc["state"], doc["generation"], doc["how"]), ("unbound", 2, "undo"))
+        self.assertTrue((self.box.data / "instance.json").exists())
+        res = self.box.run("build", "stack", "--services", "app")
+        self.assertOk(res, 1)
+        self.assertIn("the first adoption was undone", res.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_a_compose_without_no_env_resolution_still_adopts(self):
+        env = {"FAKE_DOCKER_NO_ENV_RESOLUTION": "unknown"}
+        res = self.box.run("adopt", "--show", **env)
+        self.assertOk(res)
+        self.assertIn("services' env_file paths: (unknown", res.stdout)
+        self.assertOk(self.box.run("adopt", "--confirm", self.box.digest(res.stdout), **env))
+        self.assertOk(self.box.run("build", "stack", "--services", "app", **env))
+
+    def test_legacy_data_is_adopted_by_the_first_check(self):
+        head = self.box.git(self.co, "rev-parse", "HEAD")
+        (self.box.data / "state.json").write_text(json.dumps({"built": {"app": {
+            "repo": str(self.co), "sha": head, "at": 1, "assumed": False, "tree": "", "image": "sha256:" + "a" * 64,
+            "config": "", "modes": ""}}}))
+        res = self.box.run("adopt", "--show")  # never adopts
+        self.assertOk(res)
+        self.assertFalse((self.box.data / "target-binding.json").exists())
+        res = self.box.run("check")
+        self.assertOk(res)
+        self.assertIn("Adopted the Compose target automatically", res.stdout)
+        doc = json.loads((self.box.data / "target-binding.json").read_text())
+        self.assertEqual((doc["how"], doc["generation"]), ("auto-legacy", 1))
+        self.assertTrue((self.box.data / "snapshot.json").exists())
 
 
 class StorageChecks(SandboxTest):
