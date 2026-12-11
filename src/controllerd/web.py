@@ -1325,6 +1325,15 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                     if not await still_signed_in():
                         return
                 for line in text.splitlines(keepends=True):
+                    # A slow client (backpressure) can hold any yield: the
+                    # lifetime is checked before every line, the session at
+                    # most every AUTH_RECHECK.
+                    if time.monotonic() >= expires:
+                        return
+                    if time.monotonic() - vetted >= AUTH_RECHECK:
+                        vetted = time.monotonic()
+                        if not await still_signed_in():
+                            return
                     offset += len(line.encode("utf-8"))
                     yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"
                 if finished:

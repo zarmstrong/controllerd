@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-10 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-11 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -548,3 +548,44 @@ def test_no_thread_for_the_limits_read_doesnt_hold_the_start(settings, monkeypat
         monkeypatch.setattr(threading.Thread, "start", real_start)
     assert took < 3
     assert getattr(app.state.console.saver, "enabled", True) is False
+
+
+# r11#1: after the post-read check, every line of the batch was sent with
+# no further check, so a client slow to take them (backpressure) kept
+# receiving lines after a revoke.
+def test_a_revoke_between_two_lines_of_one_batch_stops_the_stream(settings, monkeypatch):
+    import json as real_json
+
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    monkeypatch.setattr(web, "AUTH_RECHECK", 0)
+    c = sign_in(app)
+    console = app.state.console
+    done = threading.Event()
+    job = console.jobs.submit("check", "Long", "zach", lambda ctx: done.wait(20) and "done")
+    sent_first = threading.Event()
+
+    class Json:
+        def __getattr__(self, name):
+            return getattr(real_json, name)
+
+        @staticmethod
+        def dumps(value, *a, **k):
+            if value == "FIRST LINE":
+                sent_first.set()  # line 1 is going out: the revoke lands now
+            return real_json.dumps(value, *a, **k)
+
+    monkeypatch.setattr(web, "json", Json())
+    real_verify = console.verify
+    monkeypatch.setattr(console, "verify", lambda *a: None if sent_first.is_set() else real_verify(*a))
+    real_read = console.jobs.read_log
+    monkeypatch.setattr(console.jobs, "read_log",
+                        lambda job_id, offset: ("FIRST LINE\nSECOND LINE\n", real_read(job_id, offset)[1]))
+    try:
+        with c.stream("GET", f"/api/jobs/{job.id}/stream") as resp:
+            body = "".join(resp.iter_text())
+    finally:
+        done.set()
+    assert "FIRST LINE" in body
+    assert "SECOND LINE" not in body
