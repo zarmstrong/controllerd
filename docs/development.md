@@ -70,20 +70,42 @@ the wiki's git repository with the first page): open the repository's
 
 ### Screenshots
 
-The screenshots come from a console run against a copy of a real data
-directory, so no action can reach the live stack:
+The screenshots come from a console run on a copy of a real data directory,
+pointed at empty compose and repo directories and at a Docker socket that
+doesn't exist. It shows the copied snapshot, and every action (a check
+included) fails with `docker compose config failed` instead of reaching the
+live stack:
 
-1. Copy `snapshot.json`, `state.json`, `jobs.json`, `summaries.json` and
-   `logs/` from `data/` into a scratch directory (`install -d -m 700`). Leave
+1. Make a scratch directory with `data/`, `compose/` and `repos/` in it
+   (`install -d -m 700`). Copy `snapshot.json`, `state.json`, `jobs.json`,
+   `summaries.json` and `logs/` from the live `data/` into its `data/`. Leave
    out `users.json`, `session.key` and `settings.json`.
-2. Write a scratch `.env` with `CONTROLLERD_PUBLIC_URL=http://127.0.0.1:8099`,
-   `CONTROLLERD_COOKIE_SECURE=0`, `CONTROLLERD_CHECK_INTERVAL=0`, no webhook,
-   and the live AI provider and model (so the cached summaries match), with a
+2. Write `<scratch>/env`:
+
+   ```bash
+   CONTROLLERD_PUBLIC_URL=http://127.0.0.1:8099
+   CONTROLLERD_COOKIE_SECURE=0
+   CONTROLLERD_CHECK_INTERVAL=0
+   CONTROLLERD_DISCORD_WEBHOOK_URL=
+   CONTROLLERD_DATA_DIR=<scratch>/data
+   CONTROLLERD_COMPOSE_DIR=<scratch>/compose
+   CONTROLLERD_REPO_ROOT=<scratch>/repos
+   CONTROLLERD_COMPOSE_ENV_MODE=inherit
+   ```
+
+   Add the live AI provider and model (so the cached summaries match) with a
    placeholder key.
-3. Create a throwaway user (`set-password`) and run
-   `CONTROLLERD_ENV_FILE=<scratch>/.env CONTROLLERD_DATA_DIR=<scratch>/data bin/controllerd serve --host 127.0.0.1 --port 8099`.
-4. Capture at 1366×860, and click nothing that runs a job (Summarize, Pull,
-   Build). Delete the scratch directory afterwards.
+3. Export the overrides once, so every command below uses the scratch copy
+   (`set-password` included; without them it would change the live users):
+
+   ```bash
+   export CONTROLLERD_ENV_FILE=<scratch>/env DOCKER_HOST=unix://<scratch>/no-docker.sock
+   bin/controllerd set-password --username demo
+   PYTHONPATH=src .venv/bin/python -m controllerd serve --host 127.0.0.1 --port 8099
+   ```
+
+   (`serve` needs the packages in `requirements.txt`, here from a venv.)
+4. Capture at 1366×860. Delete the scratch directory afterwards.
 
 Check every screenshot for secrets (tokens, webhook URLs, keys) before
 committing it.

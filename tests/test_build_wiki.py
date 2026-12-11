@@ -136,3 +136,19 @@ def test_the_proxy_examples_follow_a_recreated_console_and_keep_the_port():
     haproxy = _proxy_example("haproxy")
     assert "resolvers docker" in haproxy and "nameserver dns 127.0.0.11:53" in haproxy
     assert "tls internal" in _proxy_example("caddy")
+
+
+def test_the_screenshot_recipe_keeps_every_command_off_the_live_stack():
+    """Review r3 (recipe run for real: the dashboard shows the copy, a check
+    fails at `docker compose config`): set-password gets the scratch settings
+    too, and the console is pointed away from the live compose dir, repos and
+    Docker socket."""
+    text = (REPO / "docs" / "development.md").read_text()
+    recipe = text[text.index("### Screenshots"):]
+    for setting in ("CONTROLLERD_DATA_DIR=<scratch>/data", "CONTROLLERD_COMPOSE_DIR=<scratch>/compose",
+                    "CONTROLLERD_REPO_ROOT=<scratch>/repos", "CONTROLLERD_CHECK_INTERVAL=0",
+                    "DOCKER_HOST=unix://<scratch>/no-docker.sock"):
+        assert setting in recipe, setting
+    export = recipe.index("export CONTROLLERD_ENV_FILE=<scratch>/env")
+    assert export < recipe.index("bin/controllerd set-password") and export < recipe.index("controllerd serve")
+    assert "so no action can reach the live stack" not in text
