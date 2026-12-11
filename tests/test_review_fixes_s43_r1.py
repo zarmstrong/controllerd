@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-9 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-10 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -470,13 +470,14 @@ def test_lines_read_while_the_session_was_revoked_are_not_sent(settings, monkeyp
 
 
 # r9#2: login_limits.json was read on the main thread before serving,
-# unbounded: a stalled read held the whole start.
-def test_a_stalled_limits_read_doesnt_hold_the_start_and_lands_later(settings, monkeypatch):
+# unbounded: a stalled read held the whole start. Round 10: a read that
+# doesn't finish in time is abandoned (never applied late), and that run
+# saves nothing, so the saved counts are neither overwritten nor mixed.
+def _stalled_limits(settings, monkeypatch, release):
     store = Store(settings.data_dir)
     Users(store).set_password("zach", PASSWORD)
-    now = time.time()
-    store.write(auth.LIMITS_FILE, {"version": 1, "clients": {"ip:192.0.2.7": [now - 5]}, "users": {}, "cleared": []})
-    release = threading.Event()
+    saved = {"version": 1, "clients": {"ip:192.0.2.7": [time.time() - 5]}, "users": {}, "cleared": []}
+    store.write(auth.LIMITS_FILE, saved)
     real = web.read_limits
 
     def stalled(store_, log):
@@ -485,14 +486,65 @@ def test_a_stalled_limits_read_doesnt_hold_the_start_and_lands_later(settings, m
 
     monkeypatch.setattr(web, "read_limits", stalled)
     monkeypatch.setattr(web, "LIMITS_LOAD_WAIT", 0.3, raising=False)
+    return store, saved
+
+
+def test_a_stalled_limits_read_doesnt_hold_the_start(settings, monkeypatch):
+    release = threading.Event()
+    _stalled_limits(settings, monkeypatch, release)
+    started = time.monotonic()
+    try:
+        web.create_app(settings, start_scheduler=False)
+        took = time.monotonic() - started
+    finally:
+        release.set()
+    assert took < 3
+
+
+# r10#1/#2: the late-applied read could be overwritten by the saver first
+# (old lockouts lost, new attempts doubled) or restore failures a success
+# had cleared meanwhile.
+def test_an_abandoned_limits_read_is_never_applied_and_nothing_is_saved(settings, monkeypatch):
+    release = threading.Event()
+    store, saved = _stalled_limits(settings, monkeypatch, release)
+    try:
+        app = web.create_app(settings, start_scheduler=False)
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                lim = app.state.console.limits
+                lim.reserve(lim.client("192.0.2.8"), lim.user("zach"))  # counted meanwhile
+                release.set()  # the stalled read finishes now
+                await asyncio.sleep(0.5)
+                assert "ip:192.0.2.7" not in lim.clients._hits  # never applied late
+                await asyncio.sleep(auth.SAVE_EVERY + 0.5)  # a saver tick, had it run
+
+        asyncio.run(run())
+    finally:
+        release.set()
+    doc = store.read(auth.LIMITS_FILE, None)
+    assert doc["clients"] == saved["clients"]  # the saved counts are untouched, shutdown included
+
+
+# r10#3: with no thread for the read, it ran on the main thread, past the
+# timeout and the stop checks.
+def test_no_thread_for_the_limits_read_doesnt_hold_the_start(settings, monkeypatch):
+    release = threading.Event()
+    _stalled_limits(settings, monkeypatch, release)
+    real_start = threading.Thread.start
+
+    def start(self):
+        if self.name == "limits-load":
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
     started = time.monotonic()
     try:
         app = web.create_app(settings, start_scheduler=False)
         took = time.monotonic() - started
     finally:
         release.set()
+        monkeypatch.setattr(threading.Thread, "start", real_start)
     assert took < 3
-    deadline = time.monotonic() + 5
-    while "ip:192.0.2.7" not in app.state.console.limits.clients._hits and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert "ip:192.0.2.7" in app.state.console.limits.clients._hits  # the saved counts, once read
+    assert getattr(app.state.console.saver, "enabled", True) is False

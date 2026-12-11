@@ -111,8 +111,13 @@ class LimitSaver:
         self.store, self.limits, self.log, self.every = store, limits, log, every
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        # False when the saved counts couldn't be read at the start
+        # (LimitsRead): nothing is saved then, so they aren't overwritten.
+        self.enabled = True
 
     def start(self) -> None:
+        if not self.enabled:
+            return
         thread = threading.Thread(target=self._run, name="limits-saver", daemon=True)
         try:
             thread.start()
@@ -153,63 +158,62 @@ LIMITS_LOAD_WAIT = 5.0  # seconds the start waits for login_limits.json
 class LimitsRead:
     """read_limits on a daemon thread, so a stalled read can't hold the
     console's start: start() it, wait() a bounded time, then apply_to() the
-    console's limiter, which loads the counts at once if the read is done,
-    or when it finishes (LoginLimiter.restore merges with what was counted
-    meanwhile)."""
+    console's limiter. A read that didn't finish in time (or couldn't get a
+    thread) is abandoned: its result is never applied, and apply_to answers
+    False, so this process doesn't save counts either (its saver would
+    replace the saved ones with the few it counted since). The counts then
+    hold in memory only until the next start; a slow disk can lose them,
+    never mix old and new ones."""
 
     def __init__(self, store: Store, log: ConsoleLog) -> None:
         self.store, self.log = store, log
         self._done = threading.Event()
-        self._lock = threading.Lock()
         self._doc = None
-        self._target: Optional[LoginLimiter] = None
-        self._applied = False
+        self._abandoned = False
 
     def start(self) -> None:
         try:
             threading.Thread(target=self._run, name="limits-load", daemon=True).start()
-        except RuntimeError:
-            self._run()  # no thread to be had: read here
+        except RuntimeError:  # no thread to be had: not read at all
+            self._abandon("no thread to read it")
 
     def _run(self) -> None:
         try:
-            doc = read_limits(self.store, self.log)
+            self._doc = read_limits(self.store, self.log)
         except Exception:  # noqa: BLE001 - read_limits logs its own failures
-            doc = None
-        with self._lock:
-            self._doc = doc
-            self._done.set()
-        self._apply()
+            self._doc = None
+        self._done.set()
+
+    def _abandon(self, why: str) -> None:
+        self._abandoned = True
+        self.log.event("sign-in limits", "load", f"{auth.LIMITS_FILE} not read ({why}); starting with no counted "
+                                                 "attempts, and this run won't save them")
 
     def wait(self, timeout: float, cancel=None) -> bool:
+        if self._abandoned:
+            return False
         deadline = time.monotonic() + timeout
         while not self._done.wait(0.1):
             if cancel is not None:
                 cancel.check()
             if time.monotonic() >= deadline:
-                self.log.event("sign-in limits", "load", f"{auth.LIMITS_FILE} is slow to read; starting with no "
-                                                         "counted attempts and adding the saved ones when it's read")
+                self._abandon(f"no answer within {timeout:g} s")
                 return False
         return True
 
-    def apply_to(self, limiter: LoginLimiter) -> None:
-        with self._lock:
-            self._target = limiter
-        self._apply()
-
-    def _apply(self) -> None:
-        with self._lock:
-            if self._applied or self._target is None or not self._done.is_set():
-                return
-            self._applied = True
-            doc, limiter = self._doc, self._target
-        if doc is None:
-            return
+    def apply_to(self, limiter: LoginLimiter) -> bool:
+        """Load the counts read into limiter; False if the read was
+        abandoned (the caller then keeps the saver off)."""
+        if self._abandoned or not self._done.is_set():
+            return False
+        if self._doc is None:
+            return True
         try:
-            auth.load_limits(limiter, doc, time.time())
+            auth.load_limits(limiter, self._doc, time.time())
         except Exception as exc:  # noqa: BLE001 - never stops the console starting (saved_* skip bad parts)
             self.log.event("sign-in limits", "load", f"couldn't use {auth.LIMITS_FILE} ({type(exc).__name__}); "
                                                      "starting with no counted attempts")
+        return True
 
 
 def read_limits(store: Store, log: ConsoleLog):
@@ -704,7 +708,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # The sign-in limits as last saved (read only; applied below, in memory),
     # read on a helper thread and waited for at most LIMITS_LOAD_WAIT: a
     # stalled read must not hold the start (nor a stop) of a console whose
-    # counts are optional.
+    # counts are optional. An abandoned read turns this run's saver off.
     log = ConsoleLog()
     loading = LimitsRead(opened.store, log)
     loading.start()
@@ -712,7 +716,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     if cancel is not None:
         cancel.check()  # a stop during those reads: no console (its JobManager writes jobs.json)
     console = Console(settings, ops_factory, proxy_trust, store=opened.store, log=log)
-    loading.apply_to(console.limits)  # now, or when the read finishes
+    if not loading.apply_to(console.limits):
+        console.saver.enabled = False  # the saved counts weren't read: never overwrite them
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
