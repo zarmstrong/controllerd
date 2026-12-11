@@ -59,6 +59,32 @@ def test_incoming_bodies_reach_the_model_indented(ai):  # noqa: F811
     assert old.endswith(f"- {subject}")
 
 
+def test_commits_past_the_kept_bodies_are_said_to_be_subjects_only(ai):  # noqa: F811
+    ai.ai_summarize_repos = True
+    kept = engine.INCOMING_BODIES
+    commits = [{"sha": f"{n:040x}", "subject": f"fix: change {n}", "body": "why" if n < kept else "", "author": "me",
+                "time": 1} for n in range(kept + 2)]
+    text = summary.source_text(ai, repo_row(incoming=commits, behind=len(commits)), summary.INCOMING)
+    note = "(the older commits below are listed by subject only; their messages weren't sent)"
+    assert text.count(note) == 1
+    assert text.index(f"- fix: change {kept - 1}") < text.index(note) < text.index(f"- fix: change {kept}\n")
+    # Fewer commits than that: no note.
+    assert note not in summary.source_text(ai, repo_row(incoming=commits[:3], behind=3), summary.INCOMING)
+
+
+def test_cached_image_changelogs_are_compiled_again_for_their_bodies():
+    # A changelog compiled before bodies were kept has none: its key must change.
+    assert images.CHANGELOG_FORMAT != "file2"
+    docker, reg, gh = radarr_setup()
+    [first] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)
+    old = dict(first["changelog"], key=first["changelog"]["key"].replace(images.CHANGELOG_FORMAT, "file2", 1),
+               commits=[{k: v for k, v in c.items() if k != "body"} for c in first["changelog"]["commits"]])
+    calls = gh.calls
+    [again] = images.check_images(docker, docker.compose_services(), previous=[dict(first, changelog=old)],
+                                  registry=reg, github=gh)
+    assert gh.calls > calls and any(c.get("body") for c in again["changelog"]["commits"])
+
+
 def test_image_changelog_commits_carry_their_bodies(ai):  # noqa: F811
     docker, reg, gh = radarr_setup()
     [row] = images.check_images(docker, docker.compose_services(), registry=reg, github=gh)

@@ -82,7 +82,7 @@ KNOWN_SOURCES = {
 }
 MAX_COMMITS = 30
 MAX_NEWER = 10
-CHANGELOG_FORMAT = "file2"  # part of the cache key: a new way of compiling recompiles every changelog once
+CHANGELOG_FORMAT = "body1"  # part of the cache key: a new way of compiling recompiles every changelog once (body1: commits keep their message body)
 # A source repo's own changelog, looked for in this order at the new version's tag.
 CHANGELOG_FILES = ("CHANGELOG.md", "CHANGELOG", "CHANGES.md", "HISTORY.md", "RELEASE_NOTES.md")
 MAX_RELEASE_PAGES = 3

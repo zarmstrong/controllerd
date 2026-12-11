@@ -184,7 +184,7 @@ def _changelog_text(cl: dict, settings: Optional[Settings] = None) -> str:
     if cl.get("commits"):
         total = cl.get("total_commits") or len(cl["commits"])
         lines = [f"## Commits in the source ({total} total, newest first){_shown(len(cl['commits']), total)}"]
-        lines += _commit_lines(cl["commits"])
+        lines += _commit_lines(cl["commits"], images.MAX_COMMITS)
         parts.append("\n".join(lines))
     return _cut("\n\n".join(parts), max_input)
 
@@ -198,14 +198,17 @@ def _cut(text: str, max_input: int = MAX_INPUT) -> str:
     return text[: max(0, max_input - len(mark))] + mark
 
 
-def _commit_lines(commits: List[dict]) -> List[str]:
+def _commit_lines(commits: List[dict], kept: int) -> List[str]:
     """One bullet per commit: its subject, then its message body (if the
     row kept one), indented so a heading in it can't pass for the
-    changelog's own."""
+    changelog's own. kept: how many of the newest commits had their body
+    kept; past that the model is told it gets subjects only (a missing
+    body there is unknown, not empty)."""
     out = []
-    for c in commits:
-        if not c.get("subject"):
-            continue
+    listed = [c for c in commits if c.get("subject")]
+    for n, c in enumerate(listed):
+        if n == kept:
+            out.append("(the older commits below are listed by subject only; their messages weren't sent)")
         out.append(f"- {c['subject']}")
         body = str(c.get("body") or "").strip()
         if body:
@@ -227,7 +230,7 @@ def _incoming_text(row: dict, settings: Optional[Settings] = None) -> str:
     lines = [f"Project: {os.path.basename(str(row.get('path') or '').rstrip('/')) or '?'}",
              f"## New commits on {row.get('default_branch') or 'the default branch'} "
              f"({total} total, newest first){_shown(len(commits), total)}"]
-    lines += _commit_lines(commits)
+    lines += _commit_lines(commits, engine.INCOMING_BODIES)
     return _cut("\n".join(lines), _limits(settings)[0])
 
 
