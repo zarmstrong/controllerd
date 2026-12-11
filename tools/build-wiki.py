@@ -35,8 +35,9 @@ DOCS = REPO_ROOT / "docs"
 INDEX = "README.md"
 HOME = "Home"
 
-# A markdown link or image target: ](target) with no spaces in the target.
-LINK = re.compile(r"(!?\[[^\]]*\]\()([^)\s]+)(\))")
+# A markdown link or image target: ](target) with no spaces in the target,
+# optionally followed by a title ("t", 't' or (t)), kept as it is.
+LINK = re.compile(r"""(!?\[[^\]]*\]\()([^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\))""")
 FENCE = re.compile(r"^(```|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # An inline code span: a run of backticks, then the same run again. GitHub
@@ -107,6 +108,17 @@ def shown(path: Path) -> str:
         return str(path)
 
 
+def drop_title(text: str) -> str:
+    """A page's text as the wiki shows it: without the `# Title` line and
+    the blank lines after it."""
+    lines = text.split("\n")
+    if lines and lines[0].startswith("# "):
+        lines = lines[1:]
+        while lines and not lines[0].strip():
+            lines = lines[1:]
+    return "\n".join(lines)
+
+
 def title_of(path: Path) -> str:
     first = path.read_text(encoding="utf-8").split("\n", 1)[0]
     if not first.startswith("# "):
@@ -135,7 +147,11 @@ class Docs:
                 raise SystemExit(f"docs/{file} and docs/{taken[name.lower()]} would both be the wiki page {name}")
             taken[name.lower()] = file
         self.texts = {name: p.read_text(encoding="utf-8") for name, p in self.pages.items()}
-        self.anchors = {name: anchors(text) for name, text in self.texts.items()}
+        # Only anchors that exist both on GitHub's file view and on the wiki
+        # page, which drops the `# Title` line (a link to the title's own
+        # anchor, or to a heading whose -1 suffix the title caused, would
+        # work in one place only).
+        self.anchors = {name: anchors(text) & anchors(drop_title(text)) for name, text in self.texts.items()}
 
     # -- link checking ---------------------------------------------------------
 
@@ -178,12 +194,7 @@ class Docs:
     def rewrite(self, text: str, repo: str, ref: str) -> str:
         """A docs page's text as a wiki page."""
         out, fenced = [], False
-        lines = text.split("\n")
-        if lines and lines[0].startswith("# "):
-            lines = lines[1:]
-            while lines and not lines[0].strip():
-                lines = lines[1:]
-        for line in lines:
+        for line in drop_title(text).split("\n"):
             if FENCE.match(line.strip()):
                 fenced = not fenced
             if not fenced:

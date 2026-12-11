@@ -95,13 +95,18 @@ live stack:
 
    Add the live AI provider and model (so the cached summaries match) with a
    placeholder key.
-3. Export the overrides once, so every command below uses the scratch copy
-   (`set-password` included; without them it would change the live users):
+3. Run every command, `set-password` included, through a clean environment
+   holding only the scratch settings. A `CONTROLLERD_*` variable already set
+   in your shell would win over the env file and could point a command at the
+   live data (and change the live users):
 
    ```bash
-   export CONTROLLERD_ENV_FILE=<scratch>/env DOCKER_HOST=unix://<scratch>/no-docker.sock
-   bin/controllerd set-password --username demo
-   PYTHONPATH=src .venv/bin/python -m controllerd serve --host 127.0.0.1 --port 8099
+   scratch() {
+     env -i HOME="$HOME" PATH="$PATH" CONTROLLERD_ENV_FILE=<scratch>/env \
+       DOCKER_HOST=unix://<scratch>/no-docker.sock "$@"
+   }
+   scratch bin/controllerd set-password --username demo
+   scratch PYTHONPATH=src .venv/bin/python -m controllerd serve --host 127.0.0.1 --port 8099
    ```
 
    (`serve` needs the packages in `requirements.txt`, here from a venv.)

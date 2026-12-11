@@ -149,6 +149,36 @@ def test_the_screenshot_recipe_keeps_every_command_off_the_live_stack():
                     "CONTROLLERD_REPO_ROOT=<scratch>/repos", "CONTROLLERD_CHECK_INTERVAL=0",
                     "DOCKER_HOST=unix://<scratch>/no-docker.sock"):
         assert setting in recipe, setting
-    export = recipe.index("export CONTROLLERD_ENV_FILE=<scratch>/env")
-    assert export < recipe.index("bin/controllerd set-password") and export < recipe.index("controllerd serve")
+    # Review r4: inherited CONTROLLERD_* variables win over the env file, so
+    # the commands run through `env -i` with only the scratch settings.
+    wrapper = recipe.index('env -i HOME="$HOME" PATH="$PATH" CONTROLLERD_ENV_FILE=<scratch>/env')
+    assert wrapper < recipe.index("scratch bin/controllerd set-password")
+    assert wrapper < recipe.index("scratch PYTHONPATH=src .venv/bin/python -m controllerd serve")
+    assert "export CONTROLLERD_ENV_FILE" not in recipe
     assert "so no action can reach the live stack" not in text
+
+
+def test_titled_links_are_checked_and_rewritten(tmp_path):
+    """Review r4: `[x](page.md "Title")` is a link like any other."""
+    docs = _docs(tmp_path, {
+        "README.md": "# Index\n\n[a](a.md \"Page A\") [gone](gone.md 'Gone') [img](images/shot.png (Shot))\n",
+        "a.md": "# Page A\n",
+    })
+    errors = docs.errors()
+    assert len(errors) == 1 and "gone.md: no such file" in errors[0]
+    assert docs.rewrite("# T\n\n[a](a.md \"Page A\")\n", "o/r", "main") == '[a](Page-A "Page A")\n'
+
+
+def test_anchors_must_exist_on_the_wiki_page_too(tmp_path):
+    """Review r4: the wiki drops the `# Title` line, so a link to the title's
+    anchor (or to a heading whose -1 suffix only the title caused) would work
+    on GitHub's file view and break on the wiki: the check refuses both."""
+    docs = _docs(tmp_path, {
+        "README.md": "# Index\n\n[t](b.md#page-b) [dup](a.md#setup-1) [ok](a.md#more) [both](a.md#setup)\n",
+        "a.md": "# Setup\n\n## Setup\n\n## More\n",
+        "b.md": "# Page B\n\nText.\n",
+    })
+    errors = docs.errors()
+    assert any("b.md#page-b: no heading" in e for e in errors)
+    assert any("a.md#setup-1: no heading" in e for e in errors)
+    assert len(errors) == 2
