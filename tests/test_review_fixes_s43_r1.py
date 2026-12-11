@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-11 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-12 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -589,3 +589,58 @@ def test_a_revoke_between_two_lines_of_one_batch_stops_the_stream(settings, monk
         done.set()
     assert "FIRST LINE" in body
     assert "SECOND LINE" not in body
+
+
+# r12#2: after the last line, the closing "done" event (the job's details)
+# went out without a check, however long sending that line took.
+def test_the_done_event_is_not_sent_after_a_revoke_during_the_last_line(settings, monkeypatch):
+    import json as real_json
+
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    monkeypatch.setattr(web, "AUTH_RECHECK", 0)
+    c = sign_in(app)
+    console = app.state.console
+    job = console.jobs.submit("check", "Quick", "zach", lambda ctx: "done")
+    deadline = time.monotonic() + 5
+    while console.jobs.get(job.id).status not in web.FINISHED and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sent_last = threading.Event()
+
+    class Json:
+        def __getattr__(self, name):
+            return getattr(real_json, name)
+
+        @staticmethod
+        def dumps(value, *a, **k):
+            if value == "LAST LINE":
+                sent_last.set()  # the last line is going out: the revoke lands now
+            return real_json.dumps(value, *a, **k)
+
+    monkeypatch.setattr(web, "json", Json())
+    real_verify = console.verify
+    monkeypatch.setattr(console, "verify", lambda *a: None if sent_last.is_set() else real_verify(*a))
+    monkeypatch.setattr(console.jobs, "read_log", lambda job_id, offset: ("LAST LINE\n" if offset == 0 else "", 0))
+    with c.stream("GET", f"/api/jobs/{job.id}/stream") as resp:
+        body = "".join(resp.iter_text())
+    assert "LAST LINE" in body
+    assert "event: done" not in body
+
+
+# r12#3: the startup read's thread didn't block stop signals, so an
+# abandoned one could take a SIGTERM meant for the main thread.
+def test_the_limits_read_thread_blocks_stop_signals(settings, monkeypatch):
+    import signal
+
+    seen = []
+
+    def read(store_, log):
+        seen.append(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        return None
+
+    monkeypatch.setattr(web, "read_limits", read)
+    loading = web.LimitsRead(Store(settings.data_dir), web.ConsoleLog(write=lambda line: None))
+    loading.start()
+    assert loading.wait(5)
+    assert seen and signal.SIGTERM in seen[0]

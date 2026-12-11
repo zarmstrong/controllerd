@@ -179,6 +179,7 @@ class LimitsRead:
 
     def _run(self) -> None:
         try:
+            procs.block_stop_signals()  # stops go to the main thread (and survive serve's re-exec)
             self._doc = read_limits(self.store, self.log)
         except Exception:  # noqa: BLE001 - read_limits logs its own failures
             self._doc = None
@@ -1337,6 +1338,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                     offset += len(line.encode("utf-8"))
                     yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"
                 if finished:
+                    # Sending the last lines may have been slow: the closing
+                    # event (the job's details) is checked like a line, and
+                    # the session always, once.
+                    if time.monotonic() >= expires or not await still_signed_in():
+                        return
                     payload = job.to_dict() if job else {}
                     yield f"event: done\ndata: {json.dumps(payload)}\n\n"
                     return
