@@ -64,6 +64,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
+from . import store as _store
 from .composeenv import (CONFIG_FILES_LABEL, INHERIT, ISOLATED, SERVICE_LABEL, WORKING_DIR_LABEL, ComposeTarget,
                          compose_pwd)
 
@@ -121,10 +122,14 @@ OVERRIDE_FILES = ("compose.override.yml", "compose.override.yaml", "docker-compo
 SUPPORTED_INCLUDE = ("write the include list in block style with literal paths (`include:` followed by `- path` "
                      "lines, or by `- path:` entries with `env_file:` and `project_directory:`)")
 
-# The include closure's bounds: nesting levels below a top-level file, and
-# files read in all. Past either, the inputs can't be computed (refused).
+# The include closure's bounds: nesting levels below a top-level file, files
+# read in all, and include entries in all the files followed (each one is
+# recorded, so a file repeating one entry thousands of times made a binding
+# too large to read back: review round 7). Past any, the inputs can't be
+# computed (refused).
 MAX_DEPTH = 8
 MAX_FILES = 64
+MAX_INCLUDES = 1000
 READ_MAX = 4 << 20  # bytes of one compose file read for its include section
 
 FILES_SETTING = "CONTROLLERD_COMPOSE_FILES"
@@ -949,8 +954,8 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
     paths resolve against, "include": its entries resolved
     (_include_entry)}, for the top-level files (top, absolute as Compose
     names them) and, recursively, every included file that exists (at most
-    MAX_DEPTH levels and MAX_FILES files: past that, BindingError). An
-    include of a remote reference (git, OCI) is a BindingError naming the
+    MAX_DEPTH levels, MAX_FILES files and MAX_INCLUDES include entries in
+    all: past that, BindingError). An include of a remote reference (git, OCI) is a BindingError naming the
     file and the entry.
 
     Files and project directories are lexical, as compose-go v2.17.0
@@ -981,6 +986,7 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
         working_dir = _dir(top[0]) if top else "."
     out: Dict[str, Any] = {}
     seen = set()  # (file, project directory), lexical
+    count = [0]  # include entries recorded so far, in all the files followed
 
     def visit(path: str, project: str, depth: int, stack: Tuple[str, ...]) -> None:
         if _remote(path) or kind_of(path) != "file" or (path, project) in seen:
@@ -996,6 +1002,11 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
             raise BindingError(f"controllerd can't tell what {path} includes ({found}), so the target can't be "
                                f"verified; {SUPPORTED_INCLUDE}")
         for item in found or []:
+            count[0] += 1
+            if count[0] > MAX_INCLUDES:
+                raise BindingError(f"the compose files have more than {MAX_INCLUDES} include entries in all (the "
+                                   f"limit was passed in {path}); controllerd can't record them, so the target "
+                                   "can't be verified")
             remote = [p for p in item["path"] if _remote(p)]
             if remote:
                 # A git or OCI reference: the same ref or tag can resolve to a
@@ -1379,12 +1390,16 @@ def _without_prior(binding: Optional[dict]) -> Optional[dict]:
     return {k: v for k, v in binding.items() if k != "prior"}
 
 
-def write_binding(store, state: str, how: str, inputs: Optional[dict], current: Optional[dict]) -> dict:
-    """The next generation of target-binding.json (atomic, 0600, through
-    the storage checks), instance.json written first if missing. current:
-    the binding it follows (its prior, without its own prior)."""
-    instance = ensure_instance(store)
-    doc = {
+# The most bytes a binding's own part (without its prior) may take: half of
+# what is read back (store.READ_LIMIT), so the next binding, which carries
+# this one as its prior, still fits (review round 7: a 2.2 MB first binding
+# made a 4.6 MB second one, which blocked every check, action, adopt and undo).
+BINDING_MAX = _store.READ_LIMIT // 2
+_NO_ID = "0" * 32  # sizes a document before instance.json exists (an ID has 32 characters)
+
+
+def _document(state: str, how: str, inputs: Optional[dict], current: Optional[dict], instance: str) -> dict:
+    return {
         "schema": SCHEMA,
         "state": state,
         "generation": (current or {}).get("generation", 0) + 1,
@@ -1394,6 +1409,37 @@ def write_binding(store, state: str, how: str, inputs: Optional[dict], current: 
         "inputs": inputs if state == BOUND else None,
         "prior": _without_prior(current),
     }
+
+
+def size_problem(doc: dict) -> str:
+    """Why doc can't be written ('' when it can): its own part, measured as
+    it is written once it is the next binding's prior, over BINDING_MAX;
+    or the whole document over store.READ_LIMIT (a prior written before
+    this bound). Sizes as Store writes them (store.encode)."""
+    own = len(_store.encode({"prior": _without_prior(doc)}))
+    if own > BINDING_MAX:
+        return (f"the binding would be {own} bytes; the limit is {BINDING_MAX} (half of the {_store.READ_LIMIT} "
+                "bytes controllerd reads back, so a binding and the one before it always fit)")
+    whole = len(_store.encode(doc))
+    if whole > _store.READ_LIMIT:
+        return (f"the binding with the one before it would be {whole} bytes; the limit is {_store.READ_LIMIT} "
+                "(what controllerd reads back)")
+    return ""
+
+
+def write_binding(store, state: str, how: str, inputs: Optional[dict], current: Optional[dict]) -> dict:
+    """The next generation of target-binding.json (atomic, 0600, through
+    the storage checks), instance.json written first if missing. current:
+    the binding it follows (its prior, without its own prior).
+    BindingError, having written nothing (instance.json neither), when it
+    would be too large to read back (size_problem)."""
+    found = read_instance(store)
+    # Sized before anything is written, with the ID it carries (or one as long).
+    doc = _document(state, how, inputs, current, found or _NO_ID)
+    problem = size_problem(doc)
+    if problem:
+        raise BindingError(f"{problem}; nothing was written")
+    doc["instance"] = found or ensure_instance(store)
     store.write(BINDING, doc)
     return doc
 
@@ -1584,7 +1630,10 @@ def evaluate(settings, store, docker, log: Callable[[str], None] = lambda _l: No
                 except ActionError as exc:  # verify(): the target checks refused
                     return Verdict(NOT_ADOPTED, "no binding yet; legacy data wasn't adopted automatically: "
                                    + str(getattr(exc, "reason", "") or exc))
-                written = write_binding(store, BOUND, AUTO_LEGACY, inputs, None)
+                try:
+                    written = write_binding(store, BOUND, AUTO_LEGACY, inputs, None)
+                except BindingError as exc:  # too large to read back: nothing written
+                    return Verdict(NOT_ADOPTED, f"no binding yet; legacy data wasn't adopted automatically: {exc}")
                 log(f"Adopted the Compose target automatically (data from before target bindings): project "
                     f"{inputs['project']} in {inputs['compose_dir']} on daemon {inputs['daemon']} (generation "
                     f"{written['generation']}); `controllerd adopt --show` shows it")
@@ -1661,14 +1710,27 @@ def plan(settings, store, docker, undo: bool = False) -> Plan:
                 restore, instance)
 
 
+def _what_to_write(p: Plan) -> Tuple[str, str, Optional[dict]]:
+    """(state, how, inputs) of the binding apply(p) writes."""
+    if p.action == ADOPT:
+        return BOUND, CONFIRM, p.inputs
+    if p.restore is None:
+        return UNBOUND, UNDO, None
+    return BOUND, UNDO, p.restore.get("inputs")
+
+
 def apply(store, p: Plan) -> dict:
     """Write what p confirms (the caller recomputed p under the run lock and
-    checked its digest, locality and target checks)."""
-    if p.action == ADOPT:
-        return write_binding(store, BOUND, CONFIRM, p.inputs, p.current)
-    if p.restore is None:
-        return write_binding(store, UNBOUND, UNDO, None, p.current)
-    return write_binding(store, BOUND, UNDO, p.restore.get("inputs"), p.current)
+    checked its digest, locality and target checks). BindingError, having
+    written nothing: it would be too large to read back (size_problem)."""
+    state, how, inputs = _what_to_write(p)
+    return write_binding(store, state, how, inputs, p.current)
+
+
+def plan_size_problem(p: Plan) -> str:
+    """size_problem() of what apply(p) would write now ('' when it fits)."""
+    state, how, inputs = _what_to_write(p)
+    return size_problem(_document(state, how, inputs, p.current, p.instance or _NO_ID))
 
 
 def _describe_entry(e: Any) -> str:
@@ -1757,6 +1819,9 @@ def render(p: Plan, verified: str) -> List[str]:
                          "  They differ from the target now (checks blocked, actions refused):")
             lines += [f"    - {d}" for d in found]
     lines.append("")
+    too_large = plan_size_problem(p)
+    if too_large:
+        lines.append(f"adopt {'--undo ' if p.action == UNDO_ACTION else ''}--confirm would refuse: {too_large}.")
     if p.action == ADOPT:
         if p.remote:
             lines.append(f"adopt --confirm would refuse: Docker isn't reached through this host's unix socket "

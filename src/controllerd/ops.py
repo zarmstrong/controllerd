@@ -6,7 +6,7 @@ import contextlib
 import os
 import threading
 import time
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence
 
 from . import binding, engine, helperenv, procs
 from .config import CONTROLLERD_NAMES, Settings
@@ -118,22 +118,84 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
     return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
 
 
+def _services(names: Sequence[str]) -> str:
+    return ("service " if len(names) == 1 else "services ") + ", ".join(names)
+
+
+def _compose_phrase(fact: dict) -> str:
+    """What one compose command (Ops._compose_action's record) did."""
+    kind, names, command, outcome = fact["kind"], list(fact["names"]), fact["command"], fact["outcome"]
+    if kind == PULL:
+        return "the images pulled stay"
+    if kind == BUILD:
+        return "the images built without the cache stay"
+    rebuilt = "--build" in command.split()
+    if outcome == "succeeded":
+        return f"{_services(names)} {'was' if len(names) == 1 else 'were'} " + (
+            "rebuilt and started" if rebuilt else "recreated on the pulled images")
+    how = {"stopped": "was stopped part-way", None: "its outcome is unknown"}.get(
+        outcome, f"failed with exit {outcome}")
+    return (f"`{command}` for {', '.join(names)} was started and {how}, so containers of {', '.join(names)} may "
+            f"have been {'rebuilt and ' if rebuilt else ''}recreated")
+
+
+def describe_steps(steps: Sequence[tuple], facts: Sequence[Optional[dict]], whose: str = "its",
+                   helper: Optional[str] = None) -> str:
+    """What a repo's (or an action's) recorded steps did, as one clause, for
+    every message that summarizes them (review round 7: a recheck counted
+    only pulls and builds, and said "nothing was built or started" after
+    `up --build` had rebuilt and started services): steps, its (kind, text)
+    entries of Ops._done, and facts beside them (the compose commands';
+    None for the others); whose: "its" or "this action's". helper: that
+    controllerd's own rebuild was due and not started, and why (None: it
+    wasn't due; '' no reason given):
+    "its git change was already applied and stays; service a was rebuilt
+    and started, but controllerd's own rebuild was not started"."""
+    kinds = {kind for kind, _ in steps}
+    git_steps = [text for kind, text in steps if kind == GIT]
+    if git_steps and all(t.startswith(("fast-forwarded", "switched")) for t in git_steps):
+        kept = [f"{whose} git change was already applied and stays"]
+    elif git_steps:
+        kept = [f"{whose} git step was attempted (files may have changed) and its result stays"]
+    else:
+        kept = []
+    kept += [_compose_phrase(f) for f in facts if f is not None]
+    for_it = " for it" if whose == "its" else ""
+    if UP in kinds:
+        rest = f"nothing further was built or started{for_it}"
+    elif kinds & {PULL, BUILD}:
+        rest = f"no container was recreated{for_it}"
+    else:
+        rest = f"nothing was built or started{for_it}"
+    if helper is not None:
+        own = f"controllerd's own rebuild was not started{helper}"
+        rest = own if UP in kinds else f"{rest}, and {own}"
+    return (f"{'; '.join(kept)}, but " if kept else "") + rest
+
+
 # A multi-repo run's result for a repo whose rebuild was the console's own,
 # queued to be handed off once the other repos are done (Ops.update_one).
 QUEUED = "console rebuild queued"
 
 
-def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str]) -> str:
+def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str],
+                 steps: Optional[Mapping[str, tuple]] = None) -> str:
     """A multi-repo run that stopped at repo at on a recheck refusal (the
     Compose target changed with its git step or before its Compose step):
     which repos were rebuilt (or pulled with nothing to rebuild) before
     it, from results ((name, result) so far), and which weren't attempted
     (rest). Review round 5: the refusal's own message is about at only.
     A console rebuild that was only queued (QUEUED) isn't rebuilt: the
-    stopped run never hands it off (review round 6). Shared by update all
-    and the CLI's update."""
+    stopped run never hands it off (review round 6). Its repo's other
+    services may have been rebuilt and started before it was queued: from
+    steps (name -> (entries, facts), Ops.repo_steps_of), they are named
+    as describe_steps says (review round 7). Shared by update all and the
+    CLI's update."""
     done = [(n, r) for n, r in results if n != at]
-    rebuilt = [n for n, r in done if r == "built"]
+    steps = steps or {}
+    ups = {n for n, r in done if r == QUEUED and any(k == UP for k, _ in (steps.get(n) or ((), ()))[0])}
+    rebuilt = [n if n not in ups else f"{n} ({describe_steps(*steps[n], helper=' because the run stopped')})"
+               for n, r in done if r == "built" or n in ups]
     pulled = [n for n, r in done if r == "pulled; nothing to rebuild"]
     queued = [n for n, r in done if r == QUEUED]
     text = (f"Update all stopped at {at}" + (f", after {done[-1][0]}" if done else "")
@@ -228,6 +290,15 @@ class Ops:
         # (one CLI command, one console job).
         self.binding_verdict: Optional[binding.Verdict] = None
         self._steps_from = 0  # _done's first entry of the current repo (begin_repo)
+        # The current repo's entries before _steps_from (a deferred hand-off:
+        # its repo's steps, taken before the later repos'; run_deferred_self_update).
+        self._steps_before: List[int] = []
+        self._pending_steps: List[int] = []  # the queued hand-off's repo's entries
+        # What each compose command's entry in _done was (index -> kind, names,
+        # command, outcome), for describe_steps.
+        self._facts: dict = {}
+        # update_one's repos: name -> their entries in _done (stop_summary).
+        self.repo_steps: dict = {}
         self._refresh_compared = False  # refresh_gate found the target matched (fresh)
         # Set when update_all stopped on a recheck refusal: what it says
         # (which repo, what was rebuilt before it, what wasn't attempted).
@@ -261,7 +332,8 @@ class Ops:
         hasn't run."""
         return self.binding_verdict is not None and not self.binding_verdict.matched
 
-    def recheck_binding(self, step: str, then: str = "build", repo: str = "", when: str = "right before it") -> None:
+    def recheck_binding(self, step: str, then: str = "build", repo: str = "", when: str = "right before it",
+                        helper: bool = False) -> None:
         """Right before an action's compose pull/build/up (or the self-update
         hand-off), and right after every git step that moves a checkout
         (recheck_after_git): compare the Compose target with its binding
@@ -289,27 +361,26 @@ class Ops:
         if verdict.matched:
             return
         self.binding_verdict = verdict
-        mine = self._done[self._steps_from:]
-        kinds = {kind for kind, _ in mine}
-        whose = "its" if repo else "this action's"
-        git_steps = [text for kind, text in mine if kind == GIT]
-        if git_steps and all(t.startswith(("fast-forwarded", "switched")) for t in git_steps):
-            git_kept = [f"{whose} git change was already applied and stays"]
-        elif git_steps:
-            git_kept = [f"{whose} git step was attempted (files may have changed) and its result stays"]
-        else:
-            git_kept = []
-        kept = git_kept + [
-            f"{what} stay" for kind, what in ((PULL, "the images pulled"), (BUILD, "the images built without the cache"))
-            if kind in kinds]
-        composed = bool(kinds & {PULL, BUILD})
+        entries, facts = self._steps_of(self._current_steps())
         raise self._refusal(
             f"not {step}: checked again {when}, {verdict.describe()}; " + (f"{repo}: " if repo else "")
-            + (f"{'; '.join(kept)}, but " if kept else "")
-            + ("no container was recreated" if composed else "nothing was built or started")
-            + (" for it" if repo else "")
+            + describe_steps(entries, facts, "its" if repo else "this action's", helper="" if helper else None)
             + f". Run `controllerd adopt --show` to review the selection, adopt it (`controllerd adopt "
               f"--confirm <digest>`), then {then}")
+
+    def _current_steps(self) -> List[int]:
+        """The current repo's entries in _done (begin_repo; a deferred
+        hand-off's: its repo's, then its own), or this action's."""
+        return [*self._steps_before, *range(self._steps_from, len(self._done))]
+
+    def _steps_of(self, indices: Sequence[int]) -> tuple:
+        """(entries, facts) of those _done entries, for describe_steps."""
+        with self._done_lock:
+            return [self._done[i] for i in indices], [self._facts.get(i) for i in indices]
+
+    def repo_steps_of(self) -> dict:
+        """update_one's repos: name -> (entries, facts) (stop_summary)."""
+        return {name: self._steps_of(indices) for name, indices in self.repo_steps.items()}
 
     def refresh_gate(self) -> bool:
         """First thing in every after-action refresh (the CLI's and the
@@ -350,6 +421,7 @@ class Ops:
         """A multi-repo run (update all, the CLI's update) starts on its next
         repo: recheck_binding's message names that repo's steps only."""
         self._steps_from = len(self._done)
+        self._steps_before = []
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
@@ -493,6 +565,13 @@ class Ops:
         def started() -> None:
             if not at:
                 at.append(self._note_change(kind, f"started {cmd} (its outcome is unknown)"))
+                # (outcome: "succeeded", the exit status, "stopped" part-way, None unknown)
+                self._facts[at[0]] = {"kind": kind, "names": list(names),
+                                      "command": command or COMPOSE_COMMANDS[kind], "outcome": None}
+
+        def outcome(value) -> None:
+            if at:
+                self._facts[at[0]]["outcome"] = value
 
         hooked = recheck is not None and getattr(type(self.docker), "CALLS_BEFORE_START", False)
         if recheck is not None and not hooked:
@@ -505,10 +584,12 @@ class Ops:
         except TargetRefused as exc:
             if at:  # (Docker refuses before its process starts)
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
             raise self._refusal(str(exc)) from None
         except TargetRefusal:
             if at:  # (the re-check refuses before the process starts)
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
             raise
         except BaseException:
             # Cancelled or interrupted. A Docker that doesn't report its start
@@ -519,6 +600,7 @@ class Ops:
                 started()
             if at:
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
             raise
         finally:
             self.docker.on_command_start = None
@@ -526,6 +608,7 @@ class Ops:
                 self.docker.before_start = None
         started()  # (already done by Docker, which reports its start)
         self._note_outcome(at[0], f"ran {cmd} (succeeded)" if code == 0 else f"ran {cmd} (it failed with exit {code})")
+        outcome("succeeded" if code == 0 else code)
         return code
 
     # -- discovery ------------------------------------------------------------
@@ -1314,6 +1397,7 @@ class Ops:
             self.cancel.check()
             if self.defer_self_update:
                 self._pending_self_update = (repo, require_clean, head)
+                self._pending_steps = self._current_steps()  # what its hand-off's refusal describes
                 self.log("The console's own rebuild is handed off once the other repos are done.")
             else:
                 ok = self._self_update(repo, require_clean, head)
@@ -1390,7 +1474,9 @@ class Ops:
         # The binding again, fresh (a merge or switch this action made may
         # have changed the selection since its gate): before the probe,
         # the log or the launch.
-        self.recheck_binding("handing off the console's rebuild")
+        # (What the message says was done: this repo's steps, its other
+        # services' `up --build` included; review round 7.)
+        self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         # Unique: a retry within the same second must not inherit the
         # called-off marker (or the log) of the launch before it.
@@ -1455,7 +1541,7 @@ class Ops:
             self.cancel.check()
             # The binding again, fresh, as the last step before the launch
             # (review round 6: after the probe, the log and the git reads).
-            self.recheck_binding("handing off the console's rebuild")
+            self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
         except BaseException:
             # Not launched: the log just created (empty) goes again.
             with contextlib.suppress(OSError):
@@ -1752,7 +1838,12 @@ class Ops:
         reported it as built). ActionError/GitError propagate."""
         queued = self._pending_self_update
         self.nothing_built = False
-        ok = self.update(self.find(path))
+        repo = self.find(path)
+        try:
+            ok = self.update(repo)
+        finally:
+            # Its steps, for stop_summary (review round 7).
+            self.repo_steps[repo.name] = self._current_steps()
         if ok and self._pending_self_update is not queued:
             return QUEUED
         return ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
@@ -1771,6 +1862,10 @@ class Ops:
             return False
         self.cancel.check()
         self.log("")
+        # Its refusal describes its repo's steps (taken before the later
+        # repos'), then its own (review round 7).
+        self._steps_before, self._pending_steps = self._pending_steps, []
+        self._steps_from = len(self._done)
         return self._self_update(repo, require_clean, head)
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
@@ -1816,7 +1911,8 @@ class Ops:
                 # or a Compose step for it): the run stops here, nothing
                 # more is fetched, merged, built or handed off (review
                 # round 5).
-                self.stopped = stop_summary(st.name, results[first:], [s.name for s in todo[n + 1:]])
+                self.stopped = stop_summary(st.name, results[first:], [s.name for s in todo[n + 1:]],
+                                            self.repo_steps_of())
                 self.log("")
                 self.log(self.stopped)
                 for later in todo[n + 1:]:

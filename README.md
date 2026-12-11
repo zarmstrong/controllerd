@@ -977,7 +977,8 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   file in the compose directory, adopt refuses and asks for
   `CONTROLLERD_COMPOSE_FILES`;
 - the closure of those files: each file's top-level `include:` list,
-  followed recursively up to 8 levels and 64 files and resolved as
+  followed recursively up to 8 levels, 64 files and 1000 include entries
+  in all (past any of them the target can't be verified) and resolved as
   compose-go resolves it: in every top-level file (a second `-f` file or an
   override in another directory too), relative `path`, `project_directory`
   and `env_file` entries are relative to the project's working directory
@@ -1066,8 +1067,10 @@ selection (an `include:` entry or override file added, `COMPOSE_FILE`
 changed in a tracked file); then that step refuses, naming the
 differences and what it means for that repo: its git change was already
 applied and stays (so do images already pulled or built without the
-cache), but nothing was built or started for it (or no container was
-recreated), no build record changes, and the job (or the CLI) reports a
+cache, and services its `up --build` already rebuilt and started, each
+named), but nothing (further) was built or started for it, or no
+container was recreated, or, at the self-update hand-off, controllerd's
+own rebuild was not started; no build record changes, and the job (or the CLI) reports a
 failure as for any failed build. From then on the run is blocked, as if
 its first check had found the mismatch: an update all (or the CLI's
 `update`) stops there, its remaining repos not fetched, merged or built (a
@@ -1173,7 +1176,11 @@ auto-legacy`), logs one line and goes on as matched. Never at startup, never by 
 through the data directory checks): `schema`, `state` (`bound`/`unbound`),
 `generation`, `instance`, `how` (`confirm`, `auto-legacy`, `undo`), `at`,
 the `inputs` above, and `prior` (the binding it replaced, without its own
-prior). `data/instance.json` (`0600`, created once, never rewritten):
+prior). controllerd reads back at most 4 MiB of it, so a binding whose
+own part would be over half of that (2 MiB) is refused before anything
+is written (`adopt --confirm`, `--undo`, legacy auto-adoption; `--show`
+says so): a binding and the one before it always fit.
+`data/instance.json` (`0600`, created once, never rewritten):
 `schema`, a random `instance` ID, `created`. No other file changes format.
 Older images ignore both files; after a rollback and a re-upgrade the
 binding is simply checked again.

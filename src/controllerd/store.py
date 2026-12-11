@@ -22,6 +22,15 @@ from typing import Any, Callable, Iterator, Optional, Tuple
 
 from . import storage
 
+# The most bytes read_bytes reads of a data file by default (target-binding.json
+# and instance.json among them): a larger one is refused, never read.
+READ_LIMIT = 4 << 20
+
+
+def encode(data: Any) -> str:
+    """A JSON document as Store writes it (ASCII: its length is its size in bytes)."""
+    return json.dumps(data, indent=2, sort_keys=True)
+
 
 class Busy(Exception):
     """Another controllerd run holds the lock."""
@@ -278,7 +287,7 @@ class Store:
             return default
 
     def _write(self, name: str, data: Any) -> None:
-        atomic_write(self.dir / name, json.dumps(data, indent=2, sort_keys=True))
+        atomic_write(self.dir / name, encode(data))
 
     def update(self, name: str, default: Any, fn: Callable[[Any], Any]) -> Any:
         with self._flock(name + ".lock", None):
@@ -291,7 +300,7 @@ class Store:
     def read(self, name: str, default: Any) -> Any:
         return self._read(name, default)
 
-    def read_bytes(self, name: str, limit: int = 4 << 20) -> Optional[bytes]:
+    def read_bytes(self, name: str, limit: int = READ_LIMIT) -> Optional[bytes]:
         """A data file's bytes as they are (checked as every entry), None
         when it is missing; StorageError when it is larger than limit."""
         try:
@@ -316,7 +325,7 @@ class Store:
         """Write a new JSON document exclusively (storage.create_new_file:
         whole or not at all, mode 0600, never replacing anything): False
         when something already holds name."""
-        return storage.create_new_file(self.dir, name, json.dumps(data, indent=2, sort_keys=True))
+        return storage.create_new_file(self.dir, name, encode(data))
 
     def write(self, name: str, data: Any) -> None:
         self._write(name, data)

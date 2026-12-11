@@ -198,7 +198,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                     # Ops.update_all; review round 5).
                     rest = [s.name for s in auto[n + 1:]]
                     failures += len(rest)
-                    print(c(stop_summary(st.name, done, rest), "31"))
+                    print(c(stop_summary(st.name, done, rest, ops.repo_steps_of()), "31"))
                     break
 
             blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
@@ -463,7 +463,8 @@ def cmd_adopt(settings: Settings, store: Store, args) -> int:
     the current one. Under the run lock (Busy: exit 75); --show writes
     nothing. Exit 1: a refusal (a digest that no longer matches, target
     checks that fail, a daemon that isn't local, nothing to undo, inputs
-    that can't be computed); 2: a malformed digest."""
+    that can't be computed, a binding too large to read back); 2: a
+    malformed digest."""
     confirm = args.confirm
     if confirm is not None and not binding.DIGEST_RE.match(confirm):
         print("controllerd: --confirm takes the 64-character digest `controllerd adopt "
@@ -502,7 +503,11 @@ def cmd_adopt(settings: Settings, store: Store, args) -> int:
         if p.action == binding.ADOPT and refused:
             print(f"controllerd: not adopted: the target checks fail: {refused}", file=sys.stderr)
             return 1
-        written = binding.apply(store, p)
+        try:
+            written = binding.apply(store, p)
+        except binding.BindingError as exc:  # too large to read back: nothing written
+            print(f"controllerd: not {'undone' if args.undo else 'adopted'}: {exc}", file=sys.stderr)
+            return 1
     if written["state"] == binding.BOUND and p.action == binding.ADOPT:
         print(f"Adopted: generation {written['generation']} binds project {p.inputs['project']} in "
               f"{p.inputs['compose_dir']} on daemon {p.inputs['daemon']}. Checks and actions use it from now on.")
