@@ -38,6 +38,45 @@ def test_git_log_keeps_the_newest_bodies(tmp_path):
     assert full[2]["body"].endswith("share one sign-in limit.")
 
 
+def test_bodies_with_separator_bytes_keep_every_line(tmp_path):
+    # r1: a body holding the record separator lost its footer, or with field
+    # separators after it made int() raise and abort the whole check.
+    up = Upstream(tmp_path)
+    clone = up.clone(tmp_path / "clone")
+    up.push("app/a", "1", "fix!: routine\n\nRoutine fix.\x1e\nBREAKING CHANGE: remove v1\n\x1ex\x1fy\x1fz\x1fnot-a-number")
+    up.push("app/b", "2", "feat: next\n\nplain \x1e body")
+    git(clone, "fetch", "-q")
+    log = Git(str(clone)).log("HEAD..origin/main", limit=10, bodies=5)
+    assert [c["subject"] for c in log] == ["feat: next", "fix!: routine"]
+    assert "BREAKING CHANGE: remove v1" in log[1]["body"] and log[1]["body"].endswith("not-a-number")
+    assert log[0]["body"] == "plain \x1e body"
+
+
+def test_a_huge_body_is_cut_by_git_not_read_whole(tmp_path, monkeypatch):
+    # r1: bodies were cut only after git's whole output was read.
+    up = Upstream(tmp_path)
+    clone = up.clone(tmp_path / "clone")
+    msg = tmp_path / "msg"
+    msg.write_text("feat: huge\n\n" + "word " * 400000)  # 2 MB: too long for -m
+    (up.seed / "app" / "a").write_text("1")
+    git(up.seed, "add", "app/a")
+    git(up.seed, "commit", "-q", "-F", str(msg))
+    git(up.seed, "push", "-q", "origin", up.branch)
+    git(clone, "fetch", "-q")
+    sizes = []
+    real_out = Git.out
+
+    def out(self, *args, **kw):
+        res = real_out(self, *args, **kw)
+        sizes.append(len(res))
+        return res
+
+    monkeypatch.setattr(Git, "out", out)
+    [commit] = Git(str(clone)).log("HEAD..origin/main", limit=10, bodies=5)
+    assert commit["body"].endswith("(cut short)") and len(commit["body"]) < gitrepo.BODY_CHARS + 20
+    assert max(sizes) < 4 * gitrepo.BODY_CHARS
+
+
 def test_long_bodies_are_cut_and_say_so():
     body = gitrepo.clip_body("x" * (gitrepo.BODY_CHARS + 500))
     assert body.endswith("(cut short)") and len(body) < gitrepo.BODY_CHARS + 20

@@ -654,21 +654,35 @@ class Git:
         """Commits in rev_range, newest first. bodies: the newest this many
         also carry their message body ("body", cut to BODY_CHARS): where a
         commit says what it changes (a BREAKING CHANGE footer, for one)."""
-        sep, end = "\x1f", "\x1e"
-        fmt = f"%H{sep}%s{sep}%an{sep}%ct" + (f"{sep}%b{end}" if bodies else end)
-        out = self.out("log", f"--max-count={limit}", f"--format={fmt}", rev_range)
+        sep = "\x1f"
+        out = self.out("log", f"--max-count={limit}", f"--format=%H{sep}%s{sep}%an{sep}%ct", rev_range)
         commits = []
-        for record in out.split(end):
-            parts = record.strip("\n").split(sep, 4)
-            if len(parts) not in (4, 5):
-                continue
-            commit = {"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])}
-            if len(parts) == 5 and len(commits) < bodies:
-                body = parts[4].strip()
-                if body:
-                    commit["body"] = clip_body(body)
-            commits.append(commit)
+        for line in out.splitlines():
+            parts = line.split(sep)
+            if len(parts) == 4:
+                commits.append({"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
+        if bodies and commits:
+            found = self.bodies(rev_range, min(bodies, limit))
+            for commit in commits[:bodies]:
+                if found.get(commit["sha"]):
+                    commit["body"] = found[commit["sha"]]
         return commits
+
+    def bodies(self, rev_range: str, count: int) -> Dict[str, str]:
+        """sha -> message body (cut to BODY_CHARS) of the newest count commits
+        in rev_range. A body may hold any byte but NUL, so each record is
+        NUL-terminated (-z) and starts with its sha on a line of its own.
+        Git itself cuts each body (%<(N,trunc)), so a huge commit message
+        never reaches this process whole."""
+        width = BODY_CHARS + 64  # past BODY_CHARS: clip_body then says it was cut
+        out = self.out("log", "-z", f"--max-count={count}", f"--format=%H%n%<({width},trunc)%b", rev_range)
+        found = {}
+        for record in out.split("\0"):
+            sha, _, body = record.lstrip("\n").partition("\n")
+            body = body.strip()
+            if sha and all(c in "0123456789abcdef" for c in sha) and body:
+                found[sha] = clip_body(body)
+        return found
 
     def subject(self, ref: str) -> str:
         return self.out("log", "-1", "--format=%s", ref)
