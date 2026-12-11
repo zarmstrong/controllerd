@@ -182,13 +182,13 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                     print(f"   would {what}")
                     continue
                 ops.begin_repo()
-                ops.nothing_built = False
                 try:
-                    ok = ops.update(ops.find(st.path))
-                    if not ok:
+                    # As update all (Ops.update_one): the console's own
+                    # rebuild is only queued here (QUEUED), never "built".
+                    result = ops.update_one(st.path)
+                    if result == "failed":
                         failures += 1
-                    done.append((st.name, ("pulled; nothing to rebuild" if ops.nothing_built else "built")
-                                 if ok else "failed"))
+                    done.append((st.name, result))
                 except (ActionError, GitError) as exc:
                     print(c(f"   skipped: {exc}", "31"))
                     failures += 1
@@ -267,7 +267,9 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
     Nor when the target gate didn't match (stage 3c, Ops.binding_refused):
     the action was refused before any step, or the run (`update
     --dry-run`) was a blocked check, which reads, saves and resolves
-    nothing, so no snapshot, notify or other write follows either."""
+    nothing, so no snapshot, notify or other write follows either. And the
+    refresh itself first compares the target fresh (_refresh_gate): not
+    matched now, it reads and writes nothing."""
     if ops.binding_refused:
         return
     if raised is not None and not ops.attempted():
@@ -279,13 +281,28 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
 
 
 def _refresh_images(ops: Ops, store: Store) -> None:
-    """cmd_pull's after-action refresh: the image rows (no registry requests)."""
-    if ops.binding_refused:
-        return  # nothing ran (_end_action)
+    """cmd_pull's after-action refresh: the image rows (no registry requests),
+    once the target, compared fresh, still matches (_refresh_gate)."""
+    if not _refresh_gate(ops):
+        return
     try:
-        ops.refresh_images()
+        ops.refresh_images()  # (compared already: Ops.refresh_gate)
     except Exception:  # noqa: BLE001 - the pull's own outcome stands
         notify.outdate(store)
+
+
+def _refresh_gate(ops: Ops) -> bool:
+    """Before an after-action refresh reads anything: the target compared
+    with its binding again, fresh (Ops.refresh_gate; review round 6: the
+    action may have failed after the target changed, before its next
+    re-check). Not matched, or not comparable now: nothing is read or
+    written (no snapshot, notify or other write)."""
+    if ops.binding_refused:
+        return False  # nothing ran (_end_action)
+    try:
+        return ops.refresh_gate()
+    except Exception:  # noqa: BLE001 - can't tell whether it matches: read and write nothing
+        return False
 
 
 def _outdate_quickly(store: Store) -> None:
@@ -301,9 +318,10 @@ def _outdate_quickly(store: Store) -> None:
 def _after_action(ops: Ops, store: Store, targets) -> None:
     """Like the console after an action: drop notice records of what the
     action resolved (so a relapse is news), and outdate checks that started
-    earlier. targets: repo arguments, or None for every repo."""
-    if ops.binding_refused:
-        return  # nothing ran (_end_action)
+    earlier. targets: repo arguments, or None for every repo. Only once the
+    target, compared fresh, still matches (_refresh_gate)."""
+    if not _refresh_gate(ops):
+        return
     try:
         repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
         previous = {r["path"]: r for r in (store.snapshot() or {}).get("repos", [])}

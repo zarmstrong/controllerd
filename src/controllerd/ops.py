@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
@@ -117,21 +118,33 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
     return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
 
 
+# A multi-repo run's result for a repo whose rebuild was the console's own,
+# queued to be handed off once the other repos are done (Ops.update_one).
+QUEUED = "console rebuild queued"
+
+
 def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str]) -> str:
     """A multi-repo run that stopped at repo at on a recheck refusal (the
     Compose target changed with its git step or before its Compose step):
     which repos were rebuilt (or pulled with nothing to rebuild) before
     it, from results ((name, result) so far), and which weren't attempted
-    (rest). Review round 5: the refusal's own message is about at only."""
+    (rest). Review round 5: the refusal's own message is about at only.
+    A console rebuild that was only queued (QUEUED) isn't rebuilt: the
+    stopped run never hands it off (review round 6). Shared by update all
+    and the CLI's update."""
     done = [(n, r) for n, r in results if n != at]
     rebuilt = [n for n, r in done if r == "built"]
     pulled = [n for n, r in done if r == "pulled; nothing to rebuild"]
+    queued = [n for n, r in done if r == QUEUED]
     text = (f"Update all stopped at {at}" + (f", after {done[-1][0]}" if done else "")
             + ": the Compose target no longer matches its binding (see the refusal above), so no later repo was "
               "fetched, merged, built or started. ")
     text += f"Rebuilt before that: {', '.join(rebuilt)}" if rebuilt else "Nothing was rebuilt before that"
     if pulled:
         text += f"; pulled with nothing to rebuild: {', '.join(pulled)}"
+    if queued:
+        text += (f"; queued: the console's rebuild ({', '.join(queued)}); its rebuild was not started because the "
+                 "run stopped")
     if rest:
         text += f". Not attempted: {', '.join(rest)}"
     return text + "."
@@ -215,6 +228,7 @@ class Ops:
         # (one CLI command, one console job).
         self.binding_verdict: Optional[binding.Verdict] = None
         self._steps_from = 0  # _done's first entry of the current repo (begin_repo)
+        self._refresh_compared = False  # refresh_gate found the target matched (fresh)
         # Set when update_all stopped on a recheck refusal: what it says
         # (which repo, what was rebuilt before it, what wasn't attempted).
         self.stopped: str = ""
@@ -296,6 +310,29 @@ class Ops:
             + (" for it" if repo else "")
             + f". Run `controllerd adopt --show` to review the selection, adopt it (`controllerd adopt "
               f"--confirm <digest>`), then {then}")
+
+    def refresh_gate(self) -> bool:
+        """First thing in every after-action refresh (the CLI's and the
+        console's, its retry's fresh Ops included): whether the refresh may
+        read and save anything. Not after a refusal (binding_refused: the
+        cached verdict stands); otherwise the target is compared with its
+        binding again, fresh (binding.evaluate, no legacy adoption, never
+        target_gate's cached verdict: an action can fail after the target
+        changed and before its next re-check, say a pull that fails once an
+        override appeared, review round 6), and that verdict becomes this
+        Ops' (the console's banner follows it: web.Console._note_target).
+        Not matched: False, and the refresh reads and writes nothing.
+        Once per refresh: a matched comparison stands for the rest of this
+        Ops (refresh_snapshot's image rows, the CLI's refresh after its own
+        gate), which is the end of its action."""
+        if self.binding_refused:
+            return False
+        if self._refresh_compared:
+            return True
+        self.cancel.check()
+        self.binding_verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=False)
+        self._refresh_compared = self.binding_verdict.matched
+        return self.binding_verdict.matched
 
     def recheck_after_git(self, repo: str) -> None:
         """recheck_binding right after a git step that moved (or may have
@@ -428,10 +465,18 @@ class Ops:
             raise self._refusal(f"can't verify the Compose target: {exc}") from None
         self._verify_target(sorted(services))
 
-    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "") -> int:
+    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "",
+                        recheck: Optional[Callable[[], None]] = None) -> int:
         """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
         anything its check couldn't read) as a TargetRefusal: the command
         never started. command: what runs (default COMPOSE_COMMANDS[kind]).
+
+        recheck: the binding's re-check before this command (stage 3c),
+        run as late as it can be (review round 6): by Docker right before
+        the process starts, after its own label checks (Docker.before_start);
+        with a Docker that doesn't call it (a test's fake), right before
+        run(). Its refusal: the command never started. Compose still reads
+        the files itself a moment later; a change in that moment isn't caught.
 
         The step is recorded (_done, one entry) the moment the compose
         process exists, as started (its outcome unknown): Docker.on_command_start
@@ -449,13 +494,22 @@ class Ops:
             if not at:
                 at.append(self._note_change(kind, f"started {cmd} (its outcome is unknown)"))
 
+        hooked = recheck is not None and getattr(type(self.docker), "CALLS_BEFORE_START", False)
+        if recheck is not None and not hooked:
+            recheck()
         self.docker.on_command_start = started
+        if hooked:
+            self.docker.before_start = recheck
         try:
             code = run()
         except TargetRefused as exc:
             if at:  # (Docker refuses before its process starts)
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
             raise self._refusal(str(exc)) from None
+        except TargetRefusal:
+            if at:  # (the re-check refuses before the process starts)
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+            raise
         except BaseException:
             # Cancelled or interrupted. A Docker that doesn't report its start
             # (on_command_start never called) may have started it: counted,
@@ -468,6 +522,8 @@ class Ops:
             raise
         finally:
             self.docker.on_command_start = None
+            if hooked:
+                self.docker.before_start = None
         started()  # (already done by Docker, which reports its start)
         self._note_outcome(at[0], f"ran {cmd} (succeeded)" if code == 0 else f"ran {cmd} (it failed with exit {code})")
         return code
@@ -709,11 +765,13 @@ class Ops:
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         # The containers compose recreates after the pull must be this selection's.
         self._verify_target(names)
-        self.recheck_binding("pulling", then="pull again")  # fresh, right before compose (stage 3c)
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
-        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel))
+        # The binding, fresh, right before compose (stage 3c; last, review
+        # round 6: _compose_action).
+        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel),
+                                    recheck=lambda: self.recheck_binding("pulling", then="pull again"))
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
@@ -744,12 +802,12 @@ class Ops:
                   for n in names}
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
-        # And the binding, fresh: the selection may have changed during the
-        # pull (stage 3c, review round 4).
-        self.recheck_binding("recreating the pulled services", then="pull again")
+        # And the binding, fresh, right before up: the selection may have
+        # changed during the pull (stage 3c, review rounds 4 and 6).
         code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
             names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
-            command="docker compose up --no-deps")
+            command="docker compose up --no-deps",
+            recheck=lambda: self.recheck_binding("recreating the pulled services", then="pull again"))
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
@@ -853,11 +911,12 @@ class Ops:
 
     def refresh_images(self) -> None:
         """Re-read what the image services run (no registry requests) and
-        save it to the snapshot, as after a pull."""
+        save it to the snapshot, as after a pull. The target compared fresh
+        first (refresh_gate)."""
         from . import notify
 
-        if not self.target_gate(action=False).matched:
-            return  # not matched (target_gate, or a recheck since): blocked, no repo or image read, nothing saved
+        if not self.refresh_gate():
+            return  # not matched (now, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1148,9 +1207,14 @@ class Ops:
             # recreate (these, and dependencies it starts along) must be the
             # selection's. Before the markers below, so a refusal writes nothing.
             self._verify_target([*others, *deps])
-            # The binding again, fresh: a merge or switch this action made
-            # may have changed the selection since its gate (stage 3c).
-            self.recheck_binding("building")
+            # The binding again, fresh, is checked right before each compose
+            # command below (stage 3c; there, after the markers, the last git
+            # checks and Docker's own label checks: review round 6), so a
+            # selection change made meanwhile is caught as late as it can be.
+
+            def recheck() -> None:
+                self.recheck_binding("building")
+
             # Until _record replaces them, the services compose may recreate
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
@@ -1188,20 +1252,20 @@ class Ops:
                     )
                 if with_secrets:
                     code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
-                        with_secrets, self.log, cancel=self.cancel))
-                    if code == 0:
-                        # The binding again, fresh, after the no-cache build
-                        # (it can take minutes): before `up` (review round 4).
-                        self.recheck_binding("building")
+                        with_secrets, self.log, cancel=self.cancel), recheck=recheck)
                 if code == 0:
+                    # Again after the no-cache build (it can take minutes),
+                    # right before `up` (review rounds 4 and 6).
                     code = self._compose_action(
                         UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
-                        command="docker compose up --build")
+                        command="docker compose up --build", recheck=recheck)
             except BaseException as exc:
                 # `up` never started: a refusal of the last git checks above,
                 # a cancel or interrupt there (git.rev, git.changes), Docker's
                 # last-line refusal (a mismatch, or a read its check couldn't
-                # make), or a cancel before or during the check, after it but
+                # make), the binding's re-check before a compose command (the
+                # markers were written by then: put back here), or a cancel
+                # before or during the check, after it but
                 # before compose's process started, or during the no-cache
                 # build. No container was
                 # recreated (`build` alone recreates none): the records stand
@@ -1259,11 +1323,12 @@ class Ops:
         """Re-inspect repos after an action (console or CLI) and save their
         rows to the dashboard snapshot, so it shows the result. paths None:
         every repo, those shown before included (one that left management
-        meanwhile loses its row)."""
+        meanwhile loses its row). The target compared fresh first
+        (refresh_gate)."""
         from . import notify
 
-        if not self.target_gate(action=False).matched:
-            return  # not matched (target_gate, or a recheck since): blocked, no repo or image read, nothing saved
+        if not self.refresh_gate():
+            return  # not matched (now, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1305,7 +1370,7 @@ class Ops:
         # `up --build` can recreate image-only services it depends on: their
         # rows are re-read too (no registry requests).
         if snap.get("images") is not None:
-            self.refresh_images()
+            self.refresh_images()  # (refresh_gate: compared above already)
 
     def _self_update(self, repo: RepoInfo, require_clean: bool = False, approved: str = "") -> bool:
         """Rebuild this console from a helper container that outlives it.
@@ -1335,10 +1400,8 @@ class Ops:
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
         self._verify_helper_env(image, env_args, name)
-        # Once more after the probe (a container run, up to PROBE_TIMEOUT):
-        # right before the log is created and the helper launched (review
-        # round 4).
-        self.recheck_binding("handing off the console's rebuild")
+        # (Once more after the probe, a container run of up to PROBE_TIMEOUT:
+        # right before the launch, below; review rounds 4 and 6.)
         logs = self.store.logs  # the data directory as checked (resolved once)
         # Pruning and creating the log go through one descriptor of logs/
         # (opened without following a link, checked as every entry): a logs/
@@ -1388,7 +1451,16 @@ class Ops:
             *(["--require-clean", f"--expect-head={expected}"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
-        self.cancel.check()
+        try:
+            self.cancel.check()
+            # The binding again, fresh, as the last step before the launch
+            # (review round 6: after the probe, the log and the git reads).
+            self.recheck_binding("handing off the console's rebuild")
+        except BaseException:
+            # Not launched: the log just created (empty) goes again.
+            with contextlib.suppress(OSError):
+                self.store.remove_log(logfile)
+            raise
         try:
             code = self.docker.run_detached(args, self.log)
         except BaseException:
@@ -1671,6 +1743,20 @@ class Ops:
         self.cancel.check()
         return self.build(self._refind(repo), require_clean=True, expect_head=approved)
 
+    def update_one(self, path: str) -> str:
+        """One repo of a multi-repo run (update all, the CLI's update; the
+        caller called begin_repo): update() it, and say what came of it:
+        "built", "pulled; nothing to rebuild", "failed", or QUEUED when its
+        rebuild was the console's own, only queued (defer_self_update) for
+        run_deferred_self_update to start, or not (review round 6: the CLI
+        reported it as built). ActionError/GitError propagate."""
+        queued = self._pending_self_update
+        self.nothing_built = False
+        ok = self.update(self.find(path))
+        if ok and self._pending_self_update is not queued:
+            return QUEUED
+        return ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
+
     def run_deferred_self_update(self) -> Optional[bool]:
         """Start the console's rebuild queued during this run (None if none)."""
         pending, self._pending_self_update = self._pending_self_update, None
@@ -1716,14 +1802,9 @@ class Ops:
             self.log(f"== {st.name} ({st.label.lower()})")
             self.begin_repo()
             try:
-                queued = self._pending_self_update
-                self.nothing_built = False
-                ok = self.update(self.find(st.path))
-                result = ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
-                if ok and self._pending_self_update is not queued:
-                    # Its console rebuild is only queued; settled below.
-                    result = "console rebuild queued"
-                    console_repo = st.name
+                result = self.update_one(st.path)
+                if result == QUEUED:
+                    console_repo = st.name  # settled below
             except (ActionError, GitError) as exc:
                 self.log(f"skipped: {exc}")
                 result = f"skipped: {exc}"
@@ -1744,7 +1825,7 @@ class Ops:
         handed_off = self.run_deferred_self_update()
         if handed_off is not None:
             result = "console rebuild started" if handed_off else "failed: console rebuild not started"
-            results = [(n, result if r == "console rebuild queued" else r) for n, r in results]
+            results = [(n, result if r == QUEUED else r) for n, r in results]
             if on_result:
                 on_result(console_repo, result)
         return results

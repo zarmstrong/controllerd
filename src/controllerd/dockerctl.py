@@ -261,6 +261,15 @@ class Docker:
         # deferred-signal window (Ops records the change there: see
         # Ops._compose_action). None: nothing to call.
         self.on_command_start: Optional[Callable[[], None]] = None
+        # Called right before a pull/build/up's process starts, after the
+        # guard's reads (_guard) and every other step (Ops: the binding's
+        # last re-check, stage 3c, review round 6). What it raises ends the
+        # command before its process exists. None: nothing to call.
+        self.before_start: Optional[Callable[[], None]] = None
+
+    # Ops._compose_action hands its last re-check to before_start (a Docker
+    # that doesn't say so, a test's fake, gets it called right before).
+    CALLS_BEFORE_START = True
 
     @classmethod
     def from_settings(cls, settings) -> "Docker":
@@ -760,9 +769,12 @@ class Docker:
         started, set by procs.stream right after Popen (inside its deferred-
         signal window), where on_command_start is called too. A refusal, a
         cancel during the guard's reads or after them but before the start,
-        or a failed start ran nothing."""
+        or a failed start ran nothing; so does a refusal of before_start,
+        called last, right before the process starts."""
         self.command_started = False
         self._guard(services, what, cmd)
+        if self.before_start is not None:
+            self.before_start()
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         hook = self.on_command_start
 

@@ -149,7 +149,9 @@ FILES_REFUSAL = (
     "Compose would find its files on its own, with an environment that may not be the one the stack was "
     "started with. Set CONTROLLERD_COMPOSE_FILES to the stack's top-level compose file(s), in order (a JSON "
     "array of absolute paths), or set CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file "
-    "discovery and controllerd's process environment. Status and checks still work"
+    "discovery and controllerd's process environment. This configuration can't be adopted: until "
+    "CONTROLLERD_COMPOSE_FILES is set (or the mode is inherit) and the target adopted (`controllerd adopt "
+    "--show`, then `controllerd adopt --confirm <digest>`), actions refuse and checks are blocked"
 )
 
 

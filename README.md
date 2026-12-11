@@ -785,8 +785,13 @@ controllerd's commands, in both modes; `COMPOSE_IGNORE_ORPHANS` still
 silences Compose's orphan warning. To clean up orphans, run `docker compose
 up -d --remove-orphans` (or `docker compose down`) yourself.
 
-**Refusals.** Reads (status, check, the dashboard's refresh, `update
---dry-run`) always run. An action (update, update all, build, switch, pull,
+**Refusals.** The rules below refuse actions only; reads (status, check,
+the dashboard's refresh, `update --dry-run`) aren't refused by them, but
+they run only while the target is adopted and matches its binding ("Target
+binding", below: otherwise they are blocked). Isolated mode without
+`CONTROLLERD_COMPOSE_FILES` can't be adopted, so there checks are blocked
+too until the files are set (or the mode is `inherit`) and the target
+adopted. An action (update, update all, build, switch, pull,
 the self-update) refuses, with nothing changed (no fetch, merge or switch,
 no container, record, snapshot or state write), and says so ("nothing was
 changed"):
@@ -796,7 +801,10 @@ changed"):
   CONTROLLERD_COMPOSE_FILES is not set ...: set CONTROLLERD_COMPOSE_FILES to
   the stack's top-level compose file(s), in order ..., or set
   CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file
-  discovery". Docker refuses again right before any compose pull/build/up.
+  discovery ... This configuration can't be adopted: until
+  CONTROLLERD_COMPOSE_FILES is set (or the mode is inherit) and the target
+  adopted ..., actions refuse and checks are blocked". Docker refuses again
+  right before any compose pull/build/up.
 - when the live containers don't match the selection. Checked:
   - for the whole stack before `controllerd update` (not `--dry-run`) and
     the console's "update all" fetch anything, and before `controllerd
@@ -1041,14 +1049,18 @@ each git step that moves a checkout (an update's fast-forward, a switch,
 the fast-forward after a switch, whether or not anything is rebuilt
 afterwards: an included file or override outside every service's build
 inputs changes the selection too); and again right before each of an
-action's Compose steps: before the no-cache `build` (for
-services with build secrets) and again before the `docker compose up
---build` that follows it, or before that `up --build` alone, of a build,
-update or switch; before the `docker compose pull` of a pull and again
-before the `docker compose up --no-deps` that follows it; and before the
-self-update hand-off, both before its environment probe container and
-after it, right before the helper's log is created and the helper started
-(also when it is deferred to the end of an update all). An update's or
+action's Compose steps, as its last step, after everything else that step
+does first (the incomplete-build markers, which a refusal there puts back,
+the last git checks, and Docker's own label checks): before the no-cache
+`build` (for services with build secrets) and again before the `docker
+compose up --build` that follows it, or before that `up --build` alone, of
+a build, update or switch; before the `docker compose pull` of a pull and
+again before the `docker compose up --no-deps` that follows it; and before
+the self-update hand-off, both before its environment probe container and
+right before the helper is started, after its log is created (a refusal
+removes the log again; also when the hand-off is deferred to the end of an
+update all). Compose reads the files itself a moment later; a change in
+that moment isn't caught. An update's or
 switch's merge, or anything during a long pull or build, can change the
 selection (an `include:` entry or override file added, `COMPOSE_FILE`
 changed in a tracked file); then that step refuses, naming the
@@ -1060,9 +1072,15 @@ failure as for any failed build. From then on the run is blocked, as if
 its first check had found the mismatch: an update all (or the CLI's
 `update`) stops there, its remaining repos not fetched, merged or built (a
 deferred self-update isn't handed off either), and its summary says where
-it stopped and which repos were rebuilt before; no after-action refresh
+it stopped and which repos were rebuilt before (a console rebuild that was
+only queued is named as such: it isn't started); no after-action refresh
 saves the snapshot, and the console's banner shows the mismatch once the
-job ends. Review it with `controllerd adopt --show`,
+job ends. Every after-action refresh (the CLI's and the console's, also
+after a failed or cancelled action) compares the target with its binding
+again, fresh, before it reads anything: an action can fail after the
+target changed and before its next check (a pull that fails once an
+override appeared). Not matched, the refresh reads and saves nothing, and
+the banner shows that verdict. Review it with `controllerd adopt --show`,
 adopt it, then build. Each recheck costs one more read of the target
 (about 5 s: `docker info`, the compose config reads, the files).
 

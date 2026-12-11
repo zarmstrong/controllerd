@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request
@@ -161,10 +161,25 @@ class Console:
         """_refresh after an action, also when it was cancelled or failed: the
         dashboard must not keep showing a state the action invalidated (say,
         "Up to date" for a build cancelled half-way). A cancelled job gets
-        a short refresh of its own, unless the console is shutting down."""
+        a short refresh of its own, unless the console is shutting down.
+
+        Each refresh compares the target with its binding fresh before it
+        reads anything (Ops.refresh_gate; not matched: nothing read or
+        saved), and the verdict it computed is the one the banner shows
+        (_note_target, after each attempt: the last one computed wins, never
+        the job's cached one; review round 6)."""
+        self._refresh_with(ctx, ops, lambda o: self._refresh(o, paths))  # None: every repo
+
+    def _refresh_with(self, ctx: JobContext, ops: Ops, refresh: Callable[[Ops], None]) -> None:
+        """_refresh_after's and _refresh_images_after's way: refresh(ops),
+        or, cancelled or failed, refresh(a new Ops) bounded by 30 s, the
+        verdict of each noted (see _refresh_after)."""
         try:
             if not ctx.cancel.cancelled:
-                self._refresh(ops, paths)  # None: every repo
+                try:
+                    refresh(ops)
+                finally:
+                    self._note_target(ops)
                 return
         except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
             if not ctx.cancel.cancelled:
@@ -180,16 +195,20 @@ class Console:
         timer = threading.Timer(30, fresh.cancel.cancel)  # a bounded refresh
         timer.daemon = True
         timer.start()
+        again = None
         try:
             again = self.ops_factory(fresh)
-            self._refresh(again, paths)
+            refresh(again)
         except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
             ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
         finally:
             timer.cancel()
+            if again is not None:
+                self._note_target(again)
 
     def _refresh(self, ops: Ops, paths) -> None:
-        """Re-inspect repos after an action so the dashboard shows the result."""
+        """Re-inspect repos after an action so the dashboard shows the result
+        (the target compared fresh first: Ops.refresh_snapshot)."""
         ops.refresh_snapshot(paths)
 
     def _note_target(self, ops) -> None:
@@ -344,31 +363,9 @@ class Console:
         return fn
 
     def _refresh_images_after(self, ctx: JobContext, ops: Ops) -> None:
-        """Like _refresh_after, for the image rows (no registry requests)."""
-        try:
-            if not ctx.cancel.cancelled:
-                ops.refresh_images()
-                return
-        except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
-            if not ctx.cancel.cancelled:
-                ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
-        if self._stop.is_set():
-            return
-
-        class _Fresh:
-            def __init__(self, ctx):
-                self.job, self.log, self.cancel = ctx.job, ctx.log, CancelToken()
-
-        fresh = _Fresh(ctx)
-        timer = threading.Timer(30, fresh.cancel.cancel)
-        timer.daemon = True
-        timer.start()
-        try:
-            self.ops_factory(fresh).refresh_images()
-        except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
-            ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
-        finally:
-            timer.cancel()
+        """Like _refresh_after, for the image rows (no registry requests; the
+        target compared fresh first: Ops.refresh_images)."""
+        self._refresh_with(ctx, ops, lambda o: o.refresh_images())
 
     # -- scheduler -------------------------------------------------------------
     def scheduler(self) -> None:
