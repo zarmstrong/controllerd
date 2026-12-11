@@ -1,0 +1,66 @@
+# CLI
+
+`controllerd` has a command for everything the console does. On the host,
+`/opt/controllerd/bin/controllerd` runs it on the system `python3` (3.11 or
+newer) with only the standard library, reading `/opt/controllerd/.env`.
+Inside the container it's `docker exec -it controllerd controllerd ...`.
+`serve` (the console) is the only command that needs the Python packages in
+`requirements.txt`, which the image has.
+
+Runs on the host's `python3` with only the standard library:
+
+```bash
+/opt/controllerd/bin/controllerd status             # fetch everything, show the table
+/opt/controllerd/bin/controllerd update --dry-run   # what `update` would do
+/opt/controllerd/bin/controllerd update             # build what's on main, then ask about the rest
+/opt/controllerd/bin/controllerd build micro-sites  # rebuild a repo's running services as checked out
+/opt/controllerd/bin/controllerd switch tfd_recruit # switch to main/master, pull, build
+/opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
+/opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
+/opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
+```
+
+`status` lists registry images below the repos; `pull` takes an image
+reference as written in the compose file, or a service name.
+
+Repos can be named by path, by path under `/opt`, or by directory name.
+Inside the container the same commands are available as
+`docker exec -it controllerd controllerd ...`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `status [--no-fetch] [--json]` | Fetch every repo, check every image, and print the table. `--no-fetch` uses the refs already fetched. |
+| `update [--dry-run] [--no-prompt]` | Pull and build every repo on main/master that has updates or stale images, then offer to switch the repos on other branches (`--no-prompt` never asks). `--dry-run` fetches and reports, changing nothing. |
+| `build <repo> [--services a,b] [--require-clean]` | Rebuild a repo's running services from its checkout as it is (uncommitted changes included, unless `--require-clean`). |
+| `switch <repo> [--yes]` | Check out main/master, fast-forward it and build. Asks first unless `--yes`. |
+| `pull <image or service> [--yes] [--changelog]` | Pull a registry image and recreate the services that run it. `--changelog` only prints the changelog from the last check. The console's own image is never pulled this way. |
+| `check [--notify]` | Fetch, check and save a snapshot for the console; `--notify` posts to Discord as the scheduled check does. |
+| `set-password [--username NAME]` | Create a console user or change its password (asked twice, never on the command line). |
+| `serve [--host H] [--port P]` | Run the console (the image runs `serve --host 0.0.0.0 --port 8080`). |
+| `--version` | Print the version. |
+
+Every command that touches git or Compose takes `--wait-lock SECONDS`: by
+default it fails at once if another run (the console, a scheduled check,
+another CLI) holds the lock; with it, it waits that long first.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Done |
+| `1` | The action failed or was refused (the message says why) |
+| `2` | A configuration error (`controllerd: configuration error: ...`), a bad argument, or the data directory failed its checks |
+| `75` | Try again later: another run holds the lock (pass `--wait-lock`), or, in a container, Docker didn't answer while the data directory's mount was being verified (nothing was written) |
+| `130` | Interrupted (Ctrl-C) |
+
+## Scheduling checks from cron
+
+The console already checks every `CONTROLLERD_CHECK_INTERVAL` seconds. To
+check from the host's cron instead (console stopped, or
+`CONTROLLERD_CHECK_INTERVAL=0`):
+
+```cron
+17 * * * * /opt/controllerd/bin/controllerd check --notify --wait-lock 600
+```

@@ -360,9 +360,10 @@ def test_the_allowlist_is_one_documented_constant():
     assert composeenv.ISOLATED_NAMES == ALLOWLIST
     assert composeenv.FORCED == config.COMPOSE_ENV_FORCED == ("LC_ALL", "GIT_TERMINAL_PROMPT", "GIT_SSH_COMMAND")
     assert not set(composeenv.FORCED) & set(ALLOWLIST)
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    # The docs moved from README.md to docs/ (docs pass): same assertion there.
+    doc = (Path(__file__).resolve().parents[1] / "docs" / "compose-target.md").read_text()
     for name in (*ALLOWLIST, *composeenv.FORCED):
-        assert f"`{name}`" in readme, f"README.md doesn't list {name}"
+        assert f"`{name}`" in doc, f"docs/compose-target.md doesn't list {name}"
 
 
 OUTSIDERS = {

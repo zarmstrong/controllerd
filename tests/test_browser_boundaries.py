@@ -1126,7 +1126,7 @@ def test_report_log_does_not_keep_the_process_alive_on_a_stuck_stderr(tmp_path):
 
 @pytest.mark.parametrize("mode", ["enforce", "report"])
 def test_a_listed_origin_may_act_on_any_allowed_host(settings, counters, mode):
-    """As the README states (Codex r5 found the old wording promised more):
+    """As docs/security.md states (Codex r5 found the old wording promised more):
     the allowed origins are trusted whichever allowed Host a request names;
     an unlisted origin for another host is refused in both modes."""
     app = make_app(settings, allowed_hosts=[PUBLIC, "alias.example"], allowed_origins=None, host_check_mode=mode)

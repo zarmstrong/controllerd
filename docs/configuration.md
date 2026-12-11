@@ -1,0 +1,98 @@
+# Configuration
+
+controllerd reads its settings from the environment and from
+`/opt/controllerd/.env` (git-ignored, `chmod 600`; start from
+`.env.example`). The environment wins. In the container Compose loads `.env`
+through `env_file`; on the host the CLI reads the same file, so
+`bin/controllerd` needs nothing exported. Point `CONTROLLERD_ENV_FILE` at
+another file to use that instead.
+
+After changing `.env`, recreate the console (`./build.sh`). The
+[AI summary settings](ai-summaries.md) can also be changed on the console's
+Settings page, which overrides `.env` and needs no restart.
+
+## Settings
+
+| Variable | Default | |
+|---|---|---|
+| `CONTROLLERD_DISCORD_WEBHOOK_URL` | empty | Discord channel webhook; empty disables notices |
+| `CONTROLLERD_CHECK_INTERVAL` | `3600` | seconds between checks; `0` turns them off |
+| `CONTROLLERD_PUBLIC_URL` | empty (`compose.yaml` falls back to the original deployment's URL) | the console's external root URL: the link in notices, and the default allowed host and origin. Set it |
+| `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
+| `CONTROLLERD_SESSION_MAX_AGE` | `604800` | session lifetime in seconds |
+| `CONTROLLERD_CHECK_IMAGES` | `1` | also check services that run registry images |
+| `CONTROLLERD_GITHUB_TOKEN` | empty | GitHub token for image changelogs (raises the 60/hour API limit) |
+| `CONTROLLERD_AI_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API) or `anthropic`; see [AI summaries](ai-summaries.md) |
+| `CONTROLLERD_AI_BASE_URL` | empty | API base URL; empty = the provider's own (`https://api.openai.com/v1`, `https://api.anthropic.com/v1`) |
+| `CONTROLLERD_AI_API_KEY` | empty | API key (optional for a local endpoint) |
+| `CONTROLLERD_AI_MODEL` | empty | model name, e.g. `gpt-4o-mini`; empty turns AI summaries off |
+| `CONTROLLERD_AI_AUTO_SUMMARIZE` | `0` | summarize at every check and show the summaries in Discord notices |
+| `CONTROLLERD_AI_SUMMARIZE_REPOS` | `0` | also send source repos' commit messages to the model |
+| `CONTROLLERD_AI_MAX_PER_CHECK` | `10` | new summaries per check |
+| `CONTROLLERD_AI_MAX_ITEMS` | `10` | bullets per list in a summary (notable, breaking, security) |
+| `CONTROLLERD_AI_MAX_RELEASE_CHARS` | `15000` | characters of one release's notes sent to the model |
+| `CONTROLLERD_AI_MAX_INPUT` | `60000` | characters of changelog sent for one summary |
+| `CONTROLLERD_ALLOWED_HOSTS` | the public URL's host | JSON array of `host[:port]` names the console answers, e.g. `'["controllerd.example", "controllerd.localhost:8080"]'` (single-quoted in `.env`): DNS names, IPv4 or `[IPv6]` literals, no scheme, path or wildcard; case and a trailing dot don't matter; `[]` refuses everything (`serve` won't start). See [Browser boundaries](security.md#browser-boundaries) |
+| `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
+| `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
+| `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`; `[]` trusts nobody. See [Proxy trust and client addresses](security.md#proxy-trust-and-client-addresses) |
+| `CONTROLLERD_LOGIN_IPV6_PREFIX` | `64` | the network (`/32` to `/128`) an IPv6 client's sign-in attempts count against; `128` = each address on its own. See [Sign-in limits](security.md#sign-in-limits) |
+| `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
+| `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
+| `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See [Compose target and environment](compose-target.md) |
+| `CONTROLLERD_COMPOSE_ENV_PASSTHROUGH` | `[]` | JSON array of environment variable names (`[A-Za-z_][A-Za-z0-9_]*`, no duplicates) also handed to compose in isolated mode, e.g. `'["APP_VERSION"]'`; values come from the process environment only. `LC_ALL`, `GIT_SSH_COMMAND` and `GIT_TERMINAL_PROMPT` are refused (the policy sets them), and so are names whose value differs between the console and its self-update helper: the container's own `HOSTNAME`, `TERM`, `PWD`, `OLDPWD`, `SHLVL`, `_`, `GPG_KEY`, the variables the helper's `sh -c` (dash) sets or resets before it runs controllerd (`IFS`, `OPTIND`, `PPID`, `PS1`, `PS2`, `PS4`, `LINENO`) or its script assigns (`log`), and `CONTROLLERD_DATA_DIR`, `CONTROLLERD_COMPOSE_DIR`, `CONTROLLERD_SELF_SERVICE`, `CONTROLLERD_REPO_ROOT`, `CONTROLLERD_IN_CONTAINER` (set for the helper), and `PATH` and `HOME` (allowlisted anyway, so naming them adds nothing; the self-update checks them, see [Compose target and environment](compose-target.md)). controllerd's own `CONTROLLERD_COMPOSE_ENV_MODE`, `_ENV_PASSTHROUGH`, `_PROJECT`, `_FILES` and the `CONTROLLERD_HELPER_COMPOSE_*` names the helper gets them under are refused too: they describe controllerd's selection, not the stack. So is every other `CONTROLLERD_*` name: that prefix belongs to controllerd's own settings |
+| `CONTROLLERD_COMPOSE_PROJECT` | empty | `-p <project>` on every compose command (lowercase letters, digits, `-`, `_`, starting with a letter or digit); empty = compose's own choice |
+| `CONTROLLERD_COMPOSE_FILES` | `[]` | JSON array of absolute compose file paths, in order: `-f <file>` each on every compose command, e.g. `'["/opt/docker/docker-compose.yml"]'`. No relative paths, `..`, control characters or duplicates; `[]`/empty = compose finds its files itself. **Required for actions in isolated mode**; optional in inherit mode, but recommended there too: it is the strongest check that the live stack is the one controllerd's Compose selects (see [Known limitations](compose-target.md#known-limitations)) |
+
+`CONTROLLERD_PUBLIC_URL` must be a root URL (`https://controllerd.example`,
+optionally with a port and a trailing `/`; no path, query or credentials).
+
+## Strict values
+
+Every setting is checked when any
+command starts, and a bad one stops it with one line naming the setting
+(never its value) and exit code 2: `controllerd: configuration error: ...`.
+Booleans accept `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off` (any case;
+empty means the default). Anything else is an error (before 0.3.0 it silently meant "off", so a typo in
+`CONTROLLERD_COOKIE_SECURE` dropped `Secure`).
+Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
+0-31536000, `CONTROLLERD_FETCH_TIMEOUT` 1-86400,
+`CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
+`CONTROLLERD_AI_MAX_PER_CHECK` 0-1000, `CONTROLLERD_AI_MAX_ITEMS` 1-25,
+`CONTROLLERD_AI_MAX_RELEASE_CHARS` 1000-20000, `CONTROLLERD_AI_MAX_INPUT`
+4000-200000, `CONTROLLERD_LOGIN_IPV6_PREFIX` 32-128. The host and origin checks are only
+needed by `serve`: the CLI's other commands run without them.
+
+## Paths
+
+These have working defaults for the standard layout
+([A different layout](getting-started.md#a-different-layout)). Every path must
+be the same on the host and in the container.
+
+| Variable | Default | |
+|---|---|---|
+| `CONTROLLERD_COMPOSE_DIR` | `/opt/docker` | the directory every compose command runs in |
+| `CONTROLLERD_REPO_ROOT` | `/opt` | only git checkouts below it are managed |
+| `CONTROLLERD_DATA_DIR` | `data/` next to the code; the image sets `/opt/controllerd/data` | users, session key, records, snapshot, job logs ([Data directory checks](data-directory.md)) |
+| `CONTROLLERD_SELF_SERVICE` | `controllerd` | the console's own Compose service, which it never rebuilds in place |
+| `CONTROLLERD_REMOTE` | `origin` | the git remote fetched and compared with |
+| `CONTROLLERD_ENV_FILE` | `.env` next to the code | the `.env` file read for settings |
+| `TZ` | `America/Denver` (in `compose.yaml`) | the console's time zone (job log timestamps) |
+
+## Files in `data/`
+
+| File | Holds |
+|---|---|
+| `users.json` | console users and their scrypt password hashes |
+| `session.key` | the key session cookies are signed with (delete it to sign everyone out) |
+| `state.json` | build records: per service, the commit, image and inputs it was built from |
+| `snapshot.json` | the last check's results, which the dashboard shows |
+| `jobs.json`, `logs/` | recent jobs and their logs (`logs/self-update-*.log` for the console's own rebuilds) |
+| `notified.json` | what Discord has already been told |
+| `settings.json` | values saved on the Settings page (mode 600) |
+| `summaries*.json` | cached AI summaries |
+| `*.lock` | locks; `run.lock` lets one run at a time touch git or Compose |
+
+Back it up with the rest of the host. A lost `state.json` only means each
+service's next state is worked out from image creation times again
+([How it works](how-it-works.md#how-needs-rebuild-is-decided)).
