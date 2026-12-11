@@ -43,10 +43,19 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # An inline code span: a run of backticks, then the same run again. GitHub
 # renders no link inside one, so links there are neither checked nor rewritten.
 CODE_SPAN = re.compile(r"(`+)(?:.+?)\1")
+# A reference-style link definition (`[c]: console.md "Title"`): the target
+# of every `[text][c]` link, checked and rewritten like an inline one.
+REF_DEF = re.compile(r"^( {0,3}\[[^\]]+\]:[ \t]*)([^\s<>]+)(.*)$")
 
 
 def prose_links(line: str):
-    """The LINK matches of a line that lie outside inline code spans."""
+    """The link targets of a line: its LINK matches outside inline code
+    spans, or the target of a reference definition. Each match has the same
+    groups: what comes before the target, the target, what follows."""
+    ref = REF_DEF.match(line)
+    if ref:
+        yield ref
+        return
     spans = [m.span() for m in CODE_SPAN.finditer(line)]
     for m in LINK.finditer(line):
         if not any(start <= m.start() < end for start, end in spans):
@@ -86,18 +95,20 @@ def outside_fences(text: str) -> List[Tuple[int, str]]:
 
 
 def anchors(text: str) -> set:
-    """Every heading anchor GitHub gives a page (repeats get -1, -2, ...)."""
-    seen: Dict[str, int] = {}
-    found = set()
+    """Every heading anchor GitHub gives a page. Repeats get -1, -2, ...,
+    skipping any slug already taken, as github-slugger's BananaSlug.slug
+    does (`Setup`, `Setup`, `Setup-1` -> setup, setup-1, setup-1-1)."""
+    occurrences: Dict[str, int] = {}
     for _, line in outside_fences(text):
         m = HEADING.match(line)
         if not m:
             continue
-        base = slug(m.group(2))
-        count = seen.get(base, 0)
-        seen[base] = count + 1
-        found.add(base if count == 0 else f"{base}-{count}")
-    return found
+        original = result = slug(m.group(2))
+        while result in occurrences:
+            occurrences[original] += 1
+            result = f"{original}-{occurrences[original]}"
+        occurrences[result] = 0
+    return set(occurrences)
 
 
 def shown(path: Path) -> str:

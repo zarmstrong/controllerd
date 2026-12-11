@@ -34,12 +34,17 @@ Inside the container the same commands are available as
 | `status [--no-fetch] [--json]` | Fetch every repo, check every image, and print the table. `--no-fetch` uses the refs already fetched. |
 | `update [--dry-run] [--no-prompt]` | Pull and build every repo on main/master that has updates or stale images, then offer to switch the repos on other branches (`--no-prompt` never asks). `--dry-run` fetches and reports, changing nothing. |
 | `build <repo> [--services a,b] [--require-clean]` | Rebuild a repo's running services from its checkout as it is (uncommitted changes included, unless `--require-clean`). |
-| `switch <repo> [--yes]` | Check out main/master, fast-forward it and build. Asks first unless `--yes`. |
-| `pull <image or service> [--yes] [--changelog]` | Pull a registry image and recreate the services that run it. `--changelog` only prints the changelog from the last check. The console's own image is never pulled this way. |
+| `switch <repo> [--yes]` | Check out main/master, fast-forward it and build. Asks first in a terminal, unless `--yes`. |
+| `pull <image or service> [--yes] [--changelog]` | Pull a registry image and recreate the services that run it, after showing its changelog and asking (in a terminal, unless `--yes`). `--changelog` only prints the changelog from the last check. The console's own image is never pulled this way. |
 | `check [--notify]` | Fetch, check and save a snapshot for the console; `--notify` posts to Discord as the scheduled check does. |
 | `set-password [--username NAME]` | Create a console user or change its password (asked twice, never on the command line). |
 | `serve [--host H] [--port P]` | Run the console (the image runs `serve --host 0.0.0.0 --port 8080`). |
 | `--version` | Print the version. |
+
+**Confirmations need a terminal.** `switch` and `pull` ask before acting only
+when standard input is a terminal; run from cron, a pipe or `ssh host cmd`
+they act at once, as with `--yes`. `update` builds what's on main/master
+either way, but only offers to switch the other repos in a terminal.
 
 Every command that touches git or Compose takes `--wait-lock SECONDS`: by
 default it fails at once if another run (the console, a scheduled check,

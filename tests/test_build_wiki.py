@@ -203,3 +203,34 @@ def test_the_console_guide_counts_cards_and_names_the_dependency_effect():
     assert "registry-image services such as a database included" in text
     how = " ".join((REPO / "docs" / "how-it-works.md").read_text().split())
     assert "Compose may recreate such a dependency" in how
+
+
+def test_reference_style_links_are_checked_and_rewritten(tmp_path):
+    """Review r6: `[text][c]` with `[c]: a.md` is a link to a.md."""
+    docs = _docs(tmp_path, {
+        "README.md": "# Index\n\nSee [A][a] and [B][b].\n\n[a]: a.md#more \"Page A\"\n  [b]: gone.md\n",
+        "a.md": "# Page A\n\n## More\n",
+    })
+    errors = docs.errors()
+    assert len(errors) == 1 and "gone.md: no such file" in errors[0]
+    out = docs.rewrite("# T\n\n[a]: a.md#more \"Page A\"\n", "o/r", "main")
+    assert out == '[a]: Page-A#more "Page A"\n'
+    assert docs.order()[:2] == ["README.md", "a.md"]
+
+
+def test_heading_anchors_skip_slugs_already_taken():
+    """Review r6: github-slugger gives `Setup`, `Setup`, `Setup-1` the
+    anchors setup, setup-1 and setup-1-1."""
+    assert bw.anchors("## Setup\n## Setup\n## Setup-1\n") == {"setup", "setup-1", "setup-1-1"}
+    assert bw.anchors("## Setup-1\n## Setup\n## Setup\n") == {"setup-1", "setup", "setup-2"}
+
+
+def test_the_cli_guide_says_confirmations_need_a_terminal():
+    """Review r6: switch and pull ask only when stdin is a terminal
+    (cli.cmd_switch / the pull path); without one they act at once."""
+    cli_src = (REPO / "src" / "controllerd" / "cli.py").read_text()
+    assert "if not args.yes and sys.stdin.isatty():" in cli_src
+    assert "if sys.stdin.isatty() and not ask(" in cli_src
+    text = " ".join((REPO / "docs" / "cli.md").read_text().split())
+    assert "Asks first unless `--yes`." not in text
+    assert "they act at once, as with `--yes`" in text
