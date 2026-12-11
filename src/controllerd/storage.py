@@ -62,6 +62,7 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 KNOWN_FILES = frozenset({
     "state.json", "snapshot.json", "users.json", "session.key", "settings.json", "jobs.json", "notified.json",
+    "sessions.json", "login_limits.json",
 })
 KNOWN_FILE_PATTERNS = ("summaries*.json", "*.lock")
 KNOWN_DIRS = frozenset({"logs", "cancelled-helpers"})

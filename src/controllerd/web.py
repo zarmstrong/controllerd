@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, hashgate, images, notify, readiness, settings_page, summary
+from . import __version__, auth, engine, hashgate, images, notify, procs, readiness, sessions, settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
@@ -39,6 +39,88 @@ HERE = Path(__file__).resolve().parent
 
 AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
 FORM_FIELDS = 10  # fields a login/logout form may carry
+# Seconds shutdown waits for the sign-in limits' final save (a stalled disk
+# can't hold it longer; inside compose.yaml's stop_grace_period).
+SAVE_WAIT = 3.0
+
+
+class ConsoleLog(ReportLog):
+    """The console's own warnings (sessions, sign-in limits) on stderr,
+    bounded like the report-mode log: one line per event kind and key per
+    10 minutes, through a writer thread that never blocks the caller. Lines
+    are fixed texts and exception type names: never a session id, cookie,
+    username or path."""
+
+    def _event_line(self, kind: str, key: str, message: str) -> str:
+        return f"controllerd: {kind}: {message}"
+
+    def _summary_line(self, count: int, when: str) -> str:
+        return f"controllerd: {count} more session or sign-in limit warning(s) not logged{when}"
+
+
+class LimitSaver:
+    """Saves the sign-in limits (auth.save_limits) from one daemon thread:
+    every auth.SAVE_EVERY seconds when they changed or unlock requests
+    wait in the file, and once more when stopped. Never on the event loop;
+    a failed save is logged and retried at the next look."""
+
+    def __init__(self, store: Store, limits: LoginLimiter, log: ConsoleLog, every: float = auth.SAVE_EVERY) -> None:
+        self.store, self.limits, self.log, self.every = store, limits, log, every
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        thread = threading.Thread(target=self._run, name="limits-saver", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: the limits stay in memory only
+            self.log.event("sign-in limits", "thread", "couldn't start the saver thread; counts won't be saved")
+            return
+        self._thread = thread
+
+    def _run(self) -> None:
+        procs.block_stop_signals()  # stops go to the main thread
+        while not self._stop.wait(self.every):
+            self.save()
+        self.save()  # the final save, once stopped
+
+    def save(self) -> bool:
+        try:
+            return auth.save_limits(self.store, self.limits)
+        except Exception as exc:  # noqa: BLE001 - kept in memory, tried again next time
+            self.log.event("sign-in limits", "save", f"couldn't save the sign-in counts ({type(exc).__name__}); "
+                                                     "they stay counted in memory")
+            return False
+
+    def stop(self, timeout: float = SAVE_WAIT) -> bool:
+        """Stop the thread after its final save, waiting at most timeout
+        seconds (blocks: call it off the event loop). False if it is still
+        saving then (a stalled disk; the daemon thread is left behind)."""
+        self._stop.set()
+        thread = self._thread
+        if thread is None:
+            return True
+        thread.join(timeout)
+        return not thread.is_alive()
+
+
+def read_limits(store: Store, log: ConsoleLog):
+    """login_limits.json as saved (create_app, before the server listens);
+    None, with one log line, when it is missing, malformed or unreadable:
+    the console then starts with empty counts."""
+    try:
+        doc = store.read(auth.LIMITS_FILE, None)
+    except Exception as exc:  # noqa: BLE001 - never stops the console starting
+        log.event("sign-in limits", "load", f"couldn't read {auth.LIMITS_FILE} ({type(exc).__name__}); "
+                                            "starting with no counted attempts")
+        return None
+    if doc is None:
+        # Missing, or not JSON (Store.read reads that as missing).
+        log.event("sign-in limits", "load", f"no usable {auth.LIMITS_FILE}; starting with no counted attempts")
+    elif not isinstance(doc, dict):
+        log.event("sign-in limits", "load", f"{auth.LIMITS_FILE} is malformed; starting with no counted attempts")
+        return None
+    return doc
 
 __all__ = ["CSP", "create_app"]
 
@@ -100,11 +182,22 @@ def clocktime(ts: Optional[float]) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
 
 
+def duration(seconds: int) -> str:
+    """A setting's length of time in words: '12 hours', '7 days', '90 minutes'."""
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size and seconds % size == 0:
+            n = seconds // size
+            return f"{n} {unit}{'s' if n != 1 else ''}"
+    if seconds >= 60:
+        return f"{seconds // 60} minutes"
+    return f"{seconds} seconds"
+
+
 class Console:
     """Everything the routes share."""
 
     def __init__(self, settings: Settings, ops_factory=None, proxy_trust: Optional[ProxyTrust] = None,
-                 store: Optional[Store] = None) -> None:
+                 store: Optional[Store] = None, log: Optional[ConsoleLog] = None) -> None:
         self.settings = settings
         # Who a login comes from (CONTROLLERD_TRUSTED_PROXIES): the raw peer,
         # or the X-Real-IP of a trusted proxy.
@@ -119,6 +212,14 @@ class Console:
         self.limits = LoginLimiter(ipv6_prefix=settings.login_ipv6_prefix)
         self.ip_limiter = self.limits.clients
         self.user_limiter = self.limits.users
+        # Warnings about sessions and the limits' file (bounded, non-blocking).
+        self.log = log if log is not None else ConsoleLog()
+        # Saved every few seconds by its own thread (started in the lifespan).
+        self.saver = LimitSaver(self.store, self.limits, self.log)
+        # Server-side session records (sessions.json) and the throttle of
+        # their last-activity writes.
+        self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle())
+        self.seen = sessions.SeenThrottle()
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
@@ -150,6 +251,61 @@ class Console:
                 os.write(self._wake_w, b"x")
             except OSError:
                 pass
+
+    # -- sessions (blocking: call off the event loop) ----------------------------
+    def verify(self, user, sid, cookie_fp) -> Optional[tuple]:
+        """(record key, record) when a cookie's user, session id and password
+        fingerprint are a live session: the user's password is still the one
+        signed in with, and the session's record exists for this user and
+        fingerprint, inside its absolute lifetime and idle timeout. None
+        otherwise (a lapsed record is deleted). A sessions.json that can't
+        be read signs out (logged), never fails the request."""
+        if not isinstance(user, str) or not user or not isinstance(sid, str) or not sid:
+            return None
+        if not isinstance(cookie_fp, str) or not cookie_fp:
+            return None
+        fp = self.users.fingerprint(user)
+        if fp is None or not sessions.same(fp, cookie_fp):
+            return None
+        try:
+            state, key, rec = self.sessions.validate(sid, user, cookie_fp)
+        except Exception as exc:  # noqa: BLE001 - a bad file signs out, never a 500
+            self.log.event("sessions", "read", f"couldn't read {sessions.FILE} ({type(exc).__name__}); "
+                                               "treating the session as signed out")
+            return None
+        if state == sessions.EXPIRED:
+            try:
+                self.sessions.delete_expired(key)
+            except Exception as exc:  # noqa: BLE001 - signed out anyway
+                self.log.event("sessions", "prune", f"couldn't delete a lapsed session ({type(exc).__name__})")
+            self.seen.forget(key)
+            return None
+        if state != sessions.OK:
+            return None
+        return key, rec
+
+    def active(self, key: str, rec: dict) -> None:
+        """A page load or an action: the session's last activity, written at
+        most once per sessions.SEEN_EVERY seconds. A failed write keeps the
+        session signed in (logged); it lapses only by its own times."""
+        now = int(time.time())
+        if not self.seen.due(key, int(rec["seen"]), now):
+            return
+        try:
+            self.sessions.touch(key, now)
+        except Exception as exc:  # noqa: BLE001 - activity is best effort
+            self.log.event("sessions", "seen", f"couldn't record session activity ({type(exc).__name__}); "
+                                               "still signed in")
+
+    def session_rows(self, user: str, current: Optional[str]) -> Optional[list]:
+        """user's live sessions for the Settings page; None if unreadable."""
+        try:
+            found = self.sessions.for_user(user)
+        except Exception as exc:  # noqa: BLE001 - the page still renders
+            self.log.event("sessions", "read", f"couldn't read {sessions.FILE} ({type(exc).__name__})")
+            return None
+        return [{"key": key, "created": rec["created"], "seen": rec["seen"], "ip": rec["ip"], "ua": rec["ua"],
+                 "current": key == current} for key, rec in found]
 
     # -- jobs ----------------------------------------------------------------
     def _refresh_after(self, ctx: JobContext, ops: Ops, paths) -> None:
@@ -408,7 +564,7 @@ def create_cold_app(settings: Settings, checker: readiness.Checker,
     app.state.report_log = report
     app.add_middleware(readiness.ColdGate)
     app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report, ready=lambda: False)
-    app.add_middleware(SecurityHeaders)
+    app.add_middleware(SecurityHeaders, hsts=settings.hsts())
     return app
 
 
@@ -432,8 +588,19 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         opened = readiness.open_storage(settings, readiness.check_storage(settings, token), token)
     settings.apply_saved()  # the Settings page's values (from_env applied them already)
     if cancel is not None:
-        cancel.check()  # a stop during that read: no console (its JobManager writes jobs.json)
-    console = Console(settings, ops_factory, proxy_trust, store=opened.store)
+        cancel.check()  # a stop during that read: no read of the limits either
+    # The sign-in limits as last saved (read only; applied below, in memory).
+    log = ConsoleLog()
+    saved_limits = read_limits(opened.store, log)
+    if cancel is not None:
+        cancel.check()  # a stop during those reads: no console (its JobManager writes jobs.json)
+    console = Console(settings, ops_factory, proxy_trust, store=opened.store, log=log)
+    if saved_limits is not None:
+        try:
+            auth.load_limits(console.limits, saved_limits, time.time())
+        except Exception as exc:  # noqa: BLE001 - never stops the console starting (saved_* skip bad parts)
+            log.event("sign-in limits", "load", f"couldn't use {auth.LIMITS_FILE} ({type(exc).__name__}); "
+                                                "starting with no counted attempts")
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
@@ -456,13 +623,18 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     async def lifespan(_app: FastAPI):
         console.proxy.open()
         console.hash_gate.open()
+        console.saver.start()
         if start_scheduler and settings.check_interval > 0:
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
+        # The limits' final save, off the event loop and bounded (SAVE_WAIT):
+        # a stalled disk leaves the daemon thread behind, not the shutdown.
+        await asyncio.to_thread(console.saver.stop)
         # Off the event loop: the flushes wait (bounded) for a slow stderr.
         await asyncio.to_thread(report.flush)
         await asyncio.to_thread(console.proxy.log.flush)
+        await asyncio.to_thread(console.log.flush)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console
@@ -479,18 +651,37 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     # Added last = outermost: Host/Origin/body checks run before the session
     # is decoded, and every response (refusals too) gets the security headers.
     app.add_middleware(BrowserBoundary, settings=settings, gate=gate, report=report)
-    app.add_middleware(SecurityHeaders)
+    app.add_middleware(SecurityHeaders, hsts=settings.hsts())
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
 
     # -- auth helpers ----------------------------------------------------------
+    def is_activity(request: Request) -> bool:
+        """What counts as using the console (refreshes a session's last
+        activity): page loads and actions. Background polls (/partials/,
+        job status and logs), the log stream and static files don't, so a
+        forgotten open tab still times out."""
+        path, method = request.url.path, request.method
+        return (method == "GET" and path in ("/", "/settings")) or (method == "POST" and path.startswith("/api/"))
+
     def current_user(request: Request) -> Optional[str]:
+        """The signed-in user, or None (and the session cleared). Blocking
+        (users.json, sessions.json): call it off the event loop. Called
+        again where an action starts, after its body was read, so a session
+        revoked, lapsed or signed out by a password change meanwhile stops
+        the action."""
         user = request.session.get("u")
         if not user:
             return None
-        fp = console.users.fingerprint(user)
-        if fp is None or not hmac.compare_digest(fp, request.session.get("fp", "")):
+        found = console.verify(user, request.session.get("sid"), request.session.get("fp"))
+        if found is None:
+            # No sid (a cookie from before server-side sessions), no record
+            # (signed out, revoked), lapsed, or another password now.
             request.session.clear()
             return None
+        key, rec = found
+        request.state.session_key, request.state.session_record = key, rec
+        if is_activity(request):
+            console.active(key, rec)
         if not isinstance(request.session.get("t"), int):
             request.session["t"] = int(time.time())  # older session: re-signed with this response
         return user
@@ -592,7 +783,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return await asyncio.to_thread(login_page, request, "Wrong username or password.", 401, shown,
                                            configured)
         console.limits.succeeded(held)
-        return signed_in(request, username, fingerprint)
+        return await signed_in(request, username, fingerprint, who.client)
 
     async def too_many(request: Request, wait: float, username: str = ""):
         """429 for a client or username over its limit, with Retry-After."""
@@ -618,15 +809,31 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         fingerprint = console.users.authenticate(username, password)
         return fingerprint, (True if fingerprint else console.users.configured())
 
-    def signed_in(request: Request, username: str, fingerprint: str):
+    async def signed_in(request: Request, username: str, fingerprint: str, client: str):
+        """The session's record first (sessions.json, off the event loop),
+        then the cookie. A record that can't be written fails the sign-in
+        (503) with no signed-in cookie. The limiter already counted the
+        password check as the success it was (its keys cleared)."""
         request.session.clear()
+        try:
+            sid = await asyncio.to_thread(console.sessions.create, username, fingerprint, client,
+                                          request.headers.get("user-agent", ""))
+        except Exception as exc:  # noqa: BLE001 - storage: never a half sign-in
+            console.log.event("sessions", "create", f"couldn't record a sign-in ({type(exc).__name__}); refused it")
+            return await asyncio.to_thread(
+                login_page, request, "The password was right, but the server couldn't record the session, so you "
+                "aren't signed in. Try again in a moment.", 503, username[:MAX_USERNAME], True)
+        # The keys the previous image reads (u, fp; csrf, t) stay as they
+        # were; sid names the record (only its hash is stored).
         request.session.update({
             "u": username,
             "fp": fingerprint,
             "csrf": secrets.token_urlsafe(32),
-            # When the cookie was (re)signed: it lapses session_max_age later.
-            # Set wherever the session changes (the cookie is only re-signed then).
+            # When the cookie was (re)signed (the previous image's stream
+            # deadline). The session's lifetime runs from its record's
+            # "created" now, whatever the cookie says.
             "t": int(time.time()),
+            "sid": sid,
         })
         return RedirectResponse("/", status_code=303)
 
@@ -638,7 +845,20 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         form = parse_form(request, await request.body())
         if not tokens_match(form.get("csrf", ""), expected):
             return PlainTextResponse("Invalid CSRF token; reload the page", status_code=403)
+        # The record first (a copied cookie stops working), then the cookie.
+        sid = request.session.get("sid")
+        ended = True
+        if isinstance(sid, str) and sid:
+            try:
+                await asyncio.to_thread(console.sessions.delete_id, sid)
+            except Exception as exc:  # noqa: BLE001 - signed out here anyway
+                ended = False
+                console.log.event("sessions", "delete", f"couldn't delete a session on sign-out ({type(exc).__name__})")
         request.session.clear()
+        if not ended:
+            return await asyncio.to_thread(
+                login_page, request, "You're signed out in this browser, but the server couldn't end the session. "
+                "It ends by itself when it expires.", 503, "", True)
         return RedirectResponse("/login", status_code=303)
 
     def page_context(request: Request, user: str) -> dict:
@@ -706,7 +926,59 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return RedirectResponse("/login", status_code=303)
         return templates.TemplateResponse(request, "settings.html", {
             "user": user, "csrf": request.session.get("csrf", ""), "page": "settings",
-            "s": settings_page.view(settings, console.store)})
+            "s": settings_page.view(settings, console.store),
+            "sessions": console.session_rows(user, getattr(request.state, "session_key", None)),
+            "session_idle": duration(settings.session_idle()), "session_max_age": duration(settings.session_max_age)})
+
+    # -- sessions ----------------------------------------------------------------
+    @app.post("/api/sessions/revoke-all")
+    async def api_revoke_all(request: Request):
+        """Sign out everywhere: every session of the signed-in user, this
+        one included. The answer sends the browser to /login."""
+        user = await require_action(request)
+
+        def act():
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
+            require_csrf(request)
+            try:
+                count = console.sessions.delete_user(user)
+            except Exception as exc:  # noqa: BLE001 - nothing ended: say so
+                console.log.event("sessions", "delete", f"couldn't delete sessions ({type(exc).__name__})")
+                return JSONResponse({"error": f"Couldn't end the sessions: {type(exc).__name__}"}, status_code=500)
+            request.session.clear()
+            return JSONResponse({"ok": True, "revoked": count, "redirect": "/login"})
+
+        return await asyncio.to_thread(act)
+
+    @app.post("/api/sessions/revoke")
+    async def api_revoke(request: Request):
+        """End one of the signed-in user's sessions, by its record key (as
+        the Settings page lists it). Another user's key gets the same 404
+        as an unknown one."""
+        user = await require_action(request)
+        body = await json_body(request)
+
+        def act():
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
+            require_csrf(request)
+            key = body.get("key")
+            if not sessions.is_key(key):
+                return JSONResponse({"error": "No such session"}, status_code=404)
+            try:
+                deleted = console.sessions.delete_for_user(key, user)
+            except Exception as exc:  # noqa: BLE001 - nothing ended: say so
+                console.log.event("sessions", "delete", f"couldn't delete a session ({type(exc).__name__})")
+                return JSONResponse({"error": f"Couldn't end the session: {type(exc).__name__}"}, status_code=500)
+            if not deleted:
+                return JSONResponse({"error": "No such session"}, status_code=404)
+            if key == getattr(request.state, "session_key", None):
+                request.session.clear()  # this one: signed out here too
+                return JSONResponse({"ok": True, "redirect": "/login"})
+            return JSONResponse({"ok": True})
+
+        return await asyncio.to_thread(act)
 
     @app.post("/api/settings")
     async def api_settings(request: Request):
@@ -887,19 +1159,21 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         user = request.session.get("u", "")
         fingerprint = request.session.get("fp", "")
+        sid = request.session.get("sid", "")
+        record = getattr(request.state, "session_record", None) or {}
 
         async def still_signed_in() -> bool:
-            # A password change signs sessions out: open streams included.
-            fp = await asyncio.to_thread(console.users.fingerprint, user)
-            return fp is not None and hmac.compare_digest(fp, fingerprint)
+            # A password change, a sign-out or revoke (the record deleted) and
+            # the idle timeout (the stream doesn't count as activity) end
+            # open streams too.
+            return await asyncio.to_thread(console.verify, user, sid, fingerprint) is not None
 
-        # A stream must not outlive the cookie it was opened with, which
-        # lapses session_max_age after it was last signed (request.session
-        # "t"); the reconnect then has to sign in. (Reading the session
-        # doesn't renew the cookie.)
-        signed = request.session.get("t")
-        signed = signed if isinstance(signed, int) else 0
-        expires = time.monotonic() + (signed + settings.session_max_age - time.time())
+        # A stream must not outlive its session's absolute lifetime, which
+        # runs from the record's sign-in ("created"); the reconnect then has
+        # to sign in.
+        created = record.get("created")
+        created = created if isinstance(created, int) else 0
+        expires = time.monotonic() + (created + settings.session_max_age - time.time())
 
         async def events():
             offset = start_offset

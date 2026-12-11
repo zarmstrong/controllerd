@@ -44,10 +44,13 @@ CSP = (
 
 class SecurityHeaders:
     """CSP and the other security headers on every response (refusals by
-    the boundary included), unless the response set its own."""
+    the boundary included), unless the response set its own. hsts > 0:
+    Strict-Transport-Security max-age=hsts too (CONTROLLERD_HSTS_MAX_AGE;
+    no includeSubDomains or preload)."""
 
-    def __init__(self, app) -> None:
+    def __init__(self, app, hsts: int = 0) -> None:
         self.app = app
+        self.hsts = f"max-age={int(hsts)}" if hsts and hsts > 0 else ""
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http":
@@ -62,6 +65,8 @@ class SecurityHeaders:
                 headers.setdefault("X-Content-Type-Options", "nosniff")
                 headers.setdefault("X-Frame-Options", "DENY")
                 headers.setdefault("Referrer-Policy", "same-origin")
+                if self.hsts:
+                    headers.setdefault("Strict-Transport-Security", self.hsts)
                 if not static:
                     headers.setdefault("Cache-Control", "no-store")
             await send(message)

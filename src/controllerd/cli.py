@@ -409,7 +409,57 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     except ValueError as exc:
         print(f"Not saved: {exc}", file=sys.stderr)
         return 2
+    # The new password already signs the old sessions out (their
+    # fingerprint); their records go too, so the file holds only live ones.
+    from .sessions import Sessions
+
+    try:
+        Sessions(store).delete_user(username)
+    except (OSError, storage.StorageError) as exc:
+        print(f"controllerd: the old session records weren't deleted ({type(exc).__name__}); "
+              "they no longer sign in and expire on their own", file=sys.stderr)
     print(f"Saved. Existing sessions for {username} are signed out.")
+    return 0
+
+
+def cmd_sign_out(settings: Settings, store: Store, args) -> int:
+    """End console sessions server-side: one user's, or everyone's."""
+    from .sessions import Sessions
+
+    found = Sessions(store)
+    try:
+        count = found.delete_all() if args.all else found.delete_user(args.username)
+    except OSError as exc:  # the data directory's own refusals are StorageError (main)
+        print(f"controllerd: couldn't update sessions.json: {type(exc).__name__}: {exc.strerror or exc}",
+              file=sys.stderr)
+        return 1
+    whose = "every user" if args.all else args.username
+    print(f"Signed out {count} session{'s' if count != 1 else ''} of {whose}.")
+    return 0
+
+
+def cmd_unlock(settings: Settings, store: Store, args) -> int:
+    """Ask the console to forget a username's or client's sign-in attempts
+    (or all of them): recorded in login_limits.json, applied by a running
+    console within seconds, or by the next one at its start."""
+    from .auth import SAVE_EVERY, request_unlock, unlock_key
+
+    kind, value = ("all", "") if args.all else ("user", args.username) if args.username is not None \
+        else ("client", args.client)
+    try:
+        key = unlock_key(kind, value, settings.login_ipv6_prefix)
+    except ValueError as exc:
+        print(f"controllerd: can't unlock {kind} {value!r}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        request_unlock(store, kind, key)
+    except OSError as exc:  # the data directory's own refusals are StorageError (main)
+        print(f"controllerd: couldn't record the unlock: {type(exc).__name__}: {exc.strerror or exc}",
+              file=sys.stderr)
+        return 1
+    what = "every username and client" if kind == "all" else key.partition(":")[2]
+    print(f"Unlock recorded for {what}. A running console applies it within about {int(SAVE_EVERY)} seconds; "
+          "a stopped one when it starts.")
     return 0
 
 
@@ -898,6 +948,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp = add("set-password", "Create a console user or change its password", lock=False)
     sp.add_argument("--username")
     sp.set_defaults(fn=cmd_set_password)
+
+    sp = add("sign-out", "End console sessions on the server: one user's, or everyone's", lock=False)
+    who = sp.add_mutually_exclusive_group(required=True)
+    who.add_argument("--username", help="sign out this user's sessions")
+    who.add_argument("--all", action="store_true", help="sign out every session")
+    sp.set_defaults(fn=cmd_sign_out)
+
+    sp = add("unlock", "Clear the sign-in limits for a username, a client address, or everyone", lock=False)
+    who = sp.add_mutually_exclusive_group(required=True)
+    who.add_argument("--username", help="forget this username's failed sign-ins (any case)")
+    who.add_argument("--client", metavar="ADDRESS",
+                     help="forget this client's failed sign-ins (an IP address; IPv6: its CONTROLLERD_LOGIN_IPV6_PREFIX network)")
+    who.add_argument("--all", action="store_true", help="forget every counted sign-in attempt")
+    sp.set_defaults(fn=cmd_unlock)
 
     sp = add("serve", "Run the web console", lock=False)
     sp.add_argument("--host", default="0.0.0.0")

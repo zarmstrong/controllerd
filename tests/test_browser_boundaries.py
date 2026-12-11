@@ -525,7 +525,8 @@ def test_mutating_routes_are_post_only(enforce_app):
     posts = {path for methods, path in routes if methods == ("POST",)}
     gets = {path for methods, path in routes if methods == ("GET",)}
     assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
-                     "/api/summarize", "/api/settings", "/api/settings/models", "/api/jobs/{job_id}/cancel"}
+                     "/api/summarize", "/api/settings", "/api/settings/models", "/api/jobs/{job_id}/cancel",
+                     "/api/sessions/revoke", "/api/sessions/revoke-all"}
     # /readyz: stage 3b's readiness route (every GET is answered by the
     # boundary, Host-exempt like /healthz; other methods get 405 as there).
     assert gets == {"/healthz", "/readyz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}",
@@ -535,8 +536,9 @@ def test_mutating_routes_are_post_only(enforce_app):
 
 # -- request bodies --------------------------------------------------------------------------------
 
-API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings", "/api/settings/models"]
-ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel"]
+API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings", "/api/settings/models",
+                 "/api/sessions/revoke"]
+ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel", "/api/sessions/revoke-all"]
 
 
 @pytest.mark.parametrize("path", ALL_API)
