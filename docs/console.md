@@ -19,8 +19,10 @@ summaries. Every action it offers is also a [CLI](cli.md) command.
 ## Tabs, counts and filters
 
 The tabs split the list into **All**, **Built from source** (git checkouts)
-and **Images** (registry images). Each shows how many services it holds and
-how many need something done.
+and **Images** (registry images). Each shows how many cards it holds and how
+many of them need something done. A card is one repo or one image reference,
+however many services it covers: a checkout that builds two services is one
+card, and so is an image three services run.
 
 Below them:
 
@@ -29,8 +31,14 @@ Below them:
   "Last check" says how old the data on the page is.
 - **Update all on main** pulls and rebuilds every source repo that's on its
   main/master branch and safe to update, one after another. Repos on other
-  branches, ones with uncommitted changes, and registry images are left alone.
-- The four tiles count services that are **ready to update**, have
+  branches and ones with uncommitted changes are left alone, and no registry
+  image is pulled for its own sake (that's each image's **Pull & restart**).
+  A rebuild is a `docker compose up --build` of the repo's services, though,
+  so like any `up` it also starts or recreates the services they depend on
+  (`depends_on`) when those aren't running or their configuration changed,
+  registry-image services such as a database included
+  ([How it works](how-it-works.md#safety-rules)).
+- The four tiles count cards that are **ready to update**, have
   **updates, not on main** (a checkout on a feature branch while main moved),
   **need a look** (diverged, errors) and are **up to date** (including how
   many run an older tag than the newest one published).

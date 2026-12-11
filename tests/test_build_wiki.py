@@ -182,3 +182,24 @@ def test_anchors_must_exist_on_the_wiki_page_too(tmp_path):
     assert any("b.md#page-b: no heading" in e for e in errors)
     assert any("a.md#setup-1: no heading" in e for e in errors)
     assert len(errors) == 2
+
+
+def test_the_console_guide_counts_cards_and_names_the_dependency_effect():
+    """Review r5: the tab counts and tiles count rows (a repo, an image
+    reference), not services (web.page_context); and a source rebuild is an
+    `up --build` without --no-deps, so image-only dependencies may be
+    recreated (ops._check_dependencies allows them)."""
+    import sys
+    sys.path.insert(0, str(REPO / "src"))
+    from controllerd import dockerctl
+    import inspect
+
+    up_build = inspect.getsource(dockerctl.Docker.up_build)
+    assert '"--build"' in up_build and "--no-deps" not in up_build
+    text = " ".join((REPO / "docs" / "console.md").read_text().split())
+    assert "Each shows how many cards it holds" in text and "how many services it holds" not in text
+    assert "The four tiles count cards" in text
+    assert "registry images are left alone" not in text
+    assert "registry-image services such as a database included" in text
+    how = " ".join((REPO / "docs" / "how-it-works.md").read_text().split())
+    assert "Compose may recreate such a dependency" in how

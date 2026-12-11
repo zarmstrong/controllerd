@@ -37,6 +37,14 @@ the same command the repos' `build.sh` scripts use.
 - Compose only pulls, builds or recreates when the live containers carry the
   project, directory and files controllerd is configured for, with a
   defined environment ([Compose target and environment](compose-target.md)).
+- A rebuild is `docker compose up -d --build <services>`, which also builds,
+  starts or recreates what those services depend on (`depends_on`, build
+  `service_contexts`). Before it runs, that dependency tree is checked: the
+  console itself, remote build contexts, other checkouts and services built
+  from files outside the checkout are refused. Services that run a registry
+  image are allowed, so Compose may recreate such a dependency (a database)
+  when its configuration changed, or start it and pull a missing image when
+  it isn't running.
 
 ## How "needs rebuild" is decided
 
