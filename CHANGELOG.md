@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/zarmstrong/controllerd/compare/v0.5.0...v0.6.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* controllerd no longer creates a missing data directory (create it once with `install -d -m 700 data`). In a container, a data directory that isn't on a bind or volume mount, or that can't be checked because Docker doesn't answer, makes CLI commands exit 2 or 75 and keeps the console in a 503 state. A session.key that is empty or shorter than 32 characters is refused instead of used.
+
+### Bug Fixes
+
+* **ai:** send commit message bodies to the summary model ([#32](https://github.com/zarmstrong/controllerd/issues/32)) ([ca7b22e](https://github.com/zarmstrong/controllerd/commit/ca7b22e80d36a04d0e88e57c5cb425f19c9b4d72))
+* check console storage before writing ([#31](https://github.com/zarmstrong/controllerd/issues/31)) ([44ad37e](https://github.com/zarmstrong/controllerd/commit/44ad37e37ac1ee57299e4aaaa54f7fc88a912eb0))
+* **deps:** bump fastapi from 0.165.2 to 0.167.0 ([#36](https://github.com/zarmstrong/controllerd/issues/36)) ([0ab4277](https://github.com/zarmstrong/controllerd/commit/0ab4277bcc80838b1c4275607e45e651f827f98d))
+* **deps:** bump jinja2 from 3.1 to 3.1.6 ([#34](https://github.com/zarmstrong/controllerd/issues/34)) ([5f0f26b](https://github.com/zarmstrong/controllerd/commit/5f0f26bf4975b895ec9a79bb09846d0c2aba9ad2))
+* **deps:** bump uvicorn from 0.55.0 to 0.56.0 ([#37](https://github.com/zarmstrong/controllerd/issues/37)) ([1fca2b2](https://github.com/zarmstrong/controllerd/commit/1fca2b2244530127b3e66aa5aa66461e385dd249))
+
 ## [0.5.0](https://github.com/zarmstrong/controllerd/compare/v0.4.0...v0.5.0) (2026-12-10)
 
 
