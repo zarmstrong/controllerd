@@ -415,7 +415,10 @@ cookie was copied to:
   host; changing a password (`set-password`) deletes that user's records too.
 - An open live log stream rechecks its session every 5 seconds and ends when
   the session is signed out, revoked or idle. It never outlives the
-  session's absolute lifetime.
+  session's absolute lifetime. A browser that stops reading for 10 seconds
+  has its stream ended (it reconnects by itself and is checked again), so a
+  stalled connection can't keep a stream past its session. A line already
+  handed to the connection before a sign-out may still arrive.
 - An action checks the session again after its request body arrives, so a
   sign-out everywhere that lands meanwhile stops it.
 

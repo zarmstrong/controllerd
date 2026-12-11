@@ -153,6 +153,35 @@ class LimitSaver:
 
 
 LIMITS_LOAD_WAIT = 5.0  # seconds the start waits for login_limits.json
+STREAM_SEND_WAIT = 10.0  # seconds one send of the job stream may wait for a client that doesn't read
+
+
+class _SendStalled(Exception):
+    pass
+
+
+class BoundedStream(StreamingResponse):
+    """The job stream's response: a send that waits longer than
+    STREAM_SEND_WAIT (a client that stopped reading: backpressure) ends the
+    stream. The stream's own session checks run only between sends, so
+    without this a stalled send would hold a revoked or lapsed session's
+    stream open; the browser's EventSource reconnects by itself, resumes
+    from its last event and is checked like any request. The connection
+    is closed unfinished (the server logs that once)."""
+
+    async def stream_response(self, send) -> None:
+        async def bounded(message) -> None:
+            try:
+                await asyncio.wait_for(send(message), STREAM_SEND_WAIT)
+            except asyncio.TimeoutError:
+                raise _SendStalled() from None
+
+        try:
+            await super().stream_response(bounded)
+        except _SendStalled:
+            close = getattr(self.body_iterator, "aclose", None)
+            if close is not None:
+                await close()
 
 
 class LimitsRead:
@@ -1361,7 +1390,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                     yield ": keep-alive\n\n"
                 await asyncio.sleep(0.5)
 
-        return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        return BoundedStream(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):

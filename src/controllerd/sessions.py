@@ -110,6 +110,14 @@ def records(doc) -> Dict[str, Record]:
     return out
 
 
+class NoWrite:
+    """A Sessions._update fn's answer when nothing changed: result, with
+    no write (so a failing disk can't turn "nothing to do" into an error)."""
+
+    def __init__(self, result) -> None:
+        self.result = result
+
+
 class Superseded(Exception):
     """A sign-in's password changed before its record was written (its
     check ran against the old one): no record was written."""
@@ -186,8 +194,8 @@ class Sessions:
         def apply(doc):
             recs = records(doc)
             outcome = fn(recs)
-            if outcome is UNCHANGED:
-                result.append(True)
+            if isinstance(outcome, NoWrite):
+                result.append(outcome.result)
                 return UNCHANGED
             result.append(outcome)
             # Returned: a document that wasn't an object is replaced, and
@@ -252,9 +260,9 @@ class Sessions:
         def fn(recs):
             rec = recs.get(key)
             if rec is None:
-                return False
+                return NoWrite(False)  # gone (signed out meanwhile): nothing to write
             if int(rec["seen"]) >= at:
-                return UNCHANGED  # recorded already (a request of the same second): no write
+                return NoWrite(True)  # recorded already (a request of the same second): no write
             rec["seen"] = at
             return True
 
@@ -276,7 +284,7 @@ class Sessions:
         def fn(recs):
             rec = recs.get(key)
             if rec is None or not self.expired(rec, now):
-                return False
+                return NoWrite(False)
             del recs[key]
             return True
 
@@ -291,7 +299,7 @@ class Sessions:
         def fn(recs):
             rec = recs.get(key)
             if rec is None or rec["u"] != user:
-                return False
+                return NoWrite(False)
             del recs[key]
             return True
 

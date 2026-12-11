@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-13 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-14 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -666,3 +666,65 @@ def test_activity_landing_before_the_locked_expiry_check_keeps_the_session(setti
     clock.advance(300)  # this request read the record as lapsed
     assert c.get("/", follow_redirects=False).status_code == 200
     monkeypatch.undo()
+
+
+# r14#1: a client that stopped reading blocked the stream's send, and the
+# stream's session checks (between sends) stopped with it: a revoked or
+# lapsed session's stream stayed open.
+def test_a_client_that_stops_reading_ends_the_stream(settings, monkeypatch):
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    monkeypatch.setattr(web, "STREAM_SEND_WAIT", 0.5, raising=False)
+    c = sign_in(app)
+    console = app.state.console
+    done = threading.Event()
+    job = console.jobs.submit("check", "Long", "zach", lambda ctx: done.wait(20) and "done")
+    cookie = c.cookies.get("controllerd_session")
+    path = f"/api/jobs/{job.id}/stream"
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+             "method": "GET", "scheme": "http", "path": path, "raw_path": path.encode(), "root_path": "",
+             "query_string": b"", "headers": [(b"host", b"testserver"), (b"cookie", f"controllerd_session={cookie}".encode())],
+             "client": ("testclient", 50000), "server": ("testserver", 80)}
+
+    async def receive():
+        await asyncio.sleep(3600)  # the client never disconnects, never reads
+        return {"type": "http.disconnect"}
+
+    started = []
+
+    async def send(message):
+        started.append(message["type"])
+        if message["type"] == "http.response.body" and message.get("body"):
+            await asyncio.Event().wait()  # backpressure: this send never completes
+
+    async def run():
+        await asyncio.wait_for(app(scope, receive, send), 10)
+
+    try:
+        t0 = time.monotonic()
+        asyncio.run(run())
+        took = time.monotonic() - t0
+    finally:
+        done.set()
+    assert "http.response.start" in started
+    assert took < 5
+
+
+# r14#2: an activity write that found the record gone still rewrote the
+# file; when that needless write failed, the request went on as signed in.
+def test_a_revoked_session_stays_refused_when_the_needless_write_would_fail(settings, monkeypatch):
+    from controllerd import sessions as sessions_mod
+
+    store = Store(settings.data_dir)
+    s = sessions_mod.Sessions(store)
+    sid = s.create("zach", "fp", "192.0.2.1", "UA")
+    key = sessions_mod.key_of(sid)
+    s.delete(key)  # revoked
+
+    def no_space(self, name, data):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Store, "_write", no_space)
+    assert s.touch(key, s.now() + 5) is False  # gone, said so, nothing written
+    assert s.delete_expired(key) is False and s.delete_for_user(key, "zach") is False
