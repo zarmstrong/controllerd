@@ -60,7 +60,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   core.hooksPath set refused before any query, inherited GIT_* variables
   dropped or, unless they only steer tracing/prompts/pagers/ssh/http,
   refused; a copy of tools/owner-audit.py's guard and allowlist, kept in
-  sync by hand; nothing saved)
+  sync by hand; no check result saved, though a console job is still
+  recorded in the job history with its log)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

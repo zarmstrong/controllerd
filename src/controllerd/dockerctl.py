@@ -468,8 +468,9 @@ class Docker:
 
         daemon: the daemon ID; project: `config --format json`'s name (as
         the target checks read it); environment: `config --environment`
-        (binding.py keeps only the four file-selection controls from it,
-        never another value); service_env_files: see service_env_files();
+        (binding.py only looks at which of the four file-selection controls
+        it names, never at a value: its lines are unescaped, so a multi-line
+        value can look like a control; binding.SELECTION_CONTROLS); service_env_files: see service_env_files();
         containers: `docker inspect` items of the project's Compose-managed
         containers (composeenv._managed: config-hash label, no one-offs),
         running or not; remote: why docker may reach a daemon that isn't
@@ -493,7 +494,10 @@ class Docker:
     def compose_env(self) -> dict:
         """The environment compose interpolates with, as compose itself reports
         it (`config --environment`): its env files (.env, COMPOSE_ENV_FILES,
-        or none with COMPOSE_DISABLE_ENV_FILE) under the process environment."""
+        or none with COMPOSE_DISABLE_ENV_FILE) under the process environment.
+        Compose prints each K=V unescaped, so a value with a newline in it
+        can yield a line that reads as another name: what selects Compose's
+        files is never taken from here (binding.SELECTION_CONTROLS)."""
         res = self._compose("config", "--environment")
         if res.returncode != 0:
             raise DockerError(compose_failure("docker compose config --environment", res.stderr))

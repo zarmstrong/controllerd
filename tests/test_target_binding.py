@@ -236,6 +236,10 @@ def test_compose_file_and_its_separator(unadopted, monkeypatch):
     (compose / "extra").mkdir()
     (compose / "extra" / "o.yml").write_text("services: {}\n")
     monkeypatch.setenv("COMPOSE_DISABLE_ENV_FILE", "1")
+    # (Review round 4: every control comes from the environment controllerd
+    # hands Compose; Compose's report only tells whether one is set.)
+    monkeypatch.setenv("COMPOSE_FILE", "docker-compose.yml;extra/o.yml")
+    monkeypatch.setenv("COMPOSE_PATH_SEPARATOR", ";")
     env = {"COMPOSE_FILE": "docker-compose.yml;extra/o.yml", "COMPOSE_PATH_SEPARATOR": ";",
            "COMPOSE_DISABLE_ENV_FILE": "1", "OTHER": SECRET}
     inputs = binding.compute_inputs(unadopted, {**FakeDocker({}).binding_facts(), "environment": env})
@@ -255,7 +259,7 @@ def _real_docker(settings, monkeypatch, **daemon_kw):
 
 def test_binding_facts_through_the_compose_policy(unadopted, monkeypatch):
     compose = Path(unadopted.compose_dir)
-    docker, daemon = _real_docker(unadopted, monkeypatch, environment=f"SECRET_TOKEN={SECRET}\nCOMPOSE_ENV_FILES=x.env\n",
+    docker, daemon = _real_docker(unadopted, monkeypatch, environment=f"SECRET_TOKEN={SECRET}\nOTHER=x.env\n",
                                   services={"app": {"image": "x/app:1", "env_file": [{"path": "/srv/app.env"}]},
                                             "db": {"image": "y", "env_file": "/srv/db.env"}},
                                   containers=[container("stack-app-1", "app", working_dir=compose,
@@ -272,6 +276,9 @@ def test_binding_facts_through_the_compose_policy(unadopted, monkeypatch):
     inputs = binding.compute_inputs(unadopted, facts)
     assert [e["path"] for e in inputs["closure"]["service_env_files"]] == ["/srv/app.env", "/srv/db.env"]
     assert SECRET not in json.dumps(inputs) and SECRET not in json.dumps(binding.evidence(facts))
+    # A selection control only Compose reports (an env file's): can't be verified (review round 4).
+    with pytest.raises(binding.BindingError, match="COMPOSE_ENV_FILES comes from an env file"):
+        binding.compute_inputs(unadopted, {**facts, "environment": {**facts["environment"], "COMPOSE_ENV_FILES": "x"}})
     daemon.daemon_id = ""
     with pytest.raises(DockerError, match="no daemon ID"):
         docker.binding_facts()

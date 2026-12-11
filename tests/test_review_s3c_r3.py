@@ -289,17 +289,17 @@ def test_r3_b_read_only_messages_say_what_is_true(cli_compose, monkeypatch, caps
     """Old: "nothing was fetched or saved" (Compose and Docker are read)."""
     Target(monkeypatch)
     code, _out, err = run_cli(capsys, "check")
-    assert code == 0 and "no git fetch ran and nothing was saved" in err
+    assert code == 0 and "no git fetch ran and no check results were saved" in err
     assert "nothing was fetched" not in err
     Path(pristine_settings.compose_dir).mkdir()
     (Path(pristine_settings.compose_dir) / "docker-compose.yml").write_text("services: {}\n")
     lines = []
     Ops(pristine_settings, Store(pristine_settings.data_dir), lines.append, docker=FakeDocker({})).check()
     read_only = [line for line in lines if line.startswith("Read-only check:")]
-    assert read_only and "No git fetch runs and nothing is saved" in read_only[0]
+    assert read_only and "No git fetch runs and no check results are saved" in read_only[0]
     assert "Nothing is fetched" not in read_only[0]
     banner = (Path(engine.__file__).parent / "templates" / "_summary.html").read_text()
-    assert "Checks run without a git fetch and save nothing" in banner and "without fetching" not in banner
+    assert "Checks run without a git fetch and save no check results" in banner and "without fetching" not in banner
 
 
 # -- C: nothing written when the binding refused, or the run was read-only -------------------------

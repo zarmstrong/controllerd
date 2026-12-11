@@ -353,21 +353,22 @@ def test_r1_6_compose_env_files_come_from_the_handed_environment_and_the_compose
 def test_r1_6_compose_env_files_reported_by_compose_only_are_not_used(compose):
     """Old: a COMPOSE_ENV_FILES only `config --environment` reported (from a
     .env file: compose reads the flag's default from its process
-    environment) replaced the default .env."""
+    environment) replaced the default .env. Since review round 4 such a
+    control can't be verified at all (it is never used either way)."""
     c = Path(compose.compose_dir)
     write(c / "docker-compose.yml")
     write(c / "x.env")
-    inputs = binding.compute_inputs(compose, facts(COMPOSE_ENV_FILES="x.env"))
-    assert inputs["closure"]["env_files"] == [{"path": real(c / ".env"), "kind": "missing", "default": True}]
-    assert "COMPOSE_ENV_FILES" not in inputs["file_selection"]["controls"]
+    with pytest.raises(binding.BindingError, match="COMPOSE_ENV_FILES comes from an env file"):
+        binding.compute_inputs(compose, facts(COMPOSE_ENV_FILES="x.env"))
 
 
-def test_r1_6_the_default_env_files_of_both_passes(compose, tmp_path):
+def test_r1_6_the_default_env_files_of_both_passes(compose, tmp_path, monkeypatch):
     """Old: only the first file's directory's .env; Compose also reads the
     compose directory's (its first WithEnvFiles pass, before COMPOSE_FILE
     is applied)."""
     c = Path(compose.compose_dir)
     write(c / "other" / "x.yml")
+    monkeypatch.setenv("COMPOSE_FILE", "other/x.yml")  # handed to Compose (review round 4)
     inputs = binding.compute_inputs(compose, facts(COMPOSE_FILE="other/x.yml"))
     assert inputs["file_selection"]["files"] == [{"path": real(c / "other" / "x.yml"), "kind": "file"}]
     assert [e["path"] for e in inputs["closure"]["env_files"]] == [real(c / ".env"), real(c / "other" / ".env")]
@@ -397,7 +398,7 @@ def test_r1_6_compose_disable_env_file_from_an_env_file_cant_be_verified(compose
     """Old: COMPOSE_DISABLE_ENV_FILE=1 reported by `config --environment`
     (from the .env itself) was taken as disabling the .env."""
     write(Path(compose.compose_dir) / "docker-compose.yml")
-    with pytest.raises(binding.BindingError, match="set in an env file"):
+    with pytest.raises(binding.BindingError, match="COMPOSE_DISABLE_ENV_FILE comes from an env file"):
         binding.compute_inputs(compose, facts(COMPOSE_DISABLE_ENV_FILE="1"))
 
 
@@ -428,13 +429,15 @@ def test_r1_7_an_override_file_without_a_primary_isnt_selected(compose):
         binding.compute_inputs(compose, facts())
 
 
-def test_r1_7_compose_file_entries_resolve_against_the_compose_dir_and_must_exist(compose):
+def test_r1_7_compose_file_entries_resolve_against_the_compose_dir_and_must_exist(compose, monkeypatch):
     """Old: a missing COMPOSE_FILE entry was recorded (Compose refuses it)."""
     c = Path(compose.compose_dir)
     write(c / "a.yml")
     write(c / "sub" / "b.yml")
+    monkeypatch.setenv("COMPOSE_FILE", "a.yml" + os.pathsep + "sub/b.yml")  # handed to Compose (review round 4)
     inputs = binding.compute_inputs(compose, facts(COMPOSE_FILE="a.yml" + os.pathsep + "sub/b.yml"))
     assert [e["path"] for e in inputs["file_selection"]["files"]] == [real(c / "a.yml"), real(c / "sub" / "b.yml")]
+    monkeypatch.setenv("COMPOSE_FILE", "a.yml" + os.pathsep + "missing.yml")
     with pytest.raises(binding.BindingError, match="Compose refuses it"):
         binding.compute_inputs(compose, facts(COMPOSE_FILE="a.yml" + os.pathsep + "missing.yml"))
 

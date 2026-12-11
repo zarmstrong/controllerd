@@ -947,10 +947,21 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   `compose.override.yml`, `compose.override.yaml`,
   `docker-compose.override.yml`, `docker-compose.override.yaml` there (an
   override file alone selects nothing). The four selection controls
-  (`COMPOSE_FILE` and `COMPOSE_PATH_SEPARATOR` as Compose reports them,
-  `.env` included; `COMPOSE_ENV_FILES` and `COMPOSE_DISABLE_ENV_FILE` from
-  the environment controllerd hands Compose, which is where Compose reads
-  those two) are stored; nothing else from the environment is. controllerd
+  (`COMPOSE_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_ENV_FILES`,
+  `COMPOSE_DISABLE_ENV_FILE`) are taken only from the environment
+  controllerd hands Compose (the configured mode's: Compose's process
+  environment wins over its `.env` files) and stored; nothing else from the
+  environment is. `docker compose config --environment` is only used to see
+  whether one is set elsewhere: it prints each variable as an unescaped
+  `NAME=value` line, so a value with a line break can print a line that
+  looks like `COMPOSE_FILE=...`. A control it reports that controllerd's
+  environment doesn't set (one in a `.env` file, or such a line) can't be
+  verified: "<NAME> comes from an env file (or a multi-line value looks
+  like it)...; set it in controllerd's environment (inherit mode, or a
+  pass-through name) or use `CONTROLLERD_COMPOSE_FILES`" (for
+  `COMPOSE_ENV_FILES` and `COMPOSE_DISABLE_ENV_FILE`: "... or remove it";
+  with `CONTROLLERD_COMPOSE_FILES` set, `COMPOSE_FILE` and
+  `COMPOSE_PATH_SEPARATOR` are unused and not checked). controllerd
   doesn't search parent directories as Compose does: with no default-named
   file in the compose directory, adopt refuses and asks for
   `CONTROLLERD_COMPOSE_FILES`;
@@ -973,7 +984,7 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   `CONTROLLERD_COMPOSE_FILES`), none when `COMPOSE_DISABLE_ENV_FILE` is
   true (`1`, `t`, `true`...; a value Go's `strconv.ParseBool` rejects, or
   one set in a `.env` file rather than controllerd's environment, can't be
-  verified). And the services' `env_file` paths (`docker compose config
+  verified, as above). And the services' `env_file` paths (`docker compose config
   --no-env-resolution`; left out with a Compose that lacks the flag).
   Paths, and whether each exists and is a file or a directory: never
   contents.
@@ -1012,20 +1023,28 @@ include list, or the env-file set (say, a `.env` created in the project
 directory). `controllerd adopt --show` lists the differences.
 
 **Checked again before Compose acts.** The comparison runs first in every
-check and action, before any git change, and once more, read fresh, right
-before an action's Compose commands: before the `docker compose up
---build` (and the no-cache `build` before it) of a build, update or switch,
-before the `docker compose pull` of a pull, and before the self-update
-hand-off (also when it is deferred to the end of an update all). An
-update's or switch's merge can change the selection (an `include:` entry
-or override file added, `COMPOSE_FILE` changed in a tracked file); then
-that step refuses, naming the differences: the git change was already
-applied and stays, but nothing was built or started, no build record
-changes, and the job (or the CLI) reports a failure as for any failed
-build. Review it with `controllerd adopt --show`, adopt it, then build.
-This costs one more read of the target (about 5 s: `docker info`, the
-compose config reads, the files) per action that reaches Compose, one more
-for a self-update hand-off.
+check and action, before any git change, and again, read fresh, right
+before each of an action's Compose steps: before the no-cache `build` (for
+services with build secrets) and again before the `docker compose up
+--build` that follows it, or before that `up --build` alone, of a build,
+update or switch; before the `docker compose pull` of a pull and again
+before the `docker compose up --no-deps` that follows it; and before the
+self-update hand-off, both before its environment probe container and
+after it, right before the helper's log is created and the helper started
+(also when it is deferred to the end of an update all). An update's or
+switch's merge, or anything during a long pull or build, can change the
+selection (an `include:` entry or override file added, `COMPOSE_FILE`
+changed in a tracked file); then that step refuses, naming the
+differences: the git change was already applied and stays (so do images
+already pulled or built without the cache), but no container was
+recreated, no build record changes, and the job (or the CLI) reports a
+failure as for any failed build. From then on the run is read-only, as if
+its first check had found the mismatch: an update all's remaining repos
+are refused before any fetch or merge (a deferred self-update too), no
+after-action refresh saves the snapshot, and the console's banner shows
+the mismatch once the job ends. Review it with `controllerd adopt --show`,
+adopt it, then build. Each recheck costs one more read of the target
+(about 5 s: `docker info`, the compose config reads, the files).
 
 **Adopting.**
 
@@ -1081,8 +1100,10 @@ as `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_COUNT`, `GIT_ATTR_*`, unknown
 ones; `GIT_CONFIG_NOSYSTEM` excepted) makes every repo an error naming it
 (never its value): unset it. No assumed build records, no snapshot, no
 image or changelog cache, no Discord notice or `notified.json` write, no AI
-summaries, no binding written: nothing in the data directory changes (a
-refused action writes nothing either). The CLI prints the result and says why on stderr (exit 0); the
+summaries, no binding written: no check result is saved (a refused action
+changes nothing either). A console check or refused action is still a job:
+it is recorded in the job history (`jobs.json`) with its log under `logs/`,
+as every console job is. The CLI prints the result and says why on stderr (exit 0); the
 console keeps it in memory and shows it under a banner naming the state and
 `controllerd adopt --show`; its rows' buttons answer with the refusal the
 action would give. The console has no adopt button: adoption is a

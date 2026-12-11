@@ -209,10 +209,12 @@ class Ops:
 
     @property
     def binding_refused(self) -> bool:
-        """Whether target_gate ran and didn't match: this Ops' checks ran
-        read-only and its actions were refused before any step, so it did
-        nothing and resolved nothing (no after-action refresh or notify
-        write). False when the gate hasn't run."""
+        """Whether target_gate ran and didn't match, or a recheck_binding
+        found the target changed since: this Ops' checks run read-only and
+        its actions are refused, and it writes nothing more (no after-action
+        refresh or notify write; after a recheck refusal, the steps taken
+        before it stand, as the refusal names them). False when the gate
+        hasn't run."""
         return self.binding_verdict is not None and not self.binding_verdict.matched
 
     def recheck_binding(self, step: str, then: str = "build") -> None:
@@ -224,16 +226,27 @@ class Ops:
         COMPOSE_FILE in a tracked file) after the gate passed. Not matched:
         a TargetRefusal naming the differences, before compose or the helper
         runs (step: what is refused, as "building"; then: what to run once
-        adopted). One more target read (a few seconds) per call."""
+        adopted). One more target read (a few seconds) per call.
+
+        The fresh verdict then replaces target_gate's for the rest of this
+        Ops (review round 4): every later gate refuses (update all's next
+        repos: no fetch or merge), checks run read-only, binding_refused
+        holds (no after-action refresh or notify write), and the console's
+        banner follows it (web.Console._note_target after the job)."""
         self.cancel.check()
         verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=False)
         if verdict.matched:
             return
-        moved = any(kind == GIT for kind, _ in self._done)
+        self.binding_verdict = verdict
+        kinds = {kind for kind, _ in self._done}
+        kept = (["this action's git change was already applied and stays"] if GIT in kinds else []) + [
+            f"{what} stay" for kind, what in ((PULL, "the images pulled"), (BUILD, "the images built without the cache"))
+            if kind in kinds]
+        composed = bool(kinds & {PULL, BUILD})
         raise self._refusal(
             f"not {step}: checked again right before it, {verdict.describe()}; "
-            + ("this action's git change was already applied and stays, but nothing was built or started"
-               if moved else "nothing was built or started")
+            + (f"{'; '.join(kept)}, but " if kept else "")
+            + ("no container was recreated" if composed else "nothing was built or started")
             + f". Run `controllerd adopt --show` to review the selection, adopt it (`controllerd adopt "
               f"--confirm <digest>`), then {then}")
 
@@ -485,13 +498,16 @@ class Ops:
         """Check every repo (and image); saved as the dashboard's snapshot.
         While the target isn't adopted or doesn't match its binding
         (target_gate), read-only: no git fetch, git with
-        GIT_OPTIONAL_LOCKS=0, no assumed build record, nothing saved (the
-        snapshot is only returned)."""
+        GIT_OPTIONAL_LOCKS=0, no check result saved (no snapshot, assumed
+        build record, cache or notice: the snapshot is only returned). A
+        console job is still recorded in its job history, with its log, as
+        every job is."""
         verdict = self.target_gate(action=False)
         read_only = not verdict.matched
         if read_only:
             fetch = False
-            self.log(f"Read-only check: {verdict.describe()}. No git fetch runs and nothing is saved; "
+            self.log(f"Read-only check: {verdict.describe()}. No git fetch runs and no check results are saved "
+                     "(a console job is still recorded in the job history, with this log); "
                      f"{binding.SHOW_HINT} to review and adopt it.")
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
@@ -653,6 +669,9 @@ class Ops:
                   for n in names}
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
+        # And the binding, fresh: the selection may have changed during the
+        # pull (stage 3c, review round 4).
+        self.recheck_binding("recreating the pulled services", then="pull again")
         code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
             names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
             command="docker compose up --no-deps")
@@ -763,7 +782,7 @@ class Ops:
         from . import notify
 
         if self.read_only:
-            return  # unadopted (target_gate): nothing is saved, and no action ran
+            return  # not matched (target_gate, or a recheck since): no check result is saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1095,6 +1114,10 @@ class Ops:
                 if with_secrets:
                     code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
                         with_secrets, self.log, cancel=self.cancel))
+                    if code == 0:
+                        # The binding again, fresh, after the no-cache build
+                        # (it can take minutes): before `up` (review round 4).
+                        self.recheck_binding("building")
                 if code == 0:
                     code = self._compose_action(
                         UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
@@ -1165,12 +1188,12 @@ class Ops:
         from . import notify
 
         if self.read_only:
-            return  # unadopted (target_gate): nothing is saved, and no action ran
+            return  # not matched (target_gate, or a recheck since): no check result is saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
             return
-        built = self.store.built()
+        built =self.store.built()
         found = set()
         previous = {r["path"]: r for r in snap["repos"]}
         current = self.repos(refresh=True)
@@ -1237,6 +1260,10 @@ class Ops:
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
         self._verify_helper_env(image, env_args, name)
+        # Once more after the probe (a container run, up to PROBE_TIMEOUT):
+        # right before the log is created and the helper launched (review
+        # round 4).
+        self.recheck_binding("handing off the console's rebuild")
         logs = self.store.logs  # the data directory as checked (resolved once)
         # Pruning and creating the log go through one descriptor of logs/
         # (opened without following a link, checked as every entry): a logs/

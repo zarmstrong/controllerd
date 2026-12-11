@@ -134,8 +134,9 @@ def _read_only_note(ops: Ops) -> None:
     and what to run. Nothing when the target matched."""
     verdict = ops.binding_verdict
     if verdict is not None and not verdict.matched:
-        print(f"controllerd: read-only: {verdict.describe()}; no git fetch ran and nothing was saved (Docker and "
-              "Compose were read, with Compose's remote loaders off). Run `controllerd adopt --show` to review the "
+        print(f"controllerd: read-only: {verdict.describe()}; no git fetch ran and no check results were saved "
+              "(no snapshot, build record, cache or notice; Docker and Compose were read, with Compose's remote "
+              "loaders off). Run `controllerd adopt --show` to review the "
               "target, then adopt it.", file=sys.stderr, flush=True)
 
 

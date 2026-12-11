@@ -13,7 +13,8 @@ first, under the run lock it already holds (Ops.target_gate):
   (the target's inputs couldn't be read: Docker down, compose config
   failing, an include section the reader doesn't follow): actions refuse
   before any git or compose change, and checks run read-only (no git fetch,
-  GIT_OPTIONAL_LOCKS=0, GIT_NO_LAZY_FETCH=1, nothing saved).
+  GIT_OPTIONAL_LOCKS=0, GIT_NO_LAZY_FETCH=1, no check result saved; a
+  console job is still recorded in the job history, as every job).
 
 What is bound (the "inputs"; README.md, "Target binding"): the daemon ID
 (`docker info`), the project (`config --format json`'s name), the
@@ -65,6 +66,7 @@ from .composeenv import (CONFIG_FILES_LABEL, INHERIT, ISOLATED, SERVICE_LABEL, W
 SCHEMA = 1
 BINDING = "target-binding.json"
 INSTANCE = "instance.json"
+MAX_AT = 253402300799  # 9999-12-31T23:59:59Z: a binding's "at" past it is damaged (--show prints it)
 
 # A binding's state, and how it was made.
 BOUND, UNBOUND = "bound", "unbound"
@@ -84,14 +86,19 @@ SHOW_HINT = "run `controllerd adopt --show`"
 
 # The file-selection controls: their values are stored (paths and flags);
 # no other value from Compose's environment is ever kept, printed or hashed.
-# COMPOSE_FILE and COMPOSE_PATH_SEPARATOR are read by compose-go from the
-# project environment (cli/options.go WithConfigFileEnv reads
-# o.Environment, which the .env files complete: `config --environment`
-# reports it); COMPOSE_ENV_FILES and COMPOSE_DISABLE_ENV_FILE from the
-# process environment (cmd/compose/compose.go defaultStringArrayVar:
-# os.Getenv; cli/options.go WithEnvFiles: os.LookupEnv), i.e. the
-# environment controllerd hands compose (composeenv.environment for the
-# configured mode).
+# Every one of them is taken ONLY from the environment controllerd hands
+# compose (composeenv.environment for the configured mode): Compose's
+# process environment wins over its env files (cmd/compose/compose.go
+# setEnvWithDotEnv sets a COMPOSE_* name from them only when the process
+# lacks it, and compose-go keeps the process value over a .env one), so a
+# control set there is what Compose uses. `config --environment` (what
+# Compose reports) only tells whether a control is set anywhere else: it
+# prints project.Environment.Values() one K=V per line, unescaped
+# (cmd/compose/config.go runEnvironment), so a multi-line value can print a
+# line that looks like `COMPOSE_FILE=...`, and its values are never used. A
+# control reported there but not set in the handed environment (from an env
+# file, or such a line) can't be verified (_reported_only): a decoy line
+# can make the target unverifiable, never bind another file.
 SELECTION_CONTROLS = ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE")
 FILE_CONTROLS = ("COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR")
 ENV_FILE_CONTROLS = ("COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE")
@@ -809,8 +816,7 @@ def _default_files(cwd: str) -> List[str]:
     return [candidates[0]] + overrides[:1]
 
 
-def _project_env_files(handed: Mapping[str, str], reported: Mapping[str, str], cwd: str, working_dir: str,
-                       files_set: bool) -> List[dict]:
+def _project_env_files(handed: Mapping[str, str], cwd: str, working_dir: str, files_set: bool) -> List[dict]:
     """The env files Compose reads for the main project, as docker/compose
     v5.8.0 and compose-go v2.17.0 choose them:
 
@@ -830,10 +836,8 @@ def _project_env_files(handed: Mapping[str, str], reported: Mapping[str, str], c
     one only adds a .env (one that doesn't exist leaves the first in
     place), so both directories' .env are recorded, present or not.
 
-    COMPOSE_DISABLE_ENV_FILE in an env file Compose reads (reported by
-    `config --environment` but not in the environment controllerd hands
-    it) is exported by compose's setEnvWithDotEnv before the project loads,
-    with effects controllerd doesn't predict: BindingError."""
+    The controls come from handed only: compute_inputs has refused one
+    that Compose reports but handed doesn't set (_reported_only)."""
     raw = handed.get("COMPOSE_ENV_FILES", "")
     explicit = [p for p in raw.split(",") if p]
     if explicit:
@@ -855,15 +859,25 @@ def _project_env_files(handed: Mapping[str, str], reported: Mapping[str, str], c
                                "(strconv.ParseBool): Compose fails on it, so the target can't be verified")
         if disabled:
             return []
-    elif "COMPOSE_DISABLE_ENV_FILE" in reported:
-        raise BindingError("COMPOSE_DISABLE_ENV_FILE is set in an env file Compose reads, not in the environment "
-                           "controllerd hands it, and Compose applies it after reading that file in a way "
-                           "controllerd doesn't predict; set it in controllerd's environment (inherit mode, or a "
-                           "pass-through name) or remove it")
     dirs = [working_dir if files_set else cwd]
     if not files_set and working_dir != cwd:
         dirs.append(working_dir)
     return [{**_entry(_join(d, ".env")), "default": True} for d in dirs]
+
+
+def _reported_only(reported, handed: Mapping[str, str], names: Sequence[str]) -> None:
+    """BindingError when Compose reports one of names (`config --environment`
+    printed a line starting with NAME=) that the environment controllerd
+    hands it doesn't set: it comes from an env file Compose reads (which
+    setEnvWithDotEnv exports before the project loads), or a multi-line
+    value printed a line that looks like it. Either way controllerd can't
+    tell what Compose selects with it."""
+    for name in names:
+        if name in reported and name not in handed:
+            fix = "set it in controllerd's environment (inherit mode, or a pass-through name) or " + (
+                f"use {FILES_SETTING}" if name in FILE_CONTROLS else "remove it")
+            raise BindingError(f"{name} comes from an env file (or a multi-line value looks like it), not from the "
+                               f"environment controllerd hands Compose, so the target can't be verified; {fix}")
 
 
 def compute_inputs(settings, facts: dict) -> dict:
@@ -879,21 +893,25 @@ def compute_inputs(settings, facts: dict) -> dict:
     # that is what Go's os.Getwd() returns there, the directory compose-go
     # makes relative paths absolute against (filepath.Abs).
     cwd = compose_pwd(str(settings.compose_dir))
-    reported = {k: str(v) for k, v in (facts.get("environment") or {}).items() if k in SELECTION_CONTROLS}
+    # Compose's report: which controls it sees set, never their values
+    # (SELECTION_CONTROLS).
+    reported = {k for k in (facts.get("environment") or {}) if k in SELECTION_CONTROLS}
     handed = target.environment(str(settings.compose_dir))
     controls: Dict[str, str] = {}
+    _reported_only(reported, handed, ENV_FILE_CONTROLS)
     if target.files:
         source = FILES_SETTING
         given = [_abs(f, cwd) for f in target.files]  # -f: COMPOSE_FILE is unused
     else:
-        controls.update({k: reported[k] for k in FILE_CONTROLS if k in reported})
-        if "COMPOSE_FILE" in reported:
+        _reported_only(reported, handed, FILE_CONTROLS)
+        controls.update({k: handed[k] for k in FILE_CONTROLS if k in handed})
+        if "COMPOSE_FILE" in handed:
             # cli/options.go WithConfigFileEnv: o.Environment[COMPOSE_FILE]
             # (set, even empty), split on COMPOSE_PATH_SEPARATOR (default
             # os.PathListSeparator).
             source = "COMPOSE_FILE"
-            sep = reported.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
-            given = [_accept_compose_file(e, cwd) for e in reported["COMPOSE_FILE"].split(sep)]
+            sep = handed.get("COMPOSE_PATH_SEPARATOR") or os.pathsep
+            given = [_accept_compose_file(e, cwd) for e in handed["COMPOSE_FILE"].split(sep)]
         else:
             source = "default names"
             given = _default_files(cwd)
@@ -902,7 +920,7 @@ def compute_inputs(settings, facts: dict) -> dict:
     # as named: a symlinked file keeps its link's directory); os.Getwd()
     # when it is remote.
     working_dir = cwd if _remote(given[0]) else _dir(given[0])
-    env_files = _project_env_files(handed, reported, cwd, working_dir, bool(target.files))
+    env_files = _project_env_files(handed, cwd, working_dir, bool(target.files))
     service_env_files = facts.get("service_env_files")
     return {
         "daemon": str(facts.get("daemon") or ""),
@@ -966,7 +984,64 @@ DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # -- the binding file -----------------------------------------------------------------
 
+def _str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+def _list_of(v: Any, ok: Callable[[Any], bool]) -> bool:
+    return isinstance(v, list) and all(ok(x) for x in v)
+
+
+def _path_entry(e: Any) -> bool:
+    """_entry's shape: {"path": str, "kind": str}, maybe "default"/"implicit": bool."""
+    return (isinstance(e, dict) and _str(e.get("path")) and _str(e.get("kind"))
+            and all(isinstance(e[k], bool) for k in ("default", "implicit") if k in e))
+
+
+def _include_item(item: Any) -> bool:
+    """One resolved include entry (_include_entry's recorded dict)."""
+    return (isinstance(item, dict) and _list_of(item.get("path"), _path_entry) and bool(item["path"])
+            and "project_directory" in item
+            and (item["project_directory"] is None or _path_entry(item["project_directory"]))
+            and _list_of(item.get("env_file"), _path_entry))
+
+
+def _valid_inputs(inputs: Any) -> bool:
+    """Every field of a binding's inputs has the type compute_inputs gives
+    it, recursively: differences() and --show's rendering read them without
+    further checks (review round 4: a null file entry, a string for a list,
+    a list for a mapping or a missing key made them raise)."""
+    if not isinstance(inputs, dict):
+        return False
+    if not all(_str(inputs.get(k)) for k in ("daemon", "project", "compose_dir", "env_mode")):
+        return False
+    if not _list_of(inputs.get("passthrough"), _str):
+        return False
+    sel = inputs.get("file_selection")
+    if not (isinstance(sel, dict) and _str(sel.get("source")) and _list_of(sel.get("files"), _path_entry)
+            and isinstance(sel.get("controls"), dict)
+            and all(_str(k) and _str(v) for k, v in sel["controls"].items())):
+        return False
+    clo = inputs.get("closure")
+    if not isinstance(clo, dict) or not isinstance(clo.get("includes"), dict):
+        return False
+    for key, found in clo["includes"].items():
+        if not (_str(key) and isinstance(found, dict) and _str(found.get("project_directory"))
+                and _list_of(found.get("include"), _include_item)):
+            return False
+    if not _list_of(clo.get("env_files"), _path_entry):
+        return False
+    if "service_env_files" not in clo:
+        return False
+    sef = clo["service_env_files"]
+    return sef is None or _list_of(sef, _path_entry)
+
+
 def _valid(doc: Any, nested: bool = False) -> bool:
+    """A binding document this controllerd reads: its fields' types
+    checked, the inputs of a bound one recursively (_valid_inputs), and its
+    prior the same way (without a prior of its own). Anything else is
+    damaged (read_binding)."""
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
         return False
     gen = doc.get("generation")
@@ -974,7 +1049,12 @@ def _valid(doc: Any, nested: bool = False) -> bool:
         return False
     if doc.get("state") not in (BOUND, UNBOUND) or doc.get("how") not in HOWS:
         return False
-    if doc.get("state") == BOUND and not isinstance(doc.get("inputs"), dict):
+    if doc.get("state") == BOUND and not _valid_inputs(doc.get("inputs")):
+        return False
+    if doc.get("state") == UNBOUND and doc.get("inputs") is not None:
+        return False
+    at = doc.get("at")  # --show prints it as a local time
+    if at is not None and (not isinstance(at, int) or isinstance(at, bool) or not 0 <= at <= MAX_AT):
         return False
     if not isinstance(doc.get("instance"), str) or not doc.get("instance"):
         return False
@@ -1251,7 +1331,11 @@ def evaluate(settings, store, docker, log: Callable[[str], None] = lambda _l: No
         inputs = compute_inputs(settings, docker.binding_facts())
     except (BindingError, DockerError, OSError) as exc:
         return Verdict(UNVERIFIED, f"its inputs can't be read now: {exc}")
-    found = differences(inputs, binding["inputs"])
+    try:
+        found = differences(inputs, binding["inputs"])
+    except Exception as exc:  # noqa: BLE001 - a shape _valid let through: damaged, never a traceback
+        return Verdict(DAMAGED, f"{BINDING} in the data directory can't be compared with the target "
+                       f"({type(exc).__name__}: {exc}); restore it from a backup, or move it aside and adopt again")
     if found:
         return Verdict(MISMATCHED, "; ".join(found), found)
     return Verdict(MATCHED)
