@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-3 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-4 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -177,3 +177,77 @@ def test_the_idle_timeout_counts_from_activity_not_yet_written(settings, monkeyp
     assert rows and rows[0]["seen"] == int(clock.now)  # the list shows the latest activity too
     clock.advance(300)  # now really idle for the whole timeout
     assert not signed_in(c)
+
+
+def _idle_app(settings, idle=300):
+    s = dataclasses.replace(settings, session_idle_timeout=idle)
+    Users(Store(s.data_dir)).set_password("zach", PASSWORD)
+    return web.create_app(s, start_scheduler=False)
+
+
+# r4#1: pruning and the per-user cap at another sign-in read only the
+# written `seen`, so a session active a moment ago (activity not written
+# yet) was deleted.
+def test_another_sign_in_keeps_a_session_that_was_just_active(settings, monkeypatch):
+    from test_sessions import Clock, sign_in, signed_in
+
+    app = _idle_app(settings)
+    clock = Clock(monkeypatch)
+    first = sign_in(app)
+    clock.advance(59)
+    assert signed_in(first)
+    clock.advance(291)  # 291 s idle
+    sign_in(app)  # another browser signs in: prunes lapsed records
+    assert signed_in(first)
+
+
+def test_the_per_user_cap_drops_the_least_recently_active(settings, monkeypatch):
+    from controllerd import sessions as sessions_mod
+    from test_sessions import Clock, sign_in, signed_in
+
+    monkeypatch.setattr(sessions_mod, "MAX_PER_USER", 2)
+    app = _idle_app(settings, idle=3600)
+    clock = Clock(monkeypatch)
+    a = sign_in(app)
+    clock.advance(10)
+    b = sign_in(app)
+    clock.advance(10)
+    assert signed_in(a)  # a is now the most recently active
+    clock.advance(10)
+    sign_in(app)  # the third: b, the least recently active, goes
+    assert signed_in(a) and not signed_in(b)
+
+
+# r4#2: two requests' activity landing out of order moved the latest
+# activity backwards.
+def test_activity_noted_out_of_order_never_moves_back(settings, monkeypatch):
+    from test_sessions import Clock, sign_in, signed_in
+
+    app = _idle_app(settings)
+    clock = Clock(monkeypatch)
+    c = sign_in(app)
+    console = app.state.console
+    t0 = clock.now
+    key = next(iter(console.sessions._load()))
+    clock.now = t0 + 59
+    console.active(key, console.sessions._load()[key])
+    clock.now = t0 + 50  # a request that sampled its time earlier
+    console.active(key, {"seen": int(t0)})
+    clock.now = t0 + 350  # 291 s after the latest activity
+    assert signed_in(c)
+
+
+# r4#3: a set-password whose session cleanup failed left the old records,
+# and Settings listed them as signed-in sessions.
+def test_sessions_of_an_old_password_are_not_listed_and_go_at_the_next_sign_in(settings, monkeypatch):
+    from test_sessions import sign_in
+
+    app = _idle_app(settings, idle=3600)
+    sign_in(app)
+    Users(Store(settings.data_dir)).set_password("zach", "a brand new long password")  # cleanup "failed"
+    console = app.state.console
+    assert console.session_rows("zach", None) == []
+    assert len(console.sessions._load()) == 1  # still on file
+    sign_in(app, password="a brand new long password")
+    rows = console.session_rows("zach", None)
+    assert len(rows) == 1 and len(console.sessions._load()) == 1

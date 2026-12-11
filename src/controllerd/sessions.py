@@ -27,9 +27,7 @@ import hashlib
 import hmac
 import re
 import secrets
-import threading
 import time
-from collections import OrderedDict
 from typing import Callable, Dict, List, Optional, Tuple
 
 FILE = "sessions.json"
@@ -37,8 +35,6 @@ MAX_PER_USER = 20  # records per user; the oldest by last activity go first
 MAX_TOTAL = 2000  # records in all
 UA_MAX = 160  # characters of user agent kept
 IP_MAX = 100  # characters of client address kept
-SEEN_EVERY = 60  # seconds between two writes of one session's last activity
-SEEN_KEYS = 4096  # sessions the last-written map remembers
 
 _KEY = re.compile(r"[0-9a-f]{64}\Z")
 
@@ -127,26 +123,12 @@ class Sessions:
         self.max_age = max_age
         self.idle = min(idle, max_age)
         self._clock = clock  # None: time.time(), looked up at each call
-        # key -> the session's latest activity not yet written (the console's
-        # SeenThrottle.latest): `seen` is written at most once a minute, so
-        # the idle timeout counts from the newer of the two, never early.
-        self.recent: Optional[Callable[[str], Optional[float]]] = None
 
     def now(self) -> int:
         return int(self._clock() if self._clock is not None else time.time())
 
-    def last_active(self, key: Optional[str], rec: Record) -> int:
-        """rec's last activity: its written `seen`, or a newer one the
-        console saw but hasn't written yet (self.recent)."""
-        seen = int(rec["seen"])
-        if key is not None and self.recent is not None:
-            pending = self.recent(key)
-            if pending is not None and pending > seen:
-                return int(pending)
-        return seen
-
-    def expired(self, rec: Record, now: int, key: Optional[str] = None) -> bool:
-        return now - int(rec["created"]) >= self.max_age or now - self.last_active(key, rec) >= self.idle
+    def expired(self, rec: Record, now: int) -> bool:
+        return now - int(rec["created"]) >= self.max_age or now - int(rec["seen"]) >= self.idle
 
     # -- reads ----------------------------------------------------------------------
     def _load(self) -> Dict[str, Record]:
@@ -163,17 +145,18 @@ class Sessions:
         rec = self._load().get(key)
         if rec is None or not same(str(rec["u"]), user) or not same(str(rec["fp"]), fp):
             return MISSING, key, None
-        if self.expired(rec, self.now(), key):
+        if self.expired(rec, self.now()):
             return EXPIRED, key, None
         return OK, key, rec
 
-    def for_user(self, user: str) -> List[Tuple[str, Record]]:
-        """user's live sessions, the most recently active first."""
+    def for_user(self, user: str, fp: Optional[str] = None) -> List[Tuple[str, Record]]:
+        """user's live sessions, the most recently active first. fp: the
+        user's current password fingerprint; records of an older password
+        (a set-password whose cleanup failed) are left out, since they can't
+        sign in any more."""
         now = self.now()
-        found = []
-        for k, r in self._load().items():
-            if r["u"] == user and not self.expired(r, now, k):
-                found.append((k, dict(r, seen=self.last_active(k, r))))
+        found = [(k, r) for k, r in self._load().items()
+                 if r["u"] == user and not self.expired(r, now) and (fp is None or same(str(r["fp"]), fp))]
         found.sort(key=lambda kr: (int(kr[1]["seen"]), int(kr[1]["created"])), reverse=True)
         return found
 
@@ -204,6 +187,10 @@ class Sessions:
 
         def fn(recs):
             self._prune(recs, now)
+            # This user's records of an older password are dead (the cookie
+            # check refuses them): a set-password whose cleanup failed.
+            for k in [k for k, r in recs.items() if r["u"] == user and not same(str(r["fp"]), fp)]:
+                del recs[k]
             recs[key] = {"u": user, "fp": fp, "created": now, "seen": now,
                          "ip": clean_text(ip, IP_MAX), "ua": clean_text(ua, UA_MAX)}
             order = lambda k: (int(recs[k]["seen"]), int(recs[k]["created"]), k != key)  # noqa: E731
@@ -285,44 +272,3 @@ class Sessions:
             return count
 
         return self._update(fn)
-
-
-class SeenThrottle:
-    """Each session's latest activity, and when it was last written, so one
-    session writes `seen` at most once per `every` seconds while its idle
-    timeout still counts from the latest activity (Sessions.recent). Bounded:
-    at most max_keys sessions, the least recently active forgotten first (a
-    forgotten one may be written once more early, and its unwritten activity
-    of under `every` seconds is lost). Thread-safe."""
-
-    def __init__(self, every: int = SEEN_EVERY, max_keys: int = SEEN_KEYS) -> None:
-        self.every = every
-        self.max_keys = max_keys
-        # key -> (when last written or None, latest activity)
-        self._last: "OrderedDict[str, Tuple[Optional[float], float]]" = OrderedDict()
-        self._lock = threading.Lock()
-
-    def due(self, key: str, seen: int, now: float) -> bool:
-        """Note activity at `now`; whether to write it now (and if so,
-        counted as written)."""
-        with self._lock:
-            last, _ = self._last.get(key, (None, 0.0))
-            write = now - seen >= self.every and (last is None or now - last >= self.every)
-            self._last[key] = (now if write else last, now)
-            self._last.move_to_end(key)
-            while len(self._last) > self.max_keys:
-                self._last.popitem(last=False)
-            return write
-
-    def latest(self, key: str) -> Optional[float]:
-        """The latest activity noted for key, or None."""
-        with self._lock:
-            entry = self._last.get(key)
-        return None if entry is None else entry[1]
-
-    def forget(self, key: str) -> None:
-        with self._lock:
-            self._last.pop(key, None)
-
-    def __len__(self) -> int:
-        return len(self._last)

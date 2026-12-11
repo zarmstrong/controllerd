@@ -203,35 +203,28 @@ def test_a_forgotten_tab_that_only_polls_times_out(app, settings, monkeypatch):
     assert c.get("/partials/repos").status_code == 401
 
 
-def test_last_activity_is_written_at_most_once_a_minute(app, settings, monkeypatch):
+def test_every_page_load_and_action_writes_last_activity(app, settings, monkeypatch):
+    # PR #43 review round 4: the once-a-minute write throttle (and the
+    # in-memory copy of unwritten activity it needed) is gone; each page
+    # load or action writes, at most once per second.
     clock = Clock(monkeypatch)
     c = sign_in(app)
     console = app.state.console
     writes = []
     real = console.sessions.touch
     monkeypatch.setattr(console.sessions, "touch", lambda key, now=None: writes.append(now) or real(key, now))
-    for _ in range(5):
+    assert signed_in(c)
+    assert writes == []  # the same second as the sign-in
+    for _ in range(3):
         clock.advance(10)
         assert signed_in(c)
-    assert writes == []  # within a minute of the sign-in
-    clock.advance(15)  # 65 s
-    assert signed_in(c)
-    assert signed_in(c)
+        assert writes[-1] == int(clock.now)
+    assert len(writes) == 3
+    assert signed_in(c)  # same second again: nothing to write
+    assert len(writes) == 3
+    clock.advance(5)
     c.post("/api/jobs/nope/cancel", headers={"X-CSRF-Token": c.csrf})
-    assert writes == [int(clock.now)]
-    clock.advance(61)
-    assert signed_in(c)
-    assert len(writes) == 2
-
-
-def test_the_last_activity_map_is_bounded():
-    throttle = sessions.SeenThrottle(every=60, max_keys=3)
-    for i in range(10):
-        assert throttle.due(f"k{i}", 0, 1000)
-    assert len(throttle) == 3
-    assert not throttle.due("k9", 0, 1030)  # written 30 s ago
-    assert throttle.due("k9", 0, 1061)
-    assert not throttle.due("new", 990, 1000)  # the record itself was seen 10 s ago
+    assert writes == [writes[0], writes[1], writes[2], int(clock.now)]
 
 
 def test_a_failed_activity_write_keeps_the_session_and_logs_one_line(app, settings, monkeypatch):

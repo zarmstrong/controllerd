@@ -263,8 +263,6 @@ class Console:
         # their last-activity writes.
         self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle(),
                                           lock_wait=sessions.LOCK_WAIT)
-        self.seen = sessions.SeenThrottle()
-        self.sessions.recent = self.seen.latest
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
@@ -323,19 +321,19 @@ class Console:
                 self.sessions.delete_expired(key)
             except Exception as exc:  # noqa: BLE001 - signed out anyway
                 self.log.event("sessions", "prune", f"couldn't delete a lapsed session ({type(exc).__name__})")
-            self.seen.forget(key)
             return None
         if state != sessions.OK:
             return None
         return key, rec
 
     def active(self, key: str, rec: dict) -> None:
-        """A page load or an action: the session's last activity, written at
-        most once per sessions.SEEN_EVERY seconds. A failed write keeps the
-        session signed in (logged); it lapses only by its own times."""
+        """A page load or an action: the session's last activity, written
+        each time (only page loads and actions count, a few a minute at
+        most; never moved backwards). A failed write keeps the session signed
+        in (logged); it lapses only by its own times."""
         now = int(time.time())
-        if not self.seen.due(key, int(rec["seen"]), now):
-            return
+        if int(rec["seen"]) >= now:
+            return  # already this second
         try:
             self.sessions.touch(key, now)
         except Exception as exc:  # noqa: BLE001 - activity is best effort
@@ -345,7 +343,7 @@ class Console:
     def session_rows(self, user: str, current: Optional[str]) -> Optional[list]:
         """user's live sessions for the Settings page; None if unreadable."""
         try:
-            found = self.sessions.for_user(user)
+            found = self.sessions.for_user(user, self.users.fingerprint(user))
         except Exception as exc:  # noqa: BLE001 - the page still renders
             self.log.event("sessions", "read", f"couldn't read {sessions.FILE} ({type(exc).__name__})")
             return None
