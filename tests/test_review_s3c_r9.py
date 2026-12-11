@@ -220,8 +220,9 @@ PARTIAL = ("`docker compose up --build` for a1, a2 was started and failed with e
 def _assert_names_the_partial_deployment(t, text: str) -> None:
     assert f"Update all stopped at {t.B}, after {t.A}" in text, text
     assert "Nothing was rebuilt before that" not in text and "nothing was rebuilt" not in text.lower(), text
-    assert (f"Partly rebuilt or started before that, by an update that didn't finish: {t.A} (its update failed; "
-            f"its git change was already applied and stays; {PARTIAL})") in text, text
+    # Final review: the heading says what is known ("may have changed"), not "partly rebuilt".
+    assert (f"Earlier updates that ran Compose and didn't finish (they may have changed images or containers): "
+            f"{t.A} (its update failed; its git change was already applied and stays; {PARTIAL})") in text, text
 
 
 def test_r9_b_the_cli_update_names_a_failed_repo_s_partial_deployment(half, monkeypatch, capsys):
@@ -259,4 +260,33 @@ def test_r9_b_a_built_repo_is_described_and_still_rebuilt():
     text = stop_summary("b", [("a", "built"), ("p", "pulled; nothing to rebuild"), ("b", "skipped: x")], ["c"], steps)
     assert ("Rebuilt before that: a (its git change was already applied and stays; service x was rebuilt and "
             "started); pulled with nothing to rebuild: p. Not attempted: c.") in text
-    assert "Partly" not in text and "partly" not in text
+    assert "Earlier updates" not in text and "earlier updates" not in text
+
+
+# -- final review of round 9: failed builds count, and the wording says "may" ---------------
+
+def _facts(kind, command, outcome, names=("x", "y")):
+    return {"kind": kind, "names": list(names), "command": command, "outcome": outcome}
+
+
+def test_final_a_failed_no_cache_build_is_named_not_nothing_rebuilt():
+    """A multi-service `build --no-cache` can export one image before another
+    service fails; old: the failed BUILD was filtered out and the summary
+    said "Nothing was rebuilt before that"."""
+    steps = {"a": ([("git", "fast-forwarded a"), ("build", "built x, y without the cache (failed)")],
+                   [None, _facts("build", "docker compose build --no-cache", 1)])}
+    text = stop_summary("b", [("a", "failed: build"), ("b", "skipped: x")], [], steps)
+    assert "Nothing was rebuilt before that" not in text, text
+    assert ("Earlier updates that ran Compose and didn't finish (they may have changed images or containers): a "
+            "(its update failed; its git change was already applied and stays; `docker compose build --no-cache` "
+            "for x, y was started and failed with exit 1, so images of some of x, y may have been built)") in text, text
+
+
+def test_final_a_failed_up_is_never_said_to_have_rebuilt():
+    """An `up` whose process failed before changing anything: old: "Partly
+    rebuilt or started before that". The summary may only say it may have."""
+    steps = {"a": ([("git", "fast-forwarded a"), ("up", "ran x, y (failed)")],
+                   [None, _facts("up", "docker compose up --build", 17)])}
+    text = stop_summary("b", [("a", "failed: up"), ("b", "skipped: x")], [], steps)
+    assert "artly rebuilt" not in text and "Rebuilt before that" not in text, text
+    assert "they may have changed images or containers" in text and "may have been rebuilt and recreated" in text

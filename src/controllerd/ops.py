@@ -128,7 +128,14 @@ def _compose_phrase(fact: dict) -> str:
     if kind == PULL:
         return "the images pulled stay"
     if kind == BUILD:
-        return "the images built without the cache stay"
+        if outcome == "succeeded":
+            return "the images built without the cache stay"
+        # Final review: a multi-service build can export some images before
+        # another service fails; which ones isn't recorded.
+        how = {"stopped": "was stopped part-way", None: "its outcome is unknown"}.get(
+            outcome, f"failed with exit {outcome}")
+        return (f"`{command}` for {', '.join(names)} was started and {how}, so images of some of "
+                f"{', '.join(names)} may have been built")
     rebuilt = "--build" in command.split()
     if outcome == "succeeded":
         return f"{_services(names)} {'was' if len(names) == 1 else 'were'} " + (
@@ -207,8 +214,10 @@ def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str],
     partial: List[str] = []
     for n, r in done:
         entries, facts = steps.get(n) or ((), ())
-        if not any(f is not None and (f["kind"] == UP or (f["kind"] == BUILD and f["outcome"] == "succeeded"))
-                   for f in facts):
+        # Final review: any build or up whose process started counts, whatever
+        # its outcome (a failed one may still have built images or recreated
+        # containers); the wording for those below says "may", not "did".
+        if not any(f is not None and f["kind"] in (UP, BUILD) for f in facts):
             if r == "built":  # (no steps recorded for it: named, as before)
                 rebuilt.append(n)
             continue
@@ -228,8 +237,8 @@ def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str],
     if rebuilt:
         said.append(f"Rebuilt before that: {', '.join(rebuilt)}")
     if partial:
-        said.append(("partly" if rebuilt else "Partly") + " rebuilt or started before that, by an update that "
-                    f"didn't finish: {', '.join(partial)}")
+        said.append(("earlier" if rebuilt else "Earlier") + " updates that ran Compose and didn't finish (they may "
+                    f"have changed images or containers): {', '.join(partial)}")
     text += "; ".join(said) if said else "Nothing was rebuilt before that"
     if pulled:
         text += f"; pulled with nothing to rebuild: {', '.join(pulled)}"
