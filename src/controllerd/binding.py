@@ -32,7 +32,9 @@ An include section the reader doesn't follow for certain (read_includes:
 anchors, aliases, tags, merge keys, interpolation, block scalars, several
 documents, tabs, unknown keys...) makes the inputs uncomputable
 (BindingError naming the file and the construct): adopt refuses, and
-checks and actions get "can't be verified".
+checks and actions get "can't be verified". So does an include of a remote
+reference (git or OCI: an unchanged ref or tag can select a file whose own
+includes changed; controllerd doesn't fetch it).
 
 Editing a compose file's contents changes nothing here (config hashes still
 decide rebuilds); a change to the selection (another daemon, project,
@@ -139,7 +141,8 @@ def kind_of(path: str) -> str:
 
 
 def _remote(path: str) -> bool:
-    """A remote include or file (git or OCI): recorded as written, never read."""
+    """A remote reference (git or OCI): a COMPOSE_FILE entry is recorded as
+    written, never read; an include of one refuses (include_closure)."""
     return "://" in path or path.startswith(("git@", "oci:"))
 
 
@@ -698,7 +701,9 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
     include paths resolve against, "include": its entries resolved
     (_include_entry)}, for the top-level files (top, absolute as Compose
     names them) and, recursively, every included file that exists (at most
-    MAX_DEPTH levels and MAX_FILES files: past that, BindingError).
+    MAX_DEPTH levels and MAX_FILES files: past that, BindingError). An
+    include of a remote reference (git, OCI) is a BindingError naming the
+    file and the entry.
 
     working_dir: the main project's working directory (Compose's
     GetWorkingDir: the first file's directory by default); every top-level
@@ -731,6 +736,14 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
                                f"verified; {SUPPORTED_INCLUDE}")
         entries = []
         for item in found or []:
+            remote = [p for p in item["path"] if _remote(p)]
+            if remote:
+                # A git or OCI reference: the same ref or tag can resolve to a
+                # file whose own includes changed, and controllerd doesn't
+                # fetch it to follow them (review round 2).
+                raise BindingError(f"{path} includes the remote {remote[0]!r}: controllerd doesn't fetch remote "
+                                   "includes, so it can't tell what they select and the target can't be verified; "
+                                   "include a local copy instead")
             recorded, local, pd = _include_entry(item, project)
             entries.append(recorded)
             for p in local:
@@ -746,13 +759,16 @@ def include_closure(top: Sequence[str], working_dir: Optional[str] = None) -> Di
 
 def _accept_compose_file(entry: str, cwd: str) -> str:
     """One COMPOSE_FILE entry, as cli/options.go acceptComposeFile takes it:
-    a remote reference as written, else filepath.Abs (against the compose
-    process's working directory), which must be a regular file (Compose
-    fails otherwise: BindingError)."""
+    filepath.Abs (against the compose process's working directory), which
+    must be a regular file (Compose fails otherwise: BindingError). A remote
+    reference (git or OCI) is refused like a remote include (review round
+    2): an unchanged reference can resolve to a file whose includes
+    changed, so what it selects can't be bound."""
     if entry == "-":
         raise BindingError("COMPOSE_FILE names standard input (-); controllerd can't bind that")
     if _remote(entry):
-        return entry
+        raise BindingError(f"COMPOSE_FILE's entry {entry!r} is a remote reference: what it selects can change "
+                           "without the reference changing, so the target can't be verified; use a local file")
     path = _abs(entry, cwd)
     kind = kind_of(path)
     if kind != "file":
@@ -923,13 +939,26 @@ def evidence(facts: dict) -> List[dict]:
     return sorted(out, key=lambda c: (c["name"], c["id"]))
 
 
-def digest(inputs: dict, found: List[dict], generation: int, action: str) -> str:
-    """sha256 (64 hex) of the canonical JSON of what --show printed: the
-    inputs, the evidence, the current binding's generation (0: none) and
-    the action (adopt or undo)."""
-    doc = {"action": action, "evidence": found, "generation": generation, "inputs": inputs}
-    text = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(text.encode("ascii")).hexdigest()
+def _canonical(doc: Any) -> str:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def digest(inputs: dict, found: List[dict], generation: int, action: str, instance: Optional[str] = None,
+           current: Optional[dict] = None, restore: Optional[dict] = None) -> str:
+    """sha256 (64 hex) of the canonical JSON of what --show printed and what
+    --confirm would change: the inputs, the evidence, the current binding's
+    generation (0: none), the action (adopt or undo), the data directory's
+    instance ID (None: no instance.json yet), the sha256 of the whole current
+    binding document (its prior included; None: none) and, for undo, what it
+    puts back (restore's inputs, or unbound). Two data directories at the
+    same generation with other histories or instances give other digests."""
+    doc = {"action": action, "evidence": found, "generation": generation, "inputs": inputs,
+           "instance": instance,
+           "binding": None if current is None else hashlib.sha256(_canonical(current).encode("ascii")).hexdigest()}
+    if action == UNDO_ACTION:
+        doc["restore"] = ({"state": UNBOUND} if restore is None else
+                          {"state": BOUND, "generation": restore.get("generation"), "inputs": restore.get("inputs")})
+    return hashlib.sha256(_canonical(doc).encode("ascii")).hexdigest()
 
 
 DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1241,6 +1270,7 @@ class Plan:
     current: Optional[dict]  # the binding now (None: none)
     remote: str  # why the daemon isn't local ('' when it is)
     restore: Optional[dict] = None  # undo: the binding put back (None: unbound)
+    instance: Optional[str] = None  # instance.json's ID (None: none yet)
 
     @property
     def generation(self) -> int:
@@ -1248,7 +1278,8 @@ class Plan:
 
     @property
     def digest(self) -> str:
-        return digest(self.inputs, self.evidence, self.generation, self.action)
+        return digest(self.inputs, self.evidence, self.generation, self.action, instance=self.instance,
+                      current=self.current, restore=self.restore)
 
 
 def plan(settings, store, docker, undo: bool = False) -> Plan:
@@ -1259,7 +1290,7 @@ def plan(settings, store, docker, undo: bool = False) -> Plan:
     if problem:
         raise BindingError(f"{problem}: restore it from a backup, or move it aside (it is never deleted) and "
                            "adopt again")
-    read_instance(store)  # a damaged marker refuses here too
+    instance = read_instance(store)  # a damaged marker refuses here too
     if undo:
         if current is None:
             raise BindingError("nothing to undo: there is no binding yet")
@@ -1272,7 +1303,7 @@ def plan(settings, store, docker, undo: bool = False) -> Plan:
         prior = (current or {}).get("prior")
         restore = prior if isinstance(prior, dict) and prior.get("state") == BOUND else None
     return Plan(UNDO_ACTION if undo else ADOPT, inputs, evidence(facts), current, str(facts.get("remote") or ""),
-                restore)
+                restore, instance)
 
 
 def apply(store, p: Plan) -> dict:

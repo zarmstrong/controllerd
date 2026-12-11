@@ -24,12 +24,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, engine, hashgate, images, notify, readiness, settings_page, summary
+from . import __version__, binding, engine, hashgate, images, notify, readiness, settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
-from .ops import Ops
+from .ops import Ops, refusal_message
 from .procs import Cancelled, CancelToken
 from .proxytrust import ProxyTrust
 from .store import Busy, Store
@@ -204,6 +204,23 @@ class Console:
         else:
             kept = snap if snap is not None else self.target_view[1]
             self.target_view = (verdict.to_dict(), kept)
+
+    def target_refusal(self) -> str:
+        """While the last job's verdict isn't matched (stage 3c), the
+        refusal an action gives (binding.Verdict.refusal, as the job's
+        TargetRefusal words it), for the action endpoints: the dashboard
+        then shows the read-only check's rows, which the saved snapshot they
+        look rows up in doesn't have. '' when matched, or before any job ran
+        (each job's own gate still decides). The next check job's verdict
+        replaces it (_note_target), so an adoption made with the CLI shows
+        once a check ran."""
+        target = self.target_view[0]
+        if not target or target.get("state") == binding.MATCHED:
+            return ""
+        verdict = binding.Verdict(str(target.get("state") or ""), str(target.get("reason") or ""),
+                                  list(target.get("differences") or []))
+        return (refusal_message(verdict.refusal())
+                + ". Adopted since? Run a check, and the console acts again once it finds the target matched.")
 
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
@@ -842,6 +859,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             # Sync work (snapshot read, jobs.json write) runs in a thread so
             # a slow disk can't stall the event loop.
             path = str(body.get("repo", ""))
+            refused = console.target_refusal()
+            if refused:  # the rows shown are the read-only check's: refused as the action would be
+                return JSONResponse({"error": refused}, status_code=409)
             snap = console.store.snapshot() or {"repos": []}
             repo = next((r for r in snap["repos"] if r["path"] == path), None)
             if repo is None:
@@ -859,6 +879,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         def act():
             ref = str(body.get("ref", ""))
+            refused = console.target_refusal()
+            if refused:  # as api_repo
+                return JSONResponse({"error": refused}, status_code=409)
             snap = console.store.snapshot() or {}
             row = next((r for r in snap.get("images") or [] if r.get("ref") == ref), None)
             if row is None:

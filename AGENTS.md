@@ -54,8 +54,12 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   Not matched: actions refuse before any git or compose change, checks run
   read-only (`engine.check_all(read_only=True)`, `gitrepo.Git(read_only=True)`,
   forwarded to submodules by `Git.sub`: no fetch, `GIT_OPTIONAL_LOCKS=0`,
-  `diff.autoRefreshIndex=false`, `GIT_NO_LAZY_FETCH=1`, partial clones
-  refused before any query, nothing saved)
+  `diff.autoRefreshIndex=false`, `GIT_NO_LAZY_FETCH=1`, partial clones and
+  repos or initialized submodules with filter.*, core.fsmonitor or
+  core.hooksPath set refused before any query, inherited GIT_* variables
+  dropped or, unless they only steer tracing/prompts/pagers/ssh/http,
+  refused; a copy of tools/owner-audit.py's guard and allowlist, kept in
+  sync by hand; nothing saved)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

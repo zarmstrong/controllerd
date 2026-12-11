@@ -487,11 +487,10 @@ def test_r1_8_a_read_only_check_leaves_an_initialized_submodule_untouched(pristi
 
 def test_r1_8_read_only_git_diff_doesnt_refresh_the_index(upstream, tmp_path, monkeypatch):
     """`git diff` writes a refreshed index whatever GIT_OPTIONAL_LOCKS says
-    (refresh_index_quietly); read-only git turns diff.autoRefreshIndex off,
-    after any process config already there."""
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.abbrev")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "12")
+    (refresh_index_quietly); read-only git turns diff.autoRefreshIndex off.
+    Review round 2 (s3c): inherited process config is no longer kept after
+    it (GIT_CONFIG_PARAMETERS would override it): read-only git refuses
+    while any is set (test_review_s3c_r2.py), so this runs without."""
     repo = upstream.clone(tmp_path / "checkout")
     later = (repo / "app" / "Dockerfile").stat().st_mtime + 100
     os.utime(repo / "app" / "Dockerfile", (later, later))  # touched, same content
@@ -499,7 +498,7 @@ def test_r1_8_read_only_git_diff_doesnt_refresh_the_index(upstream, tmp_path, mo
     assert Git(str(repo), read_only=True).tree_fingerprint(["app"]) == ""
     assert listing(repo / ".git") == before
     env = gitrepo.read_only_env()
-    assert (env.get("GIT_CONFIG_KEY_0"), env.get("GIT_CONFIG_VALUE_0")) == ("core.abbrev", "12")  # kept
+    assert (env.get("GIT_CONFIG_KEY_0"), env.get("GIT_CONFIG_VALUE_0")) == ("diff.autoRefreshIndex", "false")
     # Normal mode is unchanged: it may refresh the index, as before.
     Git(str(repo)).tree_fingerprint(["app"])
 

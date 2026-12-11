@@ -142,8 +142,9 @@ def test_an_edit_outside_the_include_section_leaves_the_inputs_alone(unadopted):
 def test_closure_resolves_relative_paths_recursively_and_handles_cycles(tmp_path):
     (tmp_path / "sub").mkdir()
     top = tmp_path / "top.yml"
-    top.write_text("include:\n  - path: sub/a.yml\n    env_file: a.env\n  - missing.yml\n"
-                   "  - oci://registry/x:1\n")
+    # Review round 2 (s3c): a remote include (oci://, git) is no longer
+    # recorded as an opaque entry; it refuses (test_review_s3c_r2.py).
+    top.write_text("include:\n  - path: sub/a.yml\n    env_file: a.env\n  - missing.yml\n")
     (tmp_path / "sub" / "a.yml").write_text("include:\n  - ../top.yml\n  - b.yml\n")  # a cycle back
     (tmp_path / "sub" / "b.yml").write_text("services: {}\n")
     (tmp_path / "a.env").write_text(f"KEY={SECRET}\n")
@@ -157,8 +158,7 @@ def test_closure_resolves_relative_paths_recursively_and_handles_cycles(tmp_path
     # project's: top.yml's), not the included file's.
     assert entries[0]["env_file"] == [{"path": real(tmp_path / "a.env"), "kind": "file"}]
     assert entries[1]["path"] == [{"path": real(tmp_path / "missing.yml"), "kind": "missing"}]
-    assert entries[2]["path"] == [{"path": "oci://registry/x:1", "kind": "remote"}]
-    assert entries[2]["project_directory"] is None and entries[2]["env_file"] == []
+    assert len(entries) == 2
     assert SECRET not in json.dumps(found)  # paths and kinds only
 
 

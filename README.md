@@ -982,6 +982,10 @@ several documents (`---` after content, `...`), tabs, unknown or repeated
 keys, nested lists, values that continue on the next line, plain values
 YAML doesn't read as strings (quote them), a line less indented than the
 first key. Write the include list in block style with literal paths.
+An include of a remote reference (a `path` containing `://`, or starting
+with `git@` or `oci:`) can't be verified either, naming the file and the
+entry: controllerd doesn't fetch it, and an unchanged git ref or OCI tag can
+resolve to a file whose own includes changed. Include a local copy instead.
 
 **What needs adopting again, and what doesn't.** Editing a compose file's
 contents (services, images, build settings, environment values) needs
@@ -1006,8 +1010,10 @@ the project's containers (running and exited, with both provenance labels,
 `working_dir` and `config_files`), the differences from the current
 binding (or "no binding yet"), whether `--confirm` would refuse, and a
 digest with the exact `controllerd adopt --confirm <digest>` line. It
-writes nothing. The digest (sha256 of what was shown: the inputs, the
-containers, the current binding's generation and the action) makes
+writes nothing. The digest (sha256 of what was shown and what would
+change: the inputs, the containers, the current binding's generation, the
+whole current binding (its prior included), the data directory's instance
+ID, the action and, for undo, the binding it puts back) makes
 `--confirm` apply exactly what you reviewed: it reads everything again
 under the run lock and refuses if anything changed since (run `--show`
 again), if the target checks an update runs fail (the live containers'
@@ -1028,14 +1034,25 @@ settings and files too.
 `check`, the console's scheduled and manual checks): without fetching, git
 (submodules included) with `GIT_OPTIONAL_LOCKS=0`,
 `diff.autoRefreshIndex=false` (`git diff` writes a refreshed index
-otherwise) and `GIT_NO_LAZY_FETCH=1`, a partial clone reported as an error
-("partial clone: reading it read-only could fetch") without running its
-queries, no assumed build records, no snapshot, no
+otherwise), `GIT_NO_LAZY_FETCH=1` and tracing off, a partial clone reported
+as an error ("partial clone: reading it read-only could fetch") without
+running its queries, and so is a repo or initialized submodule with
+`filter.*` (git LFS, say), `core.fsmonitor` or `core.hooksPath` set in any
+scope (system, global, local, worktree, includes): "<key> is set: reading
+it read-only could run it" (the same guard as `tools/owner-audit.py`).
+Inherited `GIT_*` variables don't reach read-only git: those that only
+steer tracing, prompts, pagers, editors, ssh or http are dropped; any other
+one (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_GLOBAL`, process config such
+as `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_COUNT`, `GIT_ATTR_*`, unknown
+ones; `GIT_CONFIG_NOSYSTEM` excepted) makes every repo an error naming it
+(never its value): unset it. No assumed build records, no snapshot, no
 image or changelog cache, no Discord notice, no AI summaries, no binding
 written. The CLI prints the result and says why on stderr (exit 0); the
 console keeps it in memory and shows it under a banner naming the state and
-`controllerd adopt --show`. The console has no adopt button: adoption is a
-CLI step. A target that can't be read now (Docker down, `docker compose
+`controllerd adopt --show`; its rows' buttons answer with the refusal the
+action would give. The console has no adopt button: adoption is a
+CLI step, and the console acts again after its next check finds the target
+matched. A target that can't be read now (Docker down, `docker compose
 config` failing, an include section the reader refuses) counts as not
 verified: actions refuse, checks fail or
 read as before. A damaged `target-binding.json` refuses too (restore it

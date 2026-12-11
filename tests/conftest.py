@@ -149,7 +149,9 @@ def git_env(tmp_path_factory, monkeypatch, request):
     home = tmp_path_factory.mktemp("home")
     cfg = home / ".gitconfig"
     cfg.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    # $HOME/.gitconfig is git's global config (XDG_CONFIG_HOME is removed
+    # above). Not GIT_CONFIG_GLOBAL: read-only git (stage 3c) refuses an
+    # inherited one, as the owner audit does; tests set it where they need it.
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("HOME", str(home))
     # Never the real .env: it holds the live Discord webhook.

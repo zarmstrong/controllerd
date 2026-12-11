@@ -271,7 +271,11 @@ def diff(incumbent: Any, candidate: Any) -> Dict[str, Dict[str, Any]]:
 
 # -- git environment -------------------------------------------------------------------
 
-# Inherited GIT_* variables, by what the audit does with them (check_git_env):
+# Inherited GIT_* variables, by what the audit does with them (check_git_env).
+# src/controllerd/gitrepo.py keeps a copy for read-only git (GIT_DROPPED,
+# GIT_DROPPED_PREFIXES, GIT_PASSED, GIT_TRACE_OFF, inherited_git_problem):
+# keep the two in sync (neither imports the other: this tool runs
+# standalone, and its child imports controllerd from the audited revision).
 # dropped silently: they only steer tracing, prompts, pagers, editors, programs
 # and the network, none of which the audit uses (it sets its own values for
 # the ones it needs); they can't change what git computes from a repo.

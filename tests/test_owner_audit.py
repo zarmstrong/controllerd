@@ -884,7 +884,7 @@ def test_non_absolute_resolved_path_refuses(deploy, monkeypatch):
     import argparse
 
     mod = load_audit()
-    monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # (refused; $HOME/.gitconfig is the same file)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)  # (refused; $HOME/.gitconfig is the same file)
     monkeypatch.setattr(mod, "run_child", lambda *a, **kw: {"data_dir": "data", "compose_dir": "/c",
                                                             "repo_root": "/o", "env_file": "/e"})
     args = argparse.Namespace(incumbent=str(deploy.inc), candidate=str(deploy.cand), data_dir=None, compose_dir=None,
@@ -951,7 +951,9 @@ def test_child_env_drops_every_inherited_git_variable(monkeypatch):
                  "GIT_PROTOCOL_FROM_USER", "GIT_TERMINAL_PROMPT", "GIT_SOMETHING_NEW")
     for name in inherited:
         monkeypatch.setenv(name, "/inherited")
-    assert os.environ["GIT_CONFIG_GLOBAL"] and os.environ["GIT_CONFIG_NOSYSTEM"] == "1"  # (conftest's)
+    # (conftest sets only GIT_CONFIG_NOSYSTEM since review round 2 of stage 3c; a GIT_CONFIG_GLOBAL is set here)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(Path(os.environ["HOME"]) / ".gitconfig"))
+    assert os.environ["GIT_CONFIG_NOSYSTEM"] == "1"  # (conftest's)
     env = mod.child_env({})
     own = {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": str(len(mod.CHILD_GIT_CONFIG)),
@@ -1525,7 +1527,7 @@ def test_out_permission_failure_in_the_real_tool_refuses_without_traceback(deplo
 
 def test_unexpected_errors_print_one_redacted_line(deploy, monkeypatch, capsys):
     mod = load_audit()
-    monkeypatch.delenv("GIT_CONFIG_GLOBAL")  # (refused; $HOME/.gitconfig is the same file)
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)  # (refused; $HOME/.gitconfig is the same file)
     monkeypatch.setenv("CONTROLLERD_GITHUB_TOKEN", PLAIN_TOKEN)
 
     def boom(*a, **kw):
