@@ -42,6 +42,8 @@ FORM_FIELDS = 10  # fields a login/logout form may carry
 # Seconds shutdown waits for the sign-in limits' final save (a stalled disk
 # can't hold it longer; inside compose.yaml's stop_grace_period).
 SAVE_WAIT = 3.0
+# A shutdown flush's own bound (ReportLog.drain's 2 s) plus slack.
+FLUSH_WAIT = 2.5
 
 
 class ConsoleLog(ReportLog):
@@ -56,6 +58,36 @@ class ConsoleLog(ReportLog):
 
     def _summary_line(self, count: int, when: str) -> str:
         return f"controllerd: {count} more session or sign-in limit warning(s) not logged{when}"
+
+
+async def shutdown_step(fn, wait: float) -> bool:
+    """fn() on a thread of its own, awaited at most `wait` seconds (False if
+    it is still running then, or no thread could be started; the daemon
+    thread is left behind). Not asyncio.to_thread: the default executor's
+    workers may all be held by request work (a sign-in waiting on a file
+    lock), and a call queued behind them would wait, unbounded, before its
+    own timeout even starts."""
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            procs.block_stop_signals()  # stops go to the main thread
+            fn()
+        except Exception:  # noqa: BLE001 - a shutdown step never fails the shutdown
+            pass
+        finally:
+            done.set()
+
+    try:
+        threading.Thread(target=run, name="shutdown-step", daemon=True).start()
+    except RuntimeError:
+        return False
+    deadline = time.monotonic() + wait
+    while not done.is_set():
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.02)
+    return True
 
 
 class LimitSaver:
@@ -552,11 +584,11 @@ def create_cold_app(settings: Settings, checker: readiness.Checker,
         yield
         checker.stop()
         # Off the event loop: the join and the flushes wait (bounded).
-        await asyncio.to_thread(checker.join)
-        await asyncio.to_thread(report.flush)
+        await shutdown_step(checker.join, readiness.JOIN_WAIT + 0.5)
+        await shutdown_step(report.flush, FLUSH_WAIT)
         flush = getattr(checker.log, "flush", None)
         if flush is not None:
-            await asyncio.to_thread(flush)
+            await shutdown_step(flush, FLUSH_WAIT)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.checker = checker
@@ -630,11 +662,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         console.stop()
         # The limits' final save, off the event loop and bounded (SAVE_WAIT):
         # a stalled disk leaves the daemon thread behind, not the shutdown.
-        await asyncio.to_thread(console.saver.stop)
+        await shutdown_step(console.saver.stop, SAVE_WAIT + 0.5)
         # Off the event loop: the flushes wait (bounded) for a slow stderr.
-        await asyncio.to_thread(report.flush)
-        await asyncio.to_thread(console.proxy.log.flush)
-        await asyncio.to_thread(console.log.flush)
+        await shutdown_step(report.flush, FLUSH_WAIT)
+        await shutdown_step(console.proxy.log.flush, FLUSH_WAIT)
+        await shutdown_step(console.log.flush, FLUSH_WAIT)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.console = console

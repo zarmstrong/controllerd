@@ -562,7 +562,10 @@ process. Refused sign-ins never read or write the file; only the saver does.
 `login_limits.json`. A running console applies it at its next save (within
 about 5 seconds), a stopped one when it starts. An unlock of a username or
 client clears that key's counted attempts. If those attempts were counted in
-a fallback bucket (a full table), only `--all` clears them.
+a fallback bucket (a full table), only `--all` clears them. At most 100
+requests wait in the file. A repeat of a waiting one replaces it, and
+`--all` replaces them all. When 100 different ones are waiting (the console
+isn't running or can't save), `unlock` records nothing, says so, and exits 1.
 
 **Limits of the limits:**
 

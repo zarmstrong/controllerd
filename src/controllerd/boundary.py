@@ -150,8 +150,17 @@ class ReportLog:
         (the writer is stuck) is counted as suppressed instead (a summary's
         events simply stay counted), so later totals stay whole."""
         if self._writer is None:
-            self._writer = threading.Thread(target=self._run, name="report-log", daemon=True)
-            self._writer.start()
+            writer = threading.Thread(target=self._run, name="report-log", daemon=True)
+            try:
+                writer.start()
+            except RuntimeError:
+                # No thread to be had (resource limits): the line is counted
+                # as suppressed, never raised to the caller; the next line
+                # tries again.
+                if not summary:
+                    self._suppressed += 1
+                return
+            self._writer = writer
         try:
             self._queue.put_nowait(line)
         except queue.Full:

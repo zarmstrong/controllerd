@@ -601,6 +601,15 @@ def unlock_key(kind: str, value: str, ipv6_prefix: int = IPV6_PREFIX) -> str:
     raise ValueError(f"unknown kind {kind!r}")
 
 
+class UnlockQueueFull(Exception):
+    """UNLOCKS_MAX unlock requests already wait for the console to apply
+    them (it isn't running, or can't save): nothing was recorded."""
+
+    def __init__(self, waiting: int) -> None:
+        super().__init__(f"{waiting} unlock requests are already waiting")
+        self.waiting = waiting
+
+
 def request_unlock(store: Store, kind: str, key: str, at: Optional[float] = None) -> None:
     """Record an unlock request in login_limits.json (locked
     read-modify-write): a running console applies it at its saver's next
@@ -611,7 +620,17 @@ def request_unlock(store: Store, kind: str, key: str, at: Optional[float] = None
 
     def fn(doc):
         doc = doc if isinstance(doc, dict) else {}
-        pending = [*saved_unlocks(doc), entry][-UNLOCKS_MAX:]
+        if kind == "all":
+            pending = [entry]  # forgets everything: subsumes every request before it
+        else:
+            # A repeat of a waiting request replaces it (applying it twice
+            # does the same as once).
+            pending = [e for e in saved_unlocks(doc) if (e["kind"], e["key"]) != (kind, entry["key"])]
+            if len(pending) >= UNLOCKS_MAX:
+                # Never drop a waiting request to make room: its command
+                # already said it was recorded.
+                raise UnlockQueueFull(len(pending))
+            pending.append(entry)
         doc["cleared"] = pending
         for name, match in (("users", kind == "user"), ("clients", kind == "client")):
             table = doc.get(name)

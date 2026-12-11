@@ -442,7 +442,7 @@ def cmd_unlock(settings: Settings, store: Store, args) -> int:
     """Ask the console to forget a username's or client's sign-in attempts
     (or all of them): recorded in login_limits.json, applied by a running
     console within seconds, or by the next one at its start."""
-    from .auth import SAVE_EVERY, request_unlock, unlock_key
+    from .auth import SAVE_EVERY, UnlockQueueFull, request_unlock, unlock_key
 
     kind, value = ("all", "") if args.all else ("user", args.username) if args.username is not None \
         else ("client", args.client)
@@ -453,6 +453,10 @@ def cmd_unlock(settings: Settings, store: Store, args) -> int:
         return 2
     try:
         request_unlock(store, kind, key)
+    except UnlockQueueFull as exc:
+        print(f"controllerd: nothing recorded: {exc.waiting} unlock requests are still waiting for the console "
+              "to apply them (is it running?). `controllerd unlock --all` replaces them all.", file=sys.stderr)
+        return 1
     except OSError as exc:  # the data directory's own refusals are StorageError (main)
         print(f"controllerd: couldn't record the unlock: {type(exc).__name__}: {exc.strerror or exc}",
               file=sys.stderr)
