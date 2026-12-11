@@ -115,3 +115,24 @@ def test_the_layout_guide_says_self_updates_need_opt():
     guide = " ".join(" ".join(line.removeprefix(">") for line in text.split("\n")).split())
     assert "Self-updates need `/opt`." in guide
     assert "Update controllerd by hand in that layout" in guide
+
+
+def _proxy_example(kind):
+    import re
+    text = (REPO / "docs" / "getting-started.md").read_text()
+    blocks = re.findall(r"```" + kind + r"\n(.*?)```", text, re.S)
+    assert len(blocks) == 1, kind
+    return blocks[0]
+
+
+def test_the_proxy_examples_follow_a_recreated_console_and_keep_the_port():
+    """Review r2 (checked against real nginx, HAProxy and Caddy): a recreated
+    console gets a new address, so each proxy must resolve it through Docker's
+    DNS at run time; nginx must forward the Host with its port; Caddy needs a
+    certificate source that works for a LAN-only name."""
+    nginx = _proxy_example("nginx")
+    assert "resolver 127.0.0.11" in nginx and "proxy_pass $controllerd;" in nginx
+    assert "proxy_set_header Host $http_host;" in nginx and "Host $host;" not in nginx
+    haproxy = _proxy_example("haproxy")
+    assert "resolvers docker" in haproxy and "nameserver dns 127.0.0.11:53" in haproxy
+    assert "tls internal" in _proxy_example("caddy")

@@ -187,6 +187,11 @@ failed attempts by anyone lock everyone out for 15 minutes.
 **HAProxy** (the original deployment):
 
 ```haproxy
+# Docker's embedded DNS, so a recreated console's new address is picked up.
+resolvers docker
+    nameserver dns 127.0.0.11:53
+    hold valid 10s
+
 frontend https
     # ...
     http-request set-header X-Real-IP %[src]
@@ -206,12 +211,20 @@ backend controllerd
 server {
     listen 443 ssl;
     server_name controllerd.example.lan;
+    ssl_certificate     /etc/nginx/certs/controllerd.crt;
+    ssl_certificate_key /etc/nginx/certs/controllerd.key;
     allow 192.168.0.0/16;
     deny all;
 
+    # Docker's embedded DNS, asked on every request (a variable in
+    # proxy_pass): a recreated console gets a new address, which a
+    # hostname resolved once at startup would miss.
+    resolver 127.0.0.11 valid=10s;
+    set $controllerd http://controllerd:8080;
+
     location / {
-        proxy_pass http://controllerd:8080;
-        proxy_set_header Host $host;
+        proxy_pass $controllerd;
+        proxy_set_header Host $http_host;     # with the port, if the URL has one
         proxy_set_header X-Real-IP $remote_addr;
         proxy_buffering off;          # live job logs
         proxy_read_timeout 1h;
@@ -219,10 +232,13 @@ server {
 }
 ```
 
-**Caddy**:
+**Caddy** (`tls internal` issues a certificate from Caddy's own CA, which
+your browsers must trust; for a public domain name, drop it and Caddy gets one
+from Let's Encrypt):
 
 ```caddy
 controllerd.example.lan {
+    tls internal
     @outside not remote_ip 192.168.0.0/16
     respond @outside 403
     reverse_proxy controllerd:8080 {
