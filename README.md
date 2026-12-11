@@ -421,7 +421,9 @@ cookie was copied to:
 
 Each user keeps at most 20 sessions and the file at most 2,000 records; a
 new sign-in removes the least recently active ones beyond that, and lapsed
-ones. If the record can't be written, the sign-in fails (`503`) and the
+ones. Records of an old password (they no longer sign in) go first. A
+sign-in whose password changed while it was being checked writes no record
+and asks to sign in again (`409`). If the record can't be written, the sign-in fails (`503`) and the
 browser isn't signed in. That includes waiting more than 5 seconds for the
 file's lock, which only happens when the disk stalls or another process is
 stuck holding it. That bounds the wait for the lock, so it can't hold up

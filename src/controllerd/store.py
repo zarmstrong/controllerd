@@ -23,6 +23,10 @@ from typing import Any, Callable, Iterator, Optional, Tuple
 from . import storage
 
 
+# Store.update's fn returns this when nothing changed: no write.
+UNCHANGED = object()
+
+
 class Busy(Exception):
     """Another controllerd run holds the lock."""
 
@@ -282,10 +286,13 @@ class Store:
 
     def update(self, name: str, default: Any, fn: Callable[[Any], Any], timeout: Optional[float] = None) -> Any:
         """Locked read-modify-write. timeout: how long to wait for the lock
-        (None: as long as it takes; Busy once it passes)."""
+        (None: as long as it takes; Busy once it passes). fn returning
+        UNCHANGED writes nothing."""
         with self._flock(name + ".lock", timeout):
             data = self._read(name, default)
             new = fn(data)
+            if new is UNCHANGED:
+                return data
             data = data if new is None else new
             self._write(name, data)
             return data

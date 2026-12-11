@@ -30,6 +30,8 @@ import secrets
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .store import UNCHANGED
+
 FILE = "sessions.json"
 MAX_PER_USER = 20  # records per user; the oldest by last activity go first
 MAX_TOTAL = 2000  # records in all
@@ -108,6 +110,11 @@ def records(doc) -> Dict[str, Record]:
     return out
 
 
+class Superseded(Exception):
+    """A sign-in's password changed before its record was written (its
+    check ran against the old one): no record was written."""
+
+
 # The console's wait for sessions.json.lock (seconds): its writers hold it
 # for one small read-modify-write, so a longer wait means a stalled disk or
 # a stuck process, and the request fails (store.Busy) instead of waiting.
@@ -119,8 +126,14 @@ class Sessions:
     than max_age in effect)."""
 
     def __init__(self, store, max_age: int = 7 * 24 * 3600, idle: int = 12 * 3600,
-                 clock: Optional[Callable[[], float]] = None, lock_wait: Optional[float] = None) -> None:
+                 clock: Optional[Callable[[], float]] = None, lock_wait: Optional[float] = None,
+                 fingerprint: Optional[Callable[[str], Optional[str]]] = None) -> None:
         self.store = store
+        # username -> the current password fingerprint (Users.fingerprint;
+        # None: not known, as in the CLI). With it, a sign-in whose password
+        # changed meanwhile writes no record, and records of an old password
+        # (dead: the cookie check refuses them) go first at the caps.
+        self.fingerprint = fingerprint
         # How long a write waits for sessions.json.lock (None: as long as it
         # takes, as the CLI does). The console passes LOCK_WAIT: its writes
         # run on the event loop's default executor, whose threads the
@@ -172,7 +185,11 @@ class Sessions:
 
         def apply(doc):
             recs = records(doc)
-            result.append(fn(recs))
+            outcome = fn(recs)
+            if outcome is UNCHANGED:
+                result.append(True)
+                return UNCHANGED
+            result.append(outcome)
             # Returned: a document that wasn't an object is replaced, and
             # malformed records are dropped.
             return {"sessions": recs}
@@ -192,13 +209,31 @@ class Sessions:
         now = self.now()
 
         def fn(recs):
-            # Records of another password are left alone here: this sign-in's
-            # fp may itself be the stale one (a password changed while its
-            # check ran). Dead ones aren't listed (for_user) and lapse by time.
+            # Records of another password aren't deleted here, only ordered
+            # first at the caps (dead ones aren't listed, and lapse by time).
+            current: Dict[str, Optional[str]] = {}
+
+            def live_fp(name: str) -> Optional[str]:
+                if name not in current:
+                    current[name] = self.fingerprint(name) if self.fingerprint is not None else None
+                return current[name]
+
+            if self.fingerprint is not None:
+                now_fp = live_fp(user)
+                if now_fp is None or not same(now_fp, fp):
+                    raise Superseded()  # nothing written
             self._prune(recs, now)
             recs[key] = {"u": user, "fp": fp, "created": now, "seen": now,
                          "ip": clean_text(ip, IP_MAX), "ua": clean_text(ua, UA_MAX)}
-            order = lambda k: (int(recs[k]["seen"]), int(recs[k]["created"]), k != key)  # noqa: E731
+
+            def dead(k: str) -> bool:
+                if self.fingerprint is None:
+                    return False
+                cur = live_fp(recs[k]["u"])
+                return cur is None or not same(cur, str(recs[k]["fp"]))
+
+            # Dead records go first, then the least recently active.
+            order = lambda k: (not dead(k), int(recs[k]["seen"]), int(recs[k]["created"]), k != key)  # noqa: E731
             mine = sorted((k for k, r in recs.items() if r["u"] == user and k != key), key=order)
             for k in mine[:max(0, len(mine) + 1 - MAX_PER_USER)]:
                 del recs[k]
@@ -218,7 +253,9 @@ class Sessions:
             rec = recs.get(key)
             if rec is None:
                 return False
-            rec["seen"] = max(int(rec["seen"]), at)
+            if int(rec["seen"]) >= at:
+                return UNCHANGED  # recorded already (a request of the same second): no write
+            rec["seen"] = at
             return True
 
         return self._update(fn)

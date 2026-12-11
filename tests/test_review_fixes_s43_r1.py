@@ -1,4 +1,4 @@
-"""Regressions from review rounds 1-7 of PR #43 (server-side sessions,
+"""Regressions from review rounds 1-8 of PR #43 (server-side sessions,
 persistent sign-in limits, HSTS)."""
 
 import asyncio
@@ -265,7 +265,10 @@ def test_a_late_sign_in_with_the_old_password_keeps_new_password_sessions(settin
     old_fp = users.fingerprint("zach")
     users.set_password("zach", "a brand new long password")
     fresh = sign_in(app, password="a brand new long password")
-    app.state.console.sessions.create("zach", old_fp, "192.0.2.9", "Late/1.0")  # the delayed sign-in
+    # The delayed sign-in. (Round 8: it now writes no record at all.)
+    from controllerd import sessions as sessions_mod
+    with pytest.raises(sessions_mod.Superseded):
+        app.state.console.sessions.create("zach", old_fp, "192.0.2.9", "Late/1.0")
     assert signed_in(fresh)
 
 
@@ -358,3 +361,80 @@ def test_session_records_with_out_of_range_times_are_dropped(bad):
         doc = {"sessions": {key: dict(good, **{field: bad})}}
         assert sessions_mod.records(doc) == {}
     assert key in sessions_mod.records({"sessions": {key: good}})
+
+
+# r8#1: a sign-in checked against the old password still wrote its (dead)
+# record after a password change, and at the per-user cap that evicted a
+# working session of the new password.
+def test_a_late_old_password_sign_in_evicts_no_working_session(settings, monkeypatch):
+    from controllerd import sessions as sessions_mod
+    from test_sessions import sign_in, signed_in
+
+    monkeypatch.setattr(sessions_mod, "MAX_PER_USER", 2)
+    app = _idle_app(settings, idle=3600)
+    users = Users(Store(settings.data_dir))
+    old_fp = users.fingerprint("zach")
+    new_password = "a brand new long password"
+    users.set_password("zach", new_password)
+    working = [sign_in(app, password=new_password) for _ in range(2)]
+    try:
+        app.state.console.sessions.create("zach", old_fp, "192.0.2.9", "Late/1.0")
+    except Exception:  # noqa: BLE001 - refused (the fix) or not: the sessions decide
+        pass
+    assert all(signed_in(c) for c in working)
+
+
+def test_the_web_sign_in_says_the_password_changed_meanwhile(settings, monkeypatch):
+    from test_sessions import sign_in, signed_in
+
+    app = _idle_app(settings, idle=3600)
+    console = app.state.console
+    real = console.sessions.create
+
+    def password_changes_first(user, fp, ip, ua):
+        Users(Store(settings.data_dir)).set_password(user, "a brand new long password")
+        return real(user, fp, ip, ua)
+
+    monkeypatch.setattr(console.sessions, "create", password_changes_first)
+    c = TestClient(app, base_url="http://testserver")
+    csrf = c.get("/login").text.split('name="csrf" value="')[1].split('"')[0]
+    r = c.post("/login", data={"username": "zach", "password": PASSWORD, "csrf": csrf}, follow_redirects=False)
+    assert r.status_code == 409 and "password changed" in r.text
+    assert c.get("/", follow_redirects=False).status_code == 303
+    assert console.sessions._load() == {}
+
+
+def test_dead_records_go_first_at_the_cap(settings, monkeypatch):
+    from controllerd import sessions as sessions_mod
+    from test_sessions import Clock, sign_in, signed_in
+
+    monkeypatch.setattr(sessions_mod, "MAX_PER_USER", 2)
+    app = _idle_app(settings, idle=3600)
+    clock = Clock(monkeypatch)
+    store = Store(settings.data_dir)
+    working = sign_in(app)
+    # A dead record (another password), more recently active than the working one.
+    doc = store.read(sessions_mod.FILE, {})
+    doc["sessions"][sessions_mod.key_of("dead one")] = {"u": "zach", "fp": "not-the-password", "created": int(clock.now),
+                                                        "seen": int(clock.now) + 30, "ip": "", "ua": ""}
+    store.write(sessions_mod.FILE, doc)
+    clock.advance(10)
+    sign_in(app)  # the cap: the dead one goes, not the working one
+    assert signed_in(working)
+    assert sessions_mod.key_of("dead one") not in app.state.console.sessions._load()
+
+
+# r8#2: requests of the same second each rewrote sessions.json.
+def test_activity_of_the_same_second_writes_once(settings, monkeypatch):
+    from controllerd import sessions as sessions_mod
+
+    store = Store(settings.data_dir)
+    s = sessions_mod.Sessions(store)
+    sid = s.create("zach", "fp", "192.0.2.1", "UA")
+    key = sessions_mod.key_of(sid)
+    writes = []
+    real = Store._write
+    monkeypatch.setattr(Store, "_write", lambda self, name, data: writes.append(name) or real(self, name, data))
+    at = s.now() + 5
+    assert s.touch(key, at) and s.touch(key, at) and s.touch(key, at - 1)
+    assert writes == ["sessions.json"]

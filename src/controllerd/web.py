@@ -262,7 +262,7 @@ class Console:
         # Server-side session records (sessions.json) and the throttle of
         # their last-activity writes.
         self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle(),
-                                          lock_wait=sessions.LOCK_WAIT)
+                                          lock_wait=sessions.LOCK_WAIT, fingerprint=self.users.fingerprint)
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
@@ -867,6 +867,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         try:
             sid = await asyncio.to_thread(console.sessions.create, username, fingerprint, client,
                                           request.headers.get("user-agent", ""))
+        except sessions.Superseded:
+            # The password changed while this sign-in was checked against the old one.
+            return await asyncio.to_thread(
+                login_page, request, "The password changed while you were signing in. Sign in again.", 409,
+                username[:MAX_USERNAME], True)
         except Exception as exc:  # noqa: BLE001 - storage: never a half sign-in
             console.log.event("sessions", "create", f"couldn't record a sign-in ({type(exc).__name__}); refused it")
             return await asyncio.to_thread(
