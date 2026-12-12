@@ -20,6 +20,12 @@ has HAProxy, nginx and Caddy examples).
   (see [Proxy trust and client addresses](#proxy-trust-and-client-addresses)). Changing a password signs out
   that user's sessions. Sessions are also recorded on the server, so they
   can be ended from anywhere (see [Sessions](#sessions)).
+- Two-factor sign-in (authenticator app codes, with one-time recovery
+  codes) can be turned on per user, and required for everyone with
+  `CONTROLLERD_REQUIRE_TOTP` ([Two-factor sign-in](two-factor.md#two-factor-sign-in)). Sign-ins,
+  lockouts and two-factor changes can be posted to Discord
+  ([Sign-in alerts](two-factor.md#sign-in-alerts)), and who did what is kept
+  in an audit log ([Audit log](two-factor.md#audit-log)).
 - Create or change a user:
   `docker exec -it controllerd controllerd set-password --username alice`
   (or `bin/controllerd set-password` on the host).
@@ -353,11 +359,18 @@ services), so a password alone is thin protection on an address anyone can
 reach. Prefer to keep it on a LAN or VPN. If it must be public, also put it
 behind a VPN or a single sign-on proxy that checks who the user is before
 any request reaches the console (for example oauth2-proxy, Authelia or
-Cloudflare Access). The console has no two-factor sign-in of its own yet;
-that is tracked in [#41](https://github.com/zarmstrong/controllerd/issues/41).
+Cloudflare Access), and turn on two-factor sign-in for every user.
 
 The settings that matter on a public address:
 
+- `CONTROLLERD_REQUIRE_TOTP=1`, after `controllerd totp enable` for each
+  user ([Two-factor sign-in](two-factor.md#two-factor-sign-in)), so that a password alone never signs
+  anyone in. Turning it on doesn't end sessions that already exist: run
+  `controllerd sign-out --all` afterwards to make everyone sign in with a
+  code.
+- A Discord webhook (`CONTROLLERD_DISCORD_WEBHOOK_URL`), so sign-ins and
+  lockouts are posted as they happen ([Sign-in alerts](two-factor.md#sign-in-alerts)), and
+  `controllerd audit` (or Settings → Recent activity) to see who did what.
 - `CONTROLLERD_PUBLIC_URL` with `https://`, and `CONTROLLERD_COOKIE_SECURE=1`
   (the default), so the session cookie is only sent over HTTPS.
 - `CONTROLLERD_HOST_CHECK_MODE=enforce` (the default), with

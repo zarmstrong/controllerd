@@ -524,20 +524,24 @@ def test_mutating_routes_are_post_only(enforce_app):
     routes = {(tuple(sorted(r.methods)), r.path) for r in enforce_app.routes if isinstance(r, APIRoute)}
     posts = {path for methods, path in routes if methods == ("POST",)}
     gets = {path for methods, path in routes if methods == ("GET",)}
+    # Two-factor sign-in added /login/code (the code step) and the Settings
+    # page's /api/totp/* actions (tests/test_totp_web.py).
     assert posts == {"/login", "/logout", "/api/check", "/api/update-all", "/api/repo/{action}", "/api/image/pull",
                      "/api/summarize", "/api/settings", "/api/settings/models", "/api/jobs/{job_id}/cancel",
-                     "/api/sessions/revoke", "/api/sessions/revoke-all"}
+                     "/api/sessions/revoke", "/api/sessions/revoke-all", "/login/code", "/api/totp/setup",
+                     "/api/totp/confirm", "/api/totp/disable", "/api/totp/recovery-codes"}
     # /readyz: stage 3b's readiness route (every GET is answered by the
     # boundary, Host-exempt like /healthz; other methods get 405 as there).
     assert gets == {"/healthz", "/readyz", "/favicon.ico", "/login", "/", "/settings", "/partials/{name}",
-                    "/api/jobs/{job_id}", "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream"}
+                    "/api/jobs/{job_id}", "/api/jobs/{job_id}/log", "/api/jobs/{job_id}/stream", "/login/code"}
     assert {path for methods, path in routes} == posts | gets  # no other methods anywhere
 
 
 # -- request bodies --------------------------------------------------------------------------------
 
 API_WITH_BODY = ["/api/repo/build", "/api/image/pull", "/api/summarize", "/api/settings", "/api/settings/models",
-                 "/api/sessions/revoke"]
+                 "/api/sessions/revoke", "/api/totp/setup", "/api/totp/confirm", "/api/totp/disable",
+                 "/api/totp/recovery-codes"]
 ALL_API = API_WITH_BODY + ["/api/check", "/api/update-all", "/api/jobs/abc/cancel", "/api/sessions/revoke-all"]
 
 
@@ -570,7 +574,7 @@ def action_headers(cookie, token, *extra):
 @pytest.mark.parametrize("length", ["16385", "20000", "9" * 40])
 def test_oversized_content_length_is_413_unread(signed_in, length, counters):
     app, cookie, token = signed_in
-    for path in ALL_API + ["/login", "/logout"]:
+    for path in ALL_API + ["/login", "/logout", "/login/code"]:
         receive = Receive([b"x"])
         status, hdrs, _ = run(call(app, "POST", path, action_headers(cookie, token, ("Content-Length", length)), receive))
         assert status == 413 and receive.calls == 0 and hdrs["connection"] == "close", path

@@ -155,7 +155,10 @@ the host's CLI. Each field says where its current value comes from.
   again, so a key never goes to a server it wasn't entered for.
 - **Use .env value** (on a field saved here) goes back to `.env`.
 
-**Sessions** on the same page lists your signed-in sessions (when each
+**Two-factor sign-in** on the same page sets up authenticator codes for your
+user, turns them off or makes new recovery codes
+([Two-factor sign-in](two-factor.md#two-factor-sign-in)); **Recent activity** shows the newest 50
+entries of the [audit log](two-factor.md#audit-log). **Sessions** lists your signed-in sessions (when each
 signed in and was last active, client address, browser, which one is this
 one). Sign out any other one there, or **Sign out everywhere**.
 

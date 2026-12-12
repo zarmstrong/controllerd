@@ -20,7 +20,8 @@ and `serve`. `--help` and `--version` need nothing.
   path may be a symlink to the directory; it is resolved once.
 - **Its known entries must be safe.** `state.json`, `snapshot.json`,
   `users.json`, `session.key`, `settings.json`, `jobs.json`, `notified.json`,
-  `target-binding.json`, `instance.json`, `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
+  `sessions.json`, `login_limits.json`, `totp.json`, `audit.log`,
+  `audit.log.1`, `target-binding.json`, `instance.json`, `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
   files in those two: of the right kind (file or directory), not symbolic
   links, owned by the same user and not group- or world-writable. Each is
   checked again whenever it is opened, so one swapped after the startup

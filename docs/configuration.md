@@ -16,6 +16,8 @@ Settings page, which overrides `.env` and needs no restart.
 | Variable | Default | |
 |---|---|---|
 | `CONTROLLERD_DISCORD_WEBHOOK_URL` | empty | Discord channel webhook; empty disables notices |
+| `CONTROLLERD_SIGNIN_ALERTS` | on when `CONTROLLERD_DISCORD_WEBHOOK_URL` is set | post sign-ins, lockouts, recovery codes used and two-factor changes to that webhook (boolean). See [Sign-in alerts](two-factor.md#sign-in-alerts) |
+| `CONTROLLERD_REQUIRE_TOTP` | `0` | refuse a sign-in by any user without two-factor sign-in, even with the right password. See [Two-factor sign-in](two-factor.md#two-factor-sign-in) |
 | `CONTROLLERD_CHECK_INTERVAL` | `3600` | seconds between checks; `0` turns them off |
 | `CONTROLLERD_PUBLIC_URL` | empty (`compose.yaml` falls back to the original deployment's URL) | the console's external root URL: the link in notices, and the default allowed host and origin. Set it |
 | `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
@@ -88,6 +90,8 @@ be the same on the host and in the container.
 | `users.json` | console users and their scrypt password hashes |
 | `session.key` | the key session cookies are signed with |
 | `sessions.json` | server-side session records (only a hash of each session id); `controllerd sign-out` deletes them ([Sessions](security.md#sessions)) |
+| `totp.json` | two-factor keys, hashed recovery codes and last used codes ([Two-factor sign-in](two-factor.md#two-factor-sign-in)): whoever can read it can make codes |
+| `audit.log`, `audit.log.1` | the audit log ([Audit log](two-factor.md#audit-log)) |
 | `login_limits.json` | saved sign-in counts and waiting `controllerd unlock` requests ([Sign-in limits](security.md#sign-in-limits)) |
 | `state.json` | build records: per service, the commit, image and inputs it was built from |
 | `snapshot.json` | the last check's results, which the dashboard shows |

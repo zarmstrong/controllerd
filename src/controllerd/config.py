@@ -811,6 +811,18 @@ class Settings:
     # Strict-Transport-Security max-age; None: derived from public_url
     # (HSTS_DEFAULT for https, 0 = no header otherwise). See hsts().
     hsts_max_age: Optional[int] = None
+    # Refuse a sign-in by a user without two-factor sign-in (totp.py), even
+    # with the right password.
+    require_totp: bool = False
+    # Discord alerts about sign-ins (alerts.py); None: on when
+    # discord_webhook_url is set. See signin_alerts_on().
+    signin_alerts: Optional[bool] = None
+
+    def signin_alerts_on(self) -> bool:
+        """Whether sign-in alerts go out: CONTROLLERD_SIGNIN_ALERTS, by
+        default on when there is a Discord webhook (never without one)."""
+        wanted = bool(self.discord_webhook_url) if self.signin_alerts is None else self.signin_alerts
+        return bool(wanted and self.discord_webhook_url)
 
     def __post_init__(self) -> None:
         for name, value, (_, lo, hi) in (("CONTROLLERD_SESSION_IDLE_TIMEOUT", self.session_idle_timeout,
@@ -955,6 +967,10 @@ class Settings:
             # Unset or empty: derived from the public URL (Settings.hsts).
             hsts_max_age=(None if not _get("CONTROLLERD_HSTS_MAX_AGE", "").strip()
                           else _env_int("CONTROLLERD_HSTS_MAX_AGE", *HSTS_MAX_AGE)),
+            require_totp=_env_bool("CONTROLLERD_REQUIRE_TOTP", False),
+            # Unset or empty: on when CONTROLLERD_DISCORD_WEBHOOK_URL is set.
+            signin_alerts=(None if not _get("CONTROLLERD_SIGNIN_ALERTS", "").strip()
+                           else _env_bool("CONTROLLERD_SIGNIN_ALERTS", True)),
         )
         problem = settings._origin_problem()
         if problem:

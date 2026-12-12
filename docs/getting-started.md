@@ -195,6 +195,11 @@ It asks for the password twice. Run it again to change a password, which
 also signs that user out everywhere. There are no roles: every user can run
 every action.
 
+To add authenticator codes to that user's sign-in, run
+`docker exec -it controllerd controllerd totp enable --username alice` (it
+prints a key for your app and asks for a code), or use Settings → Two-factor
+sign-in later ([Two-factor sign-in](two-factor.md#two-factor-sign-in)).
+
 ## 7. Route the proxy to the console
 
 Point a host name at `controllerd:8080` on the stack's network. Whatever the

@@ -31,8 +31,10 @@ that runs on the host.
   needs a rebuild, cancelling.
 - [Registry images](registry-images.md): new-image checks and how the
   changelogs are compiled.
-- [Console security](security.md): sign-in limits, Host and Origin checks,
-  trusted proxies.
+- [Console security](security.md): sessions, sign-in limits, Host and
+  Origin checks, trusted proxies, running on a public address.
+- [Two-factor sign-in and audit log](two-factor.md): authenticator codes,
+  Discord sign-in alerts and the audit log.
 - [Compose target and environment](compose-target.md): which project, files
   and environment every Compose command gets, and the checks before acting.
 - [Target binding](target-binding.md): approving the Compose setup with

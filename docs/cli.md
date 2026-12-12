@@ -23,6 +23,9 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd unlock --username alice        # clear sign-in limits (or --client ADDRESS, --all)
 /opt/controllerd/bin/controllerd adopt --show       # the Compose target, its binding, a digest
 /opt/controllerd/bin/controllerd adopt --confirm <digest>  # adopt exactly what --show printed
+/opt/controllerd/bin/controllerd totp enable --username alice  # set up two-factor sign-in (asks for a code)
+/opt/controllerd/bin/controllerd totp status                   # who has two-factor sign-in (no secrets)
+/opt/controllerd/bin/controllerd audit --limit 20              # the audit log, newest first (--user NAME, --json)
 ```
 
 `sign-out` deletes the server-side session records ([Sessions](security.md#sessions)) of one
@@ -41,6 +44,10 @@ directory, under the run lock: unadopted or different, checks are blocked
 (they read no repo and save nothing; `status` and `check` exit 1 with the
 reason and `controllerd adopt --show`) and actions refuse
 ([Target binding](target-binding.md)).
+
+`totp` manages two-factor sign-in ([Two-factor sign-in](two-factor.md#two-factor-sign-in)) and `audit`
+shows the audit log ([Audit log](two-factor.md#audit-log)); neither needs the console to be
+running either.
 
 `status` lists registry images below the repos; `pull` takes an image
 reference as written in the compose file, or a service name.
@@ -62,6 +69,8 @@ Inside the container the same commands are available as
 | `adopt --show` / `adopt --confirm DIGEST` | Review the Compose target controllerd would act on, then approve exactly that ([Target binding](target-binding.md)). `--undo` with either puts back the previous binding. `--show` writes nothing. |
 | `sign-out --username NAME` / `--all` | End a user's (or everyone's) console sessions. |
 | `unlock --username NAME` / `--client ADDRESS` / `--all` | Clear sign-in limits; a running console applies it within about 5 seconds. Exits 1 when 100 different requests are already waiting. |
+| `totp enable` / `disable` / `recovery-codes --username NAME`, `totp status` | Two-factor sign-in from the host ([Two-factor sign-in](two-factor.md#two-factor-sign-in)). |
+| `audit [--limit N] [--user NAME] [--json]` | The audit log, newest first ([Audit log](two-factor.md#audit-log)). |
 | `set-password [--username NAME]` | Create a console user or change its password (asked twice, never on the command line). |
 | `serve [--host H] [--port P]` | Run the console (the image runs `serve --host 0.0.0.0 --port 8080`). |
 | `--version` | Print the version. |
