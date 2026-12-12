@@ -25,7 +25,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, alerts, audit, auth, binding, engine, hashgate, images, notify, procs, readiness, \
-    sessions, settings_page, summary, totp
+    sessions, settings_page, signals, summary, totp
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
@@ -40,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 
 AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
 FORM_FIELDS = 10  # fields a login/logout form may carry
+SCHEDULER_JOIN = 2.0  # seconds stop() waits for the scheduler thread to return
 # Seconds shutdown waits for the sign-in limits' final save (a stalled disk
 # can't hold it longer; inside compose.yaml's stop_grace_period).
 SAVE_WAIT = 3.0
@@ -413,6 +414,21 @@ def duration(seconds: int) -> str:
     return f"{seconds} seconds"
 
 
+def _job_id(ctx) -> str:
+    """The job's id (a job function called outside JobManager, as tests do:
+    a one-off id of its own)."""
+    job_id = getattr(getattr(ctx, "job", None), "id", None)
+    return job_id if isinstance(job_id, str) and job_id else f"direct-{secrets.token_hex(4)}"
+
+
+def _log_line(line: str) -> None:
+    """A line for the console's own log (stderr); never raises."""
+    try:
+        print(line, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 class Console:
     """Everything the routes share."""
 
@@ -461,6 +477,14 @@ class Console:
         self.target: Optional[dict] = None
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
+        # Stage 1a: what starts checks by itself (the scheduled check and
+        # change signals, signals.py), run on the scheduler thread
+        # (Console.scheduler). Woken by every job's end.
+        self.signals = signals.Scheduler(
+            settings.check_interval, settings.signal_debounce, submit=self._submit_scheduled,
+            lock_free=self._run_lock_free, seen=self._signals_seen, log=_log_line, name=engine.repo_name)
+        self.jobs.on_finish = self.signals.job_finished
+        self.scheduler_thread: Optional[threading.Thread] = None  # (create_app starts it)
 
     # -- shutdown --------------------------------------------------------------
     def install_shutdown_watcher(self) -> None:
@@ -635,11 +659,48 @@ class Console:
                 + ". Adopted since? Run a check, and the console acts again once it finds the target matched.")
 
     def job_check(self, ctx: JobContext) -> str:
-        ops = self.ops_factory(ctx)
+        """A full check (the "Check for updates" button's, the scheduled
+        one). Stage 1a: it covers every repo a change signal left pending,
+        and a signal that arrives meanwhile for a repo it hasn't fetched
+        yet (signals.Scheduler.begin_full)."""
+        run = self.signals.begin_full(_job_id(ctx))
+        return self._run_full(ctx, run)
+
+    def job_scheduled_check(self, ctx: JobContext) -> str:
+        """A full check the scheduler submitted (job_check), unless a full
+        check began after the scheduler decided on it and covered it
+        (signals.Scheduler.begin_scheduled_full; review round 3)."""
+        run = self.signals.begin_scheduled_full(_job_id(ctx))
+        if run is None:
+            ctx.log("A full check already ran since this one was due: nothing to do.")
+            return "covered by an earlier check"
+        return self._run_full(ctx, run)
+
+    def _run_full(self, ctx: JobContext, run: signals.Run) -> str:
+        try:
+            return self._check_all(ctx, run)
+        except BaseException:
+            self._log_dropped(ctx, run)
+            raise
+        finally:
+            self.signals.end(run)
+
+    def _log_dropped(self, ctx: JobContext, run: signals.Run) -> None:
+        """A check that took signalled repos over ended without checking
+        them (refused, cancelled, failed): they are left to the next full
+        check, not retried."""
+        if run.targets:
+            names = ", ".join(engine.repo_name(p) for p in sorted(run.targets))
+            ctx.log(f"Change signals dropped (the next full check covers them): {names}")
+
+    def _check_all(self, ctx: JobContext, run: signals.Run, ops: Optional[Ops] = None) -> str:
+        if run.targets:
+            ctx.log(f"Also covers the change signal(s) for {len(run.targets)} repo(s).")
+        ops = ops or self.ops_factory(ctx)
         try:
             # Not matched (stage 3c): CheckBlocked before any repo is read;
             # the job ends refused with its reason (no summary or notice).
-            snap = ops.check(fetch=True)
+            snap = ops.check(fetch=True, on_fetch=lambda path: self.signals.fetch_started(run, path))
         finally:
             self._note_target(ops)
         self._auto_summarize(ctx, snap)
@@ -649,6 +710,44 @@ class Console:
         if new_images:
             summary += f", {new_images} new image(s)"
         return summary
+
+    def job_check_repos(self, ctx: JobContext) -> str:
+        """A targeted check (stage 1a, kind "check-repos", started by the
+        signal scheduler only): the repos change signals left pending, as
+        Ops.check_repos checks them, then the AI summaries and the notice
+        for their rows only. Never builds, pulls, merges or switches."""
+        run = self.signals.begin_repos(_job_id(ctx))
+        try:
+            return self._check_repos(ctx, run)
+        except BaseException:
+            self._log_dropped(ctx, run)
+            raise
+        finally:
+            self.signals.end(run)
+
+    def _check_repos(self, ctx: JobContext, run: signals.Run) -> str:
+        if not run.targets:
+            ctx.log("Nothing left to check (a full check covered the signals).")
+            return "nothing new"
+        ctx.log("Change signal(s) for " + ", ".join(engine.repo_name(p) for p in sorted(run.targets)))
+        ops = self.ops_factory(ctx)
+        try:
+            # Not matched: CheckBlocked first, as a full check.
+            result = ops.check_repos(dict(run.targets), on_fetch=lambda path: self.signals.fetch_started(run, path),
+                                     on_plan=lambda paths: self.signals.planned(run, paths))
+        finally:
+            self._note_target(ops)
+        if result is None:
+            ctx.log("No check has been saved yet: checking everything instead.")
+            self.signals.begin_full(run.job_id)
+            return self._check_all(ctx, run, ops)
+        rows = result["rows"]
+        if not rows:
+            return "nothing new"
+        self._auto_summarize(ctx, {"repos": rows})
+        notify.notify_rows(self.settings, self.store, rows, result["started_at"], ctx.log, cancel=ctx.cancel)
+        attention = sum(1 for r in rows if r["state"] != engine.OK)
+        return f"{len(rows)} repo(s) checked, {attention} need attention"
 
     def _auto_summarize(self, ctx: JobContext, snap: dict) -> None:
         """AI summaries at check time (CONTROLLERD_AI_AUTO_SUMMARIZE=1),
@@ -769,25 +868,61 @@ class Console:
 
     # -- scheduler -------------------------------------------------------------
     def scheduler(self) -> None:
-        interval = self.settings.check_interval
-        if self._stop.wait(min(60, interval)):
+        """The scheduler thread (stage 1a, signals.Scheduler.run): the
+        scheduled check (none with CONTROLLERD_CHECK_INTERVAL=0) and the
+        targeted checks change signals ask for. Work that meets a running
+        job or a CLI run holding the run lock waits instead of being
+        dropped. Returns once shutdown begins."""
+        if self._stop.is_set():
             return
-        while not self._stop.is_set():
-            try:
-                self.jobs.submit("check", "Scheduled check", "scheduler", self.job_check)
-            except Busy:
-                pass
-            except Exception as exc:  # noqa: BLE001 - one bad interval must not end the schedule
-                print(f"controllerd: scheduled check not started: {exc}", file=sys.stderr, flush=True)
-            if self._stop.wait(interval):
-                return
+        self.signals.run()
+
+    def signal(self, paths, sha: Optional[str] = None, source: str = signals.DEFAULT_SOURCE) -> None:
+        """A change upstream of a managed repo (stage 1a; the ref watch and
+        webhook listener of later stages call it from their threads):
+        thread-safe, returns at once. paths: the repo's absolute checkout
+        path as discovery reports it (or several); sha: the tracked
+        branch's new head, when known. See signals.Scheduler.signal."""
+        self.signals.signal(paths, sha, source)
+
+    def _submit_scheduled(self, kind: str, title: str, user: str, repo: str):
+        fn = self.job_scheduled_check if kind == "check" else self.job_check_repos
+        return self.jobs.submit(kind, title, user, fn, repo=repo)
+
+    def _run_lock_free(self) -> bool:
+        """Whether the run lock is free now (taken and let go at once; a CLI
+        run holding it makes a job fail "Not started"). Under the job
+        manager's gate, so a console job taking the run lock at this moment
+        waits for the probe instead of failing (review round 3)."""
+        try:
+            with self.jobs.run_lock_gate, self.store.run_lock(timeout=0):
+                return True
+        except Busy:
+            return False
+        except Exception as exc:  # noqa: BLE001 - a storage refusal: tried again after the retry delay
+            _log_line(f"controllerd: the run lock couldn't be probed: {type(exc).__name__}")
+            return False
+
+    def _signals_seen(self, targets: Dict[str, Optional[str]]):
+        """The signal skip rule against the last saved check (one read):
+        the paths whose signalled SHA it has as remote head; None: no check
+        saved yet."""
+        snap = self.store.snapshot()
+        if not snap:
+            return None
+        rows = {r.get("path"): r for r in snap.get("repos") or [] if isinstance(r, dict)}
+        return {p for p, sha in targets.items() if engine.signal_seen(rows.get(p), sha)}
 
     def begin_shutdown(self) -> None:
         """Stop scheduling, end log streams, refuse sign-ins waiting for a
         hash worker and cancel the running job, without waiting."""
         self._stop.set()
-        self.hash_gate.close()
+        # Job admission closes first (cancelling what runs): a scheduler
+        # submit already past its own stop check is then refused, never
+        # started after shutdown began (review round 2).
         self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
+        self.signals.stop()  # pending signals are discarded; nothing more is submitted
+        self.hash_gate.close()
 
     @property
     def stopping(self) -> bool:
@@ -795,6 +930,14 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
+        # The scheduler thread's join is counted from here: it runs alongside
+        # the job's wind-down below, so it adds nothing to the shutdown
+        # budget unless that took less than SCHEDULER_JOIN.
+        join_by = time.monotonic() + SCHEDULER_JOIN
+        # (as begin_shutdown: admission closed before the scheduler stops;
+        # jobs.shutdown below waits for the cancelled job)
+        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
+        self.signals.stop()
         # Waiting sign-ins are answered; a running hash finishes on its own
         # daemon thread (scrypt can't be interrupted) and nothing waits for it.
         self.hash_gate.close()
@@ -807,6 +950,11 @@ class Console:
             self.jobs.shutdown()
         finally:
             self.proxy.close()
+            thread = self.scheduler_thread
+            if thread is not None and thread is not threading.current_thread():
+                # It returns as soon as it sees the stop (it holds no lock
+                # across I/O but a run-lock probe or a submit).
+                thread.join(max(0.0, join_by - time.monotonic()))
 
 
 # The GitHub release release-please creates for each version (tag vX.Y.Z).
@@ -914,8 +1062,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         console.proxy.open()
         console.hash_gate.open()
         console.saver.start()
-        if start_scheduler and settings.check_interval > 0:
-            threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
+        if start_scheduler:
+            # Also with CONTROLLERD_CHECK_INTERVAL=0 (no scheduled check):
+            # change signals still start targeted checks (stage 1a).
+            console.scheduler_thread = threading.Thread(target=console.scheduler, name="scheduler", daemon=True)
+            console.scheduler_thread.start()
         yield
         console.stop()
         # The limits' final save and the audit log's and alerts' queues, at

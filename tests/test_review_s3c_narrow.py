@@ -230,15 +230,13 @@ def _changed(before: dict, after: dict) -> set:
 
 
 def _scheduled_check(console) -> None:
-    """One pass of Console.scheduler (the job it submits, exactly as it
-    submits it): its waits answer "go on" once, then "stop"."""
-    waits = iter([False, True])
-    real = console._stop
-    console._stop = types.SimpleNamespace(wait=lambda _t: next(waits), is_set=lambda: False)
-    try:
-        console.scheduler()
-    finally:
-        console._stop = real
+    """One pass of the console's scheduler (the job it submits, exactly as
+    it submits it). Stage 1a: the scheduler (signals.Scheduler) keeps a due
+    scheduled check pending until it can start, instead of a loop of
+    waits; request_full is how the interval makes it due, and step() is
+    one pass of Console.scheduler's thread."""
+    console.signals.request_full("scheduler")
+    assert console.signals.step() == "check"
 
 
 @pytest.mark.parametrize("how", ["manual", "scheduled"])

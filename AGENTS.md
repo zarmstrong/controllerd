@@ -123,6 +123,14 @@ settings are documented in `docs/` (see "Documentation" below).
   `/healthz`/`/readyz`, nothing built or written, the check retried). A
   passing cold check restarts the console: `cli.cmd_serve` re-execs itself
   (`cli._restart`), never after a stop
+- `src/controllerd/signals.py`: the console's check scheduler (serve only,
+  stdlib, threads; no web-stack imports, so it is unit-tested with an
+  injected clock): the scheduled check and change signals (stage 1a of
+  issue #39: debounce, the SHA skip rule, the pending set that waits for a
+  running job or a CLI run's run lock instead of dropping work, coverage
+  by a running check). It only ever starts checks (`check`, `check-repos`
+  through `web.Console`); the targeted check itself is `Ops.check_repos`
+  and its notice `notify.notify_rows`
 - `src/controllerd/settings_page.py`: the console's Settings page (AI settings
   saved in `data/settings.json` over `.env`; `config.EDITABLE` lists them)
 - `tests/`: pytest; uses temporary git repos and a fake Docker client
