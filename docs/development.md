@@ -63,7 +63,9 @@ wiki: the next publish overwrites it.
 - Keep to plain Markdown: `[text](target)` links with the whole link on one
   line and no title, triple-backtick fences, and `code` spans that close.
   The check refuses titled, `<...>`, reference-style and wrapped links,
-  four-backtick and `~~~` fences and raw HTML links in `docs/`, with a
+  four-backtick and `~~~` fences, a line starting with backticks inside a
+  code block (other than the bare closing one), and raw HTML tags with an
+  `href` or `src` in `docs/`, with a
   message naming the line: those are what the checker and GitHub could read
   differently.
 - Images go in `docs/images/` and are linked as `images/<name>.png`.

@@ -240,6 +240,14 @@ REFUSED = {
     "tilde fence": "~~~\n[a](a.md)\n~~~\n",
     "unclosed code span": "Run `controllerd status and [a](a.md).\n",
     "raw HTML link": '<a href="a.md">a</a>\n',
+    # Review r9: any quoting, and any tag with an href/src.
+    "raw HTML link, single quotes": "<a href='gone.md'>gone</a>\n",
+    "raw HTML link, unquoted": "<a href=gone.md>gone</a>\n",
+    "raw HTML image, spaced": '<img src = "gone.png">\n',
+    "raw HTML other tag": '<source src="gone.mp4">\n',
+    # Review r9: a ```lang line inside a block doesn't close it.
+    "fence-looking line inside a block": "```text\n```python\n```\n\n[gone](gone.md)\n",
+    "unclosed block": "```\n[gone](gone.md)\n",
 }
 
 
@@ -247,7 +255,8 @@ REFUSED = {
 def test_unusual_markdown_forms_are_refused(tmp_path, form):
     docs = _docs(tmp_path, {"README.md": "# Index\n\n[a](a.md)\n", "a.md": "# Page A\n\n" + REFUSED[form]})
     errors = docs.errors()
-    assert errors and all("a.md:" in e and "use a plain [text](page.md) link" in e for e in errors), errors
+    assert errors and all("a.md:" in e for e in errors), errors
+    assert any("use a plain [text](page.md) link" in e for e in errors), errors
     with pytest.raises(SystemExit):
         docs.build(tmp_path / "out", "o/r", "main")
 
@@ -268,6 +277,14 @@ def test_plain_forms_still_pass_and_wrapped_code_spans_stay_examples(tmp_path):
 def test_the_readme_may_use_html_images_and_they_are_checked(tmp_path):
     docs = _docs(tmp_path, {"README.md": "# Index\n", "a.md": "# A\n"})
     readme = tmp_path / "README.md"
-    readme.write_text('<img src="docs/images/shot.png">\n<img src="art/none.png">\n')
+    readme.write_text('<img src="docs/images/shot.png">\n<img src="art/none.png">\n'
+                      "<img src='art/single.png'>\n<a href=art/bare.md>x</a>\n")
     errors = docs.errors(extra=(readme,))
-    assert len(errors) == 1 and "art/none.png: no such file" in errors[0]
+    assert len(errors) == 3, errors
+    assert all(any(name in e for e in errors) for name in ("art/none.png", "art/single.png", "art/bare.md"))
+
+
+def test_a_lang_line_inside_a_block_stays_code(tmp_path):
+    """Review r9: only a bare ``` closes a block, so the anchors and the
+    rewrite treat what follows a ```python line inside it as code."""
+    assert bw.anchors("```text\n```python\n# not a heading\n```\n## Real\n") == {"real"}

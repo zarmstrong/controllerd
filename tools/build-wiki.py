@@ -53,7 +53,11 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # inside one, so links there are examples: neither checked nor rewritten.
 CODE_SPAN = re.compile(r"(`+)(?:.+?)\1", re.S)
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
-HTML_LINK = re.compile(r"<(a|img)\b[^>]*?\b(?:href|src)=\"([^\"]+)\"", re.I)
+# Any raw HTML tag with an href or src, however the value is quoted: refused
+# in docs/ (the wiki rewrite doesn't touch HTML); in the top-level README the
+# values are checked.
+HTML_TAG = re.compile(r"<[a-z][\w-]*\b[^>]*\b(?:href|src)\s*=", re.I)
+HTML_ATTR = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
 SUPPORTED = ("use a plain [text](page.md) link (no title, no <...>, on one line), "
              "a plain ``` fence and closed `code` spans")
 
@@ -84,7 +88,9 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
 
     fenced = False
     for n, line in enumerate(text.split("\n"), 1):
-        if FENCE.match(line.strip()):
+        # Inside a block only a bare ``` closes it (a ```python line there is
+        # content, and fence_problems() refuses it).
+        if (line.strip() == "```") if fenced else FENCE.match(line.strip()):
             flush()
             fenced = not fenced
             continue
@@ -97,6 +103,24 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
             block.append((n, line))
     flush()
     return result
+
+
+def fence_problems(text: str) -> List[Tuple[int, str]]:
+    """(line number, why) for each line inside a code block that starts with
+    backticks but isn't the bare ``` that closes it: where such a line
+    closes a block or not differs between Markdown readers."""
+    problems, fenced = [], False
+    for n, line in enumerate(text.split("\n"), 1):
+        stripped = line.strip()
+        if fenced and stripped == "```":
+            fenced = False
+        elif fenced and stripped.startswith("```"):
+            problems.append((n, "a ``` line inside a code block that doesn't close it"))
+        elif not fenced and FENCE.match(stripped):
+            fenced = True
+    if fenced:
+        problems.append((len(text.split("\n")), "a code block that never closes"))
+    return problems
 
 
 def _masked(line: str, spans: Spans) -> str:
@@ -131,8 +155,8 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
             return "a link that isn't a plain [text](target) on one line"
     if re.search(r"\]\[", prose):
         return "a reference-style link"
-    if not html and HTML_LINK.search(prose):
-        return "a raw HTML <a> or <img> tag"
+    if not html and HTML_TAG.search(prose):
+        return "a raw HTML tag with an href or src"
     return None
 
 
@@ -160,7 +184,7 @@ def outside_fences(text: str) -> List[Tuple[int, str]]:
     """(line number, line) of every line not inside a fenced code block."""
     lines, fenced = [], False
     for n, line in enumerate(text.split("\n"), 1):
-        if FENCE.match(line.strip()):
+        if (line.strip() == "```") if fenced else FENCE.match(line.strip()):
             fenced = not fenced
             continue
         if not fenced:
@@ -268,6 +292,8 @@ class Docs:
         for source in sources:
             text = source.read_text(encoding="utf-8")
             html = source.resolve() not in {p.resolve() for p in self.pages.values()}
+            for n, why in fence_problems(text):
+                problems.append(f"{shown(source)}:{n}: {why}: {SUPPORTED}")
             for n, line, spans in prose_lines(text):
                 why = unsupported(line, spans, html=html)
                 if why:
@@ -278,8 +304,8 @@ class Docs:
                     if err:
                         problems.append(f"{shown(source)}:{n}: {err}")
                 if html:
-                    for m in HTML_LINK.finditer(_masked(line, spans)):
-                        err = self.check_link(source.resolve(), m.group(2))
+                    for m in HTML_ATTR.finditer(_masked(line, spans)):
+                        err = self.check_link(source.resolve(), next(g for g in m.groups() if g is not None))
                         if err:
                             problems.append(f"{shown(source)}:{n}: {err}")
         return problems
