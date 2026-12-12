@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -134,6 +135,38 @@ class Git:
 
     def has_commit(self, sha: str) -> bool:
         return bool(sha) and self.ok("cat-file", "-e", sha + "^{commit}")
+
+    def remote_tip(
+        self, remote: str, branch: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None,
+        grace: float = procs.GRACE,
+    ) -> Optional[str]:
+        """The commit refs/heads/<branch> points at on the remote now (`git
+        ls-remote`: one listing, no objects transferred, nothing written in
+        the checkout), with the same git environment as fetch (procs'
+        base_env). None when the remote has no such branch. Raises GitError
+        when the remote can't be listed (the message is git's last stderr
+        line, as fetch's) or answers something that isn't a commit ID.
+
+        ls-remote matches patterns against the tail of each ref, so only
+        the exact ref name counts (refs/heads/x/refs/heads/main is not main).
+        grace: seconds between SIGTERM and SIGKILL when the command's group
+        is stopped (procs.run's; the ref watch's shutdown uses a short one).
+        """
+        ref = f"refs/heads/{branch}"
+        args = ["ls-remote", remote, ref]
+        res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel,
+                        grace=grace)
+        if res.returncode != 0:
+            msg = (res.stderr or "").strip().splitlines()
+            raise GitError(f"git ls-remote {remote}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+        for line in res.stdout.splitlines():
+            sha, sep, name = line.partition("\t")
+            if sep and name == ref:
+                sha = sha.strip()
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+                    raise GitError(f"git ls-remote {remote}: unexpected answer for {ref}")
+                return sha
+        return None
 
     def fetch_default(
         self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None
