@@ -324,6 +324,12 @@ def main(argv=None) -> int:
                    help="consider only this fixture (repeatable); unless users.json is one of them, the committed "
                         "users.json is kept and session.json is made against it")
     args = p.parse_args(argv)
+    if args.only and "users.json" in args.only and "session.json" not in args.only:
+        # A new users.json has a new random salt: the committed session.json
+        # (its fingerprint and cookie) must be made against it in the same run.
+        print("make_fixtures: --only users.json needs --only session.json too (it is made against users.json)",
+              file=sys.stderr)
+        return 2
     if "PYTEST_CURRENT_TEST" in os.environ:
         print("make_fixtures: not under pytest", file=sys.stderr)
         return 3

@@ -169,6 +169,7 @@ class LimitSaver:
 
 LIMITS_LOAD_WAIT = 5.0  # seconds the start waits for login_limits.json
 STREAM_SEND_WAIT = 10.0  # seconds one send of the job stream may wait for a client that doesn't read
+STREAM_STEP_WAIT = 20.0  # seconds the job stream may wait for its next event (keep-alives come every 15)
 
 
 class _SendStalled(Exception):
@@ -176,27 +177,64 @@ class _SendStalled(Exception):
 
 
 class BoundedStream(StreamingResponse):
-    """The job stream's response: a send that waits longer than
-    STREAM_SEND_WAIT (a client that stopped reading: backpressure) ends the
-    stream. The stream's own session checks run only between sends, so
-    without this a stalled send would hold a revoked or lapsed session's
-    stream open; the browser's EventSource reconnects by itself, resumes
-    from its last event and is checked like any request. The connection
-    is closed unfinished (the server logs that once)."""
+    """The job stream's response, every step of it bounded: no wait for the
+    next event and no send may run past `deadline` (the session's absolute
+    lifetime, monotonic; None: none), and none may take longer than
+    STREAM_STEP_WAIT (the next event: longer than the 15 s keep-alive) or
+    STREAM_SEND_WAIT (a send: a client that stopped reading). The stream's
+    own session checks run between those steps, so without these bounds a
+    stalled disk or client would hold a revoked or lapsed session's stream
+    open. A stream cut short ends without its closing chunk; the browser's
+    EventSource reconnects by itself, resumes from its last event and is
+    checked like any request."""
+
+    deadline: Optional[float] = None
+
+    def _left(self, cap: float) -> float:
+        if self.deadline is None:
+            return cap
+        return max(0.0, min(cap, self.deadline - time.monotonic()))
 
     async def stream_response(self, send) -> None:
         async def bounded(message) -> None:
+            wait = self._left(STREAM_SEND_WAIT)
+            if wait <= 0:
+                raise _SendStalled()
             try:
-                await asyncio.wait_for(send(message), STREAM_SEND_WAIT)
+                await asyncio.wait_for(send(message), wait)
             except asyncio.TimeoutError:
                 raise _SendStalled() from None
 
+        body = self.body_iterator
         try:
-            await super().stream_response(bounded)
+            await bounded({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            while True:
+                wait = self._left(STREAM_STEP_WAIT)
+                if wait <= 0:
+                    return  # the session's lifetime is over
+                try:
+                    chunk = await asyncio.wait_for(body.__anext__(), wait)
+                except StopAsyncIteration:
+                    break
+                except asyncio.TimeoutError:
+                    return  # a stalled step (its await was cancelled), or the lifetime reached
+                if not isinstance(chunk, (bytes, memoryview)):
+                    chunk = chunk.encode(self.charset)
+                await bounded({"type": "http.response.body", "body": chunk, "more_body": True})
+            # The closing chunk carries nothing: a short wait of its own.
+            try:
+                await asyncio.wait_for(send({"type": "http.response.body", "body": b"", "more_body": False}), 1.0)
+            except asyncio.TimeoutError:
+                return
         except _SendStalled:
-            close = getattr(self.body_iterator, "aclose", None)
+            return
+        finally:
+            close = getattr(body, "aclose", None)
             if close is not None:
-                await close()
+                try:
+                    await close()
+                except Exception:  # noqa: BLE001 - already finished or cancelled
+                    pass
 
 
 class LimitsRead:
@@ -1412,7 +1450,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                     yield ": keep-alive\n\n"
                 await asyncio.sleep(0.5)
 
-        return BoundedStream(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        response = BoundedStream(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        response.deadline = expires  # no step outlives the session
+        return response
 
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
