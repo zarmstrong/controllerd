@@ -41,6 +41,11 @@ HERE = Path(__file__).resolve().parent
 AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
 FORM_FIELDS = 10  # fields a login/logout form may carry
 SCHEDULER_JOIN = 2.0  # seconds stop() waits for the scheduler thread to return
+# Seconds stop() waits for the ref watch thread (counted from the start of
+# stop, like SCHEDULER_JOIN): a listing stopped by shutdown may still read a
+# detached pipe holder's output for procs.DRAIN, then stop it with the
+# watch's grace (review round 2).
+REF_WATCH_JOIN = procs.DRAIN + refwatch.STOP_GRACE + 1.0
 # Seconds shutdown waits for the sign-in limits' final save (a stalled disk
 # can't hold it longer; inside compose.yaml's stop_grace_period).
 SAVE_WAIT = 3.0
@@ -957,8 +962,9 @@ class Console:
         self._stop.set()
         # The scheduler and ref watch threads' joins are counted from here:
         # they run alongside the job's wind-down below, so they add nothing
-        # to the shutdown budget unless that took less than SCHEDULER_JOIN.
+        # to the shutdown budget unless that took less than their bounds.
         join_by = time.monotonic() + SCHEDULER_JOIN
+        watch_by = time.monotonic() + REF_WATCH_JOIN
         # (as begin_shutdown: admission closed before the scheduler stops;
         # jobs.shutdown below waits for the cancelled job)
         self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
@@ -976,12 +982,13 @@ class Console:
             self.jobs.shutdown()
         finally:
             self.proxy.close()
-            for thread in (self.scheduler_thread, self.ref_watch_thread):
+            for thread, by in ((self.scheduler_thread, join_by), (self.ref_watch_thread, watch_by)):
                 if thread is not None and thread is not threading.current_thread():
                     # It returns as soon as it sees the stop (the scheduler
                     # holds no lock across I/O but a run-lock probe or a
-                    # submit; the ref watch's listing was stopped above).
-                    thread.join(max(0.0, join_by - time.monotonic()))
+                    # submit; the ref watch's listing was stopped above and
+                    # winds down within REF_WATCH_JOIN).
+                    thread.join(max(0.0, by - time.monotonic()))
 
 
 # The GitHub release release-please creates for each version (tag vX.Y.Z).

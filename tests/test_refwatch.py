@@ -19,7 +19,7 @@ import pytest
 from conftest import FakeDocker, Upstream, git
 from test_signals import Stack, all_jobs, done, log_of, no_actions, row, stack, wait_for  # noqa: F401 (fixture)
 
-from controllerd import binding, gitrepo, procs, refwatch, web
+from controllerd import binding, gitrepo, jobs as jobs_mod, procs, refwatch, web
 from controllerd.gitrepo import Git, GitError
 from controllerd.jobs import FINISHED
 from controllerd.ops import Ops
@@ -466,10 +466,49 @@ def test_shutdown_stops_a_listings_leftover_that_ignores_sigterm(stack, tmp_path
     wait_for(gone, timeout=5, what="the leftover to be killed")
 
 
+def test_shutdown_waits_out_a_detached_pipe_holder(stack, tmp_path):
+    """A helper that left the listing's session (setsid), keeps its stderr
+    pipe and ignores SIGTERM: procs.run reads the pipe for procs.DRAIN after
+    git exited, then stops the holder with the watch's grace. Console.stop
+    waits for that (REF_WATCH_JOIN) and returns with the thread ended and
+    the holder gone (review round 2)."""
+    st = stack
+    pidfile = tmp_path / "holder.pid"
+    script = tmp_path / "upload-pack-with-holder"
+    script.write_text("#!/bin/sh\n"
+                      f"setsid sh -c 'trap \"\" TERM; echo $$ > {pidfile}; exec sleep 30' >/dev/null &\n"
+                      "exit 1\n")
+    script.chmod(0o755)
+    git(st.path["alpha"], "config", "remote.origin.uploadpack", str(script))
+    st.console.ref_watch.interval = 0.01
+    st.console.ref_watch_thread = refwatch.thread_for(st.console.ref_watch)
+    st.console.ref_watch_thread.start()
+    wait_for(lambda: pidfile.exists() and pidfile.read_text().strip(), timeout=10, what="the holder to start")
+    pid = int(pidfile.read_text())
+    t0 = time.monotonic()
+    st.console.stop()
+    assert time.monotonic() - t0 < web.REF_WATCH_JOIN + 1
+    assert not st.console.ref_watch_thread.is_alive()
+
+    def gone():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    wait_for(gone, timeout=2, what="the holder to be gone (killed, then reaped by init)")
+
+
+def test_the_ref_watch_join_fits_the_shutdown_budget():
+    assert web.REF_WATCH_JOIN >= procs.DRAIN + refwatch.STOP_GRACE
+    assert web.REF_WATCH_JOIN <= jobs_mod.SHUTDOWN_WAIT  # overlaps the job wind-down (test_signals' budget)
+
+
 def test_the_ref_watch_join_overlaps_the_job_wind_down(stack, monkeypatch):
     st = stack
     joins = []
-    monkeypatch.setattr(st.console.jobs, "shutdown", lambda *a, **k: time.sleep(web.SCHEDULER_JOIN + 0.2))
+    monkeypatch.setattr(st.console.jobs, "shutdown", lambda *a, **k: time.sleep(web.REF_WATCH_JOIN + 0.2))
 
     class Thread:
         def __init__(self, name):
