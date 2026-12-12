@@ -17,8 +17,12 @@ docs/ is the source of truth; the wiki is generated from it by
   _Footer.md says where to edit.
 
 Every relative link is checked: a missing page, image or heading anchor (in
-docs/ or in the top-level README.md) is an error (exit 1). --check only
-checks, writing nothing. Standard library only.
+docs/ or in the top-level README.md) is an error (exit 1). So is any Markdown
+form beyond the plain ones the docs use: [text](target) links with a bare
+target on one line, ``` fences and one-line `code` spans. Titles, <...>
+targets, reference-style links, ```` or ~~~ fences and raw HTML links in
+docs/ are refused rather than parsed, so what's checked is what GitHub
+renders. --check only checks, writing nothing. Standard library only.
 """
 
 from __future__ import annotations
@@ -35,37 +39,107 @@ DOCS = REPO_ROOT / "docs"
 INDEX = "README.md"
 HOME = "Home"
 
-# A markdown link or image target: ](target) with no spaces in the target,
-# optionally followed by a title ("t", 't' or (t)), kept as it is.
-LINK = re.compile(r"""(!?\[[^\]]*\]\()([^)\s]+)((?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\))""")
-FENCE = re.compile(r"^(```|~~~)")
+# The one link form the docs use: [text](target) or ![alt](target), with a
+# bare target (no title, no <...>, no spaces) on one line. Anything else that
+# looks like a link is refused (unsupported()), never guessed at: the checker
+# and the wiki rewrite would otherwise disagree with GitHub's renderer.
+LINK = re.compile(r"(!?\[[^\]]*\]\()([^)\s<>]+)(\))")
+# The one code fence form: exactly three backticks (plus a language).
+FENCE = re.compile(r"^```(?!`)")
+OTHER_FENCE = re.compile(r"^(````|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-# An inline code span: a run of backticks, then the same run again. GitHub
-# renders no link inside one, so links there are neither checked nor rewritten.
-CODE_SPAN = re.compile(r"(`+)(?:.+?)\1")
-# A reference-style link definition (`[c]: console.md "Title"`): the target
-# of every `[text][c]` link, checked and rewritten like an inline one.
-REF_DEF = re.compile(r"^( {0,3}\[[^\]]+\]:[ \t]*)([^\s<>]+)(.*)$")
+# An inline code span: a run of backticks, then the same run again, within
+# one paragraph (it may wrap onto the next line). GitHub renders no link
+# inside one, so links there are examples: neither checked nor rewritten.
+CODE_SPAN = re.compile(r"(`+)(?:.+?)\1", re.S)
+REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
+HTML_LINK = re.compile(r"<(a|img)\b[^>]*?\b(?:href|src)=\"([^\"]+)\"", re.I)
+SUPPORTED = ("use a plain [text](page.md) link (no title, no <...>, on one line), "
+             "a plain ``` fence and closed `code` spans")
+
+Spans = List[Tuple[int, int]]
 
 
-def prose_links(line: str):
-    """The link targets of a line: its LINK matches outside inline code
-    spans, or the target of a reference definition. Each match has the same
-    groups: what comes before the target, the target, what follows."""
-    ref = REF_DEF.match(line)
-    if ref:
-        yield ref
-        return
-    spans = [m.span() for m in CODE_SPAN.finditer(line)]
+def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
+    """(line number, line, code spans) of every line outside fenced code
+    blocks. Code spans are found per paragraph (lines up to a blank line or
+    a fence), so a span that wraps onto the next line is masked on both."""
+    result: List[Tuple[int, str, Spans]] = []
+    block: List[Tuple[int, str]] = []
+
+    def flush():
+        if not block:
+            return
+        joined = "\n".join(line for _, line in block)
+        starts, pos = [], 0
+        for _, line in block:
+            starts.append(pos)
+            pos += len(line) + 1
+        for i, (n, line) in enumerate(block):
+            lo, hi = starts[i], starts[i] + len(line)
+            spans = [(max(s, lo) - lo, min(e, hi) - lo) for s, e in
+                     (m.span() for m in CODE_SPAN.finditer(joined)) if s < hi and e > lo]
+            result.append((n, line, spans))
+        block.clear()
+
+    fenced = False
+    for n, line in enumerate(text.split("\n"), 1):
+        if FENCE.match(line.strip()):
+            flush()
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if not line.strip():
+            flush()
+            result.append((n, line, []))
+        else:
+            block.append((n, line))
+    flush()
+    return result
+
+
+def _masked(line: str, spans: Spans) -> str:
+    chars = list(line)
+    for s, e in spans:
+        chars[s:e] = " " * (e - s)
+    return "".join(chars)
+
+
+def prose_links(line: str, spans: Spans = ()):
+    """The LINK matches of a line that lie outside its code spans."""
     for m in LINK.finditer(line):
-        if not any(start <= m.start() < end for start, end in spans):
+        if not any(s <= m.start() < e for s, e in spans):
             yield m
 
 
-def rewrite_links(line: str, fn) -> str:
-    """line with each link outside inline code spans replaced by fn(match)."""
+def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[str]:
+    """Why a line (outside fences) uses a Markdown form the tool refuses, or
+    None. html: raw <a>/<img> tags are allowed (the top-level README)."""
+    if OTHER_FENCE.match(line.strip()):
+        return "a ```` or ~~~ code fence"
+    if REF_DEF.match(line):
+        return "a reference-style link definition"
+    prose = _masked(line, spans)
+    if "`" in prose:
+        return "a `code` span that never closes"
+    # Every "](" must belong to a plain link on this line: a title, a <...>
+    # target, a target or text wrapped onto another line all fail this.
+    plain = {m.start() + len(m.group(1)) - 2 for m in LINK.finditer(prose)}
+    for m in re.finditer(r"\]\(", prose):
+        if m.start() not in plain:
+            return "a link that isn't a plain [text](target) on one line"
+    if re.search(r"\]\[", prose):
+        return "a reference-style link"
+    if not html and HTML_LINK.search(prose):
+        return "a raw HTML <a> or <img> tag"
+    return None
+
+
+def rewrite_links(line: str, fn, spans: Spans = ()) -> str:
+    """line with each link outside its code spans replaced by fn(match)."""
     out, last = [], 0
-    for m in prose_links(line):
+    for m in prose_links(line, spans):
         out.append(line[last:m.start()])
         out.append(fn(m))
         last = m.end()
@@ -193,25 +267,32 @@ class Docs:
         sources = [self.pages[n] for n in self.pages] + list(extra)
         for source in sources:
             text = source.read_text(encoding="utf-8")
-            for n, line in outside_fences(text):
-                for m in prose_links(line):
+            html = source.resolve() not in {p.resolve() for p in self.pages.values()}
+            for n, line, spans in prose_lines(text):
+                why = unsupported(line, spans, html=html)
+                if why:
+                    problems.append(f"{shown(source)}:{n}: {why}: {SUPPORTED}")
+                    continue
+                for m in prose_links(line, spans):
                     err = self.check_link(source.resolve(), m.group(2))
                     if err:
                         problems.append(f"{shown(source)}:{n}: {err}")
+                if html:
+                    for m in HTML_LINK.finditer(_masked(line, spans)):
+                        err = self.check_link(source.resolve(), m.group(2))
+                        if err:
+                            problems.append(f"{shown(source)}:{n}: {err}")
         return problems
 
     # -- the wiki --------------------------------------------------------------
 
     def rewrite(self, text: str, repo: str, ref: str) -> str:
         """A docs page's text as a wiki page."""
-        out, fenced = [], False
-        for line in drop_title(text).split("\n"):
-            if FENCE.match(line.strip()):
-                fenced = not fenced
-            if not fenced:
-                line = rewrite_links(line, lambda m: m.group(1) + self.wiki_target(m.group(2), repo, ref) + m.group(3))
-            out.append(line)
-        return "\n".join(out)
+        lines = drop_title(text).split("\n")
+        for n, line, spans in prose_lines("\n".join(lines)):
+            lines[n - 1] = rewrite_links(
+                line, lambda m: m.group(1) + self.wiki_target(m.group(2), repo, ref) + m.group(3), spans)
+        return "\n".join(lines)
 
     def wiki_target(self, target: str, repo: str, ref: str) -> str:
         if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith(("//", "#")):
@@ -229,14 +310,19 @@ class Docs:
     def order(self) -> List[str]:
         """Docs files in the order the index links them, then the rest."""
         ordered = [INDEX]
-        for _, line in outside_fences(self.texts[INDEX]):
-            for m in prose_links(line):
+        for _, line, spans in prose_lines(self.texts[INDEX]):
+            for m in prose_links(line, spans):
                 path = m.group(2).partition("#")[0]
                 if path in self.pages and path not in ordered:
                     ordered.append(path)
         return ordered + [p for p in self.pages if p not in ordered]
 
     def build(self, out: Path, repo: str, ref: str) -> List[str]:
+        # Never rewrite text the checker refused: an unsupported form would
+        # be published half-rewritten.
+        problems = self.errors()
+        if problems:
+            raise SystemExit("\n".join(problems))
         out.mkdir(parents=True, exist_ok=True)
         written = []
         for file, text in self.texts.items():
@@ -271,7 +357,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     problems = docs.errors(extra=(REPO_ROOT / "README.md",))
     if problems:
         print("\n".join(problems), file=sys.stderr)
-        print(f"{len(problems)} broken link(s)", file=sys.stderr)
+        print(f"{len(problems)} problem(s)", file=sys.stderr)
         return 1
     if args.check:
         print(f"{len(docs.pages)} pages, links OK")

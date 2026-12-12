@@ -2,6 +2,8 @@
 them to wiki pages. Standard library and temp directories only."""
 
 import importlib.util
+
+import pytest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -158,17 +160,6 @@ def test_the_screenshot_recipe_keeps_every_command_off_the_live_stack():
     assert "so no action can reach the live stack" not in text
 
 
-def test_titled_links_are_checked_and_rewritten(tmp_path):
-    """Review r4: `[x](page.md "Title")` is a link like any other."""
-    docs = _docs(tmp_path, {
-        "README.md": "# Index\n\n[a](a.md \"Page A\") [gone](gone.md 'Gone') [img](images/shot.png (Shot))\n",
-        "a.md": "# Page A\n",
-    })
-    errors = docs.errors()
-    assert len(errors) == 1 and "gone.md: no such file" in errors[0]
-    assert docs.rewrite("# T\n\n[a](a.md \"Page A\")\n", "o/r", "main") == '[a](Page-A "Page A")\n'
-
-
 def test_anchors_must_exist_on_the_wiki_page_too(tmp_path):
     """Review r4: the wiki drops the `# Title` line, so a link to the title's
     anchor (or to a heading whose -1 suffix only the title caused) would work
@@ -205,19 +196,6 @@ def test_the_console_guide_counts_cards_and_names_the_dependency_effect():
     assert "Compose may recreate such a dependency" in how
 
 
-def test_reference_style_links_are_checked_and_rewritten(tmp_path):
-    """Review r6: `[text][c]` with `[c]: a.md` is a link to a.md."""
-    docs = _docs(tmp_path, {
-        "README.md": "# Index\n\nSee [A][a] and [B][b].\n\n[a]: a.md#more \"Page A\"\n  [b]: gone.md\n",
-        "a.md": "# Page A\n\n## More\n",
-    })
-    errors = docs.errors()
-    assert len(errors) == 1 and "gone.md: no such file" in errors[0]
-    out = docs.rewrite("# T\n\n[a]: a.md#more \"Page A\"\n", "o/r", "main")
-    assert out == '[a]: Page-A#more "Page A"\n'
-    assert docs.order()[:2] == ["README.md", "a.md"]
-
-
 def test_heading_anchors_skip_slugs_already_taken():
     """Review r6: github-slugger gives `Setup`, `Setup`, `Setup-1` the
     anchors setup, setup-1 and setup-1-1."""
@@ -243,3 +221,53 @@ def test_the_guide_asks_for_a_compose_that_has_config_environment():
     assert '"config", "--environment"' in (REPO / "src" / "controllerd" / "dockerctl.py").read_text()
     text = " ".join((REPO / "docs" / "getting-started.md").read_text().split())
     assert "with the Compose plugin**, v2.28 or newer" in text
+
+
+# Owner decision after review r8 (option 1): the tool refuses every Markdown
+# link or fence form beyond the plain ones the docs use, instead of parsing
+# each one. These replace r4's titled-link and r6's reference-link tests
+# (which asserted those forms were rewritten): the property they guarded, that
+# such a link can't reach the wiki unchecked, now holds by refusal.
+
+REFUSED = {
+    "titled link": 'See [a](a.md "Page A").\n',
+    "angle-bracket target": "See [a](<a.md>).\n",
+    "target on the next line": "See [a](\na.md).\n",
+    "text wrapped onto the next line": "See [Page\nA](a.md).\n",
+    "reference-style link": "See [a][r].\n\n[r]: a.md\n",
+    "reference definition with <target>": "[r]: <a.md>\n",
+    "four-backtick fence": "````markdown\n```\n[a](a.md)\n````\n",
+    "tilde fence": "~~~\n[a](a.md)\n~~~\n",
+    "unclosed code span": "Run `controllerd status and [a](a.md).\n",
+    "raw HTML link": '<a href="a.md">a</a>\n',
+}
+
+
+@pytest.mark.parametrize("form", sorted(REFUSED))
+def test_unusual_markdown_forms_are_refused(tmp_path, form):
+    docs = _docs(tmp_path, {"README.md": "# Index\n\n[a](a.md)\n", "a.md": "# Page A\n\n" + REFUSED[form]})
+    errors = docs.errors()
+    assert errors and all("a.md:" in e and "use a plain [text](page.md) link" in e for e in errors), errors
+    with pytest.raises(SystemExit):
+        docs.build(tmp_path / "out", "o/r", "main")
+
+
+def test_plain_forms_still_pass_and_wrapped_code_spans_stay_examples(tmp_path):
+    docs = _docs(tmp_path, {
+        "README.md": "# Index\n\n[a](a.md) ![shot](images/shot.png)\n",
+        "a.md": "# Page A\n\n## More\n\nWrite links as `[x](gone.md#nope)`, or as a\n"
+                "``[y](also-gone.md) example that\nwraps``. See [More](#more).\n\n"
+                "```bash\necho '[z](gone.md)'\n```\n",
+    })
+    assert docs.errors() == []
+    out = docs.rewrite(docs.texts["a.md"], "o/r", "main")
+    assert "`[x](gone.md#nope)`" in out and "``[y](also-gone.md) example that\nwraps``" in out
+    assert "[More](#more)" in out and "echo '[z](gone.md)'" in out
+
+
+def test_the_readme_may_use_html_images_and_they_are_checked(tmp_path):
+    docs = _docs(tmp_path, {"README.md": "# Index\n", "a.md": "# A\n"})
+    readme = tmp_path / "README.md"
+    readme.write_text('<img src="docs/images/shot.png">\n<img src="art/none.png">\n')
+    errors = docs.errors(extra=(readme,))
+    assert len(errors) == 1 and "art/none.png: no such file" in errors[0]

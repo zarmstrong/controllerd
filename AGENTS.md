@@ -136,8 +136,10 @@ Exceptions outside pytest only:
   describes it in the same PR, and `.env.example` for a new setting.
 - `docs/` is also the GitHub wiki: `.github/workflows/wiki.yml` publishes it
   with `tools/build-wiki.py` on every push to `main`. Never edit the wiki
-  directly. Link pages by file name (`configuration.md#strict-values`);
-  `tests/test_build_wiki.py` fails on a broken link or anchor.
+  directly. Link pages by file name (`configuration.md#strict-values`) with
+  plain one-line `[text](target)` links; `tests/test_build_wiki.py` fails on a
+  broken link or anchor, and on Markdown forms the tool refuses
+  (`docs/development.md`, "Documentation").
 - Screenshots in `docs/images/` come from a console run on a copy of a data
   directory, never the live one: `docs/development.md`, "Screenshots".
 
