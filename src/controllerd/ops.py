@@ -48,6 +48,10 @@ UP_NO_DEPS = ("up", "-d", "--no-deps")
 # (qualification/qualkit/scenarios.py KEPT_REPLICAS; tests keep them equal).
 KEPT_REPLICAS = "Kept the replicas: "
 
+# How many times Ops.checkout_lock takes a checkout's locks when the set it
+# needs keeps changing while it waits (review round 11 of 3d): then it refuses.
+CHECKOUT_LOCK_TRIES = 5
+
 
 def kept_replicas_line(told: Dict[str, int]) -> str:
     """The line logged for the replicas an `up` was told to keep (service ->
@@ -888,22 +892,45 @@ class Ops:
         hold one the other waits for), a lock this Ops holds already
         skipped, and all released together. One held elsewhere:
         CheckoutBusy naming that checkout; the ones taken before it are
-        released."""
-        todo = [(path, common, label) for path, (common, label) in sorted(self.checkout_lock_set(repo).items())
-                if path not in self._checkout_locks]
-        if not todo:
-            yield  # (held by this Ops already: released by the outer one)
-            return
-        with contextlib.ExitStack() as held:
-            for path, common, label in todo:
-                wait = max(0.0, self.checkout_wait_until - time.monotonic()) if self.checkout_wait_until else 0.0
-                try:
-                    held.enter_context(checkoutlock.hold(common, label, timeout=wait, cancel=self.cancel))
-                except checkoutlock.LockRefused as exc:
-                    raise ActionError(f"{repo.name}: {exc}") from None
-                self._checkout_locks.add(path)
-                held.callback(self._checkout_locks.discard, path)
-            yield
+        released.
+
+        The set is computed before the wait, and the tree may change while
+        it waits (another instance's switch brings back an initialized
+        submodule's gitlink): once all are held it is computed again
+        (review round 11 of 3d). Locks it now needs that aren't held: all
+        are released and taken again, in order, from that new set (never
+        one out of order), within the same wait and cancellable; at most
+        CHECKOUT_LOCK_TRIES times, then ActionError (the submodules kept
+        changing). A set that only shrank is fine: the extra locks are
+        held until the end."""
+        wanted = self.checkout_lock_set(repo)
+        for attempt in range(CHECKOUT_LOCK_TRIES):
+            todo = [(path, common, label) for path, (common, label) in sorted(wanted.items())
+                    if path not in self._checkout_locks]
+            if not todo:
+                yield  # (held by this Ops already: released by the outer one)
+                return
+            if attempt:
+                self.cancel.check()
+                self.log(f"{repo.name}: its submodules or the repos inside it changed while waiting for the "
+                         "checkout lock; taking the checkout locks again")
+            with contextlib.ExitStack() as held:
+                for path, common, label in todo:
+                    wait = max(0.0, self.checkout_wait_until - time.monotonic()) if self.checkout_wait_until else 0.0
+                    try:
+                        held.enter_context(checkoutlock.hold(common, label, timeout=wait, cancel=self.cancel))
+                    except checkoutlock.LockRefused as exc:
+                        raise ActionError(f"{repo.name}: {exc}") from None
+                    self._checkout_locks.add(path)
+                    held.callback(self._checkout_locks.discard, path)
+                # Again, now that no other instance can change what it reads.
+                wanted = self.checkout_lock_set(repo)
+                if all(path in self._checkout_locks for path in wanted):
+                    yield
+                    return
+            # (Released: taken again from the new set, in order.)
+        raise ActionError(f"{repo.name}: its submodules (or the repos inside it) kept changing while controllerd "
+                          "took the checkout locks; try again once they settle")
 
     def checkout_lock_set(self, repo: RepoInfo) -> Dict[str, Tuple[str, str]]:
         """The checkout locks checkout_lock takes for repo: lock path ->
@@ -1855,8 +1882,15 @@ class Ops:
                 # One read of what runs after `up` (review round 7 of 3d):
                 # the records below and the replica check use the same
                 # containers. (A cancel here leaves the markers, as the
-                # entry says: `up` has run.)
-                after = self.after_up()
+                # entry says: `up` has run.) Each service built and
+                # restarted must run at least once, as after a pull (review
+                # round 11 of 3d): one that exited between discovery and
+                # the late check had no replica to keep, and one that `up`
+                # started and that exited at once would otherwise pass. A
+                # one-shot that completed during the `up` counts (after_up).
+                # Dependencies compose builds or starts along aren't held
+                # to it (as before: only watched, and recorded).
+                after = self.after_up(must_run=others)
                 # (Otherwise the markers stay, as the entry says.)
                 self._note_outcome(marking, f"marked {records} as incomplete, then started updating them "
                                             "after the build")
@@ -1882,7 +1916,11 @@ class Ops:
                 # "restarted": it ran to completion.
                 done = [n for n in others if after.completed.get(n) and not (after.running or {}).get(n)
                         and n not in lost]
-                restarted = [n for n in others if n not in done and n not in lost]
+                # One the read found nothing of (running or completed) wasn't
+                # restarted: short below, the build fails (review round 11).
+                missing = [n for n in others if after.running is not None and not (after.running.get(n)
+                                                                                    or after.completed.get(n))]
+                restarted = [n for n in others if n not in done and n not in lost and n not in missing]
                 self.log("; ".join([*([f"Built and restarted: {', '.join(restarted)}"] if restarted else ["Built"]),
                                     *([f"{', '.join(done)} ran to completion after the build"] if done else [])]))
                 if lost:
@@ -1896,6 +1934,11 @@ class Ops:
                 if after.note:
                     self.log(after.note)
                 if after.short:
+                    ok = False
+                unnoted = [n for n in missing if n not in after.short]
+                if unnoted:  # (short above already; nothing may pass a service it found no container of)
+                    self.log(f"Not running after the restart: {', '.join(unnoted)}; "
+                             f"check `docker compose logs {' '.join(unnoted)}`")
                     ok = False
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an

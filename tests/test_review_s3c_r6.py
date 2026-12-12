@@ -458,15 +458,24 @@ def test_r6_c_cancelled_after_a_merge_that_adds_an_include(pristine_settings, up
         return out
 
     monkeypatch.setattr(gitrepo.Git, "mutate", mutate)
+    # Left out of both listings: what the sign-in writes. audit.log (and its
+    # lock) among them: the console's audit writer is a daemon thread behind
+    # a queue, so the sign-in's line may land after `before` was listed
+    # (it did once in CI: 0 bytes before, the signin line after). The
+    # assertion is about what the job saves, which is none of these. The
+    # writer is flushed before `before` too, so the data directory itself
+    # (an entry of the listing) isn't changed by audit files created late.
+    signin = ("logs", "users", "session", "audit.log")
     with TestClient(app, base_url="http://testserver") as client:
         login(client)
+        assert console.audit.flush(5)
         data = Path(s.data_dir)
         with Store(s.data_dir).run_lock():
-            before = {k: v for k, v in listing(data).items() if not k.startswith(("logs", "users", "session"))}
+            before = {k: v for k, v in listing(data).items() if not k.startswith(signin)}
             with pytest.raises(procs.Cancelled):
                 console.job_repo("update", str(checkout))(ctx)
         assert git(checkout, "rev-parse", "HEAD") == git(checkout, "rev-parse", "refs/remotes/origin/main")  # merged
-        after = {k: v for k, v in listing(data).items() if not k.startswith(("logs", "users", "session"))}
+        after = {k: v for k, v in listing(data).items() if not k.startswith(signin)}
         assert after == before  # nothing saved (no snapshot, record or notice)
         assert docker.builds == []
         assert console.target["state"] == binding.MISMATCHED

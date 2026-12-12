@@ -67,7 +67,8 @@ settings are documented in `docs/` (see "Documentation" below).
   self-update hand-off and its helper's build (`Ops.checkout_lock`,
   re-entrant per Ops; with the locks of the repo's initialized submodules,
   recursively, and of managed repos inside its tree, sorted by lock path:
-  `Ops.checkout_lock_set`); created O_NOFOLLOW, 0600 whatever the umask, never
+  `Ops.checkout_lock_set`, read again once all are held: more needed,
+  all released and taken again in order, `CHECKOUT_LOCK_TRIES`); created O_NOFOLLOW, 0600 whatever the umask, never
   removed, truncated or replaced; a link, non-regular file or unopenable
   path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
   75). The replicas kept (`--scale`) and the joined-container refusal

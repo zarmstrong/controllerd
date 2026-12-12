@@ -2969,3 +2969,249 @@ def test_round10_the_docs_say_ids_not_names_and_name_the_submodule_locks():
     assert ("the action also takes the locks of every initialized submodule (recursively, in the submodule's own "
             "git directory) and of every other repo controllerd manages that sits inside the checkout") in how
     assert "a submodule that isn't initialized has no lock" in how
+
+
+# -- review round 11 ---------------------------------------------------------------------------------
+
+class _ExitsBeforeTheLateRead(FakeDocker):
+    """The services of gone exited after discovery, before the late read
+    (the guard's count right before `up`): no replica to keep. `up` starts
+    each again and it exits at once with exits_with's code (not running
+    afterwards; Compose leaves the exited container)."""
+
+    gone: tuple = ()
+    exits_with: dict = {}
+
+    def up_build(self, services, log, cancel=None):
+        for svc in self.gone:
+            self.running_map.pop(svc, None)
+        code = super().up_build(services, log, cancel)
+        for svc, exit_code in self.exits_with.items():
+            self.__dict__.setdefault("finished", {})[svc] = [(f"{svc}_c", exit_code)]
+        return code
+
+
+def _exits_before_the_late_read(checkout, gone, exits_with, **kw):
+    docker = _ExitsBeforeTheLateRead(services_of(checkout), running={"app": "app_c", "web": "web_c"}, **kw)
+    docker.gone, docker.exits_with = tuple(gone), dict(exits_with)
+    return docker
+
+
+def test_round11_a_built_service_that_exited_before_the_late_read_and_after_up_fails_the_build(settings, checkout):
+    """Finding 1: app ran at discovery, exited before the late read (no
+    --scale, nothing to keep), and `up` started it and it exited non-zero.
+    Old: no minimum for it, so the build said "Built and restarted: app"
+    with app stopped. Now each service built and restarted must run once."""
+    docker = _exits_before_the_late_read(checkout, ["app"], {"app": 1})
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert docker.builds == [["app"]] and not (docker.last_scales or {}).get("app")  # nothing counted to keep
+    assert "app" not in docker.running_map
+    assert any("Not (fully) running after the restart: app (0 of 1)" in line and "docker compose logs app" in line
+               for line in lines), lines
+    assert not any("Built and restarted: app" in line for line in lines), lines
+    assert "Built" in lines  # (built, but restarted it isn't)
+
+
+def test_round11_a_dependency_started_along_is_still_not_held_to_running(settings, checkout):
+    """Unchanged: web, a stopped dependency compose builds and starts
+    along (not in the build's names), isn't required to run."""
+    docker = _exits_before_the_late_read(checkout, ["web"], {"web": 1}, deps={"app": ["web"]})
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert "Built and restarted: app" in lines, lines
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_round11_a_one_shot_in_the_build_that_exited_before_the_late_read(exit_code, settings, checkout):
+    """web (built) is a one-shot app waits on with
+    service_completed_successfully. It had exited before the late read;
+    `up` runs it again: exit 0 during the `up` counts (the round 2/4/10
+    rule), recorded from that container; non-zero is short and fails the
+    build (old: passed, no minimum)."""
+    docker = _exits_before_the_late_read(checkout, ["web"], {}, deps={"app": ["web"]})
+    docker.conditions = {"app": {"web": "service_completed_successfully"}}
+    real_run = docker._run_one_shots
+
+    def run_one_shots(acted):
+        real_run(acted)
+        docker.__dict__.setdefault("finished", {})["web"] = [("web_c", exit_code)]  # (the `up` ran it again)
+
+    docker._run_one_shots = run_one_shots
+    ops, lines = _ops(settings, docker)
+    ok = ops.build(ops.find("checkout"), ["app", "web"])
+    assert docker.last_one_shots == {"web"} and not (docker.last_scales or {}).get("web")
+    if exit_code == 0:
+        assert ok is True, lines
+        assert "Built and restarted: app; web ran to completion after the build" in lines, lines
+        assert _built(settings)["web"]["image"] == "sha256:web_c"
+    else:
+        assert ok is False
+        assert any("Not (fully) running after the restart: web (0 of 1)" in line for line in lines), lines
+        assert "Built and restarted: app" in lines, lines
+
+
+def test_round11_the_build_never_passes_a_service_the_read_found_nothing_of(settings, checkout, monkeypatch):
+    """However the replica check is bypassed (as the pull's round-7 test):
+    a service built with no container in the one read fails the build with
+    the plain message, and isn't reported restarted."""
+    from controllerd.ops import AfterUp
+
+    docker = FakeDocker(services_of(checkout), running={"app": "app_c", "web": "web_c"})
+    ops, lines = _ops(settings, docker)
+    monkeypatch.setattr(ops, "after_up", lambda must_run=(): AfterUp([], {"web": ["web_c"]}, {}, "",
+                                                                     {"web_c": _app_id(docker, "web_c")}))
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is False
+    assert "Not running after the restart: app; check `docker compose logs app`" in lines, lines
+    assert "Built and restarted: web" in lines, lines
+
+
+def _initialized_while_waiting(monkeypatch, checkout, rel, first):
+    """checkoutlock.hold, recording each take and release (events); the
+    first time it got the lock at first, it initializes submodule rel (as
+    another instance's switch would, while this one waited)."""
+    events, real_hold = [], checkoutlock.hold
+
+    @contextlib.contextmanager
+    def hold(common, label, timeout=0, cancel=None):
+        with real_hold(common, label, timeout=timeout, cancel=cancel) as path:
+            events.append(("take", path))
+            if path == first and events.count(("take", first)) == 1:
+                git(checkout, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", rel)
+            try:
+                yield path
+            finally:
+                events.append(("free", path))
+
+    monkeypatch.setattr(checkoutlock, "hold", hold)
+    return events
+
+
+def test_round11_a_submodule_initialized_while_waiting_has_its_lock_held_during_the_build(settings, checkout,
+                                                                                           tmp_path, docker_for,
+                                                                                           monkeypatch):
+    """Finding 2: the set was computed before the wait (app/lib not
+    initialized: only the checkout's lock); while waiting, the tree
+    changed (app/lib initialized). Old: built holding the checkout's lock
+    only. Now: read again once held, all released and taken again in
+    order, app/lib's included, held while compose runs."""
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib"), "app/lib", init=False)
+    own = _lock_of(checkout)
+    sub_lock = os.path.join(os.path.realpath(str(checkout / ".git" / "modules" / "app" / "lib")),
+                            checkoutlock.LOCK_NAME)
+    docker = docker_for()
+    ops, lines = _ops(settings, docker)
+    repo = ops.find("checkout")
+    assert list(ops.checkout_lock_set(repo)) == [own]
+    events = _initialized_while_waiting(monkeypatch, checkout, "app/lib", own)
+    seen = []
+
+    def up_build(services_, log, cancel=None):
+        seen.append({p: _free_at(p) for p in (own, sub_lock)})
+        return FakeDocker.up_build(docker, services_, log, cancel)
+
+    docker.up_build = up_build
+    assert ops.build(repo, ["app"]) is True, lines
+    assert os.path.lexists(sub / ".git") and _lock_of(sub) == sub_lock
+    assert seen == [{own: False, sub_lock: False}]  # both held while compose ran
+    assert events == [("take", own), ("free", own),  # the first set, released ...
+                      ("take", own), ("take", sub_lock),  # ... and taken again, in order
+                      ("free", sub_lock), ("free", own)]
+    assert any("changed while waiting for the checkout lock; taking the checkout locks again" in line
+               for line in lines), lines
+    assert _free_at(own) and _free_at(sub_lock) and not ops._checkout_locks
+
+
+def test_round11_a_new_submodule_lock_held_elsewhere_makes_the_build_busy(settings, checkout, tmp_path,
+                                                                         docker_for, monkeypatch):
+    """The lock the new set needs is held by another process: Busy, naming
+    that checkout, within the same (here: no) wait; nothing built, all
+    released."""
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib"), "app/lib", init=False)
+    own = _lock_of(checkout)
+    sub_lock = os.path.join(os.path.realpath(str(checkout / ".git" / "modules" / "app" / "lib")),
+                            checkoutlock.LOCK_NAME)
+    docker = docker_for()
+    ops, lines = _ops(settings, docker)
+    repo = ops.find("checkout")
+    _initialized_while_waiting(monkeypatch, checkout, "app/lib", own)
+    with _child_holding(sub_lock):
+        with pytest.raises(checkoutlock.CheckoutBusy) as exc:
+            ops.build(repo, ["app"])
+        assert f"the checkout {sub} (a submodule of {checkout}) is busy" in str(exc.value)
+        assert docker.builds == [] and _built(settings) is None and not ops.attempted()
+        assert _free_at(own) and not ops._checkout_locks
+
+
+def test_round11_a_lock_set_that_keeps_changing_refuses_after_the_bound(settings, checkout, tmp_path, docker_for,
+                                                                       monkeypatch):
+    """Each read of the set needs one more lock (a real lock file each):
+    retried CHECKOUT_LOCK_TRIES times, then a plain refusal; nothing built,
+    every lock released."""
+    from controllerd import ops as ops_module
+
+    docker = docker_for()
+    ops, lines = _ops(settings, docker)
+    repo = ops.find("checkout")
+    real_set, added = Ops.checkout_lock_set, []
+
+    def growing(self, repo_):
+        out = real_set(self, repo_)
+        common = tmp_path / f"appeared-{len(added)}"
+        common.mkdir()
+        added.append(checkoutlock.lock_path(str(common)))
+        out[added[-1]] = (str(common), f"{common} (a submodule that appeared)")
+        return out
+
+    monkeypatch.setattr(Ops, "checkout_lock_set", growing)
+    with pytest.raises(ActionError, match="kept changing while controllerd took the checkout locks"):
+        ops.build(repo, ["app"])
+    assert len(added) == ops_module.CHECKOUT_LOCK_TRIES + 1  # the first read, then one after each try
+    assert docker.builds == [] and _built(settings) is None and not ops.attempted()
+    # (The last read's new lock was never taken: refused before trying it.)
+    assert all(_free_at(p) for p in [_lock_of(checkout), *added[:-1]]) and not ops._checkout_locks
+    assert not os.path.exists(added[-1])
+
+
+def test_round11_a_lock_set_that_only_shrank_keeps_the_extra_lock_to_the_end(settings, checkout, tmp_path,
+                                                                            docker_for, monkeypatch):
+    """The first read needed a lock the second doesn't: no retry, and the
+    extra lock is held until the build ends."""
+    docker = docker_for()
+    ops, lines = _ops(settings, docker)
+    repo = ops.find("checkout")
+    common = tmp_path / "went-away"
+    common.mkdir()
+    extra = checkoutlock.lock_path(str(common))
+    real_set, reads = Ops.checkout_lock_set, []
+
+    def shrinking(self, repo_):
+        reads.append(1)
+        out = real_set(self, repo_)
+        if len(reads) == 1:
+            out[extra] = (str(common), f"{common} (a submodule that went away)")
+        return out
+
+    monkeypatch.setattr(Ops, "checkout_lock_set", shrinking)
+    seen = []
+
+    def up_build(services_, log, cancel=None):
+        seen.append(_free_at(extra))
+        return FakeDocker.up_build(docker, services_, log, cancel)
+
+    docker.up_build = up_build
+    assert ops.build(repo, ["app"]) is True, lines
+    assert len(reads) == 2 and seen == [False]
+    assert not any("taking the checkout locks again" in line for line in lines), lines
+    assert _free_at(extra) and _free_at(_lock_of(checkout))
+
+
+def test_round11_the_docs_say_restarted_services_must_run_and_the_lock_set_is_read_again():
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    how = " ".join((docs / "how-it-works.md").read_text().split())
+    assert ("each service the build or pull was asked to restart at least one (also one that had exited before "
+            "the count, so it had no replica to keep)") in how
+    assert "Dependencies a build starts along aren't held to that." in how
+    assert "Which locks those are is read again once they are all held" in how
+    assert ("its submodules (or the repos inside it) kept changing while controllerd took the checkout locks"
+            in how)

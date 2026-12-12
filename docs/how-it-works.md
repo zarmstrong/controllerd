@@ -84,8 +84,11 @@ The binding's check reads the compose files once more after that count, and
 Compose reads the containers again itself a moment after it starts; a
 replica added or a container joined in that time isn't seen.
 After `up`, each of those services must run
-at least that many replicas again; otherwise the build or pull fails, naming
-them and the `docker compose logs` to read. One exception: a one-shot that
+at least that many replicas again, and each service the build or pull was
+asked to restart at least one (also one that had exited before the count,
+so it had no replica to keep); otherwise the build or pull fails, naming
+them and the `docker compose logs` to read. Dependencies a build starts
+along aren't held to that. One exception: a one-shot that
 a service the same `up` acts on waits for with
 `depends_on: {<it>: {condition: service_completed_successfully}}` (a migration) is meant to
 exit, so its replicas that exited with code 0 during the `up` count
@@ -259,7 +262,13 @@ action also takes the locks of every initialized submodule (recursively, in
 the submodule's own git directory) and of every other repo controllerd
 manages that sits inside the checkout, all in one fixed order; a submodule
 that isn't initialized has no lock, and a busy one makes the action refuse
-as Busy, naming that checkout. Checks (they only fetch) and image pulls (no
+as Busy, naming that checkout. Which locks those are is read again once
+they are all held (another instance may have changed the tree while this
+one waited, say a switch that brings a submodule back): when more are
+needed now, all are released and taken again, in the same order and
+within the same wait. After 5 tries the action refuses: "its submodules
+(or the repos inside it) kept changing while controllerd took the checkout
+locks". Checks (they only fetch) and image pulls (no
 checkout) don't take it. It is taken without waiting: if another process
 holds it, the action refuses as **Busy** (the CLI exits 75, "the checkout
 \<path> is busy: another controllerd instance (one with a different data
