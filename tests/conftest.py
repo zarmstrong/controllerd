@@ -342,6 +342,38 @@ class FakeDocker:
     def running(self):
         return dict(self.running_map)
 
+    def running_with_ids(self):
+        """Docker.running_with_ids over this fake: running() and each
+        container's ID (container_info's: derived from the name and the
+        image it runs), from that one running() call."""
+        found = self.running()
+        names = [c for v in found.values() for c in ([v] if isinstance(v, str) else list(v or []))]
+        return found, {c: (self.container_info([c]).get(c) or {}).get("id", "") for c in names}
+
+    def _known_containers(self):
+        """Every container name this fake has (any state)."""
+        out = set()
+        for mapping in (self.running_map, getattr(self, "restarting", {}), getattr(self, "paused", {}),
+                        getattr(self, "oneoffs", {}), getattr(self, "exited", {})):
+            for cs in mapping.values():
+                out.update([cs] if isinstance(cs, str) else list(cs or []))
+        for pairs in getattr(self, "finished", {}).values():
+            out.update(n for n, _code in pairs)
+        out.update(getattr(self, "run_map", {}) or {})
+        return sorted(out)
+
+    def container_images_by_id(self, ids):
+        """Docker.container_images_by_id over this fake: ID -> image of the
+        containers it has now; an ID none has (removed, or recreated: a new
+        ID) is left out. by_id_reads: the IDs of each call."""
+        self.__dict__.setdefault("by_id_reads", []).append(sorted(ids))
+        out = {}
+        for c in self._known_containers():
+            info = self.container_info([c]).get(c)
+            if info and info.get("id") in ids:
+                out[info["id"]] = info.get("image", "")
+        return out
+
     def active(self, oneoff=False):
         """running() plus containers in restart backoff (self.restarting) or
         paused (self.paused)."""
@@ -485,8 +517,13 @@ class FakeDocker:
         out = {}
         for svc in services:
             found = self.running_map.get(svc)
-            out[svc] = {"running": sorted([found] if isinstance(found, str) else list(found or [])),
-                        "completed": sorted(n for n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)}
+            got = {"running": sorted([found] if isinstance(found, str) else list(found or [])),
+                   "completed": sorted(n for n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)}
+            # (Docker's: each one's ID and image from that same read.)
+            info = self.container_info([*got["running"], *got["completed"]])
+            got["ids"] = {c: i["id"] for c, i in info.items()}
+            got["images"] = {c: i["image"] for c, i in info.items()}
+            out[svc] = got
         return out
 
     def one_shot_replicas(self, services):

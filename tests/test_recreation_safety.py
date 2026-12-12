@@ -38,7 +38,7 @@ import types
 from pathlib import Path
 
 import pytest
-from conftest import FakeDocker, git
+from conftest import FakeDocker, commit, git
 from test_compose_target_env import Daemon, container
 from test_images import ImageDocker, details
 from test_review_fixes_s3a_r1 import console_for, ctx_for, refs, services_of
@@ -2591,3 +2591,381 @@ def test_round9_the_docs_give_recreate_not_start_as_the_remedy():
     assert "recreate those joiners yourself after an update" in how
     assert "recreate the joiners yourself after an update" in trouble
     assert "an ID prefix that several containers share (whichever they are" in how
+
+
+# -- review round 10 ----------------------------------------------------------------------------------------
+# 1. What the read after the `up` counted is checked by container ID, never
+#    by name (Ops.after_up, Ops.counted_images): a completed one-shot's
+#    image is the one that read's `docker inspect` gave; a running
+#    container's is read by the ID `docker compose ps --no-trunc` gave. One
+#    whose ID is gone by then (removed, its name maybe another container's)
+#    fails the pull or build, never passes it.
+# 2. The checkout lock also covers every initialized submodule (recursively)
+#    and every managed repo inside the checkout, in sorted lock-path order.
+
+class _SwapAfterRead:
+    """Mixin: right after the first read of what runs after the `up`
+    (running() on the old path, running_with_ids() now: the same moment),
+    swap() runs once: another container takes a counted one's name."""
+
+    _armed = False
+    _in_ids = False
+
+    def _after_read(self):
+        if self._armed:
+            self._armed = False
+            self.swap()
+
+    def running(self):
+        out = super().running()
+        if not self._in_ids:
+            self._after_read()
+        return out
+
+    def running_with_ids(self):
+        self._in_ids = True
+        try:
+            got = super().running_with_ids()
+        finally:
+            self._in_ids = False
+        self._after_read()
+        return got
+
+
+class _OneShotReplaced(_PullOneShot):
+    """The reviewer's sequence: migrate's container A completes (exit 0)
+    on the wrong image during the `up`; right after the read that counted
+    it, B replaces it under the same name, on the pulled image, and fails."""
+
+    def one_shot_containers(self, services):
+        got = super().one_shot_containers(services)
+        self.run_map["migrate_c"] = self.pulled  # B: the pulled image ...
+        self.finished = {"migrate": [("migrate_c", 1)]}  # ... and it failed
+        return got
+
+
+def test_round10_a_one_shot_replaced_under_its_name_after_the_read_fails_the_pull(settings):
+    """Finding 1: the old path read the image of "migrate_c" again by name,
+    got B's (the pulled one) and passed the pull with A's exit, reporting
+    "ran to completion on the pulled image"."""
+    run = {"app_c": details("sha256:m", "me/app", OLD), "migrate_c": details("sha256:m", "me/app", OLD)}
+    docker = _OneShotReplaced({"app": "me/app:1", "migrate": "me/app:1"}, run)
+    docker.pulled = details("sha256:n", "me/app", NEW7)
+    docker.conditions = {"app": {"migrate": "service_completed_successfully"}}
+    docker.migrate_image = details("sha256:m", "me/app", OLD)  # A ran on the old image
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("me/app:1") is False
+    assert docker.one_shot_reads == [["migrate"]]
+    assert any("After the restart, migrate run(s) another image than the one pulled" in line for line in lines), lines
+    assert not any("ran to completion" in line for line in lines), lines
+    # Its image came from the read that counted it: only app_c (running) is
+    # read again, by the ID that read gave.
+    assert docker.by_id_reads == [[docker.container_info(["app_c"])["app_c"]["id"]]], lines
+
+
+class _RunningReplaced(_SwapAfterRead, ImageDocker):
+    """db runs on the old image after the `up` (stuck); right after the read
+    that counted db_c, another container takes its name, on the pulled image."""
+
+    def up_no_deps(self, services, log, cancel=None, scales=None):
+        code = super().up_no_deps(services, log, cancel, scales)
+        self._armed = True
+        return code
+
+    def swap(self):
+        self.run_map["db_c"] = self.pulled  # (a new container: a new ID)
+
+
+def test_round10_a_running_container_replaced_under_its_name_after_the_read_fails_the_pull(settings):
+    """Finding 1, a running container: the old path read "db_c" again by
+    name, got the replacement's image (the pulled one) and passed. Now its
+    image is read by the ID the read gave: gone, so not verified."""
+    docker = _RunningReplaced({"db": "mariadb:10.11"}, {"db_c": details("sha256:m", "mariadb", OLD)})
+    docker.pulled = details("sha256:n", "mariadb", NEW7)
+    docker.stuck = True
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("mariadb:10.11") is False
+    assert ("After the restart, can't check which image db_c ran: the container counted is gone (removed or "
+            "replaced since); not verified") in lines, lines
+    assert not any(line.startswith("Pulled and restarted") for line in lines), lines
+    # Without the swap, the same read by ID finds it: on the old image, refused as before.
+    docker = _RunningReplaced({"db": "mariadb:10.11"}, {"db_c": details("sha256:m", "mariadb", OLD)})
+    docker.pulled = details("sha256:n", "mariadb", NEW7)
+    docker.stuck = True
+    docker.swap = lambda: None
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("mariadb:10.11") is False
+    assert any("After the restart, db run(s) another image than the one pulled" in line for line in lines), lines
+    assert docker.by_id_reads == [[docker.container_info(["db_c"])["db_c"]["id"]]]
+
+
+def test_round10_a_built_one_shot_replaced_under_its_name_is_recorded_from_the_read(settings, checkout):
+    """Finding 1, the build path: web (built) is a one-shot app waits on; it
+    exited 0 during the `up` and was counted; then another container takes
+    "web_c" on another image and fails. The old path recorded that one's
+    image (read by name); now the counted container's, from the read."""
+
+    class Replaced(FakeDocker):
+        def one_shot_containers(self, services):
+            got = super().one_shot_containers(services)
+            self.image_ids["web_c"] = "sha256:replacement"
+            self.finished["web"] = [("web_c", 1)]
+            return got
+
+    docker = Replaced(services_of(checkout), running={"app": "app_c", "web": "web_c"}, deps={"app": ["web"]})
+    docker.conditions = {"app": {"web": "service_completed_successfully"}}
+    docker.exits = {"web": 0}
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
+    assert _built(settings)["web"]["image"] == "sha256:web_c"
+    assert "Built and restarted: app; web ran to completion after the build" in lines, lines
+
+
+def test_round10_a_running_built_container_gone_after_the_read_fails_the_build(settings, checkout):
+    """Finding 1, the build path, a running container: app_c is replaced
+    under its name right after the read that counted it. The old path
+    recorded the replacement's image and passed; now the counted ID is gone:
+    not verified, the build fails and app's incomplete marker stands."""
+
+    class Gone(_SwapAfterRead, FakeDocker):
+        def up_build(self, services, log, cancel=None):
+            code = super().up_build(services, log, cancel)
+            self._armed = True
+            return code
+
+        def swap(self):
+            self.image_ids["app_c"] = "sha256:replacement"  # (another container: another ID)
+
+    docker = Gone(services_of(checkout))
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert ("After the restart, can't check which image app ran: the container counted is gone (removed or "
+            "replaced since); not verified, left marked incomplete") in lines, lines
+    assert _built(settings)["app"]["tree"] == engine.INCOMPLETE
+    assert not any("Built and restarted: app" in line for line in lines), lines
+
+
+def test_round10_the_real_docker_reads_ids_and_images_in_the_same_read(tmp_path, monkeypatch):
+    """Docker's side: `compose ps --no-trunc` gives each running container's
+    full ID (running_with_ids); the one-shot read's `docker inspect` gives
+    each counted container's ID and image (one_shot_containers); a read by
+    ID leaves out an ID no container has, and refuses any other failure."""
+    d, daemon, migrate = _completed_before(tmp_path, monkeypatch, _stamp(time.time()))
+    assert d.up_build(["app"], lambda _l: None) == 0
+    migrate["State"] = {**migrate["State"], "FinishedAt": _stamp(time.time() + 1)}  # exited 0 during the up
+    got = d.one_shot_containers(["migrate"])["migrate"]
+    assert got["completed"] == ["stack-migrate-1"]
+    assert got["ids"] == {"stack-migrate-1": "stack-migrate-1-id"}
+    assert got["images"] == {"stack-migrate-1": "sha256:" + "1" * 64}
+
+    full = "a" * 64
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(list(cmd))
+        if cmd[:2] == ["docker", "compose"]:
+            rows = [{"Service": "app", "Name": "stack-app-1", "ID": full, "State": "running", "Labels": ""}]
+            return subprocess.CompletedProcess(cmd, 0, "\n".join(json.dumps(r) for r in rows), "")
+        asked = cmd[cmd.index("--") + 1:]
+        items = [{"Id": full, "Name": "/stack-app-1", "Image": "sha256:img"}] if full in asked else []
+        stderr = "".join(f"Error response from daemon: No such container: {a}\n" for a in asked if a != full)
+        if getattr(run, "broken", False):
+            stderr = "error during connect: i/o timeout\n"
+        return subprocess.CompletedProcess(cmd, 1 if stderr else 0, json.dumps(items), stderr)
+
+    monkeypatch.setattr(dockerctl.procs, "run", run)
+    bare = Docker(tmp_path)
+    assert bare.running_with_ids() == ({"app": ["stack-app-1"]}, {"stack-app-1": full})
+    assert "--no-trunc" in calls[-1] and calls[-1][-2:] == ["--format", "json"]
+    assert bare.running() == {"app": ["stack-app-1"]} and "--no-trunc" not in calls[-1]  # (unchanged)
+    assert bare.container_images_by_id([full, "b" * 64]) == {full: "sha256:img"}
+    assert calls[-1] == ["docker", "inspect", "--type", "container", "--", full, "b" * 64]
+    assert bare.container_images_by_id(["b" * 64]) == {}
+    run.broken = True
+    with pytest.raises(dockerctl.DockerError, match="i/o timeout"):
+        bare.container_images_by_id([full])
+
+
+@contextlib.contextmanager
+def _held_at(path):
+    """Another holder of the lock file at path (another open file of it, flocked)."""
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield str(path)
+    finally:
+        os.close(fd)
+
+
+def _free_at(path) -> bool:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _child_holding(path):
+    """A child process holding the lock file at path."""
+    child = subprocess.Popen(
+        [os.sys.executable, "-c", "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()", str(path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        yield child
+    finally:
+        child.stdin.close()
+        child.wait(10)
+
+
+def _origin(tmp_path, name, inner=None):
+    """A repo to add as a submodule (with inner, an origin, as its own
+    initialized submodule `inner`)."""
+    path = tmp_path / f"{name}-origin"
+    path.mkdir()
+    git(path, "init", "-q")
+    commit(path, "README", f"{name}\n", "init")
+    if inner is not None:
+        git(path, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(inner), "inner")
+        git(path, "commit", "-q", "-m", "add inner")
+    return path
+
+
+def _add_submodule(checkout, origin, rel, init=True):
+    git(checkout, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(origin), rel)
+    git(checkout, "commit", "-q", "-m", f"add {rel}")
+    if init:
+        git(checkout, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init", "--recursive")
+    else:
+        git(checkout, "submodule", "deinit", "-q", "-f", rel)  # listed, nothing on disk
+    return checkout / rel
+
+
+def _lock_of(path):
+    return checkoutlock.lock_path(Git(str(path)).common_dir())
+
+
+def test_round10_a_submodule_held_by_a_child_process_makes_the_parent_build_busy(settings, checkout, tmp_path,
+                                                                               docker_for):
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib"), "app/lib")
+    lock = _lock_of(sub)
+    assert lock == os.path.join(os.path.realpath(str(checkout / ".git" / "modules" / "app" / "lib")),
+                                checkoutlock.LOCK_NAME)
+    docker = docker_for()
+    with _child_holding(lock):
+        ops, lines = _ops(settings, docker)
+        with pytest.raises(checkoutlock.CheckoutBusy) as exc:
+            ops.build(ops.find("checkout"), ["app"])
+        assert f"the checkout {sub} (a submodule of {checkout}) is busy" in str(exc.value)
+        assert lock in str(exc.value)
+        assert docker.builds == [] and _built(settings) is None and not ops.attempted()
+        assert free(checkout)  # the parent's lock, taken first (sorted), let go again
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert docker.builds == [["app"]] and _free_at(lock) and free(checkout)
+
+
+@pytest.mark.parametrize("action", ["update", "switch"])
+def test_round10_update_and_switch_take_the_submodule_locks_too(action, settings, checkout, upstream, tmp_path,
+                                                                docker_for):
+    if action == "switch":
+        _switchable(checkout, upstream)
+    else:
+        upstream.push("app/x.txt", "new\n")
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib"), "app/lib")
+    docker = docker_for()
+    ops, _lines = _ops(settings, docker)
+    before = refs(checkout)
+    with _held_at(_lock_of(sub)):
+        with pytest.raises(checkoutlock.CheckoutBusy, match="a submodule of"):
+            getattr(ops, action)(ops.find("checkout"))
+    assert refs(checkout) == before and docker.builds == []
+
+
+def test_round10_an_uninitialized_submodule_has_no_lock_and_doesnt_block(settings, checkout, tmp_path, docker_for):
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib"), "app/lib", init=False)
+    assert not os.path.lexists(sub / ".git")  # listed in the index, nothing on disk
+    modules = checkout / ".git" / "modules" / "app" / "lib"
+    assert modules.is_dir()  # (its git directory is left behind by deinit)
+    ops, lines = _ops(settings, docker_for())
+    repo = ops.find("checkout")
+    assert list(ops.checkout_lock_set(repo)) == [os.path.join(os.path.realpath(str(checkout / ".git")),
+                                                              checkoutlock.LOCK_NAME)]
+    with _held_at(modules / checkoutlock.LOCK_NAME):
+        assert ops.build(repo, ["app"]) is True, lines
+
+
+def _nested(checkout):
+    """A repo of its own (not a submodule) inside the checkout at "-nested"
+    (ignored by the checkout), with a service "side" built from it: a
+    FakeDocker of both."""
+    nested = checkout / "-nested"
+    nested.mkdir()
+    git(nested, "init", "-q")
+    commit(nested, "app/Dockerfile", "FROM scratch\n", "init nested")
+    with open(checkout / ".git" / "info" / "exclude", "a") as fh:
+        fh.write("/-nested/\n")
+    services = {**services_of(checkout), "side": {"context": str(nested / "app"), "dockerfile": "Dockerfile"}}
+    return nested, FakeDocker(services)
+
+
+def test_round10_a_managed_repo_inside_the_checkout_held_elsewhere_makes_the_build_busy(settings, checkout):
+    nested, docker = _nested(checkout)
+    ops, lines = _ops(settings, docker)
+    assert [r.path for r in ops.repos()] == sorted([str(checkout), str(nested)])  # two managed repos
+    with _child_holding(_lock_of(nested)):
+        with pytest.raises(checkoutlock.CheckoutBusy) as exc:
+            ops.build(ops.find("checkout"), ["app"])
+        assert f"the checkout {nested} (inside {checkout}) is busy" in str(exc.value)
+        assert docker.builds == [] and _built(settings) is None
+    # The nested repo's own build takes only its lock (the checkout isn't inside it).
+    with _held_at(_lock_of(checkout)):
+        assert ops.build(ops.find(str(nested)), ["side"]) is True, lines
+
+
+def test_round10_the_locks_are_taken_in_sorted_order_recursively_and_released_together(settings, checkout,
+                                                                                       tmp_path, monkeypatch):
+    """lib has its own initialized submodule (inner): three locks. A
+    managed repo nested in the checkout at "-nested" (its lock path sorts
+    before the checkout's own: "-" < ".") is taken first, not in the order
+    they are found."""
+    sub = _add_submodule(checkout, _origin(tmp_path, "lib", inner=_origin(tmp_path, "inner")), "app/lib")
+    nested, docker = _nested(checkout)
+    taken, real_hold = [], checkoutlock.hold
+
+    @contextlib.contextmanager
+    def hold(common, checkout_, timeout=0, cancel=None):
+        with real_hold(common, checkout_, timeout=timeout, cancel=cancel) as path:
+            taken.append(path)
+            yield path
+
+    monkeypatch.setattr(checkoutlock, "hold", hold)
+    seen = []
+
+    def up_build(services_, log, cancel=None):
+        seen.append({p: _free_at(p) for p in taken})
+        return FakeDocker.up_build(docker, services_, log, cancel)
+
+    docker.up_build = up_build
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    expected = [_lock_of(nested), _lock_of(checkout), _lock_of(sub), _lock_of(sub / "inner")]
+    assert taken == sorted(taken) == expected
+    assert seen == [{p: False for p in expected}]  # all held while compose ran ...
+    assert all(_free_at(p) for p in expected)  # ... and all released after
+
+
+def test_round10_the_docs_say_ids_not_names_and_name_the_submodule_locks():
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    how = " ".join((docs / "how-it-works.md").read_text().split())
+    images = " ".join((docs / "registry-images.md").read_text().split())
+    assert "What that read counted is then checked by container ID, never by name" in how
+    assert "Each is checked by the container ID that read gave, never by name" in images
+    assert ("the action also takes the locks of every initialized submodule (recursively, in the submodule's own "
+            "git directory) and of every other repo controllerd manages that sits inside the checkout") in how
+    assert "a submodule that isn't initialized has no lock" in how

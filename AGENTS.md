@@ -65,7 +65,9 @@ settings are documented in `docs/` (see "Documentation" below).
   (worktrees share it), taken without waiting (or within the CLI's
   `--wait-lock`) on top of the run lock by update, switch, build, the
   self-update hand-off and its helper's build (`Ops.checkout_lock`,
-  re-entrant per Ops); created O_NOFOLLOW, 0600 whatever the umask, never
+  re-entrant per Ops; with the locks of the repo's initialized submodules,
+  recursively, and of managed repos inside its tree, sorted by lock path:
+  `Ops.checkout_lock_set`); created O_NOFOLLOW, 0600 whatever the umask, never
   removed, truncated or replaced; a link, non-regular file or unopenable
   path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
   75). The replicas kept (`--scale`) and the joined-container refusal

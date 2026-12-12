@@ -11,7 +11,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import composeenv, procs
 from .composeenv import ComposeTarget
@@ -1154,9 +1154,13 @@ class Docker:
         that exited 0 during the `up` (in restart backoff after it
         included)}. Ops checks the image of every one of them, a completed
         one's too (review round 7 of 3d: `docker inspect` reads an exited
-        container's image as well)."""
+        container's image as well), from this same read: each entry also
+        has "ids" (name -> container ID) and "images" (name -> the image
+        ID that inspect gave), so nothing is read again by name (review
+        round 10: the name may be another container's by then)."""
         wanted = set(services)
-        out: Dict[str, Dict[str, List[str]]] = {s: {"running": [], "completed": []} for s in sorted(wanted)}
+        out: Dict[str, Dict[str, Any]] = {s: {"running": [], "completed": [], "ids": {}, "images": {}}
+                                          for s in sorted(wanted)}
         before = self.last_one_shot_times
         if not wanted or before is None or not self._up_project:
             return out
@@ -1176,8 +1180,13 @@ class Docker:
             elif state in ("exited", "restarting"):
                 status = item.get("State") or {}
                 ran = cid not in before or before[cid] != _run_times(item)
-                if status.get("ExitCode") == 0 and ran:
-                    out[service]["completed"].append(name)
+                if not (status.get("ExitCode") == 0 and ran):
+                    continue
+                out[service]["completed"].append(name)
+            else:
+                continue
+            out[service]["ids"][name] = cid
+            out[service]["images"][name] = str(item.get("Image") or "")
         for got in out.values():
             got["running"].sort()
             got["completed"].sort()
@@ -1401,9 +1410,19 @@ class Docker:
         join namespaces like the service's own)."""
         return self._ps({"running", "restarting", "paused"}, oneoff=oneoff)
 
-    def _ps(self, states: set, oneoff: bool = False) -> Dict[str, List[str]]:
+    def running_with_ids(self) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+        """running() and, from the same one `docker compose ps --no-trunc`,
+        each container's full ID (name -> ID; "" when the row gave none).
+        What runs after an `up` is checked by these IDs (Ops.after_up;
+        review round 10 of 3d): a name can be taken by another container
+        meanwhile, an ID can't."""
+        ids: Dict[str, str] = {}
+        return self._ps({"running"}, ids=ids), ids
+
+    def _ps(self, states: set, oneoff: bool = False, ids: Optional[Dict[str, str]] = None) -> Dict[str, List[str]]:
         # One-off containers are listed only with --all.
-        res = self._compose("ps", *(["--all"] if oneoff else []), "--format", "json")
+        res = self._compose("ps", *(["--all"] if oneoff else []), *(["--no-trunc"] if ids is not None else []),
+                            "--format", "json")
         if res.returncode != 0:
             raise DockerError(compose_failure("docker compose ps", res.stderr))
         result = {}
@@ -1417,7 +1436,10 @@ class Docker:
             if not oneoff and is_oneoff.lower() == "true":
                 continue
             if str(row.get("State", "")).lower() in states and row.get("Service"):
-                result.setdefault(row["Service"], []).append(row.get("Name") or row.get("Names") or "")
+                name = row.get("Name") or row.get("Names") or ""
+                result.setdefault(row["Service"], []).append(name)
+                if ids is not None:
+                    ids[name] = str(row.get("ID") or "")
         return {svc: sorted(names) for svc, names in result.items()}
 
     def images(self, containers: Sequence[str]) -> Dict[str, Tuple[str, Optional[float]]]:
@@ -1443,6 +1465,32 @@ class Docker:
     def container_images(self, containers: Sequence[str]) -> Dict[str, str]:
         """container -> ID of the image it runs."""
         return {name: info["image"] for name, info in self.container_info(containers).items()}
+
+    def container_images_by_id(self, ids: Sequence[str]) -> Dict[str, str]:
+        """container ID -> ID of the image it runs, read by ID (review round
+        10 of 3d: never by a name another container may have taken since).
+        An ID no container has any more is left out (the caller treats it
+        as not verified); any other failure: DockerError."""
+        asked = sorted({i for i in ids if i})
+        if not asked:
+            return {}
+        res = self._run(["docker", "inspect", "--type", "container", "--", *asked], timeout=60, cancel=self.cancel)
+        try:
+            items = json.loads(res.stdout or "[]")
+        except (ValueError, RecursionError):
+            items = None
+        errors = [line for line in res.stderr.strip().splitlines() if line.strip()]
+        missing = [_NO_SUCH_CONTAINER.search(line) for line in errors]
+        gone = bool(errors) and all(m is not None and m.group(1) in asked for m in missing)
+        if not isinstance(items, list) or (res.returncode != 0 and not gone):
+            raise DockerError("docker inspect failed: " + (errors or ["?"])[-1])
+        out: Dict[str, str] = {}
+        for item in items:
+            cid = str(item.get("Id") or "") if isinstance(item, dict) else ""
+            for want in asked:
+                if cid and (cid == want or cid.startswith(want)):
+                    out[want] = str(item.get("Image") or "")
+        return out
 
     def container_info(self, containers: Sequence[str]) -> Dict[str, dict]:
         """container -> {image: ID, platform: {os, architecture, variant} or {}}.

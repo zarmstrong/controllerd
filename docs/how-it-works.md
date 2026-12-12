@@ -96,7 +96,10 @@ it), or its start or finish time (`State.StartedAt`, `State.FinishedAt`)
 changed since that check read it. One that exited non-zero, had already
 exited before the `up` (same times as at the last check), or is missing
 is still short. Which services those are comes from the compose config
-the last check read. A failed read counts everything short. So a changed `deploy.replicas`
+the last check read. A failed read counts everything short. What that read
+counted is then checked by container ID, never by name (a pull's image
+check, a build's records): a container removed or replaced since can't be
+checked, and the build or pull fails. So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
 scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
 
@@ -251,7 +254,12 @@ one), on top of the run lock: `update` (from before its fetch through its
 last compose command), `switch`, `build`, update all (per repo), the
 console's self-update hand-off and its helper's build. It is held until the
 action's last compose command for that checkout has ended, and released
-however the action ends. Checks (they only fetch) and image pulls (no
+however the action ends. Because a build reads the whole working tree, the
+action also takes the locks of every initialized submodule (recursively, in
+the submodule's own git directory) and of every other repo controllerd
+manages that sits inside the checkout, all in one fixed order; a submodule
+that isn't initialized has no lock, and a busy one makes the action refuse
+as Busy, naming that checkout. Checks (they only fetch) and image pulls (no
 checkout) don't take it. It is taken without waiting: if another process
 holds it, the action refuses as **Busy** (the CLI exits 75, "the checkout
 \<path> is busy: another controllerd instance (one with a different data

@@ -333,6 +333,29 @@ class Git:
         out = self.out("rev-parse", "--path-format=absolute", "--git-common-dir")
         return os.path.realpath(out)
 
+    def initialized_submodules(self) -> List[str]:
+        """The checkouts of this repo's initialized submodules, recursively
+        (theirs too), as absolute paths, parents first: index gitlinks
+        (mode 160000) whose directory has a .git, as mode_fingerprint
+        tells them. One listed but not initialized (no .git: nothing on
+        disk to read) is left out, as is one whose path leads outside the
+        checkout (a symbolic link: a build doesn't follow it)."""
+        top = os.path.realpath(self.path)
+        out: List[str] = []
+        for entry in self.zlist("ls-files", "-z", "-s"):
+            meta, _, rel = entry.partition("\t")
+            if not meta.startswith("160000 "):
+                continue
+            sub = os.path.join(self.path, rel)
+            real = os.path.realpath(sub)
+            if not real.startswith(top + os.sep) or os.path.islink(sub) or not os.path.isdir(sub):
+                continue
+            if not os.path.lexists(os.path.join(sub, ".git")):
+                continue
+            out.append(sub)
+            out.extend(Git(sub, timeout=self.timeout, cancel=self.cancel).initialized_submodules())
+        return out
+
     def default_branch(self, remote: str, prefer: Optional[str] = None) -> Optional[str]:
         """main or master on the remote: prefer (what the remote reported just
         now), else the remote's HEAD as last recorded, else whichever exists.

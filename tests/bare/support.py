@@ -133,7 +133,8 @@ class Sandbox:
         (self.fake / "environment.txt").write_text("")
         ids = {"app": "sha256:" + "a" * 64, "web": "sha256:" + "b" * 64, "db": "sha256:" + "d" * 64}
         (self.fake / "ps.json").write_text("\n".join(json.dumps(
-            {"Service": s, "Name": f"stack-{s}-1", "State": "running", "Labels": "com.docker.compose.oneoff=False"})
+            {"Service": s, "Name": f"stack-{s}-1", "ID": f"{s}-id", "State": "running",
+             "Labels": "com.docker.compose.oneoff=False"})
             for s in ids))
         # Compose's labels as `docker compose up` in the compose dir gives them
         # (checked before every pull/build/up; composeenv.target_problems).
