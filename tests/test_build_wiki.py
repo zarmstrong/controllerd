@@ -273,6 +273,9 @@ REFUSED = {
     "backtick in a heading pairing below": "## Example `\n[gone](gone.md)\n`\n",
     # Review r16: spans may not wrap at all (block boundaries such as `_ _ _`
     # or an indented code block can't then pair backticks across them).
+    # Review r17: a definition inside a quote or a list item is one too.
+    "reference definition in a quote": "> [guide]: a.md\n\n[guide]\n",
+    "reference definition in a list item": "- [guide]: gone.md\n\n[guide]\n",
     "backticks paired across a spaced rule": "Example `\n_ _ _\n[gone](gone.md)\n`\n",
     "backticks paired across an indented code block": "Example `\n\n    code\n[gone](gone.md) `\n",
     "code span wrapped onto the next line": "Run `docker compose\nup` now.\n",
@@ -343,3 +346,14 @@ def test_the_guide_says_build_sh_needs_the_default_project():
     assert "docker compose up -d --build controllerd" in (REPO / "build.sh").read_text()
     text = " ".join((REPO / "docs" / "getting-started.md").read_text().split())
     assert "If you start the stack with `-p` or `-f` options, run the same command with them instead" in text
+
+
+def test_the_console_guide_names_which_buttons_refuse_before_a_job():
+    """Review r17: only the repo and image actions refuse before queuing
+    (web.api_repo / api_image_pull call target_refusal); a check and update
+    all start a job that ends refused; summarize isn't gated."""
+    web = (REPO / "src" / "controllerd" / "web.py").read_text()
+    assert web.count("refused = console.target_refusal()") == 2
+    text = " ".join((REPO / "docs" / "console.md").read_text().split())
+    assert "every button answers with the refusal" not in text
+    assert "start a job that ends refused" in text and "**Summarize** still works" in text

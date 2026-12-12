@@ -22,9 +22,12 @@ summaries. Every action it offers is also a [CLI](cli.md) command.
 
 When the Compose setup isn't adopted yet, or no longer matches the adopted
 one, a banner above the list says so, with the reason and
-`controllerd adopt --show`. The page then shows the last saved check (or none),
-checks end refused, and every button answers with the refusal instead of
-starting a job. There's no adopt button: adopting is a CLI step
+`controllerd adopt --show`. The page then shows the last saved check (or
+none). The repo and image buttons (**Pull & build**, **Rebuild**, **Switch**,
+**Pull & restart**) answer with the refusal before any job starts; **Check
+for updates** and **Update all on main** start a job that ends refused. AI
+**Summarize** still works on the saved check's changelogs: it touches nothing
+on the stack. There's no adopt button: adopting is a CLI step
 ([Target binding](target-binding.md)).
 
 ## Tabs, counts and filters

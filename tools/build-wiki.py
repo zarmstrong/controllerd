@@ -134,8 +134,8 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
     heading = heading_problem(line)
     if heading:
         return heading
-    if REF_DEF.match(line):
-        return "a reference-style link definition"
+    if REF_DEF.match(line) or re.search(r"\[[^\]]+\]:(?:\s|$)", _masked(line, spans)):
+        return "a reference-style link definition"  # also inside a quote or list item
     if RULE_LINE.match(line):
         return "a setext heading underline or a horizontal rule (use ## headings)"
     if "\\`" in line:  # an escape GitHub honours outside code; spans can't tell
