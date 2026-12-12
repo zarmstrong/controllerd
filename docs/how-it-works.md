@@ -122,7 +122,14 @@ only that: a join of a replica of a service the same `up` acts on, when its
 compose-file entry for that join is `service:x` (or a `volumes_from` naming
 service `x`), `up` acts on `x` too, and the reference Docker holds is the
 full ID of a container of `x` (Compose writes that ID for a `service:`
-entry, and recreates the joiner along with `x`). Every other join of such a
+entry, and recreates the joiner along with `x`). For a namespace
+(`network_mode`, `ipc`, `pid`) that holds only while the container of `x`
+it names is running, restarting or paused. A stopped one (exited, or
+created and never started) Compose starts again under the same ID, in a
+new namespace, and leaves the joiner where it was, so that join refuses,
+naming the joiner, the container it joined and that it isn't running. A
+`volumes_from` join to a stopped one stays exempt: starting a container
+again doesn't change its volumes. Every other join of such a
 replica (a fixed `container:<name or ID>` in its compose entry, or a
 reference its `service:` entry doesn't explain) is checked like any other
 container's, followed through the chain below. Docker keeps a `container:<name>` reference as it was given,
@@ -155,6 +162,19 @@ on, and when that container is older than the joiner, the check takes it
 for the one joined. If you rename containers that others joined, stop or
 recreate those joiners yourself before an update; joins that must always
 be caught can name the container by its full ID.
+
+**A known limit: a changed network.** This one is Compose's own. Say
+`web` has `network_mode: service:app`, and a top-level network that `app`
+is attached to changed in the compose file. Compose doesn't recreate
+`app` for that: it stops `app`'s container, recreates the network and
+starts the same container again (same ID), which gives it a new network
+namespace. Compose only recreates `web` along with `app` when it
+recreates `app`, so `web` stays in the old namespace, cut off. Running
+`docker compose up` by hand does exactly the same. controllerd doesn't
+predict this (it would have to copy how Compose compares networks), and
+its checks after the `up` can't see it either: the container IDs and the
+replica counts are unchanged. After changing a network that a `service:`
+donor uses, recreate the joiner: `docker compose up -d --force-recreate web`.
 
 A join is also followed through the container it names, in any state: if C
 joined B's network namespace while B was in A's, C stays in A's even after

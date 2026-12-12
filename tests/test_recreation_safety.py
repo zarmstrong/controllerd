@@ -177,9 +177,9 @@ class Live(FakeDocker):
     last_one_shots = property(lambda self: self.real.last_one_shots,
                               lambda self, value: setattr(self.real, "last_one_shots", value))
 
-    def one_shot_replicas(self, services):
+    def one_shot_containers(self, services):
         self.__dict__.setdefault("one_shot_reads", []).append(sorted(services))
-        return self.real.one_shot_replicas(services)
+        return self.real.one_shot_containers(services)
 
     @property
     def command_started(self):
@@ -2122,3 +2122,236 @@ def test_round6_the_docs_name_the_window_after_the_late_read():
     assert "The binding's check reads the compose files once more after that count" in flat
     assert ("A container added or one that joins another while the binding's check runs, or in that moment "
             "after, isn't caught") in flat
+
+
+# -- review round 7 -----------------------------------------------------------------------------------------
+# 1. One read of what runs after the `up` (Ops.after_up): a pull's image
+#    check and restart detection, and a build's records, look at exactly
+#    the containers the replica check counted; never at a second read in
+#    which one may have exited meanwhile.
+# 2. A one-shot counted because it exited 0 during the `up` has its image
+#    checked too, and is reported as having run to completion, never as
+#    "left running".
+# 3. A `service:` namespace join is exempt only while its donor runs; a
+#    changed network of the donor is Compose's own documented limit.
+
+NEW7 = "sha256:" + "b" * 64
+
+
+class _ReadsAfterUp(ImageDocker):
+    """ImageDocker whose running() reads after the `up` give, in turn,
+    what `up` left and then nothing (the container exited in between):
+    reads_after_up counts them."""
+
+    def up_no_deps(self, services, log, cancel=None, scales=None):
+        code = super().up_no_deps(services, log, cancel, scales)
+        self.reads_after_up = 0
+        return code
+
+    def running(self):
+        out = super().running()
+        if getattr(self, "reads_after_up", None) is None:
+            return out
+        self.reads_after_up += 1
+        return out if self.reads_after_up == 1 else {}
+
+
+def test_round7_a_pull_checks_the_image_of_what_its_one_read_counted(settings):
+    """Finding 1: the old path read running() twice; the second read found
+    db gone, so the image check iterated over nothing and the pull passed
+    as "nothing to restart" although db's container ran the old image."""
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = _ReadsAfterUp({"db": "mariadb:10.11"}, run)
+    docker.pulled = details("sha256:n", "mariadb", NEW7)
+    docker.stuck = True  # up leaves db on the old image
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("mariadb:10.11") is False
+    assert docker.reads_after_up == 1, lines
+    assert any("After the restart, db run(s) another image than the one pulled" in line for line in lines), lines
+    assert not any("nothing to restart" in line for line in lines), lines
+    # On the pulled image: passes, from the same one read.
+    docker = _ReadsAfterUp({"db": "mariadb:10.11"}, {"db_c": details("sha256:m", "mariadb", OLD)})
+    docker.pulled = details("sha256:n", "mariadb", NEW7)
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("mariadb:10.11") is True, lines
+    assert docker.reads_after_up == 1 and any(line == "Pulled and restarted: db" for line in lines), lines
+
+
+def test_round7_a_service_the_read_found_no_container_of_never_passes(settings, monkeypatch):
+    """However the replica check is bypassed, a pulled service with no
+    container in the one read fails the pull (nothing after it turns that
+    into success)."""
+    from controllerd.ops import AfterUp
+
+    run = {"db_c": details("sha256:m", "mariadb", OLD)}
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:m", "mariadb", OLD)})
+    ops, lines = _ops(settings, docker)
+    monkeypatch.setattr(ops, "after_up", lambda must_run=(): AfterUp([], {}, {}, ""))
+    assert ops.pull_images("mariadb:10.11") is False
+    assert any("Not running after the restart: db" in line for line in lines), lines
+    assert not any("nothing to restart" in line for line in lines), lines
+
+
+class _PullOneShot(ImageDocker):
+    """app and migrate run one image; app waits for migrate with
+    `service_completed_successfully`. The pull's `up` recreates both on
+    what the tag names, and migrate exits 0 during it (a migration), on
+    migrate_image when set (the tag moved meanwhile)."""
+
+    migrate_image = None
+
+    def compose_services(self):
+        out = super().compose_services()
+        out["app"]["depends_on"] = ["migrate"]
+        return out
+
+    def up_no_deps(self, services, log, cancel=None, scales=None):
+        code = super().up_no_deps(services, log, cancel, scales)
+        if self.migrate_image is not None:
+            self.run_map["migrate_c"] = self.migrate_image
+        # (ImageDocker's own `exits` is a flag: FakeDocker's exit codes go in here.)
+        self.exits = {"migrate": 0}
+        try:
+            self._run_one_shots(services)
+        finally:
+            self.exits = False
+        return code
+
+
+def _pull_one_shot(settings, migrate_image=None):
+    run = {"app_c": details("sha256:m", "me/app", OLD), "migrate_c": details("sha256:m", "me/app", OLD)}
+    docker = _PullOneShot({"app": "me/app:1", "migrate": "me/app:1"}, run)
+    docker.pulled = details("sha256:n", "me/app", NEW7)
+    docker.conditions = {"app": {"migrate": "service_completed_successfully"}}
+    docker.migrate_image = migrate_image
+    ops, lines = _ops(settings, docker)
+    return ops, lines, docker
+
+
+def test_round7_a_completed_one_shot_of_a_pull_has_its_image_checked(settings):
+    """Finding 2: migrate counted as kept (exited 0 during the `up`) but
+    run on the old image: the old check looked at running containers only
+    and reported it "already on it, left running"."""
+    ops, lines, docker = _pull_one_shot(settings, migrate_image=details("sha256:m", "me/app", OLD))
+    assert ops.pull_images("me/app:1") is False
+    assert docker.last_one_shots == {"migrate"} and "migrate" not in docker.running_map
+    assert any("After the restart, migrate run(s) another image than the one pulled" in line for line in lines), lines
+    assert not any("left running: migrate" in line for line in lines), lines
+
+
+def test_round7_a_completed_one_shot_of_a_pull_is_reported_as_run_to_completion(settings):
+    ops, lines, docker = _pull_one_shot(settings)
+    assert ops.pull_images("me/app:1") is True, lines
+    assert docker.one_shot_reads == [["migrate"]]
+    assert "Pulled and restarted: app; migrate ran to completion on the pulled image" in lines, lines
+    assert not any("left running" in line for line in lines), lines
+
+
+class _BuildReads(FakeDocker):
+    """FakeDocker whose running() reads after the `up` give after_up_reads
+    in turn (the last one repeated): reads_after_up counts them."""
+
+    after_up_reads: list = []
+
+    def up_build(self, services, log, cancel=None):
+        code = super().up_build(services, log, cancel)
+        self.reads_after_up = 0
+        return code
+
+    def running(self):
+        n = getattr(self, "reads_after_up", None)
+        if n is None:
+            return super().running()
+        self.reads_after_up = n + 1
+        return dict(self.after_up_reads[min(n, len(self.after_up_reads) - 1)])
+
+
+def test_round7_a_build_records_and_checks_from_one_read(settings, checkout):
+    """Finding 1, the build path: the old one read running() for the
+    records and again for the replica check. app not running in the first
+    read and running in the second passed (recorded from a container the
+    check never counted); one read now: short, the build fails."""
+    docker = _BuildReads(services_of(checkout), running={"app": "app_c", "web": "web_c"})
+    docker.after_up_reads = [{"web": "web_c"}, {"app": "app_c", "web": "web_c"}]
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert docker.reads_after_up == 1, lines
+    assert any("Not (fully) running after the restart: app (0 of 1)" in line for line in lines), lines
+    # Both reads find app running: passes, from one read as well.
+    docker = _BuildReads(services_of(checkout), running={"app": "app_c", "web": "web_c"})
+    docker.after_up_reads = [{"app": "app_c", "web": "web_c"}]
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert docker.reads_after_up == 1
+
+
+def test_round7_a_built_one_shot_that_completed_is_reported_as_run_to_completion(settings, checkout, docker_for):
+    """Finding 2, the build path: web (built) is a one-shot app waits on;
+    it exited 0 during the `up`: not "restarted"."""
+    docker = docker_for(running={"app": "app_c", "web": "web_c"}, deps={"app": ["web"]})
+    docker.conditions = {"app": {"web": "service_completed_successfully"}}
+    docker.exits = {"web": 0}
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
+    assert "Built and restarted: app; web ran to completion after the build" in lines, lines
+    # Recorded from the container counted as completed.
+    assert _built(settings)["web"]["image"] == "sha256:web_c"
+
+
+@pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode"])
+@pytest.mark.parametrize("status", ["exited", "created"])
+def test_round7_a_service_namespace_join_to_a_donor_that_isnt_running_refuses(key, status):
+    """Finding 3a: Compose starts a stopped donor it doesn't recreate under
+    the same ID (its start phase), in a new namespace, and leaves the
+    `service:` joiner where it is (it recreates the joiner only along with
+    a recreated donor)."""
+    app = _item("stack-app-1", "app", status=status,
+                started="0001-01-01T00:00:00Z" if status == "created" else _t(1))
+    entry = {_CFG_KEY[key]: "service:app"}
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([app, _worker({key: f"container:{app['Id']}"})], "stack", ["app", "worker"],
+                                   {"worker": entry})
+    msg = str(exc.value)
+    assert msg.startswith(f"stack-worker-1 (project stack, service worker) joins {_WHAT[key]} of stack-app-1 "
+                          f"(service app), which isn't running ({status}): `docker compose up` starts it again in "
+                          "a new namespace and may leave stack-worker-1 in the old one. "), msg
+    assert msg.endswith("Update them together by hand"), msg
+
+
+@pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode", "VolumesFrom"])
+@pytest.mark.parametrize("status", ["running", "restarting", "paused"])
+def test_round7_a_service_join_to_an_active_donor_stays_exempt(key, status):
+    app = _item("stack-app-1", "app", status=status)
+    host, _e = _join(key, app["Id"])
+    entry = {"volumes_from": ["app:ro"]} if key == "VolumesFrom" else {_CFG_KEY[key]: "service:app"}
+    assert dockerctl.recreation_check([app, _worker(host)], "stack", ["app", "worker"], {"worker": entry}) == {
+        "app": 1, "worker": 1}
+
+
+@pytest.mark.parametrize("status", ["exited", "created"])
+def test_round7_a_volumes_from_join_to_a_stopped_donor_stays_exempt(status):
+    """volumes_from: a start keeps the donor's mounts (VolumesFrom copied
+    them at create), so a stopped donor started again cuts nothing off."""
+    app = _item("stack-app-1", "app", status=status)
+    assert dockerctl.recreation_check([app, _worker({"VolumesFrom": [app["Id"]]})], "stack", ["app", "worker"],
+                                      {"worker": {"volumes_from": ["app"]}}) == {"worker": 1}
+
+
+def test_round7_a_changed_network_of_a_running_donor_is_the_documented_limit():
+    """Finding 3b, pinned: a top-level network of the running donor changed
+    (Compose stops and starts the donor under the same ID, in a new
+    namespace, and doesn't recreate the `service:` joiner). The check
+    doesn't mirror Compose's network hashing: it passes, as documented."""
+    app = _item("stack-app-1", "app")
+    app["NetworkSettings"] = {"Networks": {"stack_backend": {"NetworkID": "old-network-id"}}}
+    config = {"app": {"networks": {"backend": {"aliases": ["changed"]}}}, "worker": {"network_mode": "service:app"}}
+    assert dockerctl.recreation_check([app, _worker({"NetworkMode": f"container:{app['Id']}"})], "stack",
+                                      ["app", "worker"], config) == {"app": 1, "worker": 1}
+    flat = " ".join((Path(__file__).resolve().parents[1] / "docs" / "how-it-works.md").read_text().split())
+    assert "**A known limit: a changed network.** This one is Compose's own." in flat
+    assert "Running `docker compose up` by hand does exactly the same." in flat
+    assert "the container IDs and the replica counts are unchanged" in flat
+    assert "recreate the joiner: `docker compose up -d --force-recreate web`" in flat
+    doc = " ".join((dockerctl.recreation_check.__doc__ or "").split())
+    assert "A known limit, Compose's own (docs/how-it-works.md, \"A known limit: a changed network\")" in doc
+    assert "`docker compose up -d --force-recreate <joiner>`" in doc

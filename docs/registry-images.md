@@ -79,6 +79,11 @@ for every running service that uses the image (dependencies are left alone;
 the replicas that run are kept, and a container found joined to one of
 them refuses the pull (a name swapped between containers can hide one):
 [Replicas, joined containers and the checkout lock](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
+Afterwards, from one read of what runs, every container counted as kept
+(running, or a one-shot that ran to completion during the `up`) must be
+on the pulled image, or the pull fails; the log names the services
+restarted, those that ran to completion on the pulled image and those
+already on it, left running.
 The console never pulls its own
 image. Discord announces each new image once per digest; newer version tags
 are only shown in the console.

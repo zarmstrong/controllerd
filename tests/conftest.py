@@ -474,9 +474,9 @@ class FakeDocker:
                 names = [found] if isinstance(found, str) else list(found)
                 self.__dict__.setdefault("finished", {})[svc] = [(n, code) for n in names]
 
-    def one_shot_replicas(self, services):
-        """Docker.one_shot_replicas over this fake: running replicas plus
-        those that exited 0 during the last `up`."""
+    def one_shot_containers(self, services):
+        """Docker.one_shot_containers over this fake: running replicas and
+        those that exited 0 during the last `up`, by name."""
         from controllerd import dockerctl
 
         self.__dict__.setdefault("one_shot_reads", []).append(sorted(services))
@@ -485,9 +485,14 @@ class FakeDocker:
         out = {}
         for svc in services:
             found = self.running_map.get(svc)
-            running = [found] if isinstance(found, str) else list(found or [])
-            out[svc] = len(running) + sum(1 for _n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)
+            out[svc] = {"running": sorted([found] if isinstance(found, str) else list(found or [])),
+                        "completed": sorted(n for n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)}
         return out
+
+    def one_shot_replicas(self, services):
+        """Docker.one_shot_replicas over this fake: the counts of
+        one_shot_containers."""
+        return {s: len(got["running"]) + len(got["completed"]) for s, got in self.one_shot_containers(services).items()}
 
     def up_build(self, services, log, cancel=None):
         # As Docker.up_build: its guard's recreation check right before the

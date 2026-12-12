@@ -273,7 +273,14 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     (resolveServiceReferences: `container:<ID>` of x's first container;
     VolumesFrom: the bare ID), and Compose recreates that replica along
     with x (reconcile.go parentNamespaceRecreated) or when x's first
-    container's ID changed (serviceHashWithResolvedRefs). Every other join
+    container's ID changed (serviceHashWithResolvedRefs). A namespace join
+    (network_mode/ipc/pid) is exempt only while that container of x is
+    running, restarting or paused (review round 7 of 3d): an exited or
+    created one Compose leaves to its start phase when it doesn't recreate
+    it, which starts it under the same ID in a new namespace and leaves
+    the joiner where it is; that refuses as a joiner, naming the donor and
+    its state. (volumes_from stays exempt: a start keeps the mounts, which
+    VolumesFrom copied at create.) Every other join
     of such a replica (a fixed `container:<ref>` in its config; a live ref
     no `service:` entry of it explains: a name, a prefix, another service's
     container, nothing) goes through follow() like any other container's.
@@ -283,7 +290,19 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     adds only the service whose running container was created without that
     join (the compose file edited since). Named volumes several services
     mount aren't joins: the volume outlives the recreation. ValueError for
-    an item it can't read (the caller refuses: can't verify)."""
+    an item it can't read (the caller refuses: can't verify).
+
+    A known limit, Compose's own (docs/how-it-works.md, "A known limit: a
+    changed network"): when a top-level network the running donor x is
+    attached to changed, Compose stops x's container, recreates the
+    network and starts the container again under the same ID
+    (reconcile.go planRecreateNetworks), in a new namespace, without
+    recreating it; so the `service:` joiner isn't recreated along and
+    stays in the old namespace. Running `docker compose up` by hand does
+    the same. This check passes it: predicting it would mean mirroring
+    Compose's network hashing. The checks after the `up` can't see it
+    either (IDs and replica counts are unchanged). The remedy: `docker
+    compose up -d --force-recreate <joiner>`."""
     acted = sorted(set(acted))
     parsed = [_live(item) for item in items]
     stamps = {cid: _times(item) for (cid, *_rest), item in zip(parsed, items)}  # ID -> (Created, StartedAt)
@@ -422,16 +441,18 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
 
     service_joins = {str(s): _service_joins(entry) for s, entry in (config or {}).items()}
     acted_set = set(acted)
+    states = {cid: state for cid, _n, state, _l, _h in parsed}
 
-    def recreated_along(cid: str, key: str, ref: str) -> bool:
-        """Whether the replica cid's join (key, ref) is one Compose
-        re-resolves when it recreates what it joins (see above)."""
+    def compose_join(cid: str, key: str, ref: str) -> Optional[str]:
+        """The donor's ID when the replica cid's join (key, ref) is one
+        Compose re-resolves when it recreates what it joins (see above);
+        None otherwise."""
         if cid not in targets:
-            return False  # (not a replica of a service acted; one-offs never are replicas)
+            return None  # (not a replica of a service acted; one-offs never are replicas)
         for svc in service_joins.get(targets[cid][1], {}).get(key, ()):
             if svc in acted_set and ref.strip() in {c for c, _n in members.get(svc) or []}:
-                return True
-        return False
+                return ref.strip()
+        return None
 
     joiners: List[str] = []
     unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
@@ -441,7 +462,18 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         if state not in ACTIVE_STATES:
             continue
         for key, what, ref in _joined_refs(host):
-            if recreated_along(cid, key, ref):
+            donor = compose_join(cid, key, ref)
+            if donor is not None and (key == _VOLUMES_KEY or states[donor] in ACTIVE_STATES):
+                continue
+            if donor is not None:
+                # A namespace of a donor that isn't running (review round 7
+                # of 3d): Compose starts it again under the same ID, in a
+                # new namespace, and recreates the joiner only when it
+                # recreates the donor (reconcile.go parentNamespaceRecreated).
+                joiners.append(f"{_who(name, labels)} joins {what} of {names[donor]} (service "
+                               f"{targets[donor][1]}), which isn't running ({states[donor]}): `docker compose up` "
+                               f"starts it again in a new namespace and may leave {name} in the old one")
+                reported.add(name)
                 continue
             for found, text in follow(cid, key, what, ref):
                 if found == "joins":
@@ -1067,9 +1099,20 @@ class Docker:
         `up`). One that already had exited, with the same times, doesn't
         count. From one `docker ps -a` + `docker inspect` of the project's
         containers; DockerError (TargetRefused) when that read fails or
-        gives an item it can't read."""
+        gives an item it can't read. The containers it counts:
+        one_shot_containers."""
+        found = self.one_shot_containers(services)
+        return {s: len(got["running"]) + len(got["completed"]) for s, got in found.items()}
+
+    def one_shot_containers(self, services: Sequence[str]) -> Dict[str, Dict[str, List[str]]]:
+        """What one_shot_replicas counts, by name, from the same one read:
+        service -> {"running": its running replicas, "completed": those
+        that exited 0 during the `up` (in restart backoff after it
+        included)}. Ops checks the image of every one of them, a completed
+        one's too (review round 7 of 3d: `docker inspect` reads an exited
+        container's image as well)."""
         wanted = set(services)
-        out = {s: 0 for s in sorted(wanted)}
+        out: Dict[str, Dict[str, List[str]]] = {s: {"running": [], "completed": []} for s in sorted(wanted)}
         before = self.last_one_shot_times
         if not wanted or before is None or not self._up_project:
             return out
@@ -1078,19 +1121,22 @@ class Docker:
                                      "can't read what runs after `docker compose up`")
         for item in items:
             try:
-                cid, _name, state, labels, _host = _live(item)
+                cid, name, state, labels, _host = _live(item)
             except ValueError as exc:
                 raise DockerError(f"can't read what runs after `docker compose up`: {exc}") from None
             service = labels.get(composeenv.SERVICE_LABEL)
             if service not in wanted or not _is_replica(labels, project):
                 continue
             if state == "running":
-                out[service] += 1
+                out[service]["running"].append(name)
             elif state in ("exited", "restarting"):
                 status = item.get("State") or {}
                 ran = cid not in before or before[cid] != _run_times(item)
                 if status.get("ExitCode") == 0 and ran:
-                    out[service] += 1
+                    out[service]["completed"].append(name)
+        for got in out.values():
+            got["running"].sort()
+            got["completed"].sort()
         return out
 
     def _recreation_from(self, cmd: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]],
