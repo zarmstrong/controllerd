@@ -90,6 +90,11 @@ class JobManager:
         self._lock = threading.Lock()
         self._current: Optional[JobContext] = None
         self._closed = False
+        # Called with each finished job (its status and summary set), on the
+        # job's thread, after the job stopped being current and without this
+        # manager's lock held: a waiting scheduler (signals.py) may submit
+        # the next job from it at once. Must not raise (errors are ignored).
+        self.on_finish: Optional[Callable[[Job], None]] = None
         self._jobs: Dict[str, Job] = {}
         for raw in store.read("jobs.json", []):
             job = Job(**raw)
@@ -188,6 +193,12 @@ class JobManager:
                 try:
                     self._persist()
                 except OSError:
+                    pass
+            hook = self.on_finish
+            if hook is not None:
+                try:
+                    hook(job)
+                except Exception:  # noqa: BLE001 - the job's outcome is recorded already
                     pass
 
     def cancel(self, job_id: str) -> bool:

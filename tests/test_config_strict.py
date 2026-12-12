@@ -72,6 +72,11 @@ def test_unrecognised_boolean_is_an_error_not_false(monkeypatch, name, raw):
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", "", "login_ipv6_prefix", 64),
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", "32", "login_ipv6_prefix", 32),
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", " 128 ", "login_ipv6_prefix", 128),
+    # Stage 1a: the change-signal debounce.
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "", "signal_debounce", 10),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "0", "signal_debounce", 0),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", " 30 ", "signal_debounce", 30),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "3600", "signal_debounce", 3600),
 ])
 def test_integers(monkeypatch, name, raw, attr, value):
     assert getattr(from_env(monkeypatch, **{name: raw}), attr) == value
@@ -87,6 +92,9 @@ def test_integers(monkeypatch, name, raw, attr, value):
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", "31"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", "129"),
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", "/64"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", "64.0"),
     ("CONTROLLERD_LOGIN_IPV6_PREFIX", "-64"), ("CONTROLLERD_LOGIN_IPV6_PREFIX", SECRET),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "-1"), ("CONTROLLERD_SIGNAL_DEBOUNCE", "3601"),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "1.5"), ("CONTROLLERD_SIGNAL_DEBOUNCE", "10s"),
+    ("CONTROLLERD_SIGNAL_DEBOUNCE", "1e1"), ("CONTROLLERD_SIGNAL_DEBOUNCE", SECRET),
 ])
 def test_bad_integers_are_errors_without_the_value(monkeypatch, name, raw):
     msg = config_error(monkeypatch, **{name: raw})

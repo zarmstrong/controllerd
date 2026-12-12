@@ -277,13 +277,41 @@ def notify(
         return _notify(summary.current(settings), store, snapshot, log, sender, cancel)
 
 
-def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender, cancel: CancelToken) -> int:
+def notify_rows(
+    settings: Settings, store: Store, rows: List[dict], started_at: float, log: LogFn, sender=None,
+    cancel: Optional[CancelToken] = None,
+) -> int:
+    """A targeted check's notice (stage 1a, the console's check-repos job):
+    notify() for just these repo rows, as seen by a check that started at
+    started_at. The notice records of every other row are kept as they
+    are (neither announced nor pruned: their rows weren't checked).
+
+    Staleness works as for a full check: an action (forget_resolved,
+    outdate) or a check that began after started_at has moved SEEN_AT past
+    it, and nothing is announced. Otherwise SEEN_AT becomes started_at,
+    so a check that started earlier and notifies later (whatever it saw
+    of these rows is older) announces nothing either."""
+    cancel = cancel or CancelToken()
+    sender = sender or send_discord  # (looked up now)
+    paths = {r["path"] for r in rows}
+    with store.lock("notify", cancel=cancel):
+        return _notify(summary.current(settings), store, {"repos": list(rows), "started_at": started_at}, log,
+                       sender, cancel, only=paths)
+
+
+def _notify(settings: Settings, store: Store, snapshot: dict, log: LogFn, sender, cancel: CancelToken,
+            only: Optional[set] = None) -> int:
+    """only: the paths of a targeted check's rows (notify_rows): other
+    paths' records are carried over unchanged."""
     notified = store.read("notified.json", {})
     taken = snapshot.get("started_at", snapshot.get("checked_at", 0))
     if notified.get(SEEN_AT, 0) > taken:
         return 0  # a newer check already announced (or cleared) these states
     items, record = pending(snapshot, notified)
     items_pending = {r["path"] for r in items}
+    if only is not None:
+        owned = only | {p + ERROR_SUFFIX for p in only}
+        record = {**{k: v for k, v in notified.items() if k not in owned and k != SEEN_AT}, **record}
     record[SEEN_AT] = taken
     if items:
         if not settings.discord_webhook_url:
