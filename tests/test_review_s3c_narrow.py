@@ -219,6 +219,12 @@ def _finished(data: Path, job_id: str) -> dict:
     raise AssertionError("the job's record wasn't written")
 
 
+def audit_events(data) -> list:
+    """The audit log's events, oldest first."""
+    from controllerd import audit
+    return [e["event"] for e in reversed(audit.read(Store(data), limit=10_000))]
+
+
 def _changed(before: dict, after: dict) -> set:
     return {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
 
@@ -243,6 +249,10 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
         c.undo_after_a_saved_check()
     snap_before = Store(c.data).snapshot()
     sessions_before = Store(c.data).read("sessions.json", {})
+    # PR #47: the audit writer is asynchronous; settle it (the fixture's
+    # sign-in entry) before listing, and again before comparing.
+    assert c.console.audit.flush(5)
+    audited_before = len(audit_events(c.data))
     before = listing(c.data)
     spy = Spy(monkeypatch)
     if how == "manual":
@@ -270,6 +280,7 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
     # sessions) a console action records its session's last activity, so
     # sessions.json may change in "seen" only, when the action landed in a
     # later second than the sign-in.
+    assert c.console.audit.flush(5)
     changed = _changed(before, listing(c.data))
     if "sessions.json" in changed:
         assert how == "manual"
@@ -278,18 +289,14 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
                              for k, r in doc.get("sessions", {}).items()}
         assert strip(after_sessions) == strip(sessions_before)
         changed.discard("sessions.json")
-    # PR #44 (audit log): the console action is audited, one "check" entry
-    # by the signed-in user (the scheduler's run isn't a console action).
+    # PR #44 (audit log): the console action is audited, exactly one
+    # "check" entry; the scheduler's run isn't a console action.
     for name in ("audit.log", "audit.log.lock"):
         if name in changed:
             assert how == "manual"
             changed.discard(name)
-    if how == "manual":
-        from controllerd import audit
-        events = [e["event"] for e in audit.read(Store(c.data))]
-        # The fixture's own sign-in is audited too (written by the async
-        # writer, so it may land after `before` was listed).
-        assert events.count("check") == 1 and set(events) <= {"check", "signin"}
+    new_events = audit_events(c.data)[audited_before:]
+    assert new_events == (["check"] if how == "manual" else [])
     assert changed == {".", "jobs.json", "logs", f"logs/job-{job_id}.log"}
     assert Store(c.data).snapshot() == snap_before
     # The dashboard: the banner (the latest verdict), and the last saved

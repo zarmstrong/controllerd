@@ -1644,13 +1644,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return JSONResponse({"error": "Two-factor sign-in is required on this console "
                                           "(CONTROLLERD_REQUIRE_TOTP), so it can't be turned off here. Replace it "
                                           "on the host with `controllerd totp enable --replace`."}, status_code=409)
-        secret = None
+        secret, enrol_at = None, None
         if kind == "confirm":
             new = live_enrolment(request, user)  # the cookie only
             if new is None:
                 return JSONResponse({"error": f"The setup timed out ({ENROL_MAX_AGE // 60} min). Start it again."},
                                     status_code=400)
-            secret = new["secret"]
+            secret, enrol_at = new["secret"], new["at"]
         user_key = console.limits.user(user)
         wait, held = console.limits.reserve(client, user_key)
         if wait or held is None:
@@ -1658,7 +1658,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return limited_json(wait)
         try:
             outcome, data = await console.hash_gate.run(client.key, totp_work, request, kind, user, password, code,
-                                                        secret, refund=lambda: console.limits.refund(held))
+                                                        secret, enrol_at, who.client,
+                                                        refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
             return JSONResponse({"error": "The server is busy. Try again in a few seconds."}, status_code=429,
                                 headers={"Retry-After": str(hashgate.RETRY_AFTER)})
@@ -1672,32 +1673,30 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             note_lockout(client, user_key)
             return JSONResponse({"error": "Wrong password or code."}, status_code=403)
         console.limits.succeeded(held)  # the password (and code, where checked) were right
-        if isinstance(data, dict) and data.get("recovery_used") is not None:
-            # What the recovery code was used for, never "to sign in" here.
-            use = "disable" if kind == "disable" else "recovery"
-            left = data["recovery_used"]
-            console.audit.record("recovery_used", user, who.client, alerts.recovery_detail(use, left))
-            console.alerts.send(alerts.recovery_text(user, who.client, left, use))
+        # (The change's audit entries and alerts were queued by totp_work
+        # itself, so a request cancelled meanwhile can't skip them.)
+        if outcome == "expired":
+            return JSONResponse({"error": f"The setup timed out ({ENROL_MAX_AGE // 60} min). Start it again."},
+                                status_code=400)
         if outcome != "ok":
             return JSONResponse({"error": data["error"]}, status_code=409 if outcome == "state" else 503)
         others = data.get("signed_out")
         if kind == "confirm":
             request.session.pop("totp_new", None)
-            console.audit.record("totp_enabled", user, who.client, "console")
-            console.alerts.send(alerts.totp_text(user, "turned on", alerts.console_where(who.client)))
             return JSONResponse({"ok": True, "recovery": data["codes"], "signed_out": others})
         if kind == "disable":
-            console.audit.record("totp_disabled", user, who.client, "console")
-            console.alerts.send(alerts.totp_text(user, "turned off", alerts.console_where(who.client)))
             return JSONResponse({"ok": True, "signed_out": others})
-        console.audit.record("recovery_codes_new", user, who.client, "console")
         return JSONResponse({"ok": True, "recovery": data["codes"]})
 
-    def totp_work(request: Request, kind: str, user: str, password: str, code: str, secret: Optional[str]):
+    def totp_work(request: Request, kind: str, user: str, password: str, code: str, secret: Optional[str],
+                  enrol_at: Optional[int] = None, client_addr: Optional[str] = None):
         """On a hash worker: (outcome, data). Outcomes: "signed out" / "csrf"
         (the session changed while the body arrived; nothing checked),
-        "wrong" (password or code), "state" / "unreadable" (data: the
-        message), "ok" (data: what to answer)."""
+        "wrong" (password or code), "expired" (the enrolment lapsed while
+        this waited), "state" / "unreadable" (data: the message), "ok"
+        (data: what to answer). A change's audit entries and alerts are
+        queued here, right after it is made: the request may be cancelled
+        (shutdown) while this thread runs on."""
         if current_user(request) != user:
             return "signed out", None
         if not tokens_match(request.headers.get("x-csrf-token", ""), request.session.get("csrf", "")):
@@ -1705,8 +1704,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         fingerprint = console.users.authenticate(user, password)
         if not fingerprint or not sessions.same(fingerprint, str(request.session.get("fp", ""))):
             return "wrong", None
+        # The hash took a while: the session (its record and the password's
+        # current fingerprint) is checked again right before changing anything.
+        if current_user(request) != user:
+            return "signed out", None
         data: dict = {}
         if kind == "confirm":
+            if not isinstance(enrol_at, int) or not 0 <= int(time.time()) - enrol_at < ENROL_MAX_AGE:
+                return "expired", None
             step = totp.matching_step(secret or "", code, time.time(), -1)
             if step is None:
                 return "wrong", None
@@ -1742,7 +1747,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             if not found.ok:
                 return "wrong", None
             if found.kind == "recovery":
-                data["recovery_used"] = found.left
+                # What the recovery code was used for, never "to sign in" here.
+                use = "disable" if kind == "disable" else "recovery"
+                console.audit.record("recovery_used", user, client_addr, alerts.recovery_detail(use, found.left))
+                console.alerts.send(alerts.recovery_text(user, client_addr, found.left, use))
             if kind == "recovery":
                 data["codes"] = found.codes
         if kind in ("confirm", "disable"):
@@ -1758,6 +1766,14 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             except Exception as exc:  # noqa: BLE001 - said in the answer
                 console.log.event("sessions", "delete", f"couldn't end other sessions ({type(exc).__name__})")
                 data["signed_out"] = None
+        if kind == "confirm":
+            console.audit.record("totp_enabled", user, client_addr, "console")
+            console.alerts.send(alerts.totp_text(user, "turned on", alerts.console_where(client_addr)))
+        elif kind == "disable":
+            console.audit.record("totp_disabled", user, client_addr, "console")
+            console.alerts.send(alerts.totp_text(user, "turned off", alerts.console_where(client_addr)))
+        else:
+            console.audit.record("recovery_codes_new", user, client_addr, "console")
         return "ok", data
 
     # -- sessions ----------------------------------------------------------------
