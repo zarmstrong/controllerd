@@ -2587,3 +2587,62 @@ def test_joiner_names_are_per_target_and_run_and_carry_the_prefix():
     assert scenarios.joiner_name("qapp", "123-1-ab") == "qual-joiner-qapp-123-1-ab"
     assert scenarios.joiner_name("qapp", "r1") != scenarios.joiner_name("qtfd", "r1")
     assert scenarios.joiner_name("qtfd", "r1").startswith(scenarios.JOINER)
+
+
+# Review round 1 of 3d: the pull found no image row because the fixture's
+# console has image checks off; the scenario turns them on per command.
+OFF = {"images": [], "images_error": "Registry images aren't checked (CONTROLLERD_CHECK_IMAGES=0)"}
+ON = {"images": [{"ref": "busybox:1.37", "label": "Up to date", "state": "ok", "services": ["qtfd"], "error": ""},
+                 {"ref": "x/y:1", "label": "Check failed", "state": "error", "services": ["a", "b"],
+                  "error": "check failed: RegistryError: 429"}], "images_error": ""}
+
+
+def test_the_fixture_console_has_image_checks_off_and_the_pull_turns_them_on():
+    env = (QUAL / "fixtures" / "owner" / "controllerd" / "env").read_text()
+    assert "CONTROLLERD_CHECK_IMAGES=0" in env.splitlines()  # the cause of the pull's "not an image of a running service"
+    assert scenarios.IMAGES_ON == {"CONTROLLERD_CHECK_IMAGES": "1"}
+    assert scenarios.PULL_BUSYBOX[:3] == ("controllerd", "pull", scenarios.BUSYBOX)
+    assert "image: busybox:1.37" in (QUAL / "fixtures" / "owner" / "docker" / "tfd.yml").read_text()
+
+
+def test_image_lines_and_image_row():
+    assert scenarios.image_lines(OFF) == [f"images_error: {OFF['images_error']}"]
+    assert scenarios.image_lines(ON, "Checking images...\nqapp: up to date\n") == [
+        "Checking images...", "busybox:1.37: Up to date (services qtfd)",
+        "x/y:1: Check failed (services a, b; check failed: RegistryError: 429)"]
+    assert scenarios.image_lines(None) == ["no image rows"]
+    assert scenarios.image_lines({"images": "x"}) == ["no image rows"]
+    assert scenarios.image_row(ON, "busybox:1.37")["services"] == ["qtfd"]
+    for snap in (OFF, None, {"images": None}, {"images": [None, {"ref": "busybox:1.37"}, {"ref": "busybox:1.37"}]}):
+        assert scenarios.image_row(snap, "busybox:1.37") is None
+
+
+@pytest.mark.parametrize("saved", ["on", "off", "missing", "failed"])
+def test_check_images_runs_with_image_checks_on_and_explains_a_missing_row(saved, tmp_path):
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    seen = []
+
+    def check(argv, _input):
+        seen.append(argv)
+        if saved != "missing":
+            ctx.layout.data.mkdir(parents=True, exist_ok=True)
+            (ctx.layout.data / "snapshot.json").write_text(json.dumps(ON if saved == "on" else OFF))
+        return Result(argv, 1 if saved == "failed" else 0, "", "Busy" if saved == "failed" else "")
+
+    d.handlers.append((lambda a: a[1:2] == ["exec"], check))
+    if saved == "on":
+        assert scenarios._check_images(ctx, "busybox:1.37")[0] == "busybox:1.37: Up to date (services qtfd)"
+    else:
+        with pytest.raises(errors.ScenarioFailed) as exc:
+            scenarios._check_images(ctx, "busybox:1.37")
+        msg = str(exc.value)
+        assert "controllerd check (image checks on)" in msg and "its images:" in msg
+        if saved == "off":
+            assert "saved no row for busybox:1.37" in msg and "CONTROLLERD_CHECK_IMAGES=0" in msg
+        elif saved == "missing":
+            assert "no image rows" in msg
+        else:
+            assert "failed (exit 1)" in msg
+    assert seen == [["docker", "exec", "-e", "CONTROLLERD_CHECK_IMAGES=1", "controllerd",
+                     "controllerd", "check", "--wait-lock", "120"]]

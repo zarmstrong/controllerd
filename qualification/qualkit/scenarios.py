@@ -1380,7 +1380,17 @@ def target_binding(ctx: Context) -> str:
 # teardown finds one its cleanup missed): JOINER + what it joins + run id.
 JOINER = "qual-joiner-"
 CHECKOUT_LOCK = "controllerd.lock"  # in the checkout's common git directory (checkoutlock.py)
-PULL_BUSYBOX = ("controllerd", "pull", "busybox:1.37", "--yes", "--wait-lock", "120")
+BUSYBOX = "busybox:1.37"  # qtfd's image (qjob's too, but it ran and exited: not a running service)
+PULL_BUSYBOX = ("controllerd", "pull", BUSYBOX, "--yes", "--wait-lock", "120")
+CHECK = ("controllerd", "check", "--wait-lock", "120")
+# The fixture's console has registry image checks off (its env file:
+# CONTROLLERD_CHECK_IMAGES=0, so it never reaches a registry on its own), and
+# a check then saves no image rows: `controllerd pull` finds no image of a
+# running service. The commands that resolve and pull qtfd's image turn
+# them on for themselves only (docker exec -e): the check that saves the
+# row, and the pull, whose refresh afterwards keeps it. The pull needs the
+# registry anyway (Docker Hub, as the fixture's own image pulls).
+IMAGES_ON = {"CONTROLLERD_CHECK_IMAGES": "1"}
 # No --wait-lock: a held checkout lock refuses at once (Busy, exit 75).
 BUILD_QAPP_NOW = ("controllerd", "build", "qapp", "--services", "qapp")
 BUSY_EXIT = 75
@@ -1424,6 +1434,53 @@ def _expect_replicas(ctx: Context, service: str, count: int, when: str) -> List[
     return found
 
 
+def image_lines(snap: object, output: str = "") -> List[str]:
+    """What a check said about registry images, for a failure message: the
+    lines of its output (output) that mention an image, then its saved
+    snapshot's images_error and one line per image row (ref, label,
+    services, error), as `controllerd status` shows them."""
+    lines = [line.strip() for line in (output or "").splitlines() if "image" in line.lower() and line.strip()]
+    snap = snap if isinstance(snap, dict) else {}
+    if snap.get("images_error"):
+        lines.append(f"images_error: {snap['images_error']}")
+    rows = snap.get("images")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        extra = [f"services {', '.join(map(str, row.get('services') or [])) or '-'}"]
+        if row.get("error"):
+            extra.append(str(row["error"]))
+        lines.append(f"{row.get('ref')}: {row.get('label') or row.get('state') or '?'} ({'; '.join(extra)})")
+    if not (isinstance(rows, list) and rows) and not snap.get("images_error"):
+        lines.append("no image rows")
+    return lines
+
+
+def image_row(snap: object, ref: str) -> Optional[dict]:
+    """The snapshot's image row for ref (None when it has none)."""
+    rows = snap.get("images") if isinstance(snap, dict) else None
+    hits = [r for r in rows if isinstance(r, dict) and r.get("ref") == ref] if isinstance(rows, list) else []
+    return hits[0] if len(hits) == 1 else None
+
+
+def _check_images(ctx: Context, ref: str) -> List[str]:
+    """`controllerd check` with image checks on (IMAGES_ON), then the row
+    it saved for ref (snapshot.json); ScenarioFailed naming what the check
+    said about images when it fails or has no such row. Returns those
+    lines (for a later failure message)."""
+    res = console_exec(ctx, *CHECK, timeout=600, env=IMAGES_ON)
+    try:
+        snap = json.loads((ctx.layout.data / "snapshot.json").read_text())
+    except (OSError, ValueError):
+        snap = None
+    said = image_lines(snap, res.out + "\n" + res.err)
+    if not res.ok or image_row(snap, ref) is None:
+        why = f"failed (exit {res.code}): {res.tail(ctx.redact, 4)}" if not res.ok else f"saved no row for {ref}"
+        raise ScenarioFailed(f"controllerd check (image checks on) {why}; its images: "
+                             + ctx.redact(" | ".join(said)))
+    return said
+
+
 def _start_joiner(ctx: Context, target: str, container_id: str) -> str:
     name = joiner_name(target, ctx.run_id)
     ctx.must(ctx.docker("run", "-d", "--name", name, "--label", f"{RUN_LABEL}={ctx.run_id}",
@@ -1458,8 +1515,11 @@ def _recreation_replicas(ctx: Context) -> str:
 
     _scale(ctx, "qtfd", 2, tfd=True)
     tfd_before = _expect_replicas(ctx, "qtfd", 2, "after `docker compose up --scale qtfd=2`")
-    ctx.must(console_exec(ctx, "controllerd", "check", "--wait-lock", "120", timeout=600), "controllerd check")
-    res = ctx.must(console_exec(ctx, *PULL_BUSYBOX, timeout=900), "controllerd pull busybox:1.37")
+    said = _check_images(ctx, BUSYBOX)
+    res = console_exec(ctx, *PULL_BUSYBOX, timeout=900, env=IMAGES_ON)
+    if not res.ok:
+        raise ScenarioFailed(f"controllerd pull {BUSYBOX} failed (exit {res.code}): {res.tail(ctx.redact, 4)}; "
+                             "the check's images: " + ctx.redact(" | ".join(said)))
     tfd_after = _expect_replicas(ctx, "qtfd", 2, "after the pull")
     how = "recreated on the pulled image" if set(tfd_after).isdisjoint(tfd_before) else (
         "already on the pulled image, left running" if tfd_after == tfd_before else "partly recreated")
@@ -1483,8 +1543,16 @@ def _recreation_joiners(ctx: Context, joiners: List[str]) -> str:
     tfd = _expect_replicas(ctx, "qtfd", 2, "before the joiner")
     other = _start_joiner(ctx, "qtfd", tfd[0])
     joiners.append(other)
-    res = console_exec(ctx, *PULL_BUSYBOX, timeout=600)
-    expect_refused(ctx, res, "pull with a container joined to qtfd", (other, "Update them together by hand"))
+    # The actions since the last pull (the refused build among them) may
+    # have refreshed the snapshot with image checks off (no image rows):
+    # check again with them on, so the pull resolves the image and reaches
+    # the joiner check.
+    said = _check_images(ctx, BUSYBOX)
+    res = console_exec(ctx, *PULL_BUSYBOX, timeout=600, env=IMAGES_ON)
+    try:
+        expect_refused(ctx, res, "pull with a container joined to qtfd", (other, "Update them together by hand"))
+    except ScenarioFailed as exc:
+        raise ScenarioFailed(f"{exc}; the check's images: " + ctx.redact(" | ".join(said))) from None
     if _replicas(ctx, "qtfd") != tfd:
         raise ScenarioFailed("the refused pull recreated qtfd")
     _remove_joiners(ctx, joiners)

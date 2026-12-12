@@ -3,14 +3,16 @@ when recreating`):
 
 1. every `up` controllerd runs keeps the replicas that run now (running,
    restarting or paused; `docker compose run` one-offs aside): `--scale
-   <service>=<count>` for each service it may act on, counted by Docker's
-   guard right before the command, and the action fails when fewer run
+   <service>=<count>` for each service it may act on (its runtime closure,
+   never a build-only context), counted as Docker._stream's last step before
+   the process starts, and the action fails when fewer run
    afterwards (shared by build and pull: Ops._up_kept/short_of_replicas);
 2. an `up` refuses when an active container anywhere on the daemon (another
    project, none, a one-off of any project) joined the network, IPC or PID
    namespace or the volumes of a container it may recreate: early and
-   read-only (nothing written), and again in the guard right before the
-   command (markers put back, no compose process);
+   read-only (nothing written), and again as the last step before the
+   process starts (markers put back, no compose process); what it may not
+   join is any container of a service `up` acts on, whatever its state;
 3. Compose's volume prompt is never answered: stdin /dev/null, no -y/--yes;
 4. the checkout lock (checkoutlock.py): update, switch, build and the
    self-update's hand-off and helper build hold `<git common dir>/
@@ -382,6 +384,235 @@ def test_recreation_check_rules_directly():
     assert dockerctl.with_scales(["docker", "compose", "up", "-d", "--remove-orphans=false", "--", "app"],
                                  {"web": 1, "app": 2}) == [
         "docker", "compose", "up", "-d", "--scale", "app=2", "--scale", "web=1", "--remove-orphans=false", "--", "app"]
+
+
+# -- review round 1 -----------------------------------------------------------------------------------------
+# 1. what `up` may recreate is its runtime closure (the services and their
+#    depends_on), never a service used only as a `service:` build context
+#    (docker/compose v5.8.0 internal/build addBuildDependencies adds those
+#    to the services BUILT only).
+
+def test_up_closure_is_the_runtime_closure_and_command_closure_keeps_the_build_contexts():
+    cfg = {"app": {"build": {"context": ".", "additional_contexts": {"base": "service:base"}},
+                   "depends_on": {"db": {"condition": "service_started"}}},
+           "base": {"build": {"context": "base"}, "depends_on": {"basedb": {}}},
+           "basedb": {"image": "postgres:16"},
+           "db": {"image": "postgres:16", "depends_on": {"vpn": {}}}, "vpn": {"image": "gluetun"},
+           "side": {"image": "x", "network_mode": "service:vpn", "links": ["db:database"]}}
+    up = ["up", "-d", "--build", "--remove-orphans=false", "--", "app"]
+    assert dockerctl.up_closure(up, ["app"], cfg) == {"app", "db", "vpn"}  # never base (nor what base needs)
+    assert dockerctl.up_closure(["up", "-d", "--no-deps"], ["app"], cfg) == {"app"}
+    assert dockerctl.up_closure(["up", "-d"], ["side"], cfg) == {"side", "vpn", "db"}  # compose-go's implicit ones
+    # What gets built and label-checked (3a/3c) still follows the contexts.
+    assert dockerctl.command_closure(up, ["app"], cfg) == {"app", "db", "vpn", "base", "basedb"}
+
+
+def _context_docker(docker_for, checkout, **kw):
+    """app builds FROM web (additional_contexts: service:web), web runs."""
+    return docker_for(extra={"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile",
+                                     "service_contexts": ["web"]}}, **kw)
+
+
+def test_a_joiner_of_a_running_context_only_service_doesnt_refuse_and_it_gets_no_scale(settings, checkout,
+                                                                                        docker_for):
+    docker = _context_docker(docker_for, checkout)
+    docker.foreign = [_foreign("sidecar", {"NetworkMode": "container:web_c"})]  # joins web, which up won't recreate
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert docker.scaled == [{"app": 1}] and ops.kept_replicas == {"app": 1}  # no --scale web=1
+    assert any("web" in v for v in docker.verified)  # (the label checks still cover what is built)
+
+
+def test_a_joiner_of_a_running_depends_on_dependency_still_refuses(settings, checkout, docker_for):
+    docker = _context_docker(docker_for, checkout, running={"app": "app_c", "web": "web_c", "db": "db_c"},
+                             deps={"app": ["db"]}, image_only=["db"])
+    docker.foreign = [_foreign("sidecar", {"NetworkMode": "container:db_c"})]
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(TargetRefusal, match=r"sidecar \(no Compose project\) joins the network namespace of db_c "
+                                            r"\(service db\)"):
+        ops.build(ops.find("checkout"), ["app"])
+    assert docker.builds == []
+
+
+def test_the_real_docker_passes_no_scale_for_a_context_only_service_and_ignores_its_joiner(tmp_path, monkeypatch):
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    cfg = {"app": {"build": {"context": "app", "additional_contexts": {"base": "service:base"}},
+                   "depends_on": {"db": {"condition": "service_started"}}},
+           "base": {"build": {"context": "base"}}, "db": {"image": "postgres:16"}}
+    containers = [container(n, s, working_dir=compose, config_files="x")
+                  for n, s in (("stack-app-1", "app"), ("stack-base-1", "base"), ("stack-base-2", "base"),
+                               ("stack-db-1", "db"))]
+    joiner = _foreign("sidecar", {"NetworkMode": "container:stack-base-1"})
+    daemon = GitDaemon(containers=[*containers, joiner], services=cfg).install(monkeypatch)
+    d = Docker(compose, ComposeTarget("inherit"))
+    d.verify_target(["app", "base", "db"])
+    assert d.up_build(["app"], lambda _l: None) == 0
+    (argv,) = _streams(daemon)
+    assert argv[-8:] == ["--build", "--scale", "app=1", "--scale", "db=1", "--remove-orphans=false", "--", "app"]
+    assert d.last_scales == {"app": 1, "db": 1}
+
+
+# 2. a joiner's targets are every container of a service `up` acts on,
+#    whatever its state; the counts stay running/restarting/paused only.
+
+def test_an_exited_dependency_with_a_running_foreign_joiner_refuses(settings, checkout, docker_for):
+    docker = docker_for(running={"app": "app_c", "web": "web_c"}, deps={"app": ["vpn"]}, image_only=["vpn"])
+    docker.exited = {"vpn": ["vpn_c"]}  # `up` starts it again as a new container
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines  # nothing joins it: fine,
+    assert docker.scaled == [{"app": 1}]  # and an exited container is never counted
+    docker.foreign = [_foreign("qbit", {"NetworkMode": "container:vpn_c"})]
+    with pytest.raises(TargetRefusal) as exc:
+        _ops(settings, docker)[0].build(ops.find("checkout"), ["app"])
+    assert "qbit (no Compose project) joins the network namespace of vpn_c (service vpn)" in str(exc.value)
+    assert "Update them together by hand" in str(exc.value)
+    assert docker.builds == [["app"]]  # (the first build only)
+
+
+@pytest.mark.parametrize("ref", ["name", "id-prefix"])
+def test_an_exited_replica_of_the_built_service_with_a_running_joiner_refuses(ref, settings, checkout, docker_for):
+    docker = docker_for(running={"app": "app_c", "web": "web_c"})
+    docker.exited = {"app": ["app_c2"]}  # above the scale: `up` removes it
+    target = "app_c2" if ref == "name" else _app_id(docker, "app_c2")[:12]
+    docker.foreign = [_foreign("other-x-1", {"VolumesFrom": [f"{target}:ro"]}, project="other", service="x")]
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(TargetRefusal, match=r"other-x-1 \(project other, service x\) joins the volumes of app_c2 "
+                                            r"\(service app\)"):
+        ops.build(ops.find("checkout"), ["app"])
+    assert docker.builds == [] and _built(settings) is None
+
+
+def test_recreation_check_targets_any_state_and_counts_the_active_ones():
+    def item(cid, name, service, status, host=None, project="stack", oneoff="False"):
+        labels = {"com.docker.compose.project": project, "com.docker.compose.service": service,
+                  "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": oneoff} if service else {}
+        return {"Id": cid * 64, "Name": f"/{name}", "State": {"Status": status}, "HostConfig": host or {},
+                "Config": {"Labels": labels}}
+
+    base = [item("a", "stack-app-1", "app", "running"), item("b", "stack-app-2", "app", "created"),
+            item("c", "stack-app-3", "app", "exited")]
+    assert dockerctl.recreation_check(base, "stack", ["app"], {}) == {"app": 1}
+    for target in ("stack-app-2", "/stack-app-3", "c" * 12):
+        with pytest.raises(TargetRefused, match="sidecar .* joins the PID namespace of stack-app-"):
+            dockerctl.recreation_check([*base, item("s", "sidecar", "", "running", {"PidMode": f"container:{target}"})],
+                                       "stack", ["app"], {})
+    # A stopped joiner still doesn't count; the exited replicas of the
+    # service itself are exempt (recreated along), a one-off never is.
+    assert dockerctl.recreation_check([*base, item("s", "sidecar", "", "exited", {"PidMode": "container:stack-app-3"}),
+                                       item("d", "stack-app-4", "app", "exited", {"IpcMode": "container:stack-app-1"})],
+                                      "stack", ["app"], {}) == {"app": 1}
+    with pytest.raises(TargetRefused, match="stack-app-run-x .* joins the IPC namespace of stack-app-3"):
+        dockerctl.recreation_check([*base, item("e", "stack-app-run-x", "app", "running",
+                                                {"IpcMode": "container:stack-app-3"}, oneoff="True")],
+                                   "stack", ["app"], {})
+    # The compose file's fixed container:<name> of a stopped container of
+    # a service acted (images.joined_by's targets).
+    with pytest.raises(TargetRefused, match="service web of project stack"):
+        dockerctl.recreation_check([*base, item("w", "stack-web-1", "web", "running")], "stack", ["app"],
+                                   {"web": ["container:stack-app-3"]})
+
+
+# 3. the replicas and the joiners are read as the last step before the
+#    process starts: after the log line, env() and before_start.
+
+def _late_docker(tmp_path, monkeypatch):
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    daemon = GitDaemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files="x")],
+                       services={"app": {"image": "x/app:1"}}).install(monkeypatch)
+    d = Docker(compose, ComposeTarget("inherit"))
+    real_env = d.env
+    d.env = lambda: (daemon.calls.append(("env", [], None, None)), real_env())[1]
+    return d, daemon, compose
+
+
+@pytest.mark.parametrize("up", ["build", "no-deps"])
+def test_a_replica_added_in_before_start_is_counted_and_the_scale_is_logged_once_started(up, tmp_path, monkeypatch):
+    d, daemon, compose = _late_docker(tmp_path, monkeypatch)
+
+    def before_start():
+        daemon.calls.append(("before_start", [], None, None))
+        daemon.containers.append(container("stack-app-2", "app", working_dir=compose, config_files="x"))
+
+    d.before_start = before_start
+    log = lambda line: daemon.calls.append(("log", [line], None, None))  # noqa: E731
+    d.verify_target(["app"])
+    daemon.calls.clear()
+    if up == "build":
+        assert d.up_build(["app"], log) == 0
+    else:
+        assert d.up_no_deps(["app"], log, scales={"app": 1}) == 0
+    (argv,) = _streams(daemon)
+    assert argv[argv.index("--scale"):argv.index("--scale") + 2] == ["--scale", "app=2"]
+    assert d.last_scales == {"app": 2}
+    # The order: the label guard's reads, the log line (no --scale yet), the
+    # environment, before_start, then the one read of every container, then
+    # the process; nothing else between that read and it. The full command
+    # is logged once the process exists.
+    seen = [(k, a) for k, a, _c, _e in daemon.calls]
+    at = seen.index(("before_start", []))
+    head = [k for k, _a in seen[:at]]
+    assert head[-2:] == ["log", "env"] and "--scale" not in seen[at - 2][1][0]
+    assert seen[at - 2][1][0].startswith(f"$ cd {compose} && docker compose")
+    tail = [(k, a[:5]) for k, a in seen[at + 1:] if k != "env"]
+    assert tail == [("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
+                    ("run", ["docker", "inspect", "--type", "container", "--"]),
+                    ("stream", argv[:5]),
+                    ("log", [f"(started with --scale for the replicas running right before it: {' '.join(argv)})"])]
+    assert seen[-1][0] == "log" and len([1 for k, _a in seen[at + 1:] if k == "run"]) == 2
+
+
+def test_a_joiner_started_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+    d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
+    d.before_start = lambda: daemon.containers.append(_foreign("sidecar", {"NetworkMode": "container:stack-app-1"}))
+    d.verify_target(["app"])
+    lines = []
+    with pytest.raises(TargetRefused, match=r"sidecar \(no Compose project\) joins the network namespace of "
+                                            r"stack-app-1 \(service app\)"):
+        d.up_build(["app"], lines.append)
+    assert _streams(daemon) == [] and d.command_started is False and d.last_scales is None
+    assert len(lines) == 1 and lines[0].startswith("$ cd ")  # never the "started" line
+    # Nothing counts as verified after that refusal: the next command refuses.
+    with pytest.raises(TargetRefused, match="were not checked against the Compose selection first"):
+        d.up_build(["app"], lines.append)
+
+
+def test_through_ops_a_joiner_started_after_the_label_guard_is_refused_with_the_markers_put_back(
+        settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    joiner = _foreign("sidecar", {"NetworkMode": "container:stack-db-1-id"})
+    # Inside Docker._stream: after the label guard and the log line, before the launch.
+    docker.real.before_start = lambda: daemon.containers.append(joiner)
+    ops, lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert "sidecar (no Compose project) joins the network namespace of stack-db-1 (service db)" in msg
+    assert "Update them together by hand" in msg
+    assert "then put them back (`docker compose up` never started)" in msg
+    assert _streams(daemon) == [] and docker.command_started is False
+    assert (_built(settings) or {}) == (before or {})  # the incomplete markers put back
+
+
+def test_through_ops_a_replica_added_after_the_label_guard_is_kept_and_checked(settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+
+    def before_start():
+        daemon.containers.append(container("stack-app-2", "app", working_dir=settings.compose_dir, config_files="x"))
+        docker.running_map["app"] = ["stack-app-1", "stack-app-2"]
+
+    docker.real.before_start = before_start
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    (argv,) = _streams(daemon)
+    assert "app=2" in argv and ops.kept_replicas == {"app": 2, "db": 1}
+    assert any(line.startswith("(started with --scale") and "--scale app=2" in line for line in lines), lines
 
 
 # -- 3. Compose's volume prompt: stdin /dev/null, never -y/--yes ------------------------------------------

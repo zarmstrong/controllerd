@@ -338,7 +338,8 @@ class FakeDocker:
     # -- stage 3d: what an `up` may recreate, as Docker.recreation reads it ----------------
     # foreign: `docker inspect` items of other containers on the daemon
     # (other projects, none, one-offs given in full; fake_containers-style
-    # dicts with HostConfig); host_config: container -> its HostConfig
+    # dicts with HostConfig); exited: service -> this project's exited
+    # containers of it; host_config: container -> its HostConfig
     # (otherwise its joins, as ImageDocker's, are VolumesFrom entries);
     # lose_replicas: up leaves one replica of each service it acted on.
     def container_info(self, containers):
@@ -358,7 +359,8 @@ class FakeDocker:
         this project's (running, restarting, paused; one-offs), then foreign."""
         items = []
         groups = [(self.running_map, "running", False), (getattr(self, "restarting", {}), "restarting", False),
-                  (getattr(self, "paused", {}), "paused", False), (getattr(self, "oneoffs", {}), "running", True)]
+                  (getattr(self, "paused", {}), "paused", False), (getattr(self, "oneoffs", {}), "running", True),
+                  (getattr(self, "exited", {}), "exited", False)]  # stopped replicas: never counted, still recreated
         for mapping, state, oneoff in groups:
             for svc, cs in mapping.items():
                 for c in ([cs] if isinstance(cs, str) else list(cs)):
@@ -376,13 +378,15 @@ class FakeDocker:
         return items + list(getattr(self, "foreign", []))
 
     def _acted(self, cmd, services):
-        """What an `up` (cmd) of services acts on: Ops._closure's rule
-        unless --no-deps (as dockerctl.command_closure)."""
+        """What an `up` (cmd) of services acts on, as dockerctl.up_closure:
+        the services and their depends_on, transitively, unless --no-deps;
+        never a service: build context only (Compose builds those, but
+        doesn't recreate them; stage 3d review round 1)."""
         cfg = self.compose_services()
         seen, stack = set(services), list(services)
         while stack and "--no-deps" not in cmd:
             entry = cfg.get(stack.pop()) or {}
-            for dep in list(entry.get("depends_on") or []) + list((entry.get("build") or {}).get("service_contexts", [])):
+            for dep in list(entry.get("depends_on") or []):
                 if dep not in seen:
                     seen.add(dep)
                     stack.append(dep)

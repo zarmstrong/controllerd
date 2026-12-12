@@ -1640,11 +1640,18 @@ rebuild would remove the extra replicas of a service started with `docker
 compose up --scale`. Every `up` controllerd runs (a build's `up --build`, a
 pull's `up --no-deps`, and the self-update helper's build) passes `--scale
 <service>=<count>` for each service it may act on: for a build, the
-selected services and what `up` starts along with them (`depends_on`,
-`service:` build contexts); for a pull, the pulled services. The count is
+selected services and what `up` starts along with them (their
+`depends_on`, which includes the services they join or link to); for a
+pull, the pulled services. A service used only as a `service:` build
+context is built by `up --build` but not recreated, so it gets no
+`--scale` and isn't checked. The count is
 the service's running, restarting and paused replicas (`docker compose run`
-containers aren't replicas), read right before the command (for a pull, at
-least what it counted earlier). After `up`, each of those services must run
+containers aren't replicas), read as the very last step before the Compose
+process starts (for a pull, at least what it counted earlier). The log
+shows the command first without `--scale`, then the full command once it
+started. Compose reads the containers again itself a moment after it
+starts; a replica added or a container joined in that moment isn't seen.
+After `up`, each of those services must run
 at least that many replicas again; otherwise the build or pull fails, naming
 them and the `docker compose logs` to read. So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
@@ -1656,7 +1663,9 @@ service:x`, `container:<name or ID>`, `docker run --network container:...`,
 likewise `ipc`/`pid`) or took its volumes (`volumes_from`) stays on the old
 container when Compose recreates that one, and loses it. Every `up`
 controllerd runs refuses when such a container is running, restarting or
-paused anywhere on the daemon: in another Compose project, with no project
+paused anywhere on the daemon and joined any container of a service `up`
+acts on, whatever that container's state (`up` also starts a stopped one
+as a new container, and removes the ones above the scale): in another Compose project, with no project
 (a plain `docker run`), or a `docker compose run` container of any project,
 this one's included. It looks at what each container joined when it was
 created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
@@ -1666,9 +1675,12 @@ them through `service:` or `container:`). The replicas of services the same
 `up` recreates are exempt: Compose recreates them along and re-resolves their
 `service:x`. The check runs early, before a build or pull writes anything
 (an update's or switch's fast-forward comes before its build and stays: the
-refusal lists it, as every refusal lists the steps taken), and again right
-before the command from a fresh read of every container; a refusal there starts no
-Compose process and puts back the build records a build had marked. A read
+refusal lists it, as every refusal lists the steps taken), and again as the
+very last step before the Compose process starts (after the other checks),
+from a fresh read of every container; a refusal there starts no
+Compose process and puts back the build records a build had marked.
+Compose reads the containers itself a moment later; a container that joins
+one in that moment isn't caught. A read
 that fails refuses too ("can't verify which containers join ..."). The
 refusal names each such container, whose it is, what it joins, and says to
 update them together by hand: stop or remove the joined containers, run the

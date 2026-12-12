@@ -608,7 +608,7 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
 
     # Stage 3d, the one deliberate difference: every `up` that verified its
     # target also passes `--scale` for the replicas running now (here
-    # stack-app-1: app=1, counted by the guard right before it); a bare
+    # stack-app-1: app=1, counted as the last step before it starts); a bare
     # Docker checks nothing, so passes none.
     def scaled(argv):
         if argv[4:5] != ["up"]:
@@ -620,8 +620,16 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
         assert [c[0][4:] for c in ours[6 + 2 * i:7 + 2 * i]] == reads
         argv, cwd, env = before[5 + i]
         assert ours[7 + 2 * i] == (scaled(argv), cwd, env)
-    assert our_lines == [line.replace(" --remove-orphans=false", " --scale app=1 --remove-orphans=false")
-                         for line in before_lines]
+    # The command's line is logged before the last read (the replicas,
+    # counted right before the start: stage 3d review round 1), so without
+    # --scale; the full command, --scale included, once it started.
+    expected = []
+    for line in before_lines:
+        expected.append(line)
+        if " up " in line:
+            full = line.split(" && ", 1)[1].replace(" --remove-orphans=false", " --scale app=1 --remove-orphans=false")
+            expected.append(f"(started with --scale for the replicas running right before it: {full})")
+    assert our_lines == expected
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
         assert env == {**procs.base_env(), **with_pwd}

@@ -37,8 +37,9 @@ SELF_UPDATE_LOGS = 10
 INCOMPLETE = engine.INCOMPLETE
 
 # The `up` commands controllerd runs, as Docker.recreation reads what they
-# act on (dockerctl.command_closure): a build's (the services and what
-# compose starts along) and a pull's (the services only).
+# act on (dockerctl.up_closure): a build's (the services and what compose
+# starts along: depends_on, not build-only contexts) and a pull's (the
+# services only).
 UP_BUILD = ("up", "-d", "--build")
 UP_NO_DEPS = ("up", "-d", "--no-deps")
 
@@ -675,7 +676,8 @@ class Ops:
                           floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
         """Before an `up` (cmd: its subcommand and options, UP_BUILD or
         UP_NO_DEPS) of names, early and read-only (before any marker write;
-        Docker's guard checks again right before the command):
+        Docker checks again as the last step before the process starts,
+        Docker._stream):
         Docker.recreation, from the compose config and every container on
         the daemon read now. A container that joined one `up` may recreate
         refuses (a TargetRefusal naming it and saying what this run did

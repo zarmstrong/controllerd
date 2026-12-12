@@ -69,8 +69,9 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
   75). The replicas kept (`--scale`) and the joined-container refusal
   before every `up` live in `dockerctl.py` (`recreation_check`, run early
-  by `Ops._check_recreation` and again in `Docker._guard` right before the
-  command)
+  by `Ops._check_recreation` and again as `Docker._stream`'s last step
+  before Popen, after the log line, env() and before_start; what `up` acts
+  on is `up_closure`: runtime dependencies, never build-only contexts)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment
