@@ -248,6 +248,12 @@ REFUSED = {
     # Review r9: a ```lang line inside a block doesn't close it.
     "fence-looking line inside a block": "```text\n```python\n```\n\n[gone](gone.md)\n",
     "unclosed block": "```\n[gone](gone.md)\n",
+    # Review r10: unequal backtick runs are no code span; a tag may span
+    # lines; a placeholder like <time> is a tag GitHub hides.
+    "unequal backtick runs": "``[gone](gone.md)`\n",
+    "HTML tag over two lines": '<a\nhref="gone.md">gone</a>\n',
+    "placeholder read as a tag": "Showing the check from <time>.\n",
+    "emphasis in a heading": "## _Setup_\n\n[s](#setup)\n",
 }
 
 
@@ -288,3 +294,21 @@ def test_a_lang_line_inside_a_block_stays_code(tmp_path):
     """Review r9: only a bare ``` closes a block, so the anchors and the
     rewrite treat what follows a ```python line inside it as code."""
     assert bw.anchors("```text\n```python\n# not a heading\n```\n## Real\n") == {"real"}
+
+
+def test_escaped_placeholders_and_code_in_headings_pass(tmp_path):
+    """Review r10: `\\<time>` is text, and a heading's `code` keeps its
+    underscores in the anchor, as on GitHub."""
+    docs = _docs(tmp_path, {
+        "README.md": "# Index\n\n[a](a.md#controllerd_data_dir)\n",
+        "a.md": "# A\n\n## `CONTROLLERD_DATA_DIR`\n\nFrom \\<time>.\n",
+    })
+    assert docs.errors() == []
+
+
+def test_the_readme_html_check_reads_tags_over_several_lines(tmp_path):
+    docs = _docs(tmp_path, {"README.md": "# Index\n", "a.md": "# A\n"})
+    readme = tmp_path / "README.md"
+    readme.write_text('<p>\n<img src=\n  "art/none.png">\n</p>\n')
+    errors = docs.errors(extra=(readme,))
+    assert len(errors) == 1 and "README.md:2: art/none.png: no such file" in errors[0]

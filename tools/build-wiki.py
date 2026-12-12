@@ -51,12 +51,14 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # An inline code span: a run of backticks, then the same run again, within
 # one paragraph (it may wrap onto the next line). GitHub renders no link
 # inside one, so links there are examples: neither checked nor rewritten.
-CODE_SPAN = re.compile(r"(`+)(?:.+?)\1", re.S)
+# The opening and closing runs must be the same length and not part of a
+# longer run (no backtracking to a shorter one), as in GFM.
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
-# Any raw HTML tag with an href or src, however the value is quoted: refused
-# in docs/ (the wiki rewrite doesn't touch HTML); in the top-level README the
-# values are checked.
-HTML_TAG = re.compile(r"<[a-z][\w-]*\b[^>]*\b(?:href|src)\s*=", re.I)
+# Any raw HTML tag: refused in docs/ (the wiki rewrite doesn't touch HTML,
+# and a tag may span lines). In the top-level README the href/src values are
+# checked, however quoted, across the lines of a paragraph.
+HTML_TAG = re.compile(r"(?<!\\)<[a-z][\w-]*(?=[\s/>]|$)", re.I | re.M)
 HTML_ATTR = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
 SUPPORTED = ("use a plain [text](page.md) link (no title, no <...>, on one line), "
              "a plain ``` fence and closed `code` spans")
@@ -105,6 +107,12 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
     return result
 
 
+def fence_lines(text: str) -> List[Tuple[int, str]]:
+    """(line number, line) of every fence marker and line inside a block."""
+    inside = {n for n, _ in outside_fences(text)}
+    return [(n, line) for n, line in enumerate(text.split("\n"), 1) if n not in inside]
+
+
 def fence_problems(text: str) -> List[Tuple[int, str]]:
     """(line number, why) for each line inside a code block that starts with
     backticks but isn't the bare ``` that closes it: where such a line
@@ -142,6 +150,9 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
     None. html: raw <a>/<img> tags are allowed (the top-level README)."""
     if OTHER_FENCE.match(line.strip()):
         return "a ```` or ~~~ code fence"
+    heading = heading_problem(line)
+    if heading:
+        return heading
     if REF_DEF.match(line):
         return "a reference-style link definition"
     prose = _masked(line, spans)
@@ -156,7 +167,7 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
     if re.search(r"\]\[", prose):
         return "a reference-style link"
     if not html and HTML_TAG.search(prose):
-        return "a raw HTML tag with an href or src"
+        return "a raw HTML tag"
     return None
 
 
@@ -180,6 +191,25 @@ def slug(heading: str) -> str:
     return text.replace(" ", "-")
 
 
+def heading_text(heading: str) -> str:
+    """A heading as slug() takes it: code spans' contents kept as they are.
+    Other inline markup (emphasis, HTML) is refused by heading_problem()."""
+    return heading
+
+
+def heading_problem(line: str) -> Optional[str]:
+    """Why a heading line uses markup the anchor rule doesn't model, or None:
+    `*`, `_`, `<`, `!` or `\\` outside its code spans (GitHub drops emphasis
+    and HTML from the anchor, so `## _Setup_` is #setup, not #_setup_)."""
+    m = HEADING.match(line)
+    if not m:
+        return None
+    prose = _masked(m.group(2), [s.span() for s in CODE_SPAN.finditer(m.group(2))])
+    if re.search(r"[*_<!\\]", prose):
+        return "a heading with emphasis, HTML or escapes outside `code`"
+    return None
+
+
 def outside_fences(text: str) -> List[Tuple[int, str]]:
     """(line number, line) of every line not inside a fenced code block."""
     lines, fenced = [], False
@@ -201,7 +231,7 @@ def anchors(text: str) -> set:
         m = HEADING.match(line)
         if not m:
             continue
-        original = result = slug(m.group(2))
+        original = result = slug(heading_text(m.group(2)))
         while result in occurrences:
             occurrences[original] += 1
             result = f"{original}-{occurrences[original]}"
@@ -303,11 +333,19 @@ class Docs:
                     err = self.check_link(source.resolve(), m.group(2))
                     if err:
                         problems.append(f"{shown(source)}:{n}: {err}")
-                if html:
-                    for m in HTML_ATTR.finditer(_masked(line, spans)):
-                        err = self.check_link(source.resolve(), next(g for g in m.groups() if g is not None))
-                        if err:
-                            problems.append(f"{shown(source)}:{n}: {err}")
+            if html:
+                # Masked text with every line in place, so a tag that spans
+                # lines is read whole; the line number is the attribute's.
+                lines = text.split("\n")
+                for n, line, spans in prose_lines(text):
+                    lines[n - 1] = _masked(line, spans)
+                for n, _ in fence_lines(text):
+                    lines[n - 1] = ""
+                masked = "\n".join(lines)
+                for m in HTML_ATTR.finditer(masked):
+                    err = self.check_link(source.resolve(), next(g for g in m.groups() if g is not None))
+                    if err:
+                        problems.append(f"{shown(source)}:{masked.count(chr(10), 0, m.start()) + 1}: {err}")
         return problems
 
     # -- the wiki --------------------------------------------------------------

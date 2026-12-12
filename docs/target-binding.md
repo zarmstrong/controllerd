@@ -51,7 +51,7 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   `NAME=value` line, so a value with a line break can print a line that
   looks like `COMPOSE_FILE=...`. A control it reports that controllerd's
   environment doesn't set (one in a `.env` file, or such a line) can't be
-  verified: "<NAME> comes from an env file (or a multi-line value looks
+  verified: "\<NAME> comes from an env file (or a multi-line value looks
   like it)...; set it in controllerd's environment (inherit mode, or a
   pass-through name) or use `CONTROLLERD_COMPOSE_FILES`" (for
   `COMPOSE_ENV_FILES` and `COMPOSE_DISABLE_ENV_FILE`: "... or remove it";
@@ -240,7 +240,7 @@ reports the verdict:
 - **Console**: the dashboard shows the last saved check (from before the
   target stopped matching, if any) under a banner naming the state, the
   reason and `controllerd adopt --show`, with "Showing the last saved check
-  from <time>" (or "No check has been saved yet"). A manual or scheduled
+  from \<time>" (or "No check has been saved yet"). A manual or scheduled
   check ends refused with the reason; like every console job it is
   recorded in the job history (`jobs.json`) with its log under `logs/`. The
   rows' buttons answer with the refusal the action would give, before a
