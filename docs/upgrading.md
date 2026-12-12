@@ -8,7 +8,7 @@ console's top bar links to them, and `CHANGELOG.md` lists them all.
 controllerd is below 1.0, so a minor release (0.5 → 0.6) can carry breaking
 changes. They're listed here with what to do before upgrading.
 
-## 0.9.0: git trust and transport
+## 0.10.0: git trust and transport
 
 The image's git config no longer trusts every checkout (`safe.directory = *`)
 or fetches `https://github.com/` remotes over SSH; controllerd sets what git
