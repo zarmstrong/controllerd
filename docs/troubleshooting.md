@@ -138,6 +138,15 @@ The job log says why and whether anything was done before the refusal
   A name swapped between containers (the one joined renamed, an older one
   renamed to its old name) isn't detected: Docker keeps no rename history.
   After such renames, stop the joiners yourself before an update.
+- **controllerd doesn't update a container that shares another
+  container's network, IPC or PID namespace**: a service with
+  `network_mode: service:<donor>` (or `ipc`/`pid`) shares the namespace of
+  a container the action would recreate or restart, even when the action
+  updates both. Compose can restart the donor without recreating the
+  joiner, which then stays cut off, so controllerd leaves the pair to you.
+  In the compose directory, run the command the message gives:
+  `docker compose up -d --force-recreate <donor service> <joiner service>`
+  ([Containers that share a namespace are updated by hand](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
 - **The console's self-update is refused because the console's and the
   helper's environments differ**: a variable set in the console's
   `environment:` or `.env` overrides one the image sets. The message names it;

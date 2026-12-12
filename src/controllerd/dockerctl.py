@@ -263,46 +263,39 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     MAX_JOIN_HOPS hops (can't verify) included; follow(). Stopped joiners
     don't count.
 
-    What Compose re-resolves is exempt, and only that (review round 5 of
-    3d): a join of a replica of a service acted (_is_replica, any state;
-    one-offs never are) whose compose-file entry for that key (config: the
-    raw `config --format json` services, read with the items; _service_joins)
-    is `service:x` (network_mode/ipc/pid) or a volumes_from naming service
-    x, x acted, and whose live ref is the full ID of a container of x
-    (_is_replica, any state): what Compose writes for a `service:` entry
-    (resolveServiceReferences: `container:<ID>` of x's first container;
-    VolumesFrom: the bare ID), and Compose recreates that replica along
-    with x (reconcile.go parentNamespaceRecreated) or when x's first
-    container's ID changed (serviceHashWithResolvedRefs). A namespace join
-    (network_mode/ipc/pid) is exempt only while that container of x is
-    running, restarting or paused (review round 7 of 3d): an exited or
-    created one Compose leaves to its start phase when it doesn't recreate
-    it, which starts it under the same ID in a new namespace and leaves
-    the joiner where it is; that refuses as a joiner, naming the donor and
-    its state. (volumes_from stays exempt: a start keeps the mounts, which
-    VolumesFrom copied at create.) Every other join
-    of such a replica (a fixed `container:<ref>` in its config; a live ref
-    no `service:` entry of it explains: a name, a prefix, another service's
-    container, nothing) goes through follow() like any other container's.
-    And by the compose file: an active service outside acted whose entry
-    joins one of acted by `service:` (as a refusal, never an exemption);
-    its live join, when it has one, is caught above already (follow): this
-    adds only the service whose running container was created without that
-    join (the compose file edited since). Named volumes several services
-    mount aren't joins: the volume outlives the recreation. ValueError for
-    an item it can't read (the caller refuses: can't verify).
+    No namespace join is exempt (review round 8 of 3d, owner decision): a
+    network/IPC/PID join of a container of a service acted refuses
+    whoever the joiner is, a replica of a service acted whose compose-file
+    entry is `service:x` (x acted, the live ref the full ID Compose wrote)
+    included, whether x's container runs or not. Compose recreates such a
+    joiner along with x when it recreates x (reconcile.go
+    parentNamespaceRecreated), but it also restarts x under the same ID,
+    in a new namespace, without recreating the joiner: a stopped x it
+    starts again (rounds 5 and 7), a changed network of x
+    (planRecreateNetworks), a `depends_on: {restart: true}` cascade from a
+    recreated dependency of x (planStopDependents; round 8). Every count
+    after the `up` passes then, with the joiner cut off. Predicting
+    Compose's cascade isn't attempted. When the joiner is a replica of
+    this project whose compose-file entry for that key (config: the raw
+    `config --format json` services, read with the items; _service_joins)
+    is `service:x` and its own ref names a container of x, the refusal
+    says controllerd doesn't update containers that share a namespace
+    together with it, and gives the by-hand remedy: `docker compose up -d
+    --force-recreate <x> <joiner's service>` in the compose directory.
 
-    A known limit, Compose's own (docs/how-it-works.md, "A known limit: a
-    changed network"): when a top-level network the running donor x is
-    attached to changed, Compose stops x's container, recreates the
-    network and starts the container again under the same ID
-    (reconcile.go planRecreateNetworks), in a new namespace, without
-    recreating it; so the `service:` joiner isn't recreated along and
-    stays in the old namespace. Running `docker compose up` by hand does
-    the same. This check passes it: predicting it would mean mirroring
-    Compose's network hashing. The checks after the `up` can't see it
-    either (IDs and replica counts are unchanged). The remedy: `docker
-    compose up -d --force-recreate <joiner>`."""
+    volumes_from is outside that decision and unchanged (a restart keeps
+    the mounts, which VolumesFrom copied at create): a VolumesFrom ref of a
+    replica of a service acted (_is_replica, any state; one-offs never
+    are) whose volumes_from names service x, x acted, and that is the full
+    ID of a container of x (_is_replica, any state; what Compose writes,
+    resolveServiceReferences) is exempt, whatever x's state; every other
+    VolumesFrom ref goes through follow(). And by the compose file: an
+    active service outside acted whose volumes_from names one of acted
+    refuses when a live join above didn't already name its running
+    containers (one created before its compose file said so). Named
+    volumes several services mount aren't joins: the volume outlives the
+    recreation. ValueError for an item it can't read (the caller refuses:
+    can't verify)."""
     acted = sorted(set(acted))
     parsed = [_live(item) for item in items]
     stamps = {cid: _times(item) for (cid, *_rest), item in zip(parsed, items)}  # ID -> (Created, StartedAt)
@@ -369,9 +362,10 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         to was created no later than the hop's holder took it (joined_at;
         Docker keeps the ref as given and never tracks renames; a swapped
         name to an older container passes: the known limit above). Returns
-        the findings: ("joins", text) when the chain reaches a target,
-        ("unverified", text) when a hop can't be told apart from one."""
-        out: List[Tuple[str, str]] = []
+        the findings: ("joins", the target's ID when cid's own ref names
+        it, else None, text) when the chain reaches a target,
+        ("unverified", None, text) when a hop can't be told apart from one."""
+        out: List[Tuple[str, Optional[str], str]] = []
         steps = 0
         # (holder ID, when it took the join, the ref it joined, the chain's IDs so far)
         stack = [(cid, joined_at(cid, key), first, [cid])]
@@ -386,37 +380,38 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
                 return f"through {path}, and {names[holder]} joins that of {detail}"
 
             if len(chain) > MAX_JOIN_HOPS or steps > MAX_JOIN_HOPS * 16:
-                out.append(("unverified", f"through {path}, more containers joined in turn than controllerd "
+                out.append(("unverified", None,f"through {path}, more containers joined in turn than controllerd "
                                           f"follows ({MAX_JOIN_HOPS})"))
                 break
             kind, hits = resolve(ref)
             if kind == "none":
-                out.append(("unverified", tail(f"\"{ref}\", which no container on the daemon has as its ID, an "
+                out.append(("unverified", None,tail(f"\"{ref}\", which no container on the daemon has as its ID, an "
                                                "ID prefix or its name (the container may have been renamed)")))
                 continue
             if kind == "ambiguous":
                 found = sorted(targets[h][0] for h in hits if h in targets)
                 if found:
-                    out.append(("unverified", tail(f"\"{ref}\", an ID prefix of several containers, "
+                    out.append(("unverified", None,tail(f"\"{ref}\", an ID prefix of several containers, "
                                                    f"{', '.join(found)} among them")))
                 elif any(k == key for h in hits for k, _w, _r in joined(h)):
-                    out.append(("unverified", tail(f"\"{ref}\", an ID prefix of several containers, which join "
+                    out.append(("unverified", None,tail(f"\"{ref}\", an ID prefix of several containers, which join "
                                                    "further containers in turn")))
                 continue
             hit = hits[0]
             created = stamps[hit][0]
             took = "was created" if key == _VOLUMES_KEY else "started"
             if created is not None and since is not None and created > since:
-                out.append(("unverified", tail(
+                out.append(("unverified", None,tail(
                     f"\"{ref}\", but {names[hit]}, the container with that name or ID now, was created after "
                     f"{names[holder]} {took}: the container it named was replaced or renamed since")))
                 continue
             if hit in targets:
                 via = "" if len(chain) == 1 else f" through {' -> '.join(names[c] for c in [*chain, hit])}"
-                out.append(("joins", f"{what} of {targets[hit][0]} (service {targets[hit][1]}){via}"))
+                out.append(("joins", hit if len(chain) == 1 else None,
+                            f"{what} of {targets[hit][0]} (service {targets[hit][1]}){via}"))
                 continue
             if created is None or since is None:
-                out.append(("unverified", tail(
+                out.append(("unverified", None,tail(
                     f"\"{ref}\" ({names[hit]}), whose Created time, or the "
                     f"{'Created' if key == _VOLUMES_KEY else 'StartedAt'} time of {names[holder]}, can't be read: "
                     f"whether {names[hit]} is the container it joined, or one that replaced it or took its name "
@@ -432,7 +427,7 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
                 # can't be told.)
                 when = (f"started again after {names[holder]} {took}" if hit_since is not None
                         else "has a StartedAt time that can't be read")
-                out.append(("unverified", f"through {' -> '.join(names[c] for c in [*chain, hit])}, but "
+                out.append(("unverified", None,f"through {' -> '.join(names[c] for c in [*chain, hit])}, but "
                                           f"{names[hit]} {when}, and what it was joined to then can't be told"))
                 continue
             for nxt in reversed(onward):
@@ -441,57 +436,50 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
 
     service_joins = {str(s): _service_joins(entry) for s, entry in (config or {}).items()}
     acted_set = set(acted)
-    states = {cid: state for cid, _n, state, _l, _h in parsed}
 
-    def compose_join(cid: str, key: str, ref: str) -> Optional[str]:
-        """The donor's ID when the replica cid's join (key, ref) is one
-        Compose re-resolves when it recreates what it joins (see above);
-        None otherwise."""
+    def volumes_exempt(cid: str, ref: str) -> bool:
+        """Whether the replica cid's VolumesFrom ref is one Compose wrote
+        for a volumes_from entry naming a service acted (see above)."""
         if cid not in targets:
-            return None  # (not a replica of a service acted; one-offs never are replicas)
-        for svc in service_joins.get(targets[cid][1], {}).get(key, ()):
-            if svc in acted_set and ref.strip() in {c for c, _n in members.get(svc) or []}:
-                return ref.strip()
-        return None
+            return False  # (not a replica of a service acted; one-offs never are replicas)
+        return any(svc in acted_set and ref.strip() in {c for c, _n in members.get(svc) or []}
+                   for svc in service_joins.get(targets[cid][1], {}).get(_VOLUMES_KEY, ()))
 
     joiners: List[str] = []
     unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
+    shared: List[str] = []  # `service:` namespace joins (review round 8 of 3d)
+    remedies: List[Tuple[str, str]] = []  # (donor service, joiner service) of each, in order
     reported = set()  # names of the containers reported live
     # (Without a target nothing `up` replaces can be joined, renamed or replaced.)
     for cid, name, state, labels, host in parsed if targets else ():
         if state not in ACTIVE_STATES:
             continue
+        mine = labels[composeenv.SERVICE_LABEL] if _is_replica(labels, project) else None
         for key, what, ref in _joined_refs(host):
-            donor = compose_join(cid, key, ref)
-            if donor is not None and (key == _VOLUMES_KEY or states[donor] in ACTIVE_STATES):
+            if key == _VOLUMES_KEY and volumes_exempt(cid, ref):
                 continue
-            if donor is not None:
-                # A namespace of a donor that isn't running (review round 7
-                # of 3d): Compose starts it again under the same ID, in a
-                # new namespace, and recreates the joiner only when it
-                # recreates the donor (reconcile.go parentNamespaceRecreated).
-                joiners.append(f"{_who(name, labels)} joins {what} of {names[donor]} (service "
-                               f"{targets[donor][1]}), which isn't running ({states[donor]}): `docker compose up` "
-                               f"starts it again in a new namespace and may leave {name} in the old one")
-                reported.add(name)
-                continue
-            for found, text in follow(cid, key, what, ref):
-                if found == "joins":
-                    joiners.append(f"{_who(name, labels)} joins {text}")
-                else:
+            for found, hit, text in follow(cid, key, what, ref):
+                if found == "unverified":
                     unverified.append(f"{_who(name, labels)} joins {what} {text}, so it may be joined to a "
                                       "container `docker compose up` may recreate")
+                elif hit is not None and key != _VOLUMES_KEY and mine is not None \
+                        and targets[hit][1] in service_joins.get(mine, {}).get(key, ()):
+                    shared.append(f"{_who(name, labels)} joins {text}")
+                    if (targets[hit][1], mine) not in remedies:
+                        remedies.append((targets[hit][1], mine))
+                else:
+                    joiners.append(f"{_who(name, labels)} joins {text}")
                 reported.add(name)
     running = {svc: [name for _cid, name in cs] for svc, cs in replicas.items()}
-    # The compose file's `service:` joins of the active services outside
-    # acted too, as far as a live one above didn't already name the
-    # service's containers. (Container refs are resolved live only: follow.)
+    # The compose file's volumes_from entries naming a service acted, of the
+    # active services outside acted, as far as a live join above didn't
+    # already name the service's containers. (Container refs are resolved
+    # live only: follow.)
     for svc in sorted(running):
-        if svc in acted_set or not any(s in acted_set for v in service_joins.get(svc, {}).values() for s in v):
+        if svc in acted_set or not any(s in acted_set for s in service_joins.get(svc, {}).get(_VOLUMES_KEY, ())):
             continue
         if not set(running.get(svc) or []) <= reported:
-            joiners.append(f"service {svc} of project {project} (its compose network_mode, ipc, pid or volumes_from "
-                           "joins one of them)")
+            joiners.append(f"service {svc} of project {project} (its compose volumes_from names one of them)")
     parts = []
     if unverified:
         parts.append(f"{_JOINS_UNVERIFIED}: {'; '.join(unverified)}.")
@@ -500,7 +488,15 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
             f"{'; '.join(joiners)}. `docker compose up` may recreate "
             + (f"service {acted[0]}" if len(acted) == 1 else f"services {', '.join(acted)}")
             + ", which would cut off what joined the containers it replaces (they stay on the old ones). Update "
-              "them together by hand")
+              "them together by hand" + ("." if shared else ""))
+    if shared:
+        parts.append(
+            f"{'; '.join(shared)}. controllerd doesn't update a container that shares another container's "
+            "network, IPC or PID namespace (`network_mode: service:...`, likewise `ipc` and `pid`) together with "
+            "that container: `docker compose up` may replace or restart the other one, which gets a new namespace, "
+            "and leave the one sharing it in the old one, cut off. Update them together by hand, in the compose "
+            "directory: " + " and ".join(f"`docker compose up -d --force-recreate {donor} {joiner}`"
+                                         for donor, joiner in remedies))
     if parts:
         raise TargetRefused(" ".join(parts))
     floor = floor or {}

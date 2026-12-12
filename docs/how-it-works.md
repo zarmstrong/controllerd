@@ -113,26 +113,41 @@ as a new container, and removes the ones above the scale): in another Compose pr
 this one's included. It looks at what each container joined when it was
 created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
 `VolumesFrom`, resolved as the daemon resolves them: full ID, current name
-or unique ID prefix, in that order) and at the
+or unique ID prefix, in that order) and, for `volumes_from` only, at the
 compose file (a running service outside what `up` acts on whose
-`network_mode`, `ipc`, `pid` or `volumes_from` names one of them as a
-service, `service:x`; a `container:` entry is only ever checked as the
-joiner's live reference). What Compose itself re-resolves is exempt, and
-only that: a join of a replica of a service the same `up` acts on, when its
-compose-file entry for that join is `service:x` (or a `volumes_from` naming
-service `x`), `up` acts on `x` too, and the reference Docker holds is the
-full ID of a container of `x` (Compose writes that ID for a `service:`
-entry, and recreates the joiner along with `x`). For a namespace
-(`network_mode`, `ipc`, `pid`) that holds only while the container of `x`
-it names is running, restarting or paused. A stopped one (exited, or
-created and never started) Compose starts again under the same ID, in a
-new namespace, and leaves the joiner where it was, so that join refuses,
-naming the joiner, the container it joined and that it isn't running. A
-`volumes_from` join to a stopped one stays exempt: starting a container
-again doesn't change its volumes. Every other join of such a
-replica (a fixed `container:<name or ID>` in its compose entry, or a
-reference its `service:` entry doesn't explain) is checked like any other
-container's, followed through the chain below. Docker keeps a `container:<name>` reference as it was given,
+`volumes_from` names one of them as a service; a `container:` entry is
+only ever checked as the joiner's live reference).
+
+**Containers that share a namespace are updated by hand.** controllerd
+doesn't update a container that shares another container's network, IPC
+or PID namespace together with that container. This includes a service
+whose compose file says `network_mode: service:x` (likewise `ipc`, `pid`)
+when the same `up` acts on both: it refuses, whether `x` is running or
+not. Compose does recreate such a joiner along with `x` when it recreates
+`x`, but it also restarts `x` under the same container ID, which gives it
+a new namespace, without recreating the joiner: when `x` was stopped,
+when a network `x` uses changed, or when `x` depends on a service with
+`restart: true` (in its `depends_on`) and that service is recreated. The
+joiner then stays in the old namespace, cut off, and every check after
+the `up` still passes (the container IDs and the replica counts are
+unchanged). controllerd doesn't try to predict when Compose does this.
+The refusal names the joiner and the container it shares, and how to
+update them by hand: in the compose directory, run
+`docker compose up -d --force-recreate <donor service> <joiner service>`
+(for `web` with `network_mode: service:app`:
+`docker compose up -d --force-recreate app web`).
+
+`volumes_from` is different: starting or restarting a container doesn't
+change its volumes. So a replica of a service the same `up` acts on, whose
+`volumes_from` names service `x`, `up` acting on `x` too, passes when the
+reference Docker holds is the full ID of a container of `x` (what Compose
+writes for it), whatever that container's state. Any other `volumes_from`
+join (a fixed `container:<name or ID>` in the compose file, a reference
+the compose file doesn't explain, a `docker compose run` container, a
+container of another project or none) refuses like a namespace join, and
+is followed through the chain below.
+
+Docker keeps a `container:<name>` reference as it was given,
 and `docker rename` doesn't update it, so a running container can still
 share the namespace of a container that has since been renamed. A running,
 restarting or paused container whose reference matches no container now
@@ -163,19 +178,6 @@ for the one joined. If you rename containers that others joined, stop or
 recreate those joiners yourself before an update; joins that must always
 be caught can name the container by its full ID.
 
-**A known limit: a changed network.** This one is Compose's own. Say
-`web` has `network_mode: service:app`, and a top-level network that `app`
-is attached to changed in the compose file. Compose doesn't recreate
-`app` for that: it stops `app`'s container, recreates the network and
-starts the same container again (same ID), which gives it a new network
-namespace. Compose only recreates `web` along with `app` when it
-recreates `app`, so `web` stays in the old namespace, cut off. Running
-`docker compose up` by hand does exactly the same. controllerd doesn't
-predict this (it would have to copy how Compose compares networks), and
-its checks after the `up` can't see it either: the container IDs and the
-replica counts are unchanged. After changing a network that a `service:`
-donor uses, recreate the joiner: `docker compose up -d --force-recreate web`.
-
 A join is also followed through the container it names, in any state: if C
 joined B's network namespace while B was in A's, C stays in A's even after
 B has stopped, and `volumes_from` copies B's volumes, including those B
@@ -185,8 +187,8 @@ names the chain. Each step is resolved and checked for staleness the same
 way, with the same limit (a swapped name at any step isn't caught). A step that can't be verified (a reference that names nothing, a
 stale one, B started again after C joined it, or a chain longer than 16
 steps) refuses as "can't verify". A loop of joins ends the chain. Only
-the `service:` joins described above are exempt (a replica of a service
-`up` acts on that joined another container is followed too),
+the `volumes_from` joins described above are exempt (a replica of a
+service `up` acts on that joined another container is followed too),
 `docker compose run` containers never are, and a stopped joiner doesn't
 count. None of this refuses anything when `up` acts on no existing
 container.

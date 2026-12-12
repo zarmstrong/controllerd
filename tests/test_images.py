@@ -1037,8 +1037,13 @@ def test_a_service_sharing_the_namespace_blocks_the_pull(settings):
         return cfg
 
     docker.compose_services = shared
+    # app's container shares vpn's namespace, as Compose created it for
+    # service:vpn. (Stage 3d review round 8: the pull refuses from that live
+    # join; the compose-file-only rule for namespaces is gone, a container
+    # created without the join isn't cut off by recreating vpn.)
+    docker.host_config = {"app_c": {"NetworkMode": "container:" + docker.container_info(["vpn_c"])["vpn_c"]["id"]}}
     ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
-    with pytest.raises(ActionError):
+    with pytest.raises(ActionError, match=r"app_c \(project stack, service app\) joins the network namespace of vpn_c"):
         ops.pull_images("qmcgaw/gluetun:latest")
     assert docker.pulls == []
     reg = FakeRegistry({"qmcgaw/gluetun": NEW, "me/app": OLD}, configs={NEW: {"created": "", "labels": {}}})
@@ -1843,15 +1848,22 @@ def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(setti
     with pytest.raises(ActionError):
         ops.pull_images("me/app:1")
     assert docker.ups == []
-    # service:server within the group is fine: compose recreates the joiner along.
+    # service:server within the group: the image row's check (joined_by)
+    # doesn't flag it (compose_services' "shares" doesn't tell a namespace
+    # from volumes_from)...
     cfg = original()
     cfg["worker"]["shares"] = ["server"]
     assert images.joined_by(cfg, docker.running(), ["server", "worker"]) == []
-    # The pull too, with the full ID Compose writes for service:server.
+    # ...but the pull refuses it, with the full ID Compose writes for
+    # service:server too (stage 3d review round 8, owner decision: no
+    # namespace join is exempt), before anything is pulled.
     docker.compose_services = lambda: cfg
     docker.host_config = {"worker_c": {"NetworkMode": "container:" + docker.container_info(["server_c"])["server_c"]["id"]}}
-    assert ops.pull_images("me/app:1") is True
-    assert docker.pulls and docker.ups
+    with pytest.raises(ActionError, match=r"worker_c \(project stack, service worker\) joins the network namespace of "
+                                          r"server_c \(service server\)\. controllerd doesn't update .* `docker compose "
+                                          r"up -d --force-recreate server worker`"):
+        ops.pull_images("me/app:1")
+    assert docker.pulls == [] and docker.ups == []
 
 
 def test_a_window_with_a_gap_in_the_version_line_is_incomplete(monkeypatch):

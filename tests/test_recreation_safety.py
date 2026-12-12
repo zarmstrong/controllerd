@@ -333,7 +333,10 @@ def test_pull_refuses_a_joiner_anywhere_on_the_daemon(owner, settings):
     assert docker.pulls == [] and docker.ups == []
 
 
-def test_a_replica_of_a_service_in_the_set_joining_by_service_is_allowed(settings, checkout, docker_for):
+def test_a_replica_of_a_service_in_the_set_joining_by_service_refuses(settings, checkout, docker_for):
+    """Stage 3d review round 8, owner decision: a `service:` namespace join
+    is no longer exempt when both are in the set (this used to pass):
+    Compose may restart app under the same ID without recreating web."""
     class Sharing(FakeDocker):
         def compose_services(self):
             out = super().compose_services()
@@ -343,25 +346,41 @@ def test_a_replica_of_a_service_in_the_set_joining_by_service_is_allowed(setting
     docker = Sharing(services_of(checkout))
     docker.host_config = {"web_c": {"NetworkMode": f"container:{_app_id(docker)}"}}
     ops, lines = _ops(settings, docker)
-    # Both recreated together: Compose re-resolves service:app for web.
-    assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
-    # app alone: web would stay on app's old container.
-    with pytest.raises(TargetRefusal, match=r"web_c \(project stack, service web\) joins the network namespace of "
-                                            r"app_c \(service app\)"):
-        _ops(settings, docker)[0].build(ops.find("checkout"), ["app"])
+    remedy = ("in the compose directory: `docker compose up -d --force-recreate app web`; nothing was changed")
+    for selected in (["app", "web"], ["app"]):
+        with pytest.raises(TargetRefusal) as exc:
+            _ops(settings, docker)[0].build(ops.find("checkout"), selected)
+        msg = str(exc.value)
+        assert msg.startswith("web_c (project stack, service web) joins the network namespace of app_c (service app). "
+                              "controllerd doesn't update a container that shares another container's network, IPC "
+                              "or PID namespace"), msg
+        assert remedy in msg, msg
+    assert docker.builds == [] and _built(settings) is None
 
 
-def test_a_compose_file_join_of_a_running_service_refuses_too(settings, checkout, docker_for):
-    """images.joined_by over the fresh config: web's compose file joins app
-    (service:app) while its container was created otherwise."""
+def test_a_compose_file_join_of_a_running_service_without_a_live_one(settings, checkout, docker_for):
+    """web's compose file joins app while its running container was
+    created otherwise (no live join). A namespace (network_mode
+    service:app): nothing of web is in a namespace `up` replaces, and
+    `up app` leaves web alone; the compose-file rule for namespaces is gone
+    (stage 3d review round 8), the build passes. volumes_from naming app:
+    the compose-file rule stays, unchanged."""
     class Sharing(FakeDocker):
+        web_joins: dict = {}
+
         def compose_services(self):
             out = super().compose_services()
-            out["web"]["shares"] = ["app"]
+            out["web"].update(self.web_joins)
             return out
 
     docker = Sharing(services_of(checkout))
-    with pytest.raises(TargetRefusal, match="service web of project stack .*joins one of them"):
+    docker.web_joins = {"network_mode": "service:app"}
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    docker = Sharing(services_of(checkout))
+    docker.web_joins = {"volumes_from": ["app"]}
+    with pytest.raises(TargetRefusal, match=r"service web of project stack \(its compose volumes_from names one of "
+                                            r"them\)"):
         _ops(settings, docker)[0].build(_ops(settings, docker)[0].find("checkout"), ["app"])
     assert docker.builds == []
 
@@ -1825,10 +1844,11 @@ def test_build_refuses_a_joiner_through_an_exited_container(settings, checkout, 
 # -- review round 5 -----------------------------------------------------------------------------------------
 # One resolver: every join of an active container goes through follow()
 # (Docker's lookup order, chains, staleness), a replica of a service acted
-# included. Exempt is only what Compose re-resolves: that replica's join
+# included. Exempt was only what Compose re-resolves: that replica's join
 # whose compose-file entry for the key is `service:x` (network_mode, ipc,
 # pid; volumes_from naming x), x acted, and whose live ref is the full ID
-# of a container of x (what Compose writes for it). No config-side
+# of a container of x (what Compose writes for it). Since round 8 (owner
+# decision) only the volumes_from half of that is left. No config-side
 # matching of `container:<ref>` any more.
 
 _CFG_KEY = {"NetworkMode": "network_mode", "IpcMode": "ipc", "PidMode": "pid"}
@@ -1910,7 +1930,7 @@ def test_round5_a_name_is_looked_up_before_an_id_prefix_for_a_replica_acted():
 
 
 @pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode", "VolumesFrom"])
-def test_round5_only_a_service_entry_with_the_id_compose_writes_is_exempt(key):
+def test_round5_only_a_volumes_from_entry_with_the_id_compose_writes_is_exempt(key):
     app = _item("stack-app-1", "app")
     db = _item("stack-db-1", "db")
     entry = {"volumes_from": ["app:ro"]} if key == "VolumesFrom" else {_CFG_KEY[key]: "service:app"}
@@ -1920,9 +1940,23 @@ def test_round5_only_a_service_entry_with_the_id_compose_writes_is_exempt(key):
         return dockerctl.recreation_check([app, db, _worker(host, **kw)], "stack", list(acted),
                                           {"worker": entry} if config is None else config)
 
-    # service:app, app acted, the live ref app's full ID: Compose recreates
-    # worker along with app (re-resolving service:app): exempt.
-    assert check(app["Id"]) == {"app": 1, "worker": 1}
+    if key == "VolumesFrom":
+        # volumes_from naming app, app acted, the live ref app's full ID:
+        # exempt (unchanged by round 8: a restart keeps the mounts).
+        assert check(app["Id"]) == {"app": 1, "worker": 1}
+    else:
+        # Round 8, owner decision: service:app with the ID Compose writes
+        # refuses (Compose may restart app under that ID and leave worker
+        # in the old namespace), naming both and the remedy.
+        with pytest.raises(TargetRefused) as exc:
+            check(app["Id"])
+        assert str(exc.value) == (
+            f"stack-worker-1 (project stack, service worker) joins {_WHAT[key]} of stack-app-1 (service app). "
+            "controllerd doesn't update a container that shares another container's network, IPC or PID namespace "
+            "(`network_mode: service:...`, likewise `ipc` and `pid`) together with that container: `docker compose "
+            "up` may replace or restart the other one, which gets a new namespace, and leave the one sharing it in "
+            "the old one, cut off. Update them together by hand, in the compose directory: `docker compose up -d "
+            "--force-recreate app worker`")
     # The same live ref without a service: entry explaining it (none; a
     # fixed container:<ID>; service:db): followed, refused.
     for config in ({}, {"worker": _join(key, app["Id"])[1]},
@@ -1934,40 +1968,45 @@ def test_round5_only_a_service_entry_with_the_id_compose_writes_is_exempt(key):
     for ref, target in (("stack-app-1", "stack-app-1"), (app["Id"][:20], "stack-app-1"), (db["Id"], "stack-db-1")):
         with pytest.raises(TargetRefused, match=rf"stack-worker-1 .* joins {_WHAT[key]} of {target}"):
             check(ref, acted=("app", "db", "worker"))
-    # service:app with app not acted (`up --no-deps worker`): not exempt,
-    # followed; app isn't recreated, so it passes.
+    # service:app with app not acted (`up --no-deps worker`): followed; app
+    # isn't recreated, so it passes.
     assert check(app["Id"], acted=("worker",)) == {"worker": 1}
-    # A one-off of worker is never exempt.
+    # A one-off of worker is never exempt, nor given the `service:` remedy.
     host, _e = _join(key, app["Id"])
     run = _item("stack-worker-run-1", "worker", host=host, started=_t(3), oneoff="True")
-    with pytest.raises(TargetRefused, match=r"stack-worker-run-1 \(a `docker compose run` container of project "
-                                            rf"stack\) joins {_WHAT[key]} of stack-app-1"):
+    with pytest.raises(TargetRefused) as exc:
         dockerctl.recreation_check([app, run], "stack", ["app", "worker"], {"worker": entry})
+    msg = str(exc.value)
+    assert msg.startswith(f"stack-worker-run-1 (a `docker compose run` container of project stack) joins {_WHAT[key]} "
+                          "of stack-app-1 (service app). `docker compose up` may recreate services app, worker"), msg
+    assert "--force-recreate" not in msg, msg
 
 
-def test_round5_the_exemption_is_per_join():
+def test_round5_the_volumes_from_exemption_is_per_join():
     app = _item("stack-app-1", "app")
-    host = {"NetworkMode": f"container:{app['Id']}", "IpcMode": "container:stack-app-1"}
-    config = {"worker": {"network_mode": "service:app", "ipc": "container:stack-app-1"}}
+    host = {"VolumesFrom": [app["Id"]], "IpcMode": "container:stack-app-1"}
+    config = {"worker": {"volumes_from": ["app"], "ipc": "container:stack-app-1"}}
     with pytest.raises(TargetRefused) as exc:
         dockerctl.recreation_check([app, _worker(host)], "stack", ["app", "worker"], config)
     msg = str(exc.value)
-    assert "joins the IPC namespace of stack-app-1" in msg and "network namespace" not in msg, msg
+    assert "joins the IPC namespace of stack-app-1" in msg and "volumes" not in msg, msg
+    assert "--force-recreate" not in msg, msg  # a fixed container: entry, not a `service:` one
 
 
-def test_round5_the_compose_file_rule_reads_service_entries_only():
-    """Outside acted, the compose file's `service:` join of an acted
+def test_round5_the_compose_file_rule_reads_volumes_from_service_entries_only():
+    """Outside acted, the compose file's volumes_from naming an acted
     service still refuses (a running web created before its compose file
-    said so); its `container:<ref>` entries are never matched: a container
-    ref is resolved live only (here web has none: nothing to cut off)."""
+    said so; unchanged). Its `service:` namespace entries no longer do
+    (round 8: web's container isn't in a namespace `up` replaces, and `up`
+    leaves web alone), and its `container:<ref>` entries never did: a
+    container ref is resolved live only (here web has none)."""
     app = _item("stack-app-1", "app")
     web = _item("stack-web-1", "web", started=_t(3))
-    with pytest.raises(TargetRefused, match=r"service web of project stack \(its compose network_mode, ipc, pid or "
-                                            r"volumes_from joins one of them\)"):
-        dockerctl.recreation_check([app, web], "stack", ["app"], {"web": {"network_mode": "service:app"}})
-    with pytest.raises(TargetRefused, match=r"service web of project stack"):
+    with pytest.raises(TargetRefused, match=r"^service web of project stack \(its compose volumes_from names one of "
+                                            r"them\)\. `docker compose up` may recreate service app"):
         dockerctl.recreation_check([app, web], "stack", ["app"], {"web": {"volumes_from": ["app:ro"]}})
-    for entry in ({"network_mode": "container:stack-app-1"}, {"volumes_from": ["container:stack-app-1:ro"]},
+    for entry in ({"network_mode": "service:app"}, {"ipc": "service:app"}, {"pid": "service:app"},
+                  {"network_mode": "container:stack-app-1"}, {"volumes_from": ["container:stack-app-1:ro"]},
                   {"network_mode": "service:db"}):
         assert dockerctl.recreation_check([app, web], "stack", ["app"], {"web": entry}) == {"app": 1}
 
@@ -2002,10 +2041,11 @@ def test_round5_build_of_app_and_web_resolves_web_s_joins_live(case, settings, c
         docker.host_config = {"web_c": {"NetworkMode": f"container:{app[:12]}"}}
         docker.foreign = [_foreign(app[:12], {})]  # a container named as app's ID prefix
         refused = None
-    else:  # service:app, as Compose writes it: exempt (unchanged)
+    else:  # service:app, as Compose writes it: refused since round 8 (owner decision)
         docker.web_joins = {"network_mode": "service:app"}
         docker.host_config = {"web_c": {"NetworkMode": f"container:{app}"}}
-        refused = None
+        refused = r"web_c \(project stack, service web\) joins the network namespace of app_c \(service app\)\. " \
+                  r"controllerd doesn't update .* `docker compose up -d --force-recreate app web`"
     ops, lines = _ops(settings, docker)
     if refused is None:
         assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
@@ -2134,6 +2174,7 @@ def test_round6_the_docs_name_the_window_after_the_late_read():
 #    "left running".
 # 3. A `service:` namespace join is exempt only while its donor runs; a
 #    changed network of the donor is Compose's own documented limit.
+#    (Superseded by round 8: no namespace join is exempt; see below.)
 
 NEW7 = "sha256:" + "b" * 64
 
@@ -2298,60 +2339,129 @@ def test_round7_a_built_one_shot_that_completed_is_reported_as_run_to_completion
     assert _built(settings)["web"]["image"] == "sha256:web_c"
 
 
+_REMEDY = ("controllerd doesn't update a container that shares another container's network, IPC or PID namespace "
+           "(`network_mode: service:...`, likewise `ipc` and `pid`) together with that container: `docker compose up` "
+           "may replace or restart the other one, which gets a new namespace, and leave the one sharing it in the "
+           "old one, cut off. Update them together by hand, in the compose directory: ")
+
+
 @pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode"])
 @pytest.mark.parametrize("status", ["exited", "created"])
 def test_round7_a_service_namespace_join_to_a_donor_that_isnt_running_refuses(key, status):
     """Finding 3a: Compose starts a stopped donor it doesn't recreate under
     the same ID (its start phase), in a new namespace, and leaves the
-    `service:` joiner where it is (it recreates the joiner only along with
-    a recreated donor)."""
+    `service:` joiner where it is. Still refused since round 8, by the
+    general rule (a join of a container of a service acted, any state);
+    the round-7 special case is gone, and the message is round 8's."""
     app = _item("stack-app-1", "app", status=status,
                 started="0001-01-01T00:00:00Z" if status == "created" else _t(1))
     entry = {_CFG_KEY[key]: "service:app"}
     with pytest.raises(TargetRefused) as exc:
         dockerctl.recreation_check([app, _worker({key: f"container:{app['Id']}"})], "stack", ["app", "worker"],
                                    {"worker": entry})
-    msg = str(exc.value)
-    assert msg.startswith(f"stack-worker-1 (project stack, service worker) joins {_WHAT[key]} of stack-app-1 "
-                          f"(service app), which isn't running ({status}): `docker compose up` starts it again in "
-                          "a new namespace and may leave stack-worker-1 in the old one. "), msg
-    assert msg.endswith("Update them together by hand"), msg
+    assert str(exc.value) == (f"stack-worker-1 (project stack, service worker) joins {_WHAT[key]} of stack-app-1 "
+                              f"(service app). {_REMEDY}`docker compose up -d --force-recreate app worker`")
 
 
-@pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode", "VolumesFrom"])
+# -- review round 8 -----------------------------------------------------------------------------------------
+# Owner decision: the `service:` exemption for namespace joins is dropped.
+# Rounds 5, 7 and 8 each found a case where Compose restarts a donor under
+# the same ID without recreating its `service:` joiner (a stopped donor; a
+# changed network; a `depends_on: {restart: true}` cascade,
+# planStopDependents), leaving the joiner on a dead namespace while every
+# count passes. Predicting Compose's cascade is no longer attempted: any
+# active container whose network/IPC/PID join reaches a container of a
+# service `up` acts on refuses. volumes_from is unchanged.
+
+@pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode"])
 @pytest.mark.parametrize("status", ["running", "restarting", "paused"])
-def test_round7_a_service_join_to_an_active_donor_stays_exempt(key, status):
+def test_round8_an_acted_service_joiner_of_an_acted_active_donor_refuses(key, status):
+    """Was round 7's "stays exempt": worker (acted, `service:app`, the full
+    ID Compose writes) of app (acted, active)."""
     app = _item("stack-app-1", "app", status=status)
     host, _e = _join(key, app["Id"])
-    entry = {"volumes_from": ["app:ro"]} if key == "VolumesFrom" else {_CFG_KEY[key]: "service:app"}
-    assert dockerctl.recreation_check([app, _worker(host)], "stack", ["app", "worker"], {"worker": entry}) == {
-        "app": 1, "worker": 1}
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([app, _worker(host)], "stack", ["app", "worker"],
+                                   {"worker": {_CFG_KEY[key]: "service:app"}})
+    assert str(exc.value) == (f"stack-worker-1 (project stack, service worker) joins {_WHAT[key]} of stack-app-1 "
+                              f"(service app). {_REMEDY}`docker compose up -d --force-recreate app worker`")
 
 
-@pytest.mark.parametrize("status", ["exited", "created"])
-def test_round7_a_volumes_from_join_to_a_stopped_donor_stays_exempt(status):
-    """volumes_from: a start keeps the donor's mounts (VolumesFrom copied
-    them at create), so a stopped donor started again cuts nothing off."""
+@pytest.mark.parametrize("status", ["running", "restarting", "paused", "exited", "created"])
+def test_round8_volumes_from_of_an_acted_service_is_unchanged(status):
+    """volumes_from: a restart keeps the donor's mounts (VolumesFrom copied
+    them at create): the replica's volumes_from naming an acted service,
+    with the full ID Compose writes, stays exempt whatever the donor's
+    state; by name it is followed and refuses, with the generic message."""
     app = _item("stack-app-1", "app", status=status)
+    config = {"worker": {"volumes_from": ["app"]}}
+    expected = {"app": 1, "worker": 1} if status in dockerctl.ACTIVE_STATES else {"worker": 1}
     assert dockerctl.recreation_check([app, _worker({"VolumesFrom": [app["Id"]]})], "stack", ["app", "worker"],
-                                      {"worker": {"volumes_from": ["app"]}}) == {"worker": 1}
+                                      config) == expected
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([app, _worker({"VolumesFrom": ["stack-app-1"]})], "stack", ["app", "worker"],
+                                   config)
+    msg = str(exc.value)
+    assert msg.startswith("stack-worker-1 (project stack, service worker) joins the volumes of stack-app-1 (service "
+                          "app). `docker compose up` may recreate services app, worker"), msg
+    assert "--force-recreate" not in msg, msg
 
 
-def test_round7_a_changed_network_of_a_running_donor_is_the_documented_limit():
-    """Finding 3b, pinned: a top-level network of the running donor changed
-    (Compose stops and starts the donor under the same ID, in a new
-    namespace, and doesn't recreate the `service:` joiner). The check
-    doesn't mirror Compose's network hashing: it passes, as documented."""
+def test_round8_a_changed_network_of_a_running_donor_refuses():
+    """Was round 7's documented limit (it passed): now refused like any
+    `service:` join of a donor `up` acts on, whatever Compose would do."""
     app = _item("stack-app-1", "app")
     app["NetworkSettings"] = {"Networks": {"stack_backend": {"NetworkID": "old-network-id"}}}
     config = {"app": {"networks": {"backend": {"aliases": ["changed"]}}}, "worker": {"network_mode": "service:app"}}
-    assert dockerctl.recreation_check([app, _worker({"NetworkMode": f"container:{app['Id']}"})], "stack",
-                                      ["app", "worker"], config) == {"app": 1, "worker": 1}
+    with pytest.raises(TargetRefused, match=r"--force-recreate app worker`$"):
+        dockerctl.recreation_check([app, _worker({"NetworkMode": f"container:{app['Id']}"})], "stack",
+                                   ["app", "worker"], config)
     flat = " ".join((Path(__file__).resolve().parents[1] / "docs" / "how-it-works.md").read_text().split())
-    assert "**A known limit: a changed network.** This one is Compose's own." in flat
-    assert "Running `docker compose up` by hand does exactly the same." in flat
-    assert "the container IDs and the replica counts are unchanged" in flat
-    assert "recreate the joiner: `docker compose up -d --force-recreate web`" in flat
+    assert "A known limit: a changed network" not in flat
+    assert "`docker compose up -d --force-recreate <donor service> <joiner service>`" in flat
     doc = " ".join((dockerctl.recreation_check.__doc__ or "").split())
-    assert "A known limit, Compose's own (docs/how-it-works.md, \"A known limit: a changed network\")" in doc
-    assert "`docker compose up -d --force-recreate <joiner>`" in doc
+    assert "No namespace join is exempt (review round 8 of 3d, owner decision)" in doc
+    assert "changed network" not in doc.split("Predicting")[1]
+
+
+class _Cascade(FakeDocker):
+    """The round-8 trigger: app (built) depends on sidecar, an image-only
+    service with `network_mode: service:donor`; donor depends on db with
+    `restart: true`. A build of app recreates db, and Compose's
+    planStopDependents restarts donor under the same ID, in a new
+    namespace, without recreating sidecar."""
+
+    def compose_services(self):
+        out = super().compose_services()
+        out["sidecar"]["network_mode"] = "service:donor"
+        return out
+
+
+def test_round8_the_restart_cascade_trigger_refuses_with_nothing_started(settings, checkout):
+    raw = {"app": {"depends_on": {"sidecar": {"condition": "service_started"}}},
+           "sidecar": {"network_mode": "service:donor",
+                       "depends_on": {"donor": {"condition": "service_started", "required": True}}},
+           "donor": {"depends_on": {"db": {"condition": "service_started", "restart": True}}},
+           "db": {}}
+    # (What `up --build app` acts on, by the real closure: all four.)
+    assert dockerctl.up_closure(["up", "-d", "--build"], ["app"], raw) == {"app", "sidecar", "donor", "db"}
+    running = {"app": "app_c", "web": "web_c", "sidecar": "sidecar_c", "donor": "donor_c", "db": "db_c"}
+    docker = _Cascade(services_of(checkout), running=running,
+                      deps={"app": ["sidecar"], "sidecar": ["donor"], "donor": ["db"]},
+                      image_only=["sidecar", "donor", "db"])
+    donor = _app_id(docker, "donor_c")
+    docker.host_config = {"sidecar_c": {"NetworkMode": f"container:{donor}"}}
+    ops, lines = _ops(settings, docker)
+    head = git(checkout, "rev-parse", "HEAD")
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert msg.startswith("sidecar_c (project stack, service sidecar) joins the network namespace of donor_c (service "
+                          f"donor). {_REMEDY}`docker compose up -d --force-recreate donor sidecar`; nothing was "
+                          "changed"), msg
+    # Nothing started: no build, no `up`, no record, the checkout unmoved,
+    # and every count as it was.
+    assert docker.builds == [] and docker.last_scales is None and getattr(docker, "scaled", []) == []
+    assert _built(settings) is None and git(checkout, "rev-parse", "HEAD") == head
+    assert docker.running_map == running
+    assert docker.recreation_reads == [["up", "-d", "--build"]]  # the early check refused
