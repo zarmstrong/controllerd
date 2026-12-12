@@ -196,6 +196,12 @@ def test_the_console_guide_counts_cards_and_names_the_dependency_effect():
     assert "Compose may recreate such a dependency" in how
 
 
+def test_a_link_inside_heading_code_is_literal_in_the_anchor():
+    """Review r18: ## `[x](gone.md)` shows that text, so its anchor is
+    #xgonemd, not #x."""
+    assert bw.anchors("## `[x](gone.md)`\n## [Real](a.md) one\n") == {"xgonemd", "real-one"}
+
+
 def test_heading_anchors_skip_slugs_already_taken():
     """Review r6: github-slugger gives `Setup`, `Setup`, `Setup-1` the
     anchors setup, setup-1 and setup-1-1."""
@@ -276,6 +282,8 @@ REFUSED = {
     # Review r17: a definition inside a quote or a list item is one too.
     "reference definition in a quote": "> [guide]: a.md\n\n[guide]\n",
     "reference definition in a list item": "- [guide]: gone.md\n\n[guide]\n",
+    # Review r18: the space after the colon is optional.
+    "reference definition without a space": "> [guide]:gone.md\n\n[guide]\n",
     "backticks paired across a spaced rule": "Example `\n_ _ _\n[gone](gone.md)\n`\n",
     "backticks paired across an indented code block": "Example `\n\n    code\n[gone](gone.md) `\n",
     "code span wrapped onto the next line": "Run `docker compose\nup` now.\n",

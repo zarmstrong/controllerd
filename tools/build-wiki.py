@@ -134,7 +134,7 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
     heading = heading_problem(line)
     if heading:
         return heading
-    if REF_DEF.match(line) or re.search(r"\[[^\]]+\]:(?:\s|$)", _masked(line, spans)):
+    if REF_DEF.match(line) or re.search(r"\]:", _masked(line, spans)):
         return "a reference-style link definition"  # also inside a quote or list item
     if RULE_LINE.match(line):
         return "a setext heading underline or a horizontal rule (use ## headings)"
@@ -169,9 +169,15 @@ def rewrite_links(line: str, fn, spans: Spans = ()) -> str:
 
 def slug(heading: str) -> str:
     """GitHub's anchor for a heading: lowercased, markup and punctuation
-    dropped (letters, digits, spaces, '-' and '_' kept), spaces to dashes."""
-    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)  # a link's text
-    text = text.lower().replace("`", "")
+    dropped (letters, digits, spaces, '-' and '_' kept), spaces to dashes.
+    A link outside code becomes its text; inside a code span it is literal."""
+    parts, last = [], 0
+    for m in CODE_SPAN.finditer(heading):
+        parts.append(re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[last:m.start()]))
+        parts.append(m.group(0))
+        last = m.end()
+    parts.append(re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading[last:]))
+    text = "".join(parts).lower().replace("`", "")
     text = re.sub(r"[^\w\- ]", "", text)
     return text.replace(" ", "-")
 
