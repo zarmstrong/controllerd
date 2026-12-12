@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,8 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, binding, engine, hashgate, images, notify, procs, readiness, sessions, \
-    settings_page, summary
+from . import __version__, alerts, audit, auth, binding, engine, hashgate, images, notify, procs, readiness, \
+    sessions, settings_page, summary, totp
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
@@ -45,6 +45,14 @@ FORM_FIELDS = 10  # fields a login/logout form may carry
 SAVE_WAIT = 3.0
 # A shutdown flush's own bound (ReportLog.drain's 2 s) plus slack.
 FLUSH_WAIT = 2.5
+# Two-factor sign-in: how long the code page's pending marker (after the
+# password) and a console enrolment's new secret (in the cookie) last.
+PENDING_MAX_AGE = totp.PENDING_MAX_AGE
+ENROL_MAX_AGE = 600
+UNREADABLE = "unreadable"  # totp.json couldn't be read (a sign-in that needs it is refused)
+TOO_LARGE = "too large"  # a code's acceptance couldn't be written: totp.json would be over totp.MAX_FILE
+TOO_LARGE_TEXT = ("Too many users have two-factor sign-in: the two-factor settings (totp.json) would be larger than "
+                  "the server reads, so nothing changed (the code wasn't used).")
 
 
 class ConsoleLog(ReportLog):
@@ -368,9 +376,14 @@ def parse_json_object(body: bytes) -> dict:
 
 
 def reltime(ts: Optional[float]) -> str:
+    """How long ago ts was. Never raises: the readers bound saved times
+    (0..sessions.MAX_TIME), and anything else shows as "" here."""
     if not ts:
         return "never"
-    delta = max(0, int(time.time() - ts))
+    try:
+        delta = max(0, int(time.time() - ts))
+    except (TypeError, ValueError, OverflowError):
+        return ""
     if delta < 60:
         return "just now"
     for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
@@ -380,7 +393,13 @@ def reltime(ts: Optional[float]) -> str:
 
 
 def clocktime(ts: Optional[float]) -> str:
-    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+    """ts as a local date and time. Never raises (as reltime)."""
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
 
 
 def duration(seconds: int) -> str:
@@ -422,7 +441,18 @@ class Console:
         self.sessions = sessions.Sessions(self.store, settings.session_max_age, settings.session_idle(),
                                           lock_wait=sessions.LOCK_WAIT, fingerprint=self.users.fingerprint)
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
+        # Two-factor code checks (totp.json) run on the same bounded gate.
         self.hash_gate = hashgate.HashGate()
+        # The audit log (audit.log): a writer thread behind a bounded queue.
+        self.audit = audit.AuditLog(self.store, self.log)
+        # Sign-in alerts (Discord): a sender thread behind a bounded queue;
+        # sends nothing unless CONTROLLERD_SIGNIN_ALERTS is on (by default
+        # with a webhook). One lockout alert per limit key per window.
+        self.alerts = alerts.AlertSender(settings.discord_webhook_url if settings.signin_alerts_on() else "", self.log)
+        self.lockouts = alerts.OncePerKey(self.limits.window)
+        # Pending two-factor sign-ins already completed are recorded in
+        # totp.json, in the update that accepts their code (totp.verify):
+        # a copied cookie can't complete one twice, across restarts too.
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
         # Stage 3c: what the last job's run found of the Compose target
         # against its binding (binding.Verdict.to_dict(); None: no job ran
@@ -888,9 +918,16 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             threading.Thread(target=console.scheduler, name="scheduler", daemon=True).start()
         yield
         console.stop()
-        # The limits' final save, off the event loop and bounded (SAVE_WAIT):
-        # a stalled disk leaves the daemon thread behind, not the shutdown.
-        await shutdown_step(console.saver.stop, SAVE_WAIT + 0.5)
+        # The limits' final save and the audit log's and alerts' queues, at
+        # once, off the event loop and each bounded (SAVE_WAIT, audit's and
+        # alerts' FLUSH_WAIT, all equal): a stalled disk or Discord leaves
+        # their daemon threads behind, not the shutdown, and together they
+        # take no longer than the save alone.
+        await asyncio.gather(
+            shutdown_step(console.saver.stop, SAVE_WAIT + 0.5),
+            shutdown_step(console.audit.flush, audit.FLUSH_WAIT + 0.5),
+            shutdown_step(console.alerts.flush, alerts.FLUSH_WAIT + 0.5),
+        )
         # Off the event loop: the flushes wait (bounded) for a slow stderr.
         await shutdown_step(report.flush, FLUSH_WAIT)
         await shutdown_step(console.proxy.log.flush, FLUSH_WAIT)
@@ -1019,6 +1056,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # records nothing; the attempt itself is reserved further down).
         blocked = console.limits.blocked(client)
         if blocked:
+            note_lockout(client, None)
             return await too_many(request, blocked)
         form = parse_form(request, await request.body())
         username, password = form.get("username", ""), form.get("password", "")
@@ -1028,24 +1066,222 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # One reservation for the client and the username, before the hash:
         # if either is over its limit nothing is counted, and concurrent
         # sign-ins can't all slip under the limits.
-        wait, held = console.limits.reserve(client, console.limits.user(username))
+        user_key = console.limits.user(username)
+        wait, held = console.limits.reserve(client, user_key)
         if wait or held is None:
+            note_lockout(client, user_key)
             return await too_many(request, wait, shown)
-        # users.json and scrypt on a hash worker (at most 2 at once, 8 waiting,
-        # one pending sign-in per client key). A refusal hashed nothing: the
-        # attempt is given back (refund) and the answer is 429.
+        # users.json, scrypt and (for the right password) totp.json on a hash
+        # worker (at most 2 at once, 8 waiting, one pending sign-in per
+        # client key). A refusal hashed nothing: the attempt is given back
+        # (refund) and the answer is 429.
         try:
-            fingerprint, configured = await console.hash_gate.run(client.key, check_password, username, password,
-                                                      refund=lambda: console.limits.refund(held))
+            fingerprint, configured, second, entry_ident = await console.hash_gate.run(
+                client.key, check_password, username, password, refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
             response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
             return response
         if not fingerprint:
+            console.audit.record("signin_failed", shown, who.client, "wrong username or password")
+            note_lockout(client, user_key)
             return await asyncio.to_thread(login_page, request, "Wrong username or password.", 401, shown,
                                            configured)
+        if second in (UNREADABLE, totp.MALFORMED):
+            # Fail closed: a totp.json (or an entry) that can't be read is
+            # never "no two-factor sign-in". The password was right: counted
+            # as the success it was, so the user isn't locked out meanwhile.
+            console.limits.succeeded(held)
+            console.audit.record("signin_failed", shown, who.client, problem_detail(second))
+            return await asyncio.to_thread(login_page, request, two_factor_problem(second, username), 503, shown,
+                                           True)
+        if second == totp.NONE:
+            # The right password: the limits clear its keys, as always (also
+            # when two-factor sign-in is required and it is refused below:
+            # the owner shouldn't lock themselves out finding that out).
+            console.limits.succeeded(held)
+            if settings.require_totp:
+                # No enrolment is offered after a password alone: a stolen
+                # password must not be able to enrol the thief's device.
+                console.audit.record("signin_failed", shown, who.client, "two-factor sign-in required, not set up")
+                return await asyncio.to_thread(
+                    login_page, request, "Two-factor sign-in is required. Set it up on the host with "
+                    f"`controllerd totp enable --username {shown}`.", 403, shown, True)
+            # Decided on "no two-factor sign-in" (ident ""): signed_in()
+            # re-reads totp.json once the record is written.
+            return await signed_in(request, username, fingerprint, who.client, "password only", decided="")
+        # Two-factor sign-in: no session yet. The right password gives back
+        # only its own attempt (refund); it doesn't clear the keys as a
+        # sign-in does: earlier failures, and failed codes, stay counted
+        # until a code is accepted, so a stolen password can't reset the
+        # limits between code guesses. A pending marker goes in the signed
+        # cookie, nested so that it is never read as a session (here, or by
+        # an older image), then the code page. "e": the entry the password
+        # step decided on (totp.ident); a code of any other entry (the key
+        # replaced meanwhile) doesn't complete it.
+        console.limits.refund(held)
+        request.session.clear()
+        now = int(time.time())
+        request.session.update({
+            "pending": {"u": username, "fp": fingerprint, "id": secrets.token_urlsafe(18), "at": now,
+                        "csrf": secrets.token_urlsafe(24), "e": entry_ident},
+            "t": now,
+        })
+        return RedirectResponse("/login/code", status_code=303)
+
+    def problem_detail(state: str) -> str:
+        if state == TOO_LARGE:
+            return "two-factor data full"
+        return "two-factor data unreadable" if state == UNREADABLE else "two-factor entry damaged"
+
+    def two_factor_problem(state: str, username: str) -> str:
+        if state == TOO_LARGE:
+            return ("The password was right, but the server's two-factor settings (totp.json) are full (too many "
+                    "users with two-factor sign-in), so the code wasn't checked and you aren't signed in. Check "
+                    "`controllerd totp status` on the host.")
+        if state == UNREADABLE:
+            return ("The password was right, but the server can't read its two-factor settings (totp.json), so "
+                    "you aren't signed in. Check `controllerd totp status` on the host.")
+        return ("The password was right, but this user's two-factor entry on the server is damaged, so you aren't "
+                "signed in. Fix it on the host: `controllerd totp enable --replace --username "
+                f"{username[:MAX_USERNAME]}`.")
+
+    def note_lockout(client: auth.Identity, user: Optional[auth.Identity]) -> None:
+        """A client or username key at its limit now: one audit entry and
+        one alert per key per window (console.lockouts), never one per
+        refused attempt. No I/O here: both go through their queues."""
+        for kind, ident, limiter in (("client", client, console.limits.clients),
+                                     ("username", user, console.limits.users)):
+            if ident is None or not limiter.blocked(ident.key, ident.label):
+                continue
+            if not console.lockouts.first((kind, ident.key)):
+                continue
+            shown = ident.key.partition(":")[2]
+            console.audit.record("signin_locked", shown if kind == "username" else None,
+                                 shown if kind == "client" else None, f"{kind} limit reached")
+            console.alerts.send(alerts.lockout_text(kind, shown, limiter.limit, limiter.window))
+
+    def live_pending(request: Request) -> Optional[dict]:
+        """The cookie's pending two-factor sign-in, if it is well formed and
+        less than PENDING_MAX_AGE old (the cookie only: no file read). A
+        dead one is dropped. Whether it completed already is decided in the
+        code's own locked update of totp.json (totp.verify's pending), not
+        here: that record survives restarts and is shared by processes."""
+        pending = request.session.get("pending")
+        if pending is None:
+            return None
+        ok = isinstance(pending, dict) and all(isinstance(pending.get(k), str) and pending.get(k)
+                                               for k in ("u", "fp", "id", "csrf", "e"))
+        at = pending.get("at") if isinstance(pending, dict) else None
+        if ok and isinstance(at, int) and not isinstance(at, bool) and totp.pending_live(at, time.time()):
+            return pending
+        request.session.pop("pending", None)
+        return None
+
+    def code_page(request: Request, error: str = "", status: int = 200):
+        """The code form of a pending sign-in (reads no data file)."""
+        pending = request.session.get("pending") or {}
+        return templates.TemplateResponse(
+            request, "login_code.html",
+            {"error": error, "csrf": pending.get("csrf", ""), "username": str(pending.get("u", ""))[:MAX_USERNAME],
+             "minutes": PENDING_MAX_AGE // 60},
+            status_code=status)
+
+    @app.get("/login/code")
+    def login_code_form(request: Request):
+        if current_user(request):
+            return RedirectResponse("/", status_code=303)
+        if live_pending(request) is None:
+            return RedirectResponse("/login", status_code=303)
+        return code_page(request)
+
+    @app.post("/login/code")
+    async def login_code(request: Request):
+        # As /login: who the client is, then a blocked client is answered
+        # before its body is read. Nothing here reads a data file before
+        # the code check, which runs on a hash worker.
+        who = await console.proxy.decide(request.scope)
+        if who.status:
+            return PlainTextResponse(who.text, status_code=who.status, headers=who.headers)
+        client = console.limits.client(who.client)
+        blocked = console.limits.blocked(client)
+        if blocked:
+            note_lockout(client, None)
+            return await too_many(request, blocked)
+        pending = live_pending(request)
+        if pending is None:
+            return await refusal_page(request, "Your sign-in timed out or was used already. Sign in again.", 400, "")
+        form = parse_form(request, await request.body())
+        username = pending["u"]
+        shown = username[:MAX_USERNAME]
+        if not tokens_match(form.get("csrf", ""), pending["csrf"]):
+            return await asyncio.to_thread(code_page, request, "Your session expired. Try again.", 400)
+        code = form.get("code", "")
+        if not code.strip() or len(code) > totp.MAX_CODE:
+            return await asyncio.to_thread(code_page, request, "Enter the code from your authenticator app, or a "
+                                           "recovery code.", 400)
+        user_key = console.limits.user(username)
+        wait, held = console.limits.reserve(client, user_key)
+        if wait or held is None:
+            note_lockout(client, user_key)
+            return await too_many(request, wait, shown)
+        try:
+            state, found = await console.hash_gate.run(client.key, check_code, username, pending["fp"], code,
+                                                       (pending["id"], pending["at"]), pending["e"],
+                                                       refund=lambda: console.limits.refund(held))
+        except hashgate.Refused:
+            response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
+            response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
+            return response
+        if state in ("stale", totp.NONE) or (found is not None and found.pending == "changed"):
+            # The password changed (or the user went), or two-factor sign-in
+            # was turned off or its key replaced, since the password was
+            # checked: no code was checked, and the password step must be
+            # done again.
+            console.limits.refund(held)
+            request.session.pop("pending", None)
+            return await refusal_page(request, "Your sign-in changed meanwhile. Sign in again.", 400, shown)
+        if state in (UNREADABLE, totp.MALFORMED, TOO_LARGE):
+            console.limits.refund(held)  # no code was checked (or accepted: nothing was written)
+            console.audit.record("signin_failed", shown, who.client, problem_detail(state))
+            return await asyncio.to_thread(code_page, request, two_factor_problem(state, username), 503)
+        if found.pending:
+            # Refused before the code was looked at (nothing consumed):
+            # this marker completed a sign-in already (a copy of the cookie,
+            # here or before a restart), it timed out meanwhile, or too many
+            # of the user's sign-ins completed in its lifetime.
+            console.limits.refund(held)
+            if found.pending == "full":
+                response = await refusal_page(request, "Too many sign-ins for this user in the last few minutes. "
+                                              "Try again in a few minutes.", 429, shown)
+                response.headers["Retry-After"] = str(PENDING_MAX_AGE)
+                return response
+            request.session.pop("pending", None)
+            if found.pending == "used":
+                console.audit.record("signin_failed", shown, who.client, "sign-in completed already (copied cookie)")
+                return await refusal_page(request, "This sign-in was completed already. Sign in again.", 400, shown)
+            return await refusal_page(request, "Your sign-in timed out. Sign in again.", 400, shown)
+        if not found.ok:
+            # A wrong code keeps its attempt counted, as a wrong password
+            # does (password steps and codes share the limits).
+            console.audit.record("code_failed", shown, who.client, None)
+            note_lockout(client, user_key)
+            return await asyncio.to_thread(code_page, request, "That code isn't right. Enter the current code from "
+                                           "your app, or a recovery code.", 401)
+        if found.kind == "recovery":
+            # Spent whatever happens next.
+            console.audit.record("recovery_used", shown, who.client, alerts.recovery_detail("signin", found.left))
+            console.alerts.send(alerts.recovery_text(username, who.client, found.left, "signin"))
         console.limits.succeeded(held)
-        return await signed_in(request, username, fingerprint, who.client)
+        how = "password and authenticator code" if found.kind == "totp" else "password and recovery code"
+        # Decided on the entry whose code was accepted (found.ident):
+        # signed_in() re-reads totp.json once the record is written.
+        response = await signed_in(request, username, pending["fp"], who.client, how, decided=found.ident)
+        if found.kind == "recovery" and response.status_code == 303:
+            request.session["flash"] = (
+                f"You signed in with a recovery code. {found.left} recovery code{'s' if found.left != 1 else ''} "
+                "left: make new ones in Settings when you're running low.")
+        return response
 
     async def too_many(request: Request, wait: float, username: str = ""):
         """429 for a client or username over its limit, with Retry-After."""
@@ -1065,31 +1301,111 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return await asyncio.to_thread(login_page, request, error, status, username, True)
 
     def check_password(username: str, password: str):
-        """On a hash worker: (fingerprint or None, whether users exist). The
-        failure page needs the second, and reading it here keeps every
-        users.json read of the sign-in route inside the hash gate."""
+        """On a hash worker: (fingerprint or None, whether users exist, the
+        user's two-factor state or None, the entry's totp.ident() or "").
+        The failure page needs the second; reading it and totp.json here
+        keeps every data file read of the sign-in route inside the hash
+        gate."""
         fingerprint = console.users.authenticate(username, password)
-        return fingerprint, (True if fingerprint else console.users.configured())
+        if not fingerprint:
+            return None, console.users.configured(), None, ""
+        return (fingerprint, True) + totp_state(username)
 
-    async def signed_in(request: Request, username: str, fingerprint: str, client: str):
-        """The session's record first (sessions.json, off the event loop),
-        then the cookie. A record that can't be written fails the sign-in
-        (503) with no signed-in cookie. The limiter already counted the
-        password check as the success it was (its keys cleared)."""
-        request.session.clear()
+    def totp_state(username: str) -> Tuple[str, str]:
+        """(totp.NONE, totp.ON, totp.MALFORMED or UNREADABLE (logged), the
+        entry's totp.ident() or ""): a totp.json that can't be read is never
+        "no two-factor sign-in"."""
         try:
-            sid = await asyncio.to_thread(console.sessions.create, username, fingerprint, client,
-                                          request.headers.get("user-agent", ""))
+            found, entry = totp.state(console.store, username)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            console.log.event("totp", "read", f"couldn't read {totp.FILE} ({type(exc).__name__}); refusing the "
+                                              "sign-ins that need it")
+            return UNREADABLE, ""
+        return found, totp.ident(entry)
+
+    def check_code(username: str, fingerprint: str, code: str, pending: Tuple[str, int], entry_ident: str):
+        """On a hash worker: the pending sign-in's code. ("stale", None) if
+        the password changed (or the user is gone) since it was checked;
+        else (the user's two-factor state, TOO_LARGE or UNREADABLE, its
+        totp.Check or None). The check, the code's consumption and the
+        pending sign-in's completion (pending: its id and issue time; a
+        marker that completed already is refused, and so is one decided on
+        another entry than entry_ident) are one locked update of
+        totp.json."""
+        current = console.users.fingerprint(username)
+        if current is None or not sessions.same(current, fingerprint):
+            return "stale", None
+        try:
+            found = totp.verify(console.store, username, code, pending=pending, entry_ident=entry_ident)
+        except totp.TooLarge as exc:  # nothing written, the code not accepted
+            console.log.event("totp", "write", f"couldn't write {totp.FILE} ({exc}); refusing the sign-ins that "
+                                               "need it")
+            return TOO_LARGE, None
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            console.log.event("totp", "read", f"couldn't use {totp.FILE} ({type(exc).__name__}); refusing the "
+                                              "sign-ins that need it")
+            return UNREADABLE, None
+        return found.state, found
+
+    def two_factor_as_decided(username: str, decided: str) -> bool:
+        """On a worker thread, after the session's record is written:
+        whether the user's two-factor state is still the one the sign-in was
+        decided on (decided: "" for none, else the accepted entry's
+        totp.ident()). A damaged entry or an unreadable totp.json is never
+        "as decided" (fail closed)."""
+        try:
+            found, entry = totp.state(console.store, username)
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            console.log.event("totp", "read", f"couldn't read {totp.FILE} ({type(exc).__name__}); refusing the "
+                                              "sign-ins that need it")
+            return False
+        return found != totp.MALFORMED and totp.ident(entry) == decided
+
+    async def signed_in(request: Request, username: str, fingerprint: str, client: str, how: str = "password only",
+                        decided: str = ""):
+        """The session's record first (sessions.json, off the event loop),
+        then totp.json read again, then the cookie. A record that can't be
+        written fails the sign-in (503) with no signed-in cookie. decided:
+        the two-factor state the sign-in was decided on ("" for none, else
+        the accepted entry's totp.ident()); if the re-read finds another,
+        the record is deleted again and the sign-in refused (409, no
+        signed-in cookie). The limiter already counted the password check
+        (and code) as the success it was (its keys cleared). Audited and
+        alerted (both queued) once signed in."""
+        request.session.clear()
+        ua = request.headers.get("user-agent", "")
+        try:
+            sid = await asyncio.to_thread(console.sessions.create, username, fingerprint, client, ua)
         except sessions.Superseded:
             # The password changed while this sign-in was checked against the old one.
+            console.audit.record("signin_failed", username[:MAX_USERNAME], client, "password changed meanwhile")
             return await asyncio.to_thread(
                 login_page, request, "The password changed while you were signing in. Sign in again.", 409,
                 username[:MAX_USERNAME], True)
         except Exception as exc:  # noqa: BLE001 - storage: never a half sign-in
             console.log.event("sessions", "create", f"couldn't record a sign-in ({type(exc).__name__}); refused it")
+            console.audit.record("signin_failed", username[:MAX_USERNAME], client, "session couldn't be recorded")
             return await asyncio.to_thread(
                 login_page, request, "The password was right, but the server couldn't record the session, so you "
                 "aren't signed in. Try again in a moment.", 503, username[:MAX_USERNAME], True)
+        # Re-check after acting. Turning two-factor sign-in on, replacing
+        # its key or turning it off writes totp.json FIRST and deletes the
+        # user's sessions SECOND (cli.cmd_totp_*, totp_work below; totp.py's
+        # docstring). This sign-in decided on what it read earlier, then
+        # wrote its record; reading totp.json now, after the write, either
+        # sees such a change (and withdraws the record here), or the change
+        # wrote totp.json after this read, so its session delete runs after
+        # this record exists and removes it.
+        if not await asyncio.to_thread(two_factor_as_decided, username, decided):
+            try:
+                await asyncio.to_thread(console.sessions.delete_id, sid)
+            except Exception as exc:  # noqa: BLE001 - the id never reaches the browser
+                console.log.event("sessions", "delete", "couldn't delete a withdrawn sign-in's session "
+                                                        f"({type(exc).__name__}); its id was never handed out")
+            console.audit.record("signin_failed", username[:MAX_USERNAME], client,
+                                 "two-factor sign-in changed meanwhile")
+            return await refusal_page(request, "Two-factor sign-in for this user changed while you were signing "
+                                      "in, so you aren't signed in. Sign in again.", 409, username[:MAX_USERNAME])
         # The keys the previous image reads (u, fp; csrf, t) stay as they
         # were; sid names the record (only its hash is stored).
         request.session.update({
@@ -1102,6 +1418,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "t": int(time.time()),
             "sid": sid,
         })
+        console.audit.record("signin", username, client, how)
+        console.alerts.send(alerts.signin_text(username, client, ua, how))
         return RedirectResponse("/", status_code=303)
 
     @app.post("/logout")
@@ -1114,6 +1432,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return PlainTextResponse("Invalid CSRF token; reload the page", status_code=403)
         # The record first (a copied cookie stops working), then the cookie.
         sid = request.session.get("sid")
+        user = request.session.get("u")
         ended = True
         if isinstance(sid, str) and sid:
             try:
@@ -1121,6 +1440,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             except Exception as exc:  # noqa: BLE001 - signed out here anyway
                 ended = False
                 console.log.event("sessions", "delete", f"couldn't delete a session on sign-out ({type(exc).__name__})")
+            if isinstance(user, str):
+                console.audit.record("signout", user, None, None if ended else "the record couldn't be deleted")
         request.session.clear()
         if not ended:
             return await asyncio.to_thread(
@@ -1188,7 +1509,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         user = current_user(request)
         if not user:
             return RedirectResponse("/login", status_code=303)
-        return templates.TemplateResponse(request, "dashboard.html", page_context(request, user))
+        context = page_context(request, user)
+        flash = request.session.pop("flash", None)  # once (after a sign-in with a recovery code)
+        context["flash"] = flash if isinstance(flash, str) else ""
+        return templates.TemplateResponse(request, "dashboard.html", context)
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_view(request: Request):
@@ -1199,7 +1523,242 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "user": user, "csrf": request.session.get("csrf", ""), "page": "settings",
             "s": settings_page.view(settings, console.store),
             "sessions": console.session_rows(user, getattr(request.state, "session_key", None)),
-            "session_idle": duration(settings.session_idle()), "session_max_age": duration(settings.session_max_age)})
+            "session_idle": duration(settings.session_idle()), "session_max_age": duration(settings.session_max_age),
+            "totp": totp_view(request, user), "activity": activity_rows()})
+
+    def session_client(request: Request) -> Optional[str]:
+        """The client address the signed-in session signed in from (its
+        record's, as the sign-in limits counted it); for audit entries."""
+        rec = getattr(request.state, "session_record", None) or {}
+        return rec.get("ip") or None
+
+    def live_enrolment(request: Request, user: str) -> Optional[dict]:
+        """The console enrolment in progress in this cookie (the new secret,
+        never stored in totp.json until a code confirms it), for this user,
+        less than ENROL_MAX_AGE old; a dead one is dropped."""
+        new = request.session.get("totp_new")
+        if new is None:
+            return None
+        if isinstance(new, dict) and new.get("u") == user and totp.secret_key(new.get("secret")) is not None:
+            at = new.get("at")
+            if isinstance(at, int) and not isinstance(at, bool) and 0 <= int(time.time()) - at < ENROL_MAX_AGE:
+                return new
+        request.session.pop("totp_new", None)
+        return None
+
+    def totp_view(request: Request, user: str) -> dict:
+        """The Settings page's two-factor section (totp.json read here, off
+        the event loop: this page's route runs in a thread)."""
+        try:
+            state, entry = totp.state(console.store, user)
+        except Exception:  # noqa: BLE001 - the page still renders and says so
+            state, entry = UNREADABLE, None
+        view = {"state": state, "left": len(entry["recovery"]) if entry else 0,
+                "since": entry["enabled_at"] if entry else None, "required": settings.require_totp, "new": None,
+                "minutes": ENROL_MAX_AGE // 60}
+        new = live_enrolment(request, user)
+        if new is not None and state == totp.NONE:
+            view["new"] = {"secret": totp.grouped(new["secret"]), "uri": totp.otpauth_uri(user, new["secret"])}
+        return view
+
+    def activity_rows() -> Optional[list]:
+        """The audit log's newest entries for the Settings page; None if it can't be read."""
+        try:
+            return audit.read(console.store, 50)
+        except Exception as exc:  # noqa: BLE001 - the page still renders
+            console.log.event("audit", "read", f"couldn't read {audit.FILE} ({type(exc).__name__})")
+            return None
+
+    # -- two-factor sign-in (Settings) -------------------------------------------
+    def limited_json(wait: float) -> JSONResponse:
+        return JSONResponse({"error": f"Too many attempts. Try again in {int(wait // 60) + 1} min."}, status_code=429,
+                            headers={"Retry-After": str(max(1, math.ceil(wait)))})
+
+    @app.post("/api/totp/setup")
+    async def api_totp_setup(request: Request):
+        """Start (or cancel) an enrolment: a new secret in the signed cookie
+        only, for ENROL_MAX_AGE; nothing is written to totp.json here."""
+        user = await require_action(request)
+        body = await json_body(request)
+
+        def act():
+            if require_user(request) != user:
+                raise HTTPException(status_code=401, detail="Sign in again")
+            require_csrf(request)
+            action = body.get("action")
+            if action == "cancel":
+                request.session.pop("totp_new", None)
+                return JSONResponse({"ok": True})
+            if action != "start":
+                return JSONResponse({"error": "Unknown action"}, status_code=400)
+            try:
+                state, _entry = totp.state(console.store, user)
+            except Exception as exc:  # noqa: BLE001 - never a 500
+                return JSONResponse({"error": f"The two-factor settings can't be read ({type(exc).__name__})"},
+                                    status_code=503)
+            if state != totp.NONE:
+                return JSONResponse({"error": "Two-factor sign-in is already set up for you (or its entry is "
+                                              "damaged: fix it on the host with `controllerd totp`)."},
+                                    status_code=409)
+            request.session["totp_new"] = {"u": user, "secret": totp.new_secret(), "at": int(time.time())}
+            return JSONResponse({"ok": True})
+
+        return await asyncio.to_thread(act)
+
+    @app.post("/api/totp/confirm")
+    async def api_totp_confirm(request: Request):
+        return await totp_change(request, "confirm")
+
+    @app.post("/api/totp/disable")
+    async def api_totp_disable(request: Request):
+        return await totp_change(request, "disable")
+
+    @app.post("/api/totp/recovery-codes")
+    async def api_totp_recovery(request: Request):
+        return await totp_change(request, "recovery")
+
+    async def totp_change(request: Request, kind: str):
+        """Confirm an enrolment, turn two-factor sign-in off, or make new
+        recovery codes: each needs the current password and a current code
+        (confirm: from the new secret; the others: an authenticator or a
+        recovery code, which is used up). Counted against the sign-in limits
+        like a sign-in (a blocked client is refused before its body is
+        read); the password and code are checked on a hash worker, where
+        the session (and its password fingerprint) is checked again after
+        the body arrived."""
+        who = await console.proxy.decide(request.scope)
+        if who.status:
+            return PlainTextResponse(who.text, status_code=who.status, headers=who.headers)
+        client = console.limits.client(who.client)
+        blocked = console.limits.blocked(client)
+        if blocked:
+            note_lockout(client, None)
+            return limited_json(blocked)
+        user = await require_action(request)
+        body = await json_body(request)
+        password, code = body.get("password"), body.get("code")
+        if not isinstance(password, str) or not isinstance(code, str) or not password or not code.strip() \
+                or len(password) > auth.MAX_PASSWORD or len(code) > totp.MAX_CODE:
+            return JSONResponse({"error": "Enter your password and a code."}, status_code=400)
+        if kind == "disable" and settings.require_totp:
+            return JSONResponse({"error": "Two-factor sign-in is required on this console "
+                                          "(CONTROLLERD_REQUIRE_TOTP), so it can't be turned off here. Replace it "
+                                          "on the host with `controllerd totp enable --replace`."}, status_code=409)
+        secret = None
+        if kind == "confirm":
+            new = live_enrolment(request, user)  # the cookie only
+            if new is None:
+                return JSONResponse({"error": f"The setup timed out ({ENROL_MAX_AGE // 60} min). Start it again."},
+                                    status_code=400)
+            secret = new["secret"]
+        user_key = console.limits.user(user)
+        wait, held = console.limits.reserve(client, user_key)
+        if wait or held is None:
+            note_lockout(client, user_key)
+            return limited_json(wait)
+        try:
+            outcome, data = await console.hash_gate.run(client.key, totp_work, request, kind, user, password, code,
+                                                        secret, refund=lambda: console.limits.refund(held))
+        except hashgate.Refused:
+            return JSONResponse({"error": "The server is busy. Try again in a few seconds."}, status_code=429,
+                                headers={"Retry-After": str(hashgate.RETRY_AFTER)})
+        if outcome in ("signed out", "csrf"):
+            console.limits.refund(held)  # nothing was checked
+            if outcome == "csrf":
+                return JSONResponse({"error": "Invalid CSRF token; reload the page"}, status_code=403)
+            return JSONResponse({"error": "Sign in again"}, status_code=401)
+        if outcome == "wrong":
+            console.audit.record("code_failed", user, who.client, f"{kind}: wrong password or code")
+            note_lockout(client, user_key)
+            return JSONResponse({"error": "Wrong password or code."}, status_code=403)
+        console.limits.succeeded(held)  # the password (and code, where checked) were right
+        if isinstance(data, dict) and data.get("recovery_used") is not None:
+            # What the recovery code was used for, never "to sign in" here.
+            use = "disable" if kind == "disable" else "recovery"
+            left = data["recovery_used"]
+            console.audit.record("recovery_used", user, who.client, alerts.recovery_detail(use, left))
+            console.alerts.send(alerts.recovery_text(user, who.client, left, use))
+        if outcome != "ok":
+            return JSONResponse({"error": data["error"]}, status_code=409 if outcome == "state" else 503)
+        others = data.get("signed_out")
+        if kind == "confirm":
+            request.session.pop("totp_new", None)
+            console.audit.record("totp_enabled", user, who.client, "console")
+            console.alerts.send(alerts.totp_text(user, "turned on", alerts.console_where(who.client)))
+            return JSONResponse({"ok": True, "recovery": data["codes"], "signed_out": others})
+        if kind == "disable":
+            console.audit.record("totp_disabled", user, who.client, "console")
+            console.alerts.send(alerts.totp_text(user, "turned off", alerts.console_where(who.client)))
+            return JSONResponse({"ok": True, "signed_out": others})
+        console.audit.record("recovery_codes_new", user, who.client, "console")
+        return JSONResponse({"ok": True, "recovery": data["codes"]})
+
+    def totp_work(request: Request, kind: str, user: str, password: str, code: str, secret: Optional[str]):
+        """On a hash worker: (outcome, data). Outcomes: "signed out" / "csrf"
+        (the session changed while the body arrived; nothing checked),
+        "wrong" (password or code), "state" / "unreadable" (data: the
+        message), "ok" (data: what to answer)."""
+        if current_user(request) != user:
+            return "signed out", None
+        if not tokens_match(request.headers.get("x-csrf-token", ""), request.session.get("csrf", "")):
+            return "csrf", None
+        fingerprint = console.users.authenticate(user, password)
+        if not fingerprint or not sessions.same(fingerprint, str(request.session.get("fp", ""))):
+            return "wrong", None
+        data: dict = {}
+        if kind == "confirm":
+            step = totp.matching_step(secret or "", code, time.time(), -1)
+            if step is None:
+                return "wrong", None
+            # replace=False: whether the user still has no entry (a damaged
+            # one counts as one) is checked in the same locked update that
+            # stores the new key; one set up meanwhile is never replaced.
+            try:
+                data["codes"], _replaced = totp.enable(console.store, user, secret or "", step, replace=False)
+            except totp.Exists:
+                return "state", {"error": "Two-factor sign-in was set up meanwhile (elsewhere): reload the page."}
+            except totp.TooLarge:
+                return "unreadable", {"error": TOO_LARGE_TEXT}
+            except Exception as exc:  # noqa: BLE001 - nothing stored
+                return "unreadable", {"error": f"Couldn't save the two-factor settings ({type(exc).__name__}); "
+                                               "nothing changed."}
+        else:
+            # The code's check, its use and the change are ONE locked update
+            # of totp.json, against the entry as it is under the lock: a key
+            # the CLI replaced after this request was sent is never removed
+            # (or given new recovery codes) by a code of the old one.
+            change = totp.disable_with_code if kind == "disable" else totp.new_recovery_with_code
+            try:
+                found = change(console.store, user, code)
+            except totp.TooLarge:
+                return "unreadable", {"error": TOO_LARGE_TEXT}
+            except Exception as exc:  # noqa: BLE001 - nothing changed
+                return "unreadable", {"error": f"The two-factor settings can't be read ({type(exc).__name__})."}
+            if found.state == totp.NONE:
+                return "state", {"error": "Two-factor sign-in isn't set up for you."}
+            if found.state == totp.MALFORMED:
+                return "state", {"error": "Your two-factor entry is damaged: fix it on the host with "
+                                          "`controllerd totp enable --replace`."}
+            if not found.ok:
+                return "wrong", None
+            if found.kind == "recovery":
+                data["recovery_used"] = found.left
+            if kind == "recovery":
+                data["codes"] = found.codes
+        if kind in ("confirm", "disable"):
+            # The sign-in assurance changed: the user's other sessions end;
+            # this one (which just gave the password and a code) stays.
+            # totp.json was written above, FIRST; the sessions go SECOND, so
+            # a sign-in recording its session meanwhile is either deleted
+            # here or sees the change when it re-reads totp.json
+            # (signed_in()).
+            try:
+                data["signed_out"] = console.sessions.delete_user_except(
+                    user, getattr(request.state, "session_key", None))
+            except Exception as exc:  # noqa: BLE001 - said in the answer
+                console.log.event("sessions", "delete", f"couldn't end other sessions ({type(exc).__name__})")
+                data["signed_out"] = None
+        return "ok", data
 
     # -- sessions ----------------------------------------------------------------
     @app.post("/api/sessions/revoke-all")
@@ -1217,6 +1776,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             except Exception as exc:  # noqa: BLE001 - nothing ended: say so
                 console.log.event("sessions", "delete", f"couldn't delete sessions ({type(exc).__name__})")
                 return JSONResponse({"error": f"Couldn't end the sessions: {type(exc).__name__}"}, status_code=500)
+            client = session_client(request)
+            console.audit.record("signout_everywhere", user, client, f"{count} session{'s' if count != 1 else ''}")
+            console.alerts.send(alerts.everywhere_text(user, client, count))
             request.session.clear()
             return JSONResponse({"ok": True, "revoked": count, "redirect": "/login"})
 
@@ -1244,6 +1806,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": f"Couldn't end the session: {type(exc).__name__}"}, status_code=500)
             if not deleted:
                 return JSONResponse({"error": "No such session"}, status_code=404)
+            console.audit.record("session_revoked", user, session_client(request),
+                                 "this session" if key == getattr(request.state, "session_key", None) else None)
             if key == getattr(request.state, "session_key", None):
                 request.session.clear()  # this one: signed out here too
                 return JSONResponse({"ok": True, "redirect": "/login"})
@@ -1270,6 +1834,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": f"Couldn't save the settings: {type(exc).__name__}"}, status_code=500)
             if changed:
                 # Which settings, never their values (the key is one of them).
+                console.audit.record("settings_saved", user, session_client(request), ", ".join(changed))
                 try:
                     print(f"controllerd: settings changed by {user}: {', '.join(changed)}", file=sys.stderr, flush=True)
                 except (OSError, ValueError):
@@ -1314,7 +1879,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return templates.TemplateResponse(request, f"_{name}.html", page_context(request, user))
 
     # -- API ---------------------------------------------------------------------
-    def start(request: Request, kind: str, title: str, fn, repo: str = "", user: Optional[str] = None):
+    def start(request: Request, kind: str, title: str, fn, repo: str = "", user: Optional[str] = None,
+              audit_as: tuple = ("", None)):
         # Checked again here even when the caller checked before reading a
         # body: a password change while the body arrived revokes the session.
         current = require_user(request)
@@ -1325,15 +1891,19 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             job = console.jobs.submit(kind, title, current, fn, repo=repo)
         except Busy as exc:
             return JSONResponse({"error": f"Busy: {exc}"}, status_code=409)
+        # audit_as: (event, detail) of the job just started, recorded under
+        # the user the check above returned.
+        console.audit.record(audit_as[0] or kind, current, session_client(request), audit_as[1])
         return JSONResponse({"job": job.to_dict()}, status_code=202)
 
     @app.post("/api/check")
     def api_check(request: Request):
-        return start(request, "check", "Check for updates", console.job_check)
+        return start(request, "check", "Check for updates", console.job_check, audit_as=("check", None))
 
     @app.post("/api/update-all")
     def api_update_all(request: Request):
-        return start(request, "update-all", "Update everything on main/master", console.job_update_all)
+        return start(request, "update-all", "Update everything on main/master", console.job_update_all,
+                     audit_as=("update_all", None))
 
     @app.post("/api/repo/{action}")
     async def api_repo(request: Request, action: str):
@@ -1356,7 +1926,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": "Unknown repo; run a check first"}, status_code=404)
             verb = {"build": "Rebuild", "update": "Pull and build", "switch": f"Switch to {repo['default_branch'] or 'main'} and build"}[action]
             return start(request, action, f"{verb}: {repo['name']}", console.job_repo(action, path), repo=repo["name"],
-                         user=user)
+                         user=user, audit_as=(f"repo_{action}", path))
 
         return await asyncio.to_thread(act)
 
@@ -1374,7 +1944,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             row = next((r for r in snap.get("images") or [] if r.get("ref") == ref), None)
             if row is None:
                 return JSONResponse({"error": "Unknown image; run a check first"}, status_code=404)
-            return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"], user=user)
+            services = ", ".join(str(s) for s in row.get("services") or [])
+            return start(request, "pull", f"Pull and restart: {ref}", console.job_image(ref), repo=row["path"], user=user,
+                         audit_as=("image_pull", f"{ref} ({services})" if services else ref))
 
         return await asyncio.to_thread(act)
 
@@ -1395,16 +1967,17 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                 return JSONResponse({"error": "Nothing to summarize there; run a check first"}, status_code=404)
             row = found[0]
             return start(request, "summarize", f"AI summary: {row.get('name') or row['path']}",
-                         console.job_summarize(target), repo=row["path"], user=user)
+                         console.job_summarize(target), repo=row["path"], user=user, audit_as=("summarize", target))
 
         return await asyncio.to_thread(act)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def api_cancel(request: Request, job_id: str):
-        require_user(request)
+        user = require_user(request)
         require_csrf(request)
         if not console.jobs.cancel(job_id):
             return JSONResponse({"error": "That job is not running"}, status_code=409)
+        console.audit.record("job_cancel", user, session_client(request), job_id)
         return JSONResponse({"ok": True})
 
     @app.get("/api/jobs/{job_id}")

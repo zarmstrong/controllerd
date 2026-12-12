@@ -278,6 +278,18 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
                              for k, r in doc.get("sessions", {}).items()}
         assert strip(after_sessions) == strip(sessions_before)
         changed.discard("sessions.json")
+    # PR #44 (audit log): the console action is audited, one "check" entry
+    # by the signed-in user (the scheduler's run isn't a console action).
+    for name in ("audit.log", "audit.log.lock"):
+        if name in changed:
+            assert how == "manual"
+            changed.discard(name)
+    if how == "manual":
+        from controllerd import audit
+        events = [e["event"] for e in audit.read(Store(c.data))]
+        # The fixture's own sign-in is audited too (written by the async
+        # writer, so it may land after `before` was listed).
+        assert events.count("check") == 1 and set(events) <= {"check", "signin"}
     assert changed == {".", "jobs.json", "logs", f"logs/job-{job_id}.log"}
     assert Store(c.data).snapshot() == snap_before
     # The dashboard: the banner (the latest verdict), and the last saved

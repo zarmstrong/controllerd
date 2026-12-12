@@ -50,6 +50,11 @@ class TooLarge(storage.StorageError):
         self.label, self.size, self.limit = label, size, limit
 
 
+# A data file's text as Store.write writes it (callers that bound a file's
+# size measure this): encode() itself.
+dumps = encode
+
+
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
     """Replace path with text (a temp file in the same directory, renamed
     over it). The directory must exist; what path holds now must be a
@@ -80,14 +85,17 @@ def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
 
 
 @contextlib.contextmanager
-def _flock_at(path: str, label: str, timeout: Optional[float], cancel=None) -> Iterator[None]:
-    """Store._flock's lock (path: the lock file), without a Store."""
+def _flock_at(path: str, label: str, timeout: Optional[float], cancel=None, shared: bool = False) -> Iterator[None]:
+    """Store._flock's lock (path: the lock file), without a Store. shared:
+    a shared (LOCK_SH) lock, which other shared holders may hold at once
+    and an exclusive one excludes."""
     fd = storage.open_file(path, os.O_RDWR, label, create=True)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
     try:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EAGAIN, errno.EACCES):
@@ -176,15 +184,17 @@ class Store:
         return f"{name} in the data directory"
 
     # -- locks --------------------------------------------------------------
-    def _flock(self, name: str, timeout: Optional[float], cancel=None):
+    def _flock(self, name: str, timeout: Optional[float], cancel=None, shared: bool = False):
         """timeout None = wait forever, 0 = fail at once. cancel (a CancelToken)
         ends the wait with Cancelled. The lock file is opened in place (made
         0600 if missing), never replaced or removed."""
-        return _flock_at(self._path(name), self._label(name), timeout, cancel)
+        return _flock_at(self._path(name), self._label(name), timeout, cancel, shared)
 
-    def lock(self, name: str, timeout: Optional[float] = None, cancel=None):
-        """A named cross-process lock (waits by default; cancel ends the wait)."""
-        return self._flock(f"{name}.lock", timeout, cancel)
+    def lock(self, name: str, timeout: Optional[float] = None, cancel=None, shared: bool = False):
+        """A named cross-process lock (waits by default; cancel ends the
+        wait). shared: held with other shared holders, excluded by an
+        exclusive holder (audit.log's appends against its rotation)."""
+        return self._flock(f"{name}.lock", timeout, cancel, shared)
 
     # -- logs --------------------------------------------------------------------
     def open_log(self, name: str, flags: int, create: bool = False) -> int:
