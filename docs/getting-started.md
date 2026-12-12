@@ -33,8 +33,10 @@ defaults need no extra settings.
   ([Git trust and transport](configuration.md#git-trust-and-transport)).
 - **A reverse proxy container on the same Docker network** for TLS and access
   control: HAProxy, nginx, Caddy, Traefik. The console publishes no port.
-- **On the host, optionally, `python3` 3.11 or newer and `git`**, for the
-  host CLI (`bin/controllerd`). It needs no packages.
+- **On the host, optionally, `python3` 3.11 or newer and `git` 2.37 or
+  newer**, for the host CLI (`bin/controllerd`). It needs no packages, and
+  refuses to run git commands with an older git
+  ([Git trust and transport](configuration.md#git-trust-and-transport)).
 - Optional: a Discord channel webhook for notices, a GitHub token for image
   changelogs, an AI provider for [summaries](ai-summaries.md).
 

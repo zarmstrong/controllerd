@@ -66,10 +66,17 @@ would stop every git command, so it is dropped as a whole with a warning
 naming the variable, never its values. The image's git config trusts and
 rewrites nothing.
 
+controllerd needs **git 2.37 or later** (the image has it; check the host's,
+which the host CLI uses, with `git version`): `transfer.credentialsInUrl`,
+below, is that version's, and an older git ignores it and connects with the
+credentials. The version is read once per process, before the first git
+command; with an older git, or one whose version can't be read, every git
+command refuses with `controllerd needs git 2.37 or later and this git is ...`.
+
 | Variable | Default | |
 |---|---|---|
 | `CONTROLLERD_GIT_SAFE_DIRECTORIES` | `[]` | JSON array of checkouts git may use although another user than the one controllerd runs as owns them, e.g. `'["/opt/app", "/opt/tools/*"]'`. Each entry is a checkout's exact absolute path (its real path, symbolic links resolved; no `//`, `.`, `..` or trailing `/`), or such a path followed by `/*` for every checkout under it. `*`, `/`, `/*`, relative paths, empty entries, other wildcards, control characters and duplicates are refused. `[]` trusts nothing: git's own rule applies (the checkout must be owned by the user controllerd runs as). Trust from the system or global git config (`safe.directory`) doesn't count: controllerd resets it and lists only these. A `/*` entry needs git 2.46 or later (the image has it; the host's git may not): with an older git every git command refuses, naming the entry, instead of misreading it |
-| `CONTROLLERD_GITHUB_SSH_REWRITE` | `0` | fetch `https://github.com/` remotes over SSH (`git@github.com:`), with the image's SSH key (boolean). **Read only from the process environment**, never from the `.env` file the CLI reads: the console gets it from its compose `env_file`, the CLI on the host only when you export it in the shell (otherwise the host's own transport and credentials apply). It is never inferred from `CONTROLLERD_IN_CONTAINER` |
+| `CONTROLLERD_GITHUB_SSH_REWRITE` | `0` | fetch `https://github.com/` remotes over SSH (`git@github.com:`), with the image's SSH key (boolean). **Read only from the process environment**, never from the `.env` file the CLI reads: the console gets it from its compose `env_file`, the CLI on the host only when you export it in the shell (otherwise the host's own transport and credentials apply). It is never inferred from `CONTROLLERD_IN_CONTAINER`. Another `url.<base>.insteadOf` rule for those URLs (in the repo's, global or system git config, or inherited process config) can take precedence (git uses the longest matching prefix, and of equal ones the first read): before each fetch or remote listing, controllerd asks git which URL it will use (`git ls-remote --get-url`, which contacts nothing) and refuses a remote whose URL doesn't become `git@github.com:...` ([Troubleshooting](troubleshooting.md#another-insteadof-rule-takes-precedence)) |
 
 Always on: a remote URL with a password in it (`https://user:password@host/...`)
 is refused by git before it connects (`transfer.credentialsInUrl=die`); use a

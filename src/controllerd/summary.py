@@ -135,7 +135,10 @@ def target_id(row: dict, which: str) -> str:
 
 
 def _clip(text: str, room: int) -> str:
-    return text if len(text) <= room else text[: max(0, room - 1)] + "…"
+    """text cut to room characters, saying so. Its callers clean it first
+    (the model's answer, an API error); the cut piece is cleaned again,
+    redact's guard against user information the cut left without its @."""
+    return text if len(text) <= room else redact.clean(text[: max(0, room - 1)]) + "…"
 
 
 def _limits(settings: Optional[Settings]) -> Tuple[int, int]:
@@ -176,7 +179,7 @@ def _changelog_text(cl: dict, settings: Optional[Settings] = None) -> str:
         body = (rel.get("body") or "").strip()
         cut = len(body) > max_release
         if cut:
-            body = body[:max_release].rstrip()
+            body = redact.clean(body[:max_release].rstrip())  # (the cut piece too: redact's guard)
         if rel.get("unresolved"):
             body = "(release notes not looked up: unknown, not necessarily empty)"
         elif cut:
@@ -198,7 +201,8 @@ def _cut(text: str, max_input: int = MAX_INPUT) -> str:
     if len(text) <= max_input:
         return text
     mark = "\n(changelog cut short here; the rest wasn't sent)"
-    return text[: max(0, max_input - len(mark))] + mark
+    # text is cleaned (its callers); the cut piece again: redact's guard.
+    return redact.clean(text[: max(0, max_input - len(mark))]) + mark
 
 
 UNREAD = "(the commits below are listed by subject only; their messages weren't read)"
@@ -388,7 +392,8 @@ def _items(value, max_items: int = MAX_ITEMS) -> List[str]:
     for item in value:
         if not isinstance(item, (str, int, float)):
             continue
-        text = " ".join(str(item).split())
+        # The model's text is cleaned as it comes in, before _clip cuts it.
+        text = redact.clean(" ".join(str(item).split()))
         if text and text.lower() not in ("none", "n/a", "-"):
             out.append(_clip(text, MAX_ITEM))
     return out[:max_items]
@@ -416,7 +421,7 @@ def parse_answer(text: str, max_items: int = MAX_ITEMS) -> dict:
         "breaking": _items(data.get("breaking"), max_items),
         "security": _items(data.get("security"), max_items),
         "safe": safe if safe in SAFE else "caution",
-        "hint": _clip(" ".join(str(data.get("hint") or "").split()), MAX_ITEM),
+        "hint": _clip(redact.clean(" ".join(str(data.get("hint") or "").split())), MAX_ITEM),
     }
     if not (out["notable"] or out["breaking"] or out["security"] or out["hint"]):
         raise SummaryError("the model's answer was empty")
@@ -600,7 +605,7 @@ def _api_error(body: bytes, settings: Settings) -> str:
     message = " ".join(_scrub(message, settings).split())
     # Some APIs echo part of a wrong key ("sk-abc***xyz"): drop anything key-like.
     message = re.sub(r"\b(?:sk|key)[-_][A-Za-z0-9*_\-]{6,}", "<key>", message)
-    return ": " + _clip(message, 160)
+    return ": " + _clip(redact.clean(message), 160)  # cleaned before it's cut
 
 
 # -- the cache --------------------------------------------------------------------------

@@ -287,8 +287,8 @@ ALLOWED_SITES = {
     # (file, the line's text, stripped): what it is.
     ("src/controllerd/gitrepo.py", 'return procs.run([*(GIT_GLOB if glob else GIT), *args], env=gitpolicy.git_env(), **kw)'):
         "run_git: the one helper",
-    ("src/controllerd/gitpolicy.py", 'res = procs.run(["git", "version"], timeout=30, env=_environment(_entries(trust=False)))'):
-        "the version check: the overlay without safe.directory (it reads no repository)",
+    ("src/controllerd/gitpolicy.py", 'res = procs.run(["git", "version"], cwd=os.sep, timeout=30, env=_version_env())'):
+        "the version check: from /, no GIT_* variable or config file (it reads no repository)",
     ("tools/owner_audit_child.py", 'return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout,'):
         "the audit's guard queries: the audited revision's git_env",
     ("tools/owner-audit.py", 'for key, cmd in (("git", ["git", "--version"]), ("docker", ["docker", "--version"]),'):
@@ -699,10 +699,11 @@ def test_the_setting_is_a_controllerd_name_and_helper_parity_ignores_both():
     ("git version 2.46\n", True),
     ("git version 2.45.1.windows.1\n", False),
     ("git version 2.50.0 (Apple Git-155)\n", True),
-    ("something else\n", False),
-    ("", False),
+    ("something else\n", None),  # (unreadable: too old for any git command, MIN_GIT)
+    ("", None),
 ])
 def test_prefix_entries_need_git_2_46(settings, monkeypatch, output, ok):
+    gitpolicy.reset()  # (conftest knows the real git's version: asked again here)
     calls = []
 
     def run(cmd, *a, **kw):
@@ -714,6 +715,9 @@ def test_prefix_entries_need_git_2_46(settings, monkeypatch, output, ok):
     for _ in range(3):
         if ok:
             assert overlay_of(gitpolicy.git_env())[-1] == ("safe.directory", "/opt/all/*")
+        elif ok is None:
+            with pytest.raises(gitpolicy.GitTooOld, match="needs git 2.37 or later"):
+                gitpolicy.git_env()
         else:
             with pytest.raises(GitPolicyError) as exc:
                 gitpolicy.git_env()
@@ -722,13 +726,15 @@ def test_prefix_entries_need_git_2_46(settings, monkeypatch, output, ok):
     assert calls == [["git", "version"]]  # once per process
 
 
-def test_exact_entries_need_no_version_check(settings, monkeypatch):
-    monkeypatch.setattr(procs, "run", lambda *a, **kw: pytest.fail("git version asked"))
+def test_exact_entries_need_no_prefix_trust_git(settings, monkeypatch):
+    # (Every git command needs MIN_GIT, 2.37; only a /* entry needs 2.46.)
+    monkeypatch.setattr(gitpolicy, "git_version", lambda: (2, 37, 0))
     with_safe(settings, "/opt/exact")
     assert overlay_of(gitpolicy.git_env())[-1] == ("safe.directory", "/opt/exact")
 
 
 def test_the_version_check_uses_real_git():
+    gitpolicy.reset()
     assert gitpolicy.git_version() == gitpolicy.parse_version(
         subprocess.run(["git", "version"], capture_output=True, text=True).stdout)
 

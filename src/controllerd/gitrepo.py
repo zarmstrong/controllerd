@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import gitpolicy, procs, redact
+from .config import ConfigError
 from .dockerignore import DockerIgnore
 from .fsutil import open_regular
 from .gitpolicy import GitError, GitPolicyError  # noqa: F401 - gitrepo.GitError/GitPolicyError for callers
@@ -35,6 +37,16 @@ def run_git(args: Sequence[str], glob: bool = False, **kw):
     binary, grace). Raises GitPolicyError, starting nothing, when the
     overlay can't be built."""
     return procs.run([*(GIT_GLOB if glob else GIT), *args], env=gitpolicy.git_env(), **kw)
+
+
+# What CONTROLLERD_GITHUB_SSH_REWRITE turns https://github.com/ into.
+SSH_GITHUB = gitpolicy.GITHUB_SSH[0][len("url."):-len(".insteadOf")]
+
+
+class RemoteRefused(GitError):
+    """A remote controllerd won't contact: with CONTROLLERD_GITHUB_SSH_REWRITE
+    on, another insteadOf rule sends its https://github.com/ URL elsewhere
+    (Git.check_transport). The message went through redact.clean."""
 
 
 # Why a path isn't a checkout git will work in (NotACheckout.kind).
@@ -109,11 +121,14 @@ BODY_TOO_LONG = "(this commit's message is too long; it wasn't read)"
 
 
 def clip_body(body: str, room: int = BODY_CHARS) -> str:
-    """A commit message body cut to room characters, saying so."""
+    """A commit message body cut to room characters, saying so. Callers
+    pass text cleaned when it came in (redact.clean: git's output here,
+    GitHub's in images._GitHubCache); the cut piece is cleaned once more,
+    redact's guard against user information the cut left without its @."""
     body = body.strip()
     if len(body) <= room:
         return body
-    return body[:room].rstrip() + "\n(cut short)"
+    return redact.clean(body[:room].rstrip()) + "\n(cut short)"
 
 def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     """Directories between each file and the input path containing it."""
@@ -203,7 +218,41 @@ class Git:
             raise NotACheckout(path, INACCESSIBLE if "Permission denied" in err else MISSING)
         raise _error(f"git couldn't read {path}", res)
 
+    def check_transport(self, remote: str, timeout: Optional[float] = None,
+                        cancel: Optional[procs.CancelToken] = None, grace: float = procs.GRACE) -> None:
+        """With CONTROLLERD_GITHUB_SSH_REWRITE on and the remote's configured
+        URL (its first remote.<remote>.url) starting with https://github.com/,
+        the URL git will really use (`git ls-remote --get-url`: insteadOf
+        applied, nothing contacted) must be git@github.com:..., else
+        RemoteRefused: another insteadOf rule (a longer prefix, or one of the
+        same length read earlier: the repo's own config, an inherited process
+        entry) wins over controllerd's, and git picks its rule; controllerd
+        doesn't predict that choice, it reads it. Run before every command
+        that contacts the remote (fetch, remote_tip, fetch_default)."""
+        try:
+            rewrite = gitpolicy.ssh_rewrite()
+        except ConfigError as exc:
+            raise GitPolicyError(str(exc)) from None
+        if not rewrite:
+            return
+        kw = dict(timeout=timeout or self.timeout, cancel=cancel or self.cancel, grace=grace)
+        res = run_git(["-C", self.path, "config", "--get-all", f"remote.{remote}.url"], **kw)
+        configured = res.stdout.splitlines() if res.returncode == 0 else []
+        if not configured or not configured[0].strip().startswith(gitpolicy.GITHUB_SSH[1]):
+            return  # not a GitHub HTTPS remote: the rewrite isn't for it
+        res = run_git(["-C", self.path, "ls-remote", "--get-url", remote], **kw)
+        if res.returncode != 0:
+            raise _error(f"git ls-remote --get-url {remote}", res)
+        lines = res.stdout.strip().splitlines()
+        used = lines[0].strip() if lines else ""
+        if not used.startswith(SSH_GITHUB):
+            raise RemoteRefused(redact.clean(
+                f"{remote}: another insteadOf rule takes precedence over CONTROLLERD_GITHUB_SSH_REWRITE "
+                f"(git would use {used or 'no URL'}, not {SSH_GITHUB}...): run `git -C {shlex.quote(self.path)} "
+                "config --show-origin --get-regexp '^url\\..*\\.insteadof$'` to find it"))
+
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
+        self.check_transport(remote, timeout, cancel)
         args = ["fetch", "--quiet", "--prune", remote]
         res = run_git(["-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
@@ -237,6 +286,7 @@ class Git:
         grace: seconds between SIGTERM and SIGKILL when the command's group
         is stopped (procs.run's; the ref watch's shutdown uses a short one).
         """
+        self.check_transport(remote, timeout, cancel, grace)
         ref = f"refs/heads/{branch}"
         args = ["ls-remote", remote, ref]
         res = run_git(["-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel,
@@ -265,6 +315,7 @@ class Git:
         """
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
+        self.check_transport(remote, timeout, cancel)
         res = run_git(
             ["-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
             timeout=timeout, cancel=cancel,

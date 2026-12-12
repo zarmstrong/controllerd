@@ -12,6 +12,13 @@ controllerd ...`, the host CLI and the self-update helper all get it,
 whatever their entrypoint or image config (docker/gitconfig no longer trusts
 or rewrites anything).
 
+The installed git must be MIN_GIT (2.37) or later: transfer.credentialsInUrl
+is that version's, and an older git ignores it and connects with the
+credentials. git_env() asks `git version` once per process (git_version:
+from the root directory, no GIT_* variable or config file) and refuses
+(GitTooOld, a GitPolicyError) with an older or unreadable one: no git
+command runs.
+
 The overlay:
 - transfer.credentialsInUrl=die, always: git refuses to use a remote URL
   that carries a password (before connecting anywhere).
@@ -58,6 +65,10 @@ from . import procs
 from .config import GIT_SAFE_DIRECTORIES, ConfigError, parse_bool
 
 SSH_REWRITE = "CONTROLLERD_GITHUB_SSH_REWRITE"
+# The oldest git controllerd runs: transfer.credentialsInUrl (the overlay's
+# refusal of remote URLs with a password) is git 2.37's; an older git
+# ignores the key and connects with the credentials.
+MIN_GIT = (2, 37)
 # Git whose safe.directory understands a trailing /* (everything under it).
 PREFIX_TRUST_GIT = (2, 46)
 # Upper bound for an inherited GIT_CONFIG_COUNT (git's own is INT_MAX).
@@ -79,8 +90,14 @@ class GitError(Exception):
 
 class GitPolicyError(GitError):
     """controllerd's git policy can't be applied (an invalid
-    CONTROLLERD_GITHUB_SSH_REWRITE, a /* entry on a git that doesn't
-    understand it): no git command runs. Names settings, never values."""
+    CONTROLLERD_GITHUB_SSH_REWRITE, a git older than MIN_GIT, a /* entry
+    on a git that doesn't understand it): no git command runs. Names
+    settings, never values."""
+
+
+class GitTooOld(GitPolicyError):
+    """The installed git is older than MIN_GIT (or its version can't be
+    read): controllerd runs no git command with it."""
 
 
 _state: Dict[str, object] = {"safe": ()}
@@ -132,18 +149,48 @@ def parse_version(text: str) -> Optional[Tuple[int, int, int]]:
     return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
 
 
+def _version_env() -> Dict[str, str]:
+    """The environment `git version` runs in: procs.base_env() with no GIT_*
+    variable (no repository, work tree, index, object store, trace file or
+    process config from outside) and no config file (system or global)
+    read. `git version` needs none of them, and it runs before the version
+    is known to handle controllerd's overlay."""
+    env = {k: v for k, v in procs.base_env().items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+    return env
+
+
 def git_version() -> Optional[Tuple[int, int, int]]:
-    """The installed git's version, asked once per process (`git version`,
-    with the overlay minus safe.directory: it reads no repository)."""
+    """The installed git's version, asked once per process: `git version`
+    from the root directory (no checkout around it to discover) with
+    _version_env (no repository or config file). None when it can't be
+    read (treated as too old)."""
     with _version_lock:
         if "value" not in _version:
             try:
-                res = procs.run(["git", "version"], timeout=30, env=_environment(_entries(trust=False)))
-                found = parse_version(res.stdout) if res.returncode == 0 else None
+                res = procs.run(["git", "version"], cwd=os.sep, timeout=30, env=_version_env())
+                found = parse_version(res.stdout) if res.returncode == 0 and isinstance(res.stdout, str) else None
             except OSError:
                 found = None
             _version["value"] = found
         return _version["value"]  # type: ignore[return-value]
+
+
+def _shown_version(found: Optional[Tuple[int, int, int]]) -> str:
+    return ".".join(map(str, found)) if found else "of a version controllerd can't read"
+
+
+def check_git() -> None:
+    """GitTooOld unless the installed git is MIN_GIT or later (asked once
+    per process, git_version): before any git command that could reach a
+    remote or read a checkout, which is every one git_env() is built for."""
+    found = git_version()
+    if found is None or found[:2] < MIN_GIT:
+        need = ".".join(map(str, MIN_GIT))
+        raise GitTooOld(
+            f"controllerd needs git {need} or later and this git is {_shown_version(found)}: older git ignores "
+            f"transfer.credentialsInUrl, which keeps it from using a remote URL with a password in it. "
+            f"Install git {need} or later (docs/getting-started.md, Requirements)")
 
 
 def _check_prefix_trust(safe: Sequence[str]) -> None:
@@ -152,7 +199,7 @@ def _check_prefix_trust(safe: Sequence[str]) -> None:
         return
     found = git_version()
     if found is None or found[:2] < PREFIX_TRUST_GIT:
-        have = ".".join(map(str, found)) if found else "of a version controllerd can't read"
+        have = _shown_version(found)
         need = ".".join(map(str, PREFIX_TRUST_GIT))
         raise GitPolicyError(
             f"{GIT_SAFE_DIRECTORIES}[{first}] ends in /* (everything under a directory), which needs git {need} "
@@ -161,27 +208,23 @@ def _check_prefix_trust(safe: Sequence[str]) -> None:
 
 # -- the overlay ---------------------------------------------------------------------------
 
-def _entries(trust: bool = True) -> List[Tuple[str, str]]:
+def overlay() -> List[Tuple[str, str]]:
+    """controllerd's own (key, value) entries, in order (GitPolicyError
+    when they can't be built, GitTooOld on a git older than MIN_GIT)."""
     try:
         rewrite = ssh_rewrite()
     except ConfigError as exc:
         raise GitPolicyError(str(exc)) from None
+    check_git()  # (before any entry: an older git ignores CREDENTIALS_IN_URL)
     entries = [CREDENTIALS_IN_URL]
     if rewrite:
         entries.append(GITHUB_SSH)
-    if trust:
-        safe = safe_directories()
-        _check_prefix_trust(safe)
-        # The reset first (see the module docstring), then the setting's.
-        entries.append(("safe.directory", ""))
-        entries.extend(("safe.directory", entry) for entry in safe)
+    safe = safe_directories()
+    _check_prefix_trust(safe)
+    # The reset first (see the module docstring), then the setting's.
+    entries.append(("safe.directory", ""))
+    entries.extend(("safe.directory", entry) for entry in safe)
     return entries
-
-
-def overlay() -> List[Tuple[str, str]]:
-    """controllerd's own (key, value) entries, in order (GitPolicyError
-    when they can't be built)."""
-    return _entries()
 
 
 def _warn(name: str) -> None:

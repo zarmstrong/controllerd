@@ -15,7 +15,12 @@ It removes:
   user name), also when the URL itself is percent-encoded
   (`https%3A%2F%2Fuser%3Apass%40host`). An `@` anywhere in what looks like
   the authority counts (malformed URLs included): everything up to the last
-  one is removed, so a password with a raw `@` in it is gone too.
+  one is removed, so a password with a raw `@` in it is gone too. A text
+  that ends inside an authority with a colon and no `@` (`https://user:hunt`:
+  user information cut short, its @ cut off) loses that authority too;
+  a host with a numeric port (`https://host:8080`) stays. A second guard
+  only: text from outside (git, GitHub, registries, the AI API) is cleaned
+  where it comes in, before anything cuts it.
 - the values of controllerd's own secrets (the Discord webhook URL, the
   GitHub token, the AI API key) as written and percent-encoded, registered
   through remember() when the settings are read (config.Settings), under
@@ -41,9 +46,13 @@ MIN_SECRET = 8
 # redacted; the current values of every name don't count against it.
 MAX_RETIRED = 64
 
-# A scheme and its separator, plain (`://`) or percent-encoded (`%3A%2F%2F`,
-# also with only the colon encoded).
-_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*(://|%3[Aa]%2[Ff]%2[Ff]|%3[Aa]//)")
+# A scheme's separator, plain (`://`) or percent-encoded (`%3A%2F%2F`, also
+# with only the colon encoded); the scheme before it is a letter, then
+# letters, digits, + . - (found walking back from the separator: a regex
+# for the whole scheme would rescan a long run of letters from each of its
+# positions, quadratic in text from outside).
+_SEPARATOR = re.compile(r"://|%3[Aa]%2[Ff]%2[Ff]|%3[Aa]//")
+_SCHEME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
 # Where an authority ends: in a plain URL a raw / ? # (or whitespace or a
 # backslash); in an encoded one also an encoded / ? #. Quotes and <> don't
 # end it: a password may hold them, and git's own messages put "<redacted>"
@@ -52,6 +61,11 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*(://|%3[Aa]%2[Ff]%2[Ff]|%3[Aa]//)
 _PLAIN_END = re.compile(r"[/?#\s\\]")
 _ENCODED_END = re.compile(r"[/?#\s\\]|%2[Ff]|%3[Ff]|%23")
 _AT = re.compile(r"@|%40")
+# A whole authority that is a host with an optional port (digits only):
+# what a URL with no user information that the text ends in looks like
+# (`https://host`, `https://host:8080`, `https://[::1]:8080`).
+_HOST_PORT = re.compile(r"(?:\[[0-9A-Za-z:.%]*\]|[^:\[\]]*)(?::[0-9]+)?")
+_ENCODED_COLON = re.compile(r"%3[Aa]")
 
 _lock = threading.Lock()
 _current: Dict[str, Tuple[str, ...]] = {}  # name -> the forms of its current values
@@ -117,17 +131,51 @@ def _secret_spans(text: str) -> List[Tuple[int, int]]:
     return [(s, e) for s, e in merged]
 
 
+def _dangling(authority: str, encoded: bool) -> bool:
+    """Whether an authority the text ends in, with no @ in it, is user
+    information cut short: it holds a colon (`%3A` too in an encoded URL)
+    and isn't a host with a numeric port (`host:8080`, `[::1]:8080`). A
+    host:port URL with a path never gets here (a / ends its authority)."""
+    if encoded:
+        authority = _ENCODED_COLON.sub(":", authority).replace("%5B", "[").replace("%5b", "[") \
+            .replace("%5D", "]").replace("%5d", "]")
+    return ":" in authority and not _HOST_PORT.fullmatch(authority)
+
+
+def _schemes(text: str):
+    """(where the scheme starts, the separator's match) of every URL scheme
+    in text, left to right: as a regex `[A-Za-z][A-Za-z0-9+.-]*(separator)`
+    would find them (never starting inside the previous match), in one pass."""
+    floor = 0
+    for m in _SEPARATOR.finditer(text):
+        i = m.start()
+        while i > floor and text[i - 1] in _SCHEME_CHARS:
+            i -= 1
+        while i < m.start() and not (text[i].isascii() and text[i].isalpha()):
+            i += 1  # a scheme starts with a letter
+        if i < m.start():
+            floor = m.end()  # (a regex search goes on after its match)
+            yield i, m
+
+
 def _strip_userinfo(text: str) -> str:
     out = []
     pos = 0
-    for m in _SCHEME.finditer(text):
-        if m.start() < pos:
+    for begin, m in _schemes(text):
+        if begin < pos:
             continue  # inside an authority already handled
         start = m.end()
-        end_re = _PLAIN_END if m.group(1) == "://" else _ENCODED_END
+        end_re = _PLAIN_END if m.group() == "://" else _ENCODED_END
         stop = end_re.search(text, start)
         end = stop.start() if stop else len(text)
         ats = list(_AT.finditer(text, start, end))
+        if not ats and stop is None and _dangling(text[start:], m.group() != "://"):
+            # The text ends inside what can only be user information cut
+            # short (`https://user:hunt`, its @ cut off): all of it goes.
+            out.append(text[pos:start])
+            out.append(MASK)
+            pos = len(text)
+            break
         if not ats or ats[-1].start() == start:
             continue  # no user information (or an empty one)
         out.append(text[pos:start])
@@ -151,7 +199,9 @@ def clean(text) -> str:
             pos = end
         parts.append(text[pos:])
         text = "".join(parts)
-    if "@" in text or "%40" in text.upper():
+    upper = text.upper()
+    if "@" in text or "%40" in upper or "://" in text or "%3A%2F%2F" in upper or "%3A//" in upper:
+        # (no @ at all: a text that ends in cut user information, _dangling)
         text = _strip_userinfo(text)
     return text
 

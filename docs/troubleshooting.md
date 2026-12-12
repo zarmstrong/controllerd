@@ -116,6 +116,24 @@ your own git config doesn't count for controllerd
 or later): the git controllerd runs (often the host's, for the CLI) is
 older. List the exact checkout paths instead.
 
+**`controllerd needs git 2.37 or later and this git is ...`**: every git
+command refuses with an older git (it would ignore
+`transfer.credentialsInUrl` and connect with a password from a remote URL),
+or one whose `git version` controllerd can't read. Usually the host's git,
+for the CLI: upgrade it.
+
+## Another insteadOf rule takes precedence
+
+**`origin: another insteadOf rule takes precedence over CONTROLLERD_GITHUB_SSH_REWRITE ...`**
+in a fetch error. `CONTROLLERD_GITHUB_SSH_REWRITE=1` is on, the remote is an
+`https://github.com/` URL, and another `url.<base>.insteadOf` rule matches
+it first (a longer prefix, or one of the same length git reads earlier: the
+repo's own config, the global or system config, inherited process config), so
+git wouldn't fetch it over SSH. controllerd doesn't contact that remote. The
+command in the message lists every rule and where it comes from:
+`git -C <checkout> config --show-origin --get-regexp '^url\..*\.insteadof$'`.
+Remove the other rule (or turn the rewrite off).
+
 ## A remote URL has credentials in it
 
 **`fatal: URL 'https://***@host/...' uses plaintext credentials`** in a

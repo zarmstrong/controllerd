@@ -25,6 +25,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import redact
 from .dockerctl import Docker, parse_docker_time
 from .gitrepo import clip_body
 from .procs import Cancelled, CancelToken
@@ -710,7 +711,12 @@ def plain_notes(text: str) -> str:
 
 
 def _release(r: dict) -> dict:
-    body = plain_notes(r.get("body") or "")
+    # r came in cleaned (_GitHubCache), and is cleaned again once made plain
+    # text: dropping markup (`<b>`, a comment) can join a URL's parts. Both
+    # before the notes are cut to MAX_BODY (stage 4a: a cut through a URL's
+    # user information would leave a part no later clean can tell), and
+    # the cut piece once more (redact's guard against cut user information).
+    body = redact.clean(plain_notes(r.get("body") or ""))
     return {
         "tag": r.get("tag_name", ""),
         "name": r.get("name") or r.get("tag_name", ""),
@@ -719,7 +725,7 @@ def _release(r: dict) -> dict:
         "prerelease": bool(r.get("prerelease")),
         "tag_only": bool(r.get("tag_only")),  # a git tag without a GitHub release
         "unresolved": bool(r.get("unresolved")),  # its release wasn't looked up
-        "body": body[:MAX_BODY],
+        "body": redact.clean(body[:MAX_BODY]) if len(body) > MAX_BODY else body,
         "truncated": len(body) > MAX_BODY,
     }
 
@@ -834,7 +840,14 @@ def _order(v: str) -> Optional[tuple]:
 class _GitHubCache:
     """One check's GitHub answers, shared by images from the same repo. Once
     the API's rate limit is hit, the rest of the check asks no more (each
-    request would fail the same way and count against the limit)."""
+    request would fail the same way and count against the limit).
+
+    Where GitHub's text comes in (stage 4a): release lists and releases,
+    compare answers (commit messages, authors) and changelog files are
+    cleaned here (redact.clean_tree), before anything cuts them (a commit
+    subject's 200 characters, clip_body, MAX_SECTION, MAX_BODY, the AI
+    summary's limits). Tag names aren't: a ref name can't hold a colon, so
+    no URL with user information (git check-ref-format)."""
 
     def __init__(self, gh: GitHub) -> None:
         self.gh = gh
@@ -882,7 +895,7 @@ class _GitHubCache:
                     break
                 entry["pages"] += 1
                 entry["last"] = len(page) < RELEASES_PER_PAGE
-                entry["list"] = entry["list"] + [r for r in page if not r.get("draft")]
+                entry["list"] = entry["list"] + [redact.clean_tree(r) for r in page if not r.get("draft")]
             got, last, error = entry["list"], entry["last"], entry["error"]
         if error is not None and (not got or (enough is not None and not enough(got))):
             raise error  # a page that was needed couldn't be read
@@ -911,7 +924,7 @@ class _GitHubCache:
             lock = self._locks.setdefault(f"release:{repo}:{tag}", threading.Lock())
         with lock:  # workers asking for the same tag wait for one request
             if key not in self._by_tag:
-                self._by_tag[key] = self._call(self.gh.release, repo, tag)
+                self._by_tag[key] = redact.clean_tree(self._call(self.gh.release, repo, tag))
             return self._by_tag[key]
 
     def exhausted(self, repo: str) -> bool:
@@ -946,13 +959,13 @@ class _GitHubCache:
                 text = self.gh.raw_file(repo, tag, name)
             except TooLarge:
                 continue  # stays so: not an outage to retry
-            sections = changelog_sections(text) if text is not None else []
+            sections = changelog_sections(redact.clean(text)) if text is not None else []
             if sections:
                 return name, sections
         return None
 
     def compare(self, repo: str, base: str, head: str) -> Optional[dict]:
-        return self._call(self.gh.compare, repo, base, head)
+        return redact.clean_tree(self._call(self.gh.compare, repo, base, head))
 
 
 MAX_LOOKUPS = 20  # releases looked up by tag, per changelog
@@ -1309,10 +1322,14 @@ def changelog(gh: _GitHubCache, source: str, old: dict, new: dict) -> dict:
                 out["compare_url"] = cmp.get("html_url") or f"https://github.com/{repo}/compare/{a}...{b}"
                 for c in reversed(commits[-MAX_COMMITS:]):
                     info = c.get("commit") or {}
+                    # Cleaned when it came in (_GitHubCache.compare), so the
+                    # cuts below cut cleaned text; each cut piece is cleaned
+                    # once more (redact's guard against cut user information).
                     message = str(info.get("message") or "")
+                    subject = message.splitlines()[0] if message.strip() else ""
                     entry = {
                         "sha": c.get("sha", ""),
-                        "subject": message.splitlines()[0][:200] if message.strip() else "",
+                        "subject": redact.clean(subject[:200]) if len(subject) > 200 else subject,
                         "author": ((info.get("author") or {}).get("name") or ""),
                         "url": c.get("html_url", ""),
                     }
