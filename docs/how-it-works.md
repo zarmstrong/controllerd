@@ -286,6 +286,52 @@ Limitations:
   make the service stale. Add them to the context's `.dockerignore`; that also
   keeps them out of the image.
 
+## How checks are queued
+
+The console runs one job at a time. A scheduled check that comes due while
+another job runs (a long build, say) waits and runs as soon as that job
+ends, instead of being skipped until the next interval. However long it
+waited, it counts once, and the next scheduled check is
+`CONTROLLERD_CHECK_INTERVAL` after it *started*, so a long build doesn't
+cause two checks back to back. While a CLI run holds the run lock, nothing
+is started (the console tries again every 15 seconds), so the job history
+doesn't fill with "Not started" jobs; if a CLI run takes the lock in the
+moment between that test and the job, the job is recorded as not started
+and its work stays queued.
+
+The same queue takes *change signals*: a repo whose upstream changed, with
+the new commit when it is known. Later releases send them (a cheap ref
+watch and signed webhooks); this one only has the machinery. A signalled
+repo waits `CONTROLLERD_SIGNAL_DEBOUNCE` seconds (default 10) from its first
+signal, so a burst of pushes becomes one fetch; then one **targeted check**
+(a `check-repos` job, "Check alpha" or "Check 3 repos" in the job list)
+covers every repo signalled by then:
+
+- It runs the same target check as a full check first (not adopted or not
+  matching: refused, nothing read or written).
+- A repo whose signalled commit is already the last check's remote head
+  (and whose row has no error) is skipped without a fetch, and without a
+  job when that is known before one starts.
+- The others are fetched and inspected exactly as a full check does, and
+  only their rows are replaced in the saved check. The rest of the
+  dashboard, its "Last check" time and the registry images stay as the
+  last full check left them. No registry or GitHub request is made.
+- Their new states are announced on Discord as a full check would, once
+  per state. An action taken after the targeted check started wins: what it
+  resolved isn't announced.
+- A full check (scheduled, or **Check for updates**) covers every queued
+  repo. A signal that arrives during a check is covered by it when that
+  repo's fetch hasn't started yet, and is queued for afterwards otherwise.
+- A targeted check that is refused, cancelled or fails drops its repos (the
+  job's log names them); the next full check covers them. Before any check
+  has been saved, a signal starts a full check instead.
+
+A signal never builds, pulls, merges or switches anything. With
+`CONTROLLERD_CHECK_INTERVAL=0` there is no scheduled check, but signals are
+still handled. Shutting down drops whatever is queued. The CLI's
+`check --notify` sends its notice before it lets go of the run lock, so a
+targeted check can't slip in between and make that notice look stale.
+
 ## Cancelling
 
 Cancel (or stopping the console or CLI) stops the running job's commands:

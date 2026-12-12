@@ -532,7 +532,8 @@ def test_check_job_summarizes_before_it_notifies(ai, model):
     order = []
 
     class FakeOps:
-        def check(self, fetch=True):
+        # Stage 1a: the console passes on_fetch (which repos the check still covers).
+        def check(self, fetch=True, on_fetch=None):
             Store(ai.data_dir).save_snapshot(snap_of(row))
             return snap_of(row)
 

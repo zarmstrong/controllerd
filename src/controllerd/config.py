@@ -726,6 +726,9 @@ class Settings:
     repo_root: Path = Path("/opt")
     # Also check services that run a registry image (no build section).
     check_images: bool = True
+    # Seconds a repo's first change signal waits before its targeted check
+    # (signals.py), so a burst of pushes becomes one fetch; 0 = none.
+    signal_debounce: int = 10
     # Optional GitHub token for image changelogs (raises the API's 60/hour limit).
     github_token: str = ""
     # AI summaries of changelogs (summary.py): off unless a model is set,
@@ -942,6 +945,7 @@ class Settings:
             session_max_age=_env_int("CONTROLLERD_SESSION_MAX_AGE", 7 * 24 * 3600, 60, 400 * 24 * 3600),
             remote=_get("CONTROLLERD_REMOTE", "origin"),
             check_images=_env_bool("CONTROLLERD_CHECK_IMAGES", True),
+            signal_debounce=_env_int("CONTROLLERD_SIGNAL_DEBOUNCE", 10, 0, 3600),
             github_token=_get("CONTROLLERD_GITHUB_TOKEN", "").strip(),
             ai_provider=_get("CONTROLLERD_AI_PROVIDER", "").strip().lower() or "openai",
             ai_base_url=_get("CONTROLLERD_AI_BASE_URL", "").strip().rstrip("/"),

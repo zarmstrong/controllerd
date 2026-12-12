@@ -922,7 +922,7 @@ class Ops:
         """The error of this Ops' last fetch of the repo, if it failed."""
         return self._fetch_errors.get(path, "")
 
-    def check(self, fetch: bool = True) -> dict:
+    def check(self, fetch: bool = True, on_fetch: Optional[Callable[[str], None]] = None) -> dict:
         """Check every repo (and image); saved as the dashboard's snapshot.
 
         The target against its binding first (target_gate; legacy data may
@@ -932,7 +932,11 @@ class Ops:
         naming the verdict and the adopt hint, before any git command,
         registry or GitHub request or write (no snapshot, build record,
         cache or notice). A console job is still recorded in its job
-        history, with its log, as every job is."""
+        history, with its log, as every job is.
+
+        on_fetch: called with a repo's path right before its `git fetch`
+        starts (from the check's worker threads; the console's signal
+        scheduler, signals.py, learns which repos this check still covers)."""
         verdict = self.target_gate(action=False)
         if not verdict.matched:
             raise CheckBlocked(verdict)
@@ -949,6 +953,8 @@ class Ops:
 
         def fetching(path: str) -> None:
             tried[path] = self._fetch_started(engine.repo_name(path))
+            if on_fetch is not None:
+                on_fetch(path)
 
         try:
             snap = engine.check_all(self.settings, self.docker, self.store, fetch=fetch, cancel=self.cancel,
@@ -959,24 +965,7 @@ class Ops:
             self._note_assumed(built_before)
             raise
         if fetch:
-            for r in snap["repos"]:
-                if r.get("default_branch") and not r.get("error"):
-                    self._remote_defaults[r["path"]] = r["default_branch"]
-                self._note_fetch(r["path"], *outcomes.get(r["path"], ("", "")))
-        if tried:
-            # The fetches' outcomes, in the snapshot's order: one entry for
-            # those that succeeded, one per failed one (the fetch step's own
-            # record, never the row's error, which a later git error replaces).
-            rows = [r for r in snap["repos"] if r["path"] in tried and r["path"] in outcomes]
-            ok = [r["name"] for r in rows if outcomes[r["path"]][0] == engine.FETCHED]
-            failed = [(CHECK, self._fetch_text(r["name"], engine.FETCH_FAILED)) for r in rows
-                      if outcomes[r["path"]][0] == engine.FETCH_FAILED]
-            with self._done_lock:
-                unknown = [self._done[at] for p, at in tried.items() if p not in {r["path"] for r in rows}]
-                self._done[first:] = [
-                    *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
-                    *failed, *unknown,
-                ]
+            self._note_fetches(snap["repos"], tried, outcomes, first)
         self._note_assumed(built_before)
         self._note_change(CHECK, "saved the status snapshot")
         counts: dict = {}
@@ -990,6 +979,117 @@ class Ops:
             self.log(f"  skipped {s['service']}: {s['reason']} ({s['context']})")
         self._log_images(snap)
         return snap
+
+    def _note_fetches(self, rows: List[dict], tried: dict, outcomes: dict, first: int) -> None:
+        """After a check's fetches (check, check_repos): what each remote
+        reported, each fetch's outcome (fetch_error), and their entries in
+        _done from first on."""
+        for r in rows:
+            if r.get("default_branch") and not r.get("error"):
+                self._remote_defaults[r["path"]] = r["default_branch"]
+            self._note_fetch(r["path"], *outcomes.get(r["path"], ("", "")))
+        if tried:
+            # The fetches' outcomes, in the rows' order: one entry for
+            # those that succeeded, one per failed one (the fetch step's own
+            # record, never the row's error, which a later git error replaces).
+            ended = [r for r in rows if r["path"] in tried and r["path"] in outcomes]
+            ok = [r["name"] for r in ended if outcomes[r["path"]][0] == engine.FETCHED]
+            failed = [(CHECK, self._fetch_text(r["name"], engine.FETCH_FAILED)) for r in ended
+                      if outcomes[r["path"]][0] == engine.FETCH_FAILED]
+            with self._done_lock:
+                unknown = [self._done[at] for p, at in tried.items() if p not in {r["path"] for r in ended}]
+                self._done[first:] = [
+                    *([(CHECK, f"fetched {self.settings.remote} for {', '.join(ok)}")] if ok else []),
+                    *failed, *unknown,
+                ]
+
+    def check_repos(self, targets: Mapping[str, Optional[str]],
+                    on_fetch: Optional[Callable[[str], None]] = None,
+                    on_plan: Optional[Callable[[set], None]] = None) -> Optional[dict]:
+        """A targeted check (stage 1a, the console's check-repos job): fetch
+        and re-inspect only the repos at targets' paths (path -> the head
+        SHA a change signal reported for the tracked branch, or None), and
+        replace just their rows in the saved snapshot.
+
+        The target gate first, as check() (not matched: CheckBlocked, before
+        any git command or write). Then repos are discovered again: a path
+        that isn't a managed repo is ignored (logged). A repo whose snapshot
+        row already has the signalled SHA as remote_head, with no error on
+        the row, is skipped (engine.signal_seen): nothing new to fetch.
+        The rest are fetched and inspected as a full check does
+        (engine.inspect_all: the same fetch step, per-common-dir fetch
+        locks, assumed build records), and the same bookkeeping
+        (_note_fetches). The snapshot's top-level fields (checked_at,
+        started_at, images, skipped) and the other rows stay as they were:
+        the dashboard's "Last check" is still the last full check's. No
+        registry or GitHub request; nothing is built, pulled, merged or
+        switched.
+
+        on_plan: called with the paths that will be fetched, once decided.
+        on_fetch: as check()'s.
+
+        Returns None when no check was saved yet (nothing to replace rows
+        in: the caller runs a full check), else a dict: "snapshot" (as
+        saved), "rows" (the replaced rows), "started_at" (this check's
+        start, for notify.notify_rows), "skipped" and "unknown" (paths)."""
+        verdict = self.target_gate(action=False)
+        if not verdict.matched:
+            raise CheckBlocked(verdict)
+        started = time.time()
+        self.cancel.check()
+        snap = self.store.snapshot()
+        if not snap:
+            return None
+        previous = {r["path"]: r for r in snap.get("repos") or []}
+        current = {r.path: r for r in self.repos(refresh=True)}
+        todo: List[RepoInfo] = []
+        skipped: List[str] = []
+        unknown: List[str] = []
+        for path in sorted(targets):
+            sha = targets[path]
+            if path not in current:
+                unknown.append(path)
+                self.log(f"  {path}: not a managed repo; ignored")
+            elif engine.signal_seen(previous.get(path), sha):
+                skipped.append(path)
+                self.log(f"  {current[path].name}: already checked at {sha[:12]}; not fetched")
+            else:
+                todo.append(current[path])
+        if on_plan is not None:
+            on_plan({r.path for r in todo})
+        result = {"snapshot": snap, "rows": [], "started_at": started, "skipped": skipped, "unknown": unknown}
+        if not todo:
+            self.log("Nothing new to check.")
+            return result
+        self.log(f"Checking {', '.join(r.name for r in todo)} (fetching from GitHub) ...")
+        built_before = self.store.built()
+        first = len(self._done)
+        tried: dict = {}  # repo path -> its fetch's entry in _done
+        outcomes: dict = {}  # repo path -> (outcome, error) of its fetch
+
+        def fetching(path: str) -> None:
+            tried[path] = self._fetch_started(engine.repo_name(path))
+            if on_fetch is not None:
+                on_fetch(path)
+
+        try:
+            statuses = engine.inspect_all(self.settings, todo, self.store, fetch=True, cancel=self.cancel,
+                                          on_fetch=fetching, fetch_outcomes=outcomes)
+        except BaseException:
+            self._note_assumed(built_before)  # (as check)
+            raise
+        rows = [st.to_dict() for st in statuses]
+        self._note_fetches(rows, tried, outcomes, first)
+        self._note_assumed(built_before)
+        replaced = {r["path"]: r for r in rows}
+        snap["repos"] = [replaced.pop(r["path"], r) for r in snap.get("repos") or []] + list(replaced.values())
+        snap["repos"].sort(key=lambda r: (engine.STATE_ORDER.index(r["state"]), r["name"].lower()))
+        self.store.save_snapshot(snap)
+        self._note_change(CHECK, "saved the status snapshot")
+        for r in rows:
+            self.log(f"  {r['name']}: {r['label']}" + (f" ({r['behind']} new)" if r["behind"] else ""))
+        result["rows"] = rows
+        return result
 
     def _note_assumed(self, built_before: dict) -> None:
         """Record the assumed build records a check wrote (see check)."""

@@ -19,6 +19,7 @@ Settings page, which overrides `.env` and needs no restart.
 | `CONTROLLERD_SIGNIN_ALERTS` | on when `CONTROLLERD_DISCORD_WEBHOOK_URL` is set | post sign-ins, lockouts, recovery codes used and two-factor changes to that webhook (boolean). See [Sign-in alerts](two-factor.md#sign-in-alerts) |
 | `CONTROLLERD_REQUIRE_TOTP` | `0` | refuse a sign-in by any user without two-factor sign-in, even with the right password. See [Two-factor sign-in](two-factor.md#two-factor-sign-in) |
 | `CONTROLLERD_CHECK_INTERVAL` | `3600` | seconds between checks; `0` turns them off |
+| `CONTROLLERD_SIGNAL_DEBOUNCE` | `10` | seconds a repo's first change signal waits before its targeted check, so a burst of pushes becomes one fetch; `0` = none. See [How checks are queued](how-it-works.md#how-checks-are-queued) |
 | `CONTROLLERD_PUBLIC_URL` | empty (`compose.yaml` falls back to the original deployment's URL) | the console's external root URL: the link in notices, and the default allowed host and origin. Set it |
 | `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
 | `CONTROLLERD_SESSION_MAX_AGE` | `604800` | a session's absolute lifetime in seconds, counted from its sign-in (60 to 400 days); use doesn't extend it. See [Sessions](security.md#sessions) |
@@ -64,7 +65,8 @@ Numbers are plain decimal within a range: `CONTROLLERD_CHECK_INTERVAL`
 `CONTROLLERD_SESSION_MAX_AGE` 60-34560000 (400 days),
 `CONTROLLERD_AI_MAX_PER_CHECK` 0-1000, `CONTROLLERD_AI_MAX_ITEMS` 1-25,
 `CONTROLLERD_AI_MAX_RELEASE_CHARS` 1000-20000, `CONTROLLERD_AI_MAX_INPUT`
-4000-200000, `CONTROLLERD_LOGIN_IPV6_PREFIX` 32-128. The host and origin checks are only
+4000-200000, `CONTROLLERD_LOGIN_IPV6_PREFIX` 32-128, `CONTROLLERD_SIGNAL_DEBOUNCE`
+0-3600. The host and origin checks are only
 needed by `serve`: the CLI's other commands run without them.
 
 ## Paths

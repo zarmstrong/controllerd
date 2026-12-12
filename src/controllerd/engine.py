@@ -526,27 +526,30 @@ def inspect_repo(
     return st, assume
 
 
-def check_all(
-    settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
-    on_fetch: Optional[Callable[[str], None]] = None, fetch_outcomes: Optional[dict] = None,
-) -> dict:
-    """Inspect every repo and return a JSON-able snapshot (also saved to the store).
+def signal_seen(row: Optional[dict], sha: Optional[str]) -> bool:
+    """Whether a change signal reporting sha as the tracked branch's head
+    is already known from a saved snapshot row (stage 1a): the row's
+    remote_head is sha and the row has no error (a failed fetch or other
+    error means its refs may be stale). A signal without a SHA, or a repo
+    with no row, is never known: it gets fetched."""
+    return bool(sha) and row is not None and row.get("remote_head") == sha and not row.get("error")
 
-    on_fetch: called with a repo's path right before its `git fetch` starts
-    (from the worker threads; see inspect_repo). fetch_outcomes: filled with
-    repo path -> (fetch_outcome, fetch_error) of each repo whose fetch ended
-    (RepoStatus), once every repo was inspected.
 
-    A cancelled check raises Cancelled and saves nothing.
-    """
+def inspect_all(
+    settings: Settings, repos: List[RepoInfo], store, fetch: bool = True, workers: int = 6,
+    cancel: Optional[CancelToken] = None, on_fetch: Optional[Callable[[str], None]] = None,
+    fetch_outcomes: Optional[dict] = None,
+) -> List[RepoStatus]:
+    """inspect_repo for each of repos (discovered just now), in parallel,
+    and their assumed build records saved: a full check's way (check_all)
+    and a targeted one's (Ops.check_repos, stage 1a). Statuses in repos'
+    order. on_fetch, fetch_outcomes: as check_all's.
+
+    Linked worktrees share remote-tracking refs: concurrent fetches into one
+    git dir fail each other's ref updates, so they take turns (one lock per
+    common git dir). A cancelled run raises Cancelled and saves nothing."""
     cancel = cancel or CancelToken()
-    cancel.check()
-    started = time.time()
-    services = docker.compose_services()  # one read for the repos and the images
-    repos, skipped = discover(docker, str(settings.repo_root), services, cancel=cancel)
     built = store.built()
-    # Linked worktrees share remote-tracking refs: concurrent fetches into
-    # one git dir fail each other's ref updates, so they take turns.
     fetch_locks: Dict[str, threading.Lock] = {}
     for r in repos:
         cancel.check()
@@ -577,6 +580,29 @@ def check_all(
     statuses = [st for st, _ in results]
     if fetch_outcomes is not None:
         fetch_outcomes.update((st.path, (st.fetch_outcome, st.fetch_error)) for st in statuses if st.fetch_outcome)
+    return statuses
+
+
+def check_all(
+    settings: Settings, docker: Docker, store, fetch: bool = True, workers: int = 6, cancel: Optional[CancelToken] = None,
+    on_fetch: Optional[Callable[[str], None]] = None, fetch_outcomes: Optional[dict] = None,
+) -> dict:
+    """Inspect every repo and return a JSON-able snapshot (also saved to the store).
+
+    on_fetch: called with a repo's path right before its `git fetch` starts
+    (from the worker threads; see inspect_repo). fetch_outcomes: filled with
+    repo path -> (fetch_outcome, fetch_error) of each repo whose fetch ended
+    (RepoStatus), once every repo was inspected.
+
+    A cancelled check raises Cancelled and saves nothing.
+    """
+    cancel = cancel or CancelToken()
+    cancel.check()
+    started = time.time()
+    services = docker.compose_services()  # one read for the repos and the images
+    repos, skipped = discover(docker, str(settings.repo_root), services, cancel=cancel)
+    statuses = inspect_all(settings, repos, store, fetch=fetch, workers=workers, cancel=cancel,
+                           on_fetch=on_fetch, fetch_outcomes=fetch_outcomes)
     statuses.sort(key=lambda s: (STATE_ORDER.index(s.state), s.name.lower()))
     image_rows, images_error = check_images(settings, docker, store, services, remote=fetch, cancel=cancel)
     cancel.check()

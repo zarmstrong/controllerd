@@ -465,16 +465,20 @@ def cmd_check(settings: Settings, store: Store, args) -> int:
         # Not matched (stage 3c): CheckBlocked, exit 1 (main), before any
         # repo is read; no AI summary or notice follows.
         snap = ops.check(fetch=True)
-    try:
-        # With CONTROLLERD_AI_AUTO_SUMMARIZE=1 (outside the run lock: no git
-        # or Compose), before the notice that shows them.
-        summary.auto_summarize(settings, store, snap, log)
-    except procs.Cancelled:
-        raise
-    except Exception as exc:  # noqa: BLE001 - the check's own outcome stands
-        log(f"AI summaries skipped: {type(exc).__name__}")
-    if args.notify:
-        notify.notify(settings, store, snap, log)
+        # The summaries and the notice stay under the run lock (issue #39,
+        # stage 1a): a console's targeted check that ran in between would
+        # announce its repos first and mark every older check's notice as
+        # stale, so this check's other news would wait for the next check.
+        try:
+            # With CONTROLLERD_AI_AUTO_SUMMARIZE=1, before the notice that
+            # shows them.
+            summary.auto_summarize(settings, store, snap, log)
+        except procs.Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the check's own outcome stands
+            log(f"AI summaries skipped: {type(exc).__name__}")
+        if args.notify:
+            notify.notify(settings, store, snap, log)
     return 0
 
 
