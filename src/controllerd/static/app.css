@@ -520,8 +520,12 @@ a.pill { color: var(--accent); }
 .set-origin { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12px; }
 .settings-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--border); }
 .settings-foot .alert { margin: 0; flex: 1 1 240px; }
+/* A footer holding only its (hidden) error line would be an empty bar; it shows
+   once settings.js reveals the error. */
+.settings-foot:has(> .alert[hidden]:only-child) { display: none; }
 @media (max-width: 700px) { .settings-shell { padding: 14px 14px 40px; } }
-#sessions { margin-top: 18px; }
+/* The same space between every panel on the page. */
+.settings-panel + .settings-panel { margin-top: 18px; }
 .sessions-wrap { overflow-x: auto; }
 .sessions-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .sessions-table th { text-align: left; font-size: 12px; font-weight: 560; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
