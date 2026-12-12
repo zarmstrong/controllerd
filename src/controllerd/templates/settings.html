@@ -140,7 +140,53 @@
       <button class="btn btn-primary" type="submit">{{ icon("check") }}<span>Save</span></button>
     </footer>
   </form>
+
+  {# Server-side sessions: everything here is escaped (the user agent and
+     address come from the client). #}
+  <section class="panel settings-panel" id="sessions" aria-labelledby="sessions-title">
+    <header class="panel-head">
+      <div>
+        <h2 id="sessions-title"><span class="h-icon">{{ icon("logout") }}</span>Sessions</h2>
+        <p class="muted">Where {{ user }} is signed in. A session ends after {{ session_idle }} without a page load or action,
+          and {{ session_max_age }} after its sign-in at the latest.</p>
+      </div>
+    </header>
+    <div class="settings-body">
+      {% if sessions is none %}
+      <p class="alert" role="alert">The session list couldn't be read.</p>
+      {% elif not sessions %}
+      <p class="muted">No sessions.</p>
+      {% else %}
+      <div class="sessions-wrap">
+        <table class="sessions-table">
+          <thead><tr><th scope="col">Signed in</th><th scope="col">Last active</th><th scope="col">Client</th><th scope="col">Browser</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody>
+          {% for sess in sessions %}
+            <tr{% if sess.current %} class="session-current"{% endif %}>
+              <td><span title="{{ sess.created|clocktime }}">{{ sess.created|clocktime }}</span></td>
+              <td><time data-ts="{{ sess.seen|int }}" title="{{ sess.seen|clocktime }}">{{ sess.seen|reltime }}</time></td>
+              <td><code>{{ sess.ip or "unknown" }}</code></td>
+              <td class="session-ua">{{ sess.ua or "unknown" }}</td>
+              <td class="session-actions">
+                {% if sess.current %}<span class="pill pill-info">This session</span>
+                {% else %}<button type="button" class="btn btn-ghost btn-sm session-revoke" data-key="{{ sess.key }}"
+                        data-confirm="Sign out the session signed in {{ sess.created|clocktime }} from {{ sess.ip or 'an unknown address' }}? It has to sign in again.">{{ icon("logout") }}<span>Sign out</span></button>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}
+    </div>
+    <footer class="settings-foot">
+      <p class="alert" id="sessions-error" role="alert" hidden></p>
+      <button type="button" class="btn btn-danger" id="revoke-all"
+              data-confirm="Sign out every session of {{ user }}, this one included? Each browser has to sign in again.">{{ icon("logout") }}<span>Sign out everywhere</span></button>
+    </footer>
+  </section>
 </main>
 <div class="toast" id="toast" role="status" hidden></div>
+{% include "_confirm.html" %}
 {% endblock %}
 {% block scripts %}<script src="/static/settings.js?v={{ asset_version }}" defer></script>{% endblock %}

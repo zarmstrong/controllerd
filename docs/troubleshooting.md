@@ -48,7 +48,7 @@ rule.
 | Sign-in "succeeds" but you land on the sign-in page again | The session cookie was dropped: `Secure` over plain HTTP | Use HTTPS, or `CONTROLLERD_COOKIE_SECURE=0` |
 | `503` with `Retry-After: 5` on sign-in only | `CONTROLLERD_TRUSTED_PROXIES` names a `compose:` selector that can't be verified now: the proxy isn't running, runs twice, or doesn't share the named network with the console | Check `docker ps` for the proxy and the network name in `docker network ls` |
 | `400` on sign-in through the proxy | The trusted proxy sent no `X-Real-IP`, several, or a list | Make the proxy *replace* the header (HAProxy `set-header`, nginx `proxy_set_header`) |
-| `429 Too many attempts` | 5 failed sign-ins from your address, or 10 for that username, in 15 minutes | Wait (the page says how long), or restart the console, which clears the counters |
+| `429 Too many attempts` | 5 failed sign-ins from your address, or 10 for that username, in 15 minutes | Wait (the page says how long), or clear them: `controllerd unlock --username NAME` (or `--client ADDRESS`, `--all`). Restarting doesn't: the counts are saved |
 | Everyone is locked out after a few typos | The proxy isn't trusted, so every client counts as the proxy's address | Set `CONTROLLERD_TRUSTED_PROXIES` ([Proxy trust](security.md#proxy-trust-and-client-addresses)) |
 | Job logs never appear, or only when the job ends | The proxy buffers the live log stream | nginx `proxy_buffering off`, Caddy `flush_interval -1` |
 

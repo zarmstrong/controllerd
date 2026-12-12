@@ -97,6 +97,20 @@ def _app(tmp_path, **kw):
     return create_app(data_settings(tmp_path, **kw), start_scheduler=False)
 
 
+def seed_session(tmp_path, session, created=None):
+    """The server-side record of the frozen cookie's session (sessions.json),
+    signed in now (or at `created`), made through the console's own API:
+    the cookie is only accepted while its record exists."""
+    from controllerd import sessions
+
+    store = Store(tmp_path / "data")
+    with mock.patch("controllerd.sessions.new_id", return_value=session["sid"]):
+        sid = sessions.Sessions(store, clock=(lambda: created) if created is not None else None).create(
+            session["username"], session["fingerprint"], "127.0.0.1", "frozen")
+    assert sid == session["payload"]["sid"]
+    return sessions.key_of(sid)
+
+
 @contextlib.contextmanager
 def signer_clock(ts):
     with mock.patch("itsdangerous.timed.TimestampSigner.get_timestamp", return_value=ts):
@@ -116,16 +130,19 @@ def test_frozen_cookie_is_accepted(tmp_path):
 
     session = load("session.json")
     app = _app(tmp_path)
+    seed_session(tmp_path, session)
     with TestClient(app, base_url="https://testserver") as client:
         client.cookies.set(session["cookie_name"], session["cookie"])
         with signer_clock(session["timestamp"] + 60):
             page = client.get("/", follow_redirects=False)
-        check("frozen session cookie signs in (key, signer, payload keys u/fp/csrf/t)", page.status_code, 200)
+        check("frozen session cookie signs in (key, signer, payload keys u/fp/csrf/t/sid)", page.status_code, 200)
         with signer_clock(session["timestamp"] + session["default_max_age"] + 10):
             expired = client.get("/", follow_redirects=False)
         check("session cookie lapses after max-age", expired.status_code, 303)
     tampered = session["cookie"][:-2] + ("AA" if not session["cookie"].endswith("AA") else "BB")
-    with TestClient(_app(tmp_path / "2"), base_url="https://testserver") as client:
+    tampered_app = _app(tmp_path / "2")
+    seed_session(tmp_path / "2", session)
+    with TestClient(tampered_app, base_url="https://testserver") as client:
         client.cookies.set(session["cookie_name"], tampered)
         with signer_clock(session["timestamp"] + 60):
             check("a tampered cookie is refused", client.get("/", follow_redirects=False).status_code, 303)
@@ -136,6 +153,7 @@ def test_frozen_cookie_rejected_after_password_change(tmp_path):
 
     session = load("session.json")
     app = _app(tmp_path)
+    seed_session(tmp_path, session)
     auth.Users(Store(tmp_path / "data")).set_password(session["username"], "another password, long enough")
     with TestClient(app, base_url="https://testserver") as client:
         client.cookies.set(session["cookie_name"], session["cookie"])
@@ -160,18 +178,54 @@ def test_same_payload_same_cookie_serialization(tmp_path):
 
 
 def test_login_issues_the_frozen_cookie(tmp_path):
-    """The application's own writer: a real console login (clock and random
-    CSRF token frozen) issues exactly the committed cookie, which the old
-    reader (an independent stdlib TimestampSigner) verifies to the committed
-    payload and timestamp."""
+    """The application's own writer: a real console login (clock, random
+    CSRF token and session id frozen) issues exactly the committed cookie,
+    which the old reader (an independent stdlib TimestampSigner) verifies to
+    the committed payload and timestamp. The payload keeps the keys the
+    previous image reads (u, fp, csrf, t) exactly as they were, and adds sid,
+    which the previous image ignores."""
+    from controllerd import sessions
+
     from .make_fixtures import login_cookie, verify_session
 
     session = load("session.json")
     cookie = login_cookie(_app(tmp_path), session["username"], session["password"])
     check("session cookie issued by a console login (payload fields, serialization, signature)",
           cookie, session["cookie"])
-    check("login cookie as the old reader decodes it (payload u/fp/csrf/t, timestamp)",
+    check("login cookie as the old reader decodes it (payload u/fp/csrf/t/sid, timestamp)",
           verify_session(session["session_key"], cookie), (session["payload"], session["timestamp"]))
+    payload = session["payload"]
+    check("the previous image's keys, unchanged", {k: payload[k] for k in ("u", "fp", "csrf", "t")},
+          {"u": session["username"], "fp": session["fingerprint"], "csrf": "frozen-csrf-token",
+           "t": session["timestamp"]})
+    check("the session id the cookie carries", payload["sid"], session["sid"])
+    # The login wrote the session's record: only the hash of the id, never the id.
+    raw = (tmp_path / "data" / sessions.FILE).read_text()
+    check_true("sessions.json holds the id's hash, not the id",
+               sessions.key_of(session["sid"]) in raw and session["sid"] not in raw, raw)
+
+
+def test_cookie_without_a_session_id_is_signed_out(tmp_path):
+    """Every cookie from before server-side sessions (u/fp/csrf/t, no sid)
+    is signed out by this console, though its signature and fingerprint
+    are still good (one sign-in after the deploy); the previous image's
+    reader still accepts it (rollback)."""
+    from fastapi.testclient import TestClient
+
+    from .make_fixtures import sign_session, verify_session
+
+    session = load("session.json")
+    old_payload = {k: v for k, v in session["payload"].items() if k != "sid"}
+    old_cookie = sign_session(session["session_key"], old_payload, session["timestamp"])
+    check("the old reader accepts a cookie without sid", verify_session(session["session_key"], old_cookie),
+          (old_payload, session["timestamp"]))
+    app = _app(tmp_path)
+    seed_session(tmp_path, session)  # a live record exists, but this cookie names none
+    with TestClient(app, base_url="https://testserver") as client:
+        client.cookies.set(session["cookie_name"], old_cookie)
+        with signer_clock(session["timestamp"] + 60):
+            r = client.get("/", follow_redirects=False)
+        check("a cookie without sid is signed out", (r.status_code, r.headers.get("location")), (303, "/login"))
 
 
 def test_stdlib_session_verifier():
@@ -387,6 +441,7 @@ def test_frozen_snapshots_render_in_console(tmp_path, name):
 
     session = load("session.json")
     app = _app(tmp_path)
+    seed_session(tmp_path, session)
     Store(tmp_path / "data").save_snapshot(load(name))
     with TestClient(app, base_url="https://testserver") as client:
         client.cookies.set(session["cookie_name"], session["cookie"])

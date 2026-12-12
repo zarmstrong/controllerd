@@ -43,6 +43,7 @@ PASSWORD = "frozen password, 0123456789"
 WRONG_PASSWORD = "frozen password, 0123456780"
 SESSION_KEY = "frozen-session-key-" + "x" * 45
 CSRF = "frozen-csrf-token"
+SID = "frozen-session-id"  # the server-side session id a login puts in the cookie (sessions.py)
 
 
 # -- itsdangerous' TimestampSigner as starlette uses it, in plain stdlib -------------
@@ -83,8 +84,10 @@ def frozen_time():
 
 @contextlib.contextmanager
 def frozen_login():
-    """The clock and the random tokens a console login uses, frozen."""
-    with frozen_time(), mock.patch("secrets.token_urlsafe", return_value=CSRF):
+    """The clock and the random tokens a console login uses, frozen: the
+    CSRF token and the session id (sessions.new_id)."""
+    with frozen_time(), mock.patch("secrets.token_urlsafe", return_value=CSRF), \
+            mock.patch("controllerd.sessions.new_id", return_value=SID):
         yield
 
 
@@ -116,13 +119,21 @@ def login_settings(data_dir: Path):
                     allowed_hosts=["controllerd.example", "testserver"])  # TestClient's Host
 
 
-def users_and_session(out: Path, tmp: Path) -> None:
+def users_and_session(out: Path, tmp: Path, users_json: "Path | None" = None) -> None:
+    """users.json (a new random salt), or the given one kept as it is (so
+    session.json can be regenerated against the committed users.json), and
+    the session cookie a login issues with it."""
     from controllerd import auth
     from controllerd.store import Store
     from controllerd.web import create_app
 
     store = Store(tmp / "users-data")
-    auth.Users(store).set_password("owner", PASSWORD)
+    if users_json is None:
+        auth.Users(store).set_password("owner", PASSWORD)
+    else:
+        store.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(users_json, store.dir / "users.json")
+        os.chmod(store.dir / "users.json", 0o600)
     (out / "users.json").write_bytes((store.dir / "users.json").read_bytes())
     (store.dir / "session.key").write_text(SESSION_KEY + "\n")
     encoded = json.loads((store.dir / "users.json").read_text())["users"]["owner"]
@@ -134,7 +145,7 @@ def users_and_session(out: Path, tmp: Path) -> None:
         raise RuntimeError("the login cookie doesn't round-trip through the stdlib signer")
     session = {
         "username": "owner", "password": PASSWORD, "wrong_password": WRONG_PASSWORD, "fingerprint": fingerprint,
-        "session_key": SESSION_KEY, "timestamp": layout.FROZEN_TIME, "payload": payload,
+        "session_key": SESSION_KEY, "timestamp": layout.FROZEN_TIME, "payload": payload, "sid": SID,
         "cookie": cookie,
         "cookie_name": "controllerd_session", "cookie_path": "/", "samesite": "strict", "httponly": True,
         "default_max_age": 7 * 24 * 3600, "default_secure": True,
@@ -293,11 +304,11 @@ def cli(out: Path) -> None:
     (out / "cli.json").write_text(json.dumps(cli_contract(), indent=2, sort_keys=True) + "\n")
 
 
-def generate(out: Path) -> None:
+def generate(out: Path, users_json: "Path | None" = None) -> None:
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
-        users_and_session(out, tmp)
+        users_and_session(out, tmp, users_json)
         state(out, tmp)
         compose(out)
         fingerprints(out, tmp)
@@ -309,25 +320,42 @@ def generate(out: Path) -> None:
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--rewrite", action="store_true", help="overwrite tests/compat/fixtures (a reviewed format change)")
+    p.add_argument("--only", action="append", metavar="NAME", default=[],
+                   help="consider only this fixture (repeatable); unless users.json is one of them, the committed "
+                        "users.json is kept and session.json is made against it")
     args = p.parse_args(argv)
+    if args.only and "users.json" in args.only and "session.json" not in args.only:
+        # A new users.json has a new random salt: the committed session.json
+        # (its fingerprint and cookie) must be made against it in the same run.
+        print("make_fixtures: --only users.json needs --only session.json too (it is made against users.json)",
+              file=sys.stderr)
+        return 2
     if "PYTEST_CURRENT_TEST" in os.environ:
         print("make_fixtures: not under pytest", file=sys.stderr)
         return 3
+    committed_users = layout.FIXTURES / "users.json"
+    keep_users = bool(args.only) and "users.json" not in args.only and committed_users.exists()
     with tempfile.TemporaryDirectory() as t:
         new = Path(t) / "fixtures"
         with contextlib.redirect_stdout(io.StringIO()):
-            generate(new)
-        changed = sorted(
-            f.name for f in new.iterdir()
+            generate(new, committed_users if keep_users else None)
+        unknown = sorted(set(args.only) - {f.name for f in new.iterdir()})
+        if unknown:
+            print("make_fixtures: no such fixture: " + ", ".join(unknown), file=sys.stderr)
+            return 2
+        chosen = [f for f in sorted(new.iterdir()) if not args.only or f.name in args.only]
+        changed = [
+            f.name for f in chosen
             if not (layout.FIXTURES / f.name).exists() or (layout.FIXTURES / f.name).read_bytes() != f.read_bytes()
-        )
+        ]
         print("differs from the committed fixtures: " + (", ".join(changed) or "nothing"))
-        print("(users.json and session.json differ on every run: a new random salt)")
+        if not keep_users:
+            print("(users.json and session.json differ on every run: a new random salt)")
         if args.rewrite:
             layout.FIXTURES.mkdir(exist_ok=True)
-            for f in new.iterdir():
+            for f in chosen:
                 shutil.copyfile(f, layout.FIXTURES / f.name)
-            print(f"rewrote {layout.FIXTURES}")
+            print(f"rewrote {', '.join(f.name for f in chosen)} in {layout.FIXTURES}")
     return 0
 
 

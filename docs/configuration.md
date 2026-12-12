@@ -19,7 +19,8 @@ Settings page, which overrides `.env` and needs no restart.
 | `CONTROLLERD_CHECK_INTERVAL` | `3600` | seconds between checks; `0` turns them off |
 | `CONTROLLERD_PUBLIC_URL` | empty (`compose.yaml` falls back to the original deployment's URL) | the console's external root URL: the link in notices, and the default allowed host and origin. Set it |
 | `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
-| `CONTROLLERD_SESSION_MAX_AGE` | `604800` | session lifetime in seconds |
+| `CONTROLLERD_SESSION_MAX_AGE` | `604800` | a session's absolute lifetime in seconds, counted from its sign-in (60 to 400 days); use doesn't extend it. See [Sessions](security.md#sessions) |
+| `CONTROLLERD_SESSION_IDLE_TIMEOUT` | `43200` | seconds without a page load or action after which a session is signed out (300 to 400 days); longer than `CONTROLLERD_SESSION_MAX_AGE` is effectively that. See [Sessions](security.md#sessions) |
 | `CONTROLLERD_CHECK_IMAGES` | `1` | also check services that run registry images |
 | `CONTROLLERD_GITHUB_TOKEN` | empty | GitHub token for image changelogs (raises the 60/hour API limit) |
 | `CONTROLLERD_AI_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API) or `anthropic`; see [AI summaries](ai-summaries.md) |
@@ -35,7 +36,8 @@ Settings page, which overrides `.env` and needs no restart.
 | `CONTROLLERD_ALLOWED_HOSTS` | the public URL's host | JSON array of `host[:port]` names the console answers, e.g. `'["controllerd.example", "controllerd.localhost:8080"]'` (single-quoted in `.env`): DNS names, IPv4 or `[IPv6]` literals, no scheme, path or wildcard; case and a trailing dot don't matter; `[]` refuses everything (`serve` won't start). See [Browser boundaries](security.md#browser-boundaries) |
 | `CONTROLLERD_ALLOWED_ORIGINS` | the public URL's origin | JSON array of `http(s)://host[:port]` origins (no path) state-changing requests may come from; must include the public URL's origin when both are set |
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
-| `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`; `[]` trusts nobody. See [Proxy trust and client addresses](security.md#proxy-trust-and-client-addresses) |
+| `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:mystack/proxy@mystack_default"]'`; `[]` trusts nobody. See [Proxy trust and client addresses](security.md#proxy-trust-and-client-addresses) |
+| `CONTROLLERD_HSTS_MAX_AGE` | `31536000` for an `https` public URL, else `0` | when above `0`, every response (refusals, `/healthz` and the cold outage's answers too) carries `Strict-Transport-Security: max-age=N`, without `includeSubDomains` or `preload`; `0` sends none (0 to 63072000) |
 | `CONTROLLERD_LOGIN_IPV6_PREFIX` | `64` | the network (`/32` to `/128`) an IPv6 client's sign-in attempts count against; `128` = each address on its own. See [Sign-in limits](security.md#sign-in-limits) |
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
@@ -84,7 +86,9 @@ be the same on the host and in the container.
 | File | Holds |
 |---|---|
 | `users.json` | console users and their scrypt password hashes |
-| `session.key` | the key session cookies are signed with (delete it to sign everyone out) |
+| `session.key` | the key session cookies are signed with |
+| `sessions.json` | server-side session records (only a hash of each session id); `controllerd sign-out` deletes them ([Sessions](security.md#sessions)) |
+| `login_limits.json` | saved sign-in counts and waiting `controllerd unlock` requests ([Sign-in limits](security.md#sign-in-limits)) |
 | `state.json` | build records: per service, the commit, image and inputs it was built from |
 | `snapshot.json` | the last check's results, which the dashboard shows |
 | `jobs.json`, `logs/` | recent jobs and their logs (`logs/self-update-*.log` for the console's own rebuilds) |

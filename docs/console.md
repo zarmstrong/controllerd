@@ -12,9 +12,11 @@ summaries. Every action it offers is also a [CLI](cli.md) command.
   running, linked to its release notes. After a `git pull` it changes only
   once the console has been rebuilt.
 - **Settings** opens the [Settings page](#the-settings-page).
-- **Sign out** ends this browser's session. Sessions last a week
-  (`CONTROLLERD_SESSION_MAX_AGE`); changing a user's password ends all of
-  theirs.
+- **Sign out** ends this browser's session, on the server too. A session
+  ends after 12 hours without a page load or action, and a week after its
+  sign-in at the latest (`CONTROLLERD_SESSION_IDLE_TIMEOUT`,
+  `CONTROLLERD_SESSION_MAX_AGE`); changing a user's password ends all of
+  theirs ([Sessions](security.md#sessions)).
 
 ## The target banner
 
@@ -152,6 +154,10 @@ the host's CLI. Each field says where its current value comes from.
   never what it is. Pointing the form at another server needs the key entered
   again, so a key never goes to a server it wasn't entered for.
 - **Use .env value** (on a field saved here) goes back to `.env`.
+
+**Sessions** on the same page lists your signed-in sessions (when each
+signed in and was last active, client address, browser, which one is this
+one). Sign out any other one there, or **Sign out everywhere**.
 
 Everything else (URLs, Compose target, proxies, intervals) is set in `.env`
 ([Configuration](configuration.md)).

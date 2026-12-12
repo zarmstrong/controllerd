@@ -8,6 +8,19 @@ console's top bar links to them, and `CHANGELOG.md` lists them all.
 controllerd is below 1.0, so a minor release (0.5 → 0.6) can carry breaking
 changes. They're listed here with what to do before upgrading.
 
+## After 0.7.0: server-side sessions
+
+Sessions are now recorded on the server (`sessions.json`), so cookies from
+before have no session id: everyone signs in once after the upgrade. A
+session also ends after 12 hours without a page load or action
+(`CONTROLLERD_SESSION_IDLE_TIMEOUT`). Sign-in counts are saved
+(`login_limits.json`), so a restart no longer clears them: use
+`controllerd unlock`. With an `https` public URL every response now carries
+`Strict-Transport-Security` for a year (`CONTROLLERD_HSTS_MAX_AGE=0` turns it
+off). After a rollback, sessions you signed out work again until their
+cookies expire; change the password to be sure
+([Sessions](security.md#sessions)).
+
 ## 0.7.0: adopt the Compose target
 
 Checks and actions now compare the Compose setup they'd act on (daemon,
@@ -48,8 +61,8 @@ address their sign-in attempts counted against. Now it is read only from
 `CONTROLLERD_TRUSTED_PROXIES`, which defaults to `[]`. Until it is set,
 every sign-in through the proxy counts against the proxy's own address:
 all users share one bucket, and five failed attempts by anyone lock everyone
-out for 15 minutes. **Set it before deploying** (for the owner's stack:
-`CONTROLLERD_TRUSTED_PROXIES='["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`),
+out for 15 minutes. **Set it before deploying** (for a proxy service `proxy` in project `mystack`:
+`CONTROLLERD_TRUSTED_PROXIES='["compose:mystack/proxy@mystack_default"]'`),
 and make sure the proxy replaces `X-Real-IP` rather than appending to it
 (see [Proxy trust and client addresses](security.md#proxy-trust-and-client-addresses)).
 

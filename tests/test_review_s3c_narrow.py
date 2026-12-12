@@ -242,6 +242,7 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
     if saved:
         c.undo_after_a_saved_check()
     snap_before = Store(c.data).snapshot()
+    sessions_before = Store(c.data).read("sessions.json", {})
     before = listing(c.data)
     spy = Spy(monkeypatch)
     if how == "manual":
@@ -265,8 +266,19 @@ def test_console_checks_are_blocked(how, saved, console_app, monkeypatch):
     assert f"Failed: check blocked: {reason}" in log and "Traceback" not in log
     assert spy.gits == [] and spy.calls == []
     assert c.docker.builds == [] and c.docker.no_cache_builds == [] and c.docker.detached == []
-    # Only the job record and its log were written.
-    assert _changed(before, listing(c.data)) == {".", "jobs.json", "logs", f"logs/job-{job_id}.log"}
+    # Only the job record and its log were written; and (PR #43: server-side
+    # sessions) a console action records its session's last activity, so
+    # sessions.json may change in "seen" only, when the action landed in a
+    # later second than the sign-in.
+    changed = _changed(before, listing(c.data))
+    if "sessions.json" in changed:
+        assert how == "manual"
+        after_sessions = Store(c.data).read("sessions.json", {})
+        strip = lambda doc: {k: {f: v for f, v in r.items() if f != "seen"}  # noqa: E731
+                             for k, r in doc.get("sessions", {}).items()}
+        assert strip(after_sessions) == strip(sessions_before)
+        changed.discard("sessions.json")
+    assert changed == {".", "jobs.json", "logs", f"logs/job-{job_id}.log"}
     assert Store(c.data).snapshot() == snap_before
     # The dashboard: the banner (the latest verdict), and the last saved
     # check, or no rows.

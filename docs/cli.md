@@ -18,9 +18,22 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
 /opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
 /opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
+/opt/controllerd/bin/controllerd set-password --username alice  # create a user or change a password
+/opt/controllerd/bin/controllerd sign-out --username alice      # end alice's console sessions (or --all)
+/opt/controllerd/bin/controllerd unlock --username alice        # clear sign-in limits (or --client ADDRESS, --all)
 /opt/controllerd/bin/controllerd adopt --show       # the Compose target, its binding, a digest
 /opt/controllerd/bin/controllerd adopt --confirm <digest>  # adopt exactly what --show printed
 ```
+
+`sign-out` deletes the server-side session records ([Sessions](security.md#sessions)) of one
+user, or of everyone with `--all`, and prints how many it deleted; those
+browsers have to sign in again at their next request. `unlock` clears the
+sign-in limits ([Sign-in limits](security.md#sign-in-limits)) of one username (any case), one
+client (an IP address; an IPv6 address clears its
+`CONTROLLERD_LOGIN_IPV6_PREFIX` network, the way the limits count it), or
+all of them with `--all`. It records the request in `login_limits.json`: a
+running console applies it within about 5 seconds, a stopped one when it
+next starts. Neither command needs the console to be running.
 
 Every check and action (`status`, `check`, `update`, `build`, `switch`,
 `pull`) first compares the Compose target with the one adopted for the data
@@ -47,6 +60,8 @@ Inside the container the same commands are available as
 | `pull <image or service> [--yes] [--changelog]` | Pull a registry image and recreate the services that run it, after showing its changelog and asking (in a terminal, unless `--yes`). `--changelog` only prints the changelog from the last check. The console's own image is never pulled this way. |
 | `check [--notify]` | Fetch, check and save a snapshot for the console; `--notify` posts to Discord as the scheduled check does. |
 | `adopt --show` / `adopt --confirm DIGEST` | Review the Compose target controllerd would act on, then approve exactly that ([Target binding](target-binding.md)). `--undo` with either puts back the previous binding. `--show` writes nothing. |
+| `sign-out --username NAME` / `--all` | End a user's (or everyone's) console sessions. |
+| `unlock --username NAME` / `--client ADDRESS` / `--all` | Clear sign-in limits; a running console applies it within about 5 seconds. Exits 1 when 100 different requests are already waiting. |
 | `set-password [--username NAME]` | Create a console user or change its password (asked twice, never on the command line). |
 | `serve [--host H] [--port P]` | Run the console (the image runs `serve --host 0.0.0.0 --port 8080`). |
 | `--version` | Print the version. |

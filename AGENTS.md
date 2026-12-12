@@ -72,7 +72,11 @@ settings are documented in `docs/` (see "Documentation" below).
   `CONTROLLERD_TRUSTED_PROXIES`, compose selectors resolved per decision in
   one bounded Docker batch), `jobs.py`, `auth.py` (users and the sign-in
   limits; stdlib only, imported by the bare CLI for set-password, so no
-  threads or asyncio at import), `hashgate.py` (bounded password hashing:
+  threads or asyncio at import; also `login_limits.json`, the saved
+  sign-in counts and `unlock` requests), `sessions.py` (server-side session
+  records in `sessions.json`: only the id's SHA-256 is stored; stdlib only,
+  imported by the bare CLI for sign-out and set-password, so no threads or
+  asyncio), `hashgate.py` (bounded password hashing:
   2 dedicated hash threads, 8 FIFO waiters holding no thread, 5 s; serve
   only), `templates/`, `static/`: console
 - `src/controllerd/identity.py`: verified self identity (the console's own

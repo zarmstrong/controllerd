@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import threading
 import time
@@ -114,7 +115,9 @@ class Users:
 # -- sign-in limits ------------------------------------------------------------------
 #
 # Attempts are counted per client key and per username key, in a sliding
-# window, in memory (a restart resets them; they hold per console process).
+# window, in memory per console process; the exact tables are saved to
+# login_limits.json and read back at startup (save_limits/load_limits
+# below), so a restart doesn't reset them. Fallback buckets aren't saved.
 # Each kind has an exact table bounded at MAX_KEYS live keys; only expired
 # entries are ever removed from it. A new identity that finds its exact
 # table still full after pruning is counted in a fallback bucket instead
@@ -338,10 +341,17 @@ class LoginLimiter:
                  user_limit: int = USER_LIMIT, window: float = WINDOW, max_keys: int = MAX_KEYS,
                  fallback_slots: int = FALLBACK_SLOTS, clock: Callable[[], float] = time.monotonic) -> None:
         self.ipv6_prefix = ipv6_prefix
+        self.window = window
         self._lock = threading.Lock()
         self._clock = clock
         self.clients = RateLimiter(client_limit, window, max_keys, fallback_slots, lock=self._lock, clock=clock)
         self.users = RateLimiter(user_limit, window, max_keys, fallback_slots, lock=self._lock, clock=clock)
+        # Persistence (login_limits.json): a change counter bumped under the
+        # lock whenever the tables change, the last one saved, and the unlock
+        # requests already applied (by identity, bounded).
+        self._changes = 0
+        self._saved = 0
+        self._applied: "OrderedDict[tuple, None]" = OrderedDict()
 
     def client(self, address: str) -> Identity:
         return client_identity(address, self.ipv6_prefix)
@@ -368,6 +378,7 @@ class LoginLimiter:
             self.clients._record(c, now)
             if u is not None:
                 self.users._record(u, now)
+            self._changes += 1
             return 0, Reservation(c, u, now)
 
     def succeeded(self, res: Reservation) -> None:
@@ -379,6 +390,7 @@ class LoginLimiter:
             self.clients._clear(res.client, res.at)
             if res.user is not None:
                 self.users._clear(res.user, res.at)
+            self._changes += 1
 
     def refund(self, res: Reservation) -> None:
         """Give back exactly the attempts this reservation recorded (its
@@ -390,3 +402,264 @@ class LoginLimiter:
             self.clients._refund(res.client, res.at)
             if res.user is not None:
                 self.users._refund(res.user, res.at)
+            self._changes += 1
+
+    # -- persistence (login_limits.json; see save_limits/load_limits) -------------
+    def dirty(self) -> bool:
+        with self._lock:
+            return self._changes != self._saved
+
+    def mark_saved(self, generation: int) -> None:
+        with self._lock:
+            self._saved = max(self._saved, generation)
+
+    def export(self, wall_now: float) -> Tuple[int, dict]:
+        """(change generation, {"clients": {key: [wall times]}, "users": ...}):
+        the exact tables' live attempts, as wall-clock times. Taken under the
+        lock; nothing is written here."""
+        now = self._clock()
+        with self._lock:
+            tables = {}
+            for name, limiter in (("clients", self.clients), ("users", self.users)):
+                out = {}
+                for key, q in limiter._hits.items():
+                    times = [round(wall_now - (now - t), 3) for t in q if now - t <= limiter.window]
+                    if times:
+                        out[key] = times
+                tables[name] = out
+            return self._changes, tables
+
+    def restore(self, tables: dict, wall_now: float) -> int:
+        """Lay saved attempts (wall-clock times, as export() gives them) into
+        the exact tables, converted to this limiter's clock. Times outside
+        the window are dropped; a time in the future (a clock set back since
+        the save) counts as now, so it is kept, not lost. At most the newest
+        max_keys keys per table (by their latest attempt) and the newest
+        `limit` attempts per key are kept. Returns the keys restored."""
+        now = self._clock()
+        restored = 0
+        with self._lock:
+            for name, limiter in (("clients", self.clients), ("users", self.users)):
+                entries = []
+                for key, times in (tables.get(name) or {}).items():
+                    live = sorted(now - (wall_now - min(t, wall_now)) for t in times
+                                  if wall_now - min(t, wall_now) <= limiter.window)
+                    if live:
+                        old = limiter._hits.get(key)
+                        if old:
+                            live = sorted([*old, *live])
+                        entries.append((live[-1], key, live[-limiter.limit:]))
+                entries.sort()
+                for _latest, key, live in entries[-limiter.max_keys:]:
+                    limiter._hits.pop(key, None)
+                    limiter._hits[key] = deque(live)
+                    restored += 1
+                # A table already holding keys (restore after start) stays
+                # bounded: its oldest entries go first.
+                while len(limiter._hits) > limiter.max_keys:
+                    limiter._hits.popitem(last=False)
+        return restored
+
+    def apply_unlocks(self, entries) -> int:
+        """Apply unlock requests (controllerd unlock) not applied before:
+        "user"/"client" forget that exact key's attempts, "all" forgets every
+        attempt, fallback buckets included. Returns how many were new.
+
+        entries is every request waiting in the file (both callers pass the
+        whole list). What this console applied is remembered exactly while
+        the request still waits there (a failed save leaves it), and
+        forgotten once it is gone: ids are random, so a request that left
+        the file never comes back. That bounds the memory by the file's own
+        cap (UNLOCKS_MAX) without ever forgetting a request still waiting,
+        which would apply it again over newer attempts."""
+        applied = 0
+        idents = [(e["kind"], e["key"], e["at"], e.get("id", "")) for e in entries]
+        with self._lock:
+            waiting = set(idents)
+            for ident in [i for i in self._applied if i not in waiting]:
+                del self._applied[ident]
+            for entry, ident in zip(entries, idents):
+                if ident in self._applied:
+                    continue
+                self._applied[ident] = None
+                applied += 1
+                if entry["kind"] == "all":
+                    for limiter in (self.clients, self.users):
+                        limiter._hits.clear()
+                        limiter._fallback.clear()
+                elif entry["kind"] == "user":
+                    self.users._hits.pop(entry["key"], None)
+                else:
+                    self.clients._hits.pop(entry["key"], None)
+            if applied:
+                self._changes += 1
+        return applied
+
+
+# -- login_limits.json --------------------------------------------------------------
+#
+# {"version": 1, "saved": unix time, "clients": {key: [unix times]},
+#  "users": {key: [unix times]}, "cleared": [{"kind", "key", "at", "id"}]}
+#
+# The exact tables only: fallback buckets are addressed by a per-process
+# random key, so they mean nothing to the next process and aren't saved.
+# "cleared" holds unlock requests (controllerd unlock) the console hasn't
+# applied yet; it applies them (startup, then its saver every SAVE_EVERY
+# seconds) and drops them from the file.
+
+LIMITS_FILE = "login_limits.json"
+SAVE_EVERY = 5.0  # seconds between the saver's looks at the limits
+UNLOCKS_MAX = 100  # unlock requests kept waiting in the file
+_KEY_MAX = 256  # characters of a saved key (longer ones are skipped)
+_TIMES_MAX = 64  # attempts read per saved key
+UNLOCK_KINDS = ("user", "client", "all")
+
+
+# The latest unix time login_limits.json may carry (year 2242). Checked
+# before math.isfinite, which raises OverflowError on a huge int.
+MAX_TIME = 2 ** 33
+
+
+def _number(value) -> bool:
+    """A time as saved: a finite int or float in 0..MAX_TIME (a bool or a
+    huge int is malformed, never an exception)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return 0 <= value <= MAX_TIME
+
+
+def saved_tables(doc) -> dict:
+    """The well-formed tables of a login_limits.json document (any value):
+    {"clients": {key: [times]}, "users": {...}}; malformed parts skipped."""
+    out = {"clients": {}, "users": {}}
+    if not isinstance(doc, dict):
+        return out
+    for name in out:
+        table = doc.get(name)
+        if not isinstance(table, dict):
+            continue
+        for key, times in table.items():
+            if not isinstance(key, str) or not key or len(key) > _KEY_MAX or not isinstance(times, list):
+                continue
+            good = [float(t) for t in times[-_TIMES_MAX:] if _number(t)]
+            if good:
+                out[name][key] = good
+    return out
+
+
+def saved_unlocks(doc) -> list:
+    """The well-formed unlock requests of a login_limits.json document."""
+    raw = doc.get("cleared") if isinstance(doc, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        kind, key, at, ident = entry.get("kind"), entry.get("key", ""), entry.get("at"), entry.get("id", "")
+        if kind not in UNLOCK_KINDS or not isinstance(key, str) or len(key) > _KEY_MAX or not _number(at):
+            continue
+        if kind != "all" and not key:
+            continue
+        out.append({"kind": kind, "key": key if kind != "all" else "", "at": float(at),
+                    "id": ident if isinstance(ident, str) else ""})
+    return out
+
+
+def load_limits(limiter: LoginLimiter, doc, wall_now: float) -> Tuple[int, int]:
+    """Startup: the saved attempts and the pending unlock requests of doc
+    (store.read's answer) into limiter. Returns (keys restored, unlocks
+    applied). Applied unlocks leave the limiter dirty, so the saver's first
+    look drops them from the file."""
+    restored = limiter.restore(saved_tables(doc), wall_now)
+    unlocks = limiter.apply_unlocks(saved_unlocks(doc))
+    return restored, unlocks
+
+
+def save_limits(store: Store, limiter: LoginLimiter, wall: Callable[[], float] = time.time) -> bool:
+    """One look by the saver (its thread, never the event loop): when the
+    limiter changed or unlock requests wait in the file, a locked
+    read-modify-write of login_limits.json applies the waiting requests,
+    drops them, and writes the limiter's tables (exported under its lock,
+    written outside it). Returns whether it wrote. Raises what the Store
+    raises (the caller logs it and tries again next time)."""
+    if not limiter.dirty() and not saved_unlocks(store.read(LIMITS_FILE, None)):
+        return False
+    generation = []
+
+    def fn(doc):
+        limiter.apply_unlocks(saved_unlocks(doc))
+        now = wall()
+        gen, tables = limiter.export(now)
+        generation.append(gen)
+        return {"version": 1, "saved": round(now, 3), "clients": tables["clients"], "users": tables["users"],
+                "cleared": []}
+
+    store.update(LIMITS_FILE, {}, fn)
+    limiter.mark_saved(generation[0])
+    return True
+
+
+def unlock_key(kind: str, value: str, ipv6_prefix: int = IPV6_PREFIX) -> str:
+    """The limiter key an unlock request names, normalized as the limiter
+    keys attempts: a username lowercased, an IPv4 address (IPv4-mapped IPv6
+    included) as itself, an IPv6 address as its /ipv6_prefix network.
+    ValueError for anything else."""
+    if kind == "all":
+        return ""
+    if kind == "user":
+        ident = user_identity(value)
+        if ident is None or not value:
+            raise ValueError(f"a username has 1-{MAX_USERNAME} characters")
+        return ident.key
+    if kind == "client":
+        if canonical_ip(value.strip()) is None:
+            raise ValueError("not an IP address")
+        return client_identity(value.strip(), ipv6_prefix).key
+    raise ValueError(f"unknown kind {kind!r}")
+
+
+class UnlockQueueFull(Exception):
+    """UNLOCKS_MAX unlock requests already wait for the console to apply
+    them (it isn't running, or can't save): nothing was recorded."""
+
+    def __init__(self, waiting: int) -> None:
+        super().__init__(f"{waiting} unlock requests are already waiting")
+        self.waiting = waiting
+
+
+def request_unlock(store: Store, kind: str, key: str, at: Optional[float] = None) -> None:
+    """Record an unlock request in login_limits.json (locked
+    read-modify-write): a running console applies it at its saver's next
+    look, a stopped one when it starts. The named key's saved attempts (all
+    of them, for "all") are dropped from the file too."""
+    entry = {"kind": kind, "key": key if kind != "all" else "", "at": time.time() if at is None else at,
+             "id": os.urandom(8).hex()}
+
+    def fn(doc):
+        doc = doc if isinstance(doc, dict) else {}
+        if kind == "all":
+            pending = [entry]  # forgets everything: subsumes every request before it
+        else:
+            # A repeat of a waiting request replaces it (applying it twice
+            # does the same as once).
+            pending = [e for e in saved_unlocks(doc) if (e["kind"], e["key"]) != (kind, entry["key"])]
+            if len(pending) >= UNLOCKS_MAX:
+                # Never drop a waiting request to make room: its command
+                # already said it was recorded.
+                raise UnlockQueueFull(len(pending))
+            pending.append(entry)
+        doc["cleared"] = pending
+        for name, match in (("users", kind == "user"), ("clients", kind == "client")):
+            table = doc.get(name)
+            if not isinstance(table, dict):
+                continue
+            if kind == "all":
+                doc[name] = {}
+            elif match:
+                table.pop(key, None)
+        return doc
+
+    store.update(LIMITS_FILE, {}, fn)
