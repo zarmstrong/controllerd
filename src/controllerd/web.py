@@ -266,6 +266,19 @@ class Console:
         and a signal that arrives meanwhile for a repo it hasn't fetched
         yet (signals.Scheduler.begin_full)."""
         run = self.signals.begin_full(_job_id(ctx))
+        return self._run_full(ctx, run)
+
+    def job_scheduled_check(self, ctx: JobContext) -> str:
+        """A full check the scheduler submitted (job_check), unless a full
+        check began after the scheduler decided on it and covered it
+        (signals.Scheduler.begin_scheduled_full; review round 3)."""
+        run = self.signals.begin_scheduled_full(_job_id(ctx))
+        if run is None:
+            ctx.log("A full check already ran since this one was due: nothing to do.")
+            return "covered by an earlier check"
+        return self._run_full(ctx, run)
+
+    def _run_full(self, ctx: JobContext, run: signals.Run) -> str:
         try:
             return self._check_all(ctx, run)
         except BaseException:
@@ -475,14 +488,16 @@ class Console:
         self.signals.signal(paths, sha, source)
 
     def _submit_scheduled(self, kind: str, title: str, user: str, repo: str):
-        fn = self.job_check if kind == "check" else self.job_check_repos
+        fn = self.job_scheduled_check if kind == "check" else self.job_check_repos
         return self.jobs.submit(kind, title, user, fn, repo=repo)
 
     def _run_lock_free(self) -> bool:
         """Whether the run lock is free now (taken and let go at once; a CLI
-        run holding it makes a job fail "Not started")."""
+        run holding it makes a job fail "Not started"). Under the job
+        manager's gate, so a console job taking the run lock at this moment
+        waits for the probe instead of failing (review round 3)."""
         try:
-            with self.store.run_lock(timeout=0):
+            with self.jobs.run_lock_gate, self.store.run_lock(timeout=0):
                 return True
         except Busy:
             return False

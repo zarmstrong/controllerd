@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import secrets
 import threading
@@ -95,6 +96,10 @@ class JobManager:
         # manager's lock held: a waiting scheduler (signals.py) may submit
         # the next job from it at once. Must not raise (errors are ignored).
         self.on_finish: Optional[Callable[[Job], None]] = None
+        # Held while a job takes the run lock, and by the scheduler's probe
+        # of it (web.Console._run_lock_free): the probe's brief hold must
+        # never make a starting job fail "Not started" (issue #39 stage 1a).
+        self.run_lock_gate = threading.Lock()
         self._jobs: Dict[str, Job] = {}
         for raw in store.read("jobs.json", []):
             job = Job(**raw)
@@ -162,7 +167,9 @@ class JobManager:
         try:
             ctx.log(f"== {job.title} (by {job.user})")
             status = SUCCEEDED
-            with self.store.run_lock(timeout=0):
+            with contextlib.ExitStack() as held:
+                with self.run_lock_gate:
+                    held.enter_context(self.store.run_lock(timeout=0))
                 result = fn(ctx)
             if isinstance(result, JobResult):
                 status = SUCCEEDED if result.ok else FAILED

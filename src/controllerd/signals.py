@@ -40,8 +40,9 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, Optional, Set, Union
+from typing import Callable, Deque, Dict, Iterable, Optional, Set, Union
 
 from .store import Busy
 
@@ -140,8 +141,12 @@ class Scheduler:
         self._finished = 0  # jobs finished so far (JobManager.on_finish)
         self._wait_for: Optional[int] = None  # a job runs: nothing is submitted until _finished moves past this
         self._submitted: Optional[str] = None  # the id of the last job this scheduler submitted
+        self._running: Optional[str] = None  # the id of our submitted job until its end (job_finished)
+        self._ended: Deque[str] = deque(maxlen=32)  # ids of the jobs that ended last (job_finished)
         self._began: Set[str] = set()  # ids of jobs whose check began (only the last few matter)
         self._run: Optional[Run] = None
+        self._full_began = 0  # full checks begun so far (begin_full)
+        self._decided_at = 0  # _full_began when this scheduler last decided on a full check
         self._stopped = False
 
     # -- from other threads ------------------------------------------------------
@@ -212,6 +217,9 @@ class Scheduler:
         """JobManager.on_finish: whatever ran, the console is free again."""
         with self._cond:
             self._finished += 1
+            self._ended.append(job.id)
+            if job.id == self._running:
+                self._running = None
             if self._run is not None and self._run.job_id == job.id:
                 self._run.ended = True
                 self._run = None
@@ -243,25 +251,43 @@ class Scheduler:
         return self._stopped
 
     # -- from a check job (under the run lock) -------------------------------------
+    def begin_scheduled_full(self, job_id: str) -> Optional[Run]:
+        """begin_full for a full check this scheduler submitted, unless a
+        full check (the button's, say) began after this one was decided
+        and no full check is pending again since: then None, and the job
+        has nothing to do (review round 3: no second full check right
+        after one that already covered it)."""
+        with self._cond:
+            due = self._full_due is not None and self._full_due <= self.clock()
+            if self._full_began != self._decided_at and not due:
+                self._began.add(job_id)  # it began (not a lost race): no retry delay
+                return None
+            return self._begin_full(job_id)
+
     def begin_full(self, job_id: str) -> Run:
         """A full check really started (the scheduled one, the "Check for
         updates" button's, or a targeted check without a saved snapshot):
         every pending repo is covered by it, a pending full check too, and
         the next scheduled one is interval after now."""
         with self._cond:
-            now = self.clock()
-            covered = {p: t.sha for p, t in self._pending.items()}
-            self._pending.clear()
-            self._full_due = None
-            self._next_scheduled = now + self.interval if self.interval else None
-            self._began.add(job_id)
-            if self._run is not None and self._run.job_id == job_id:
-                self._run.full = True  # a targeted check turned into a full one
-                self._run.targets.update(covered)
-            else:
-                self._run = Run(job_id, full=True, targets=covered)
-            self._cond.notify_all()
-            return self._run
+            return self._begin_full(job_id)
+
+    def _begin_full(self, job_id: str) -> Run:
+        """(begin_full; the caller holds the lock)"""
+        now = self.clock()
+        covered = {p: t.sha for p, t in self._pending.items()}
+        self._pending.clear()
+        self._full_due = None
+        self._full_began += 1
+        self._next_scheduled = now + self.interval if self.interval else None
+        self._began.add(job_id)
+        if self._run is not None and self._run.job_id == job_id:
+            self._run.full = True  # a targeted check turned into a full one
+            self._run.targets.update(covered)
+        else:
+            self._run = Run(job_id, full=True, targets=covered)
+        self._cond.notify_all()
+        return self._run
 
     def begin_repos(self, job_id: str) -> Run:
         """A targeted check really started: it takes every pending repo
@@ -314,6 +340,8 @@ class Scheduler:
     def _wait_time(self, now: float) -> Optional[float]:
         """Seconds until something may be due (<= 0: now; None: nothing
         until woken). Caller holds the lock."""
+        if self._running is not None:
+            return None  # our job runs: its end wakes us
         if self._wait_for is not None and self._finished <= self._wait_for:
             return None  # a job runs: its end wakes us
         times = []
@@ -338,6 +366,8 @@ class Scheduler:
             if self._stopped:
                 return ""
             now = self.clock()
+            if self._running is not None:
+                return "busy"
             if self._wait_for is not None and self._finished <= self._wait_for:
                 return "busy"
             if self._retry_at is not None and now < self._retry_at:
@@ -354,6 +384,16 @@ class Scheduler:
             finished = self._finished
         if not self._lock_ok():
             return "locked"
+        with self._cond:
+            # Again after the probe: a full check (the button's) may have
+            # begun meanwhile and covered what was due (review round 3).
+            now = self.clock()
+            full = self._full_due is not None and self._full_due <= now
+            repos = bool(self._pending) and min(t.due for t in self._pending.values()) <= now
+            if self._stopped or not (full or repos):
+                return ""
+            if full:
+                self._decided_at = self._full_began  # begin_scheduled_full compares against it
         if full:
             return self._submit_full(finished)
         return self._submit_repos(finished)
@@ -445,8 +485,12 @@ class Scheduler:
             return ""
         with self._cond:
             self._submitted = getattr(job, "id", None)
-            if self._finished == finished:
-                # It runs now (or ended unseen: then the count moved past
-                # this already, as job_finished counted it): its end wakes us.
+            if getattr(job, "finished", None) is None and self._submitted not in self._ended:
+                # It runs (or is starting): nothing more until its own end
+                # (job_finished), also when another job ended between this
+                # step's look and the submit (review round 3: the scheduler
+                # must not probe the run lock while its job takes it).
+                self._running = self._submitted
+            elif self._finished == finished:
                 self._wait_for = finished
         return kind
