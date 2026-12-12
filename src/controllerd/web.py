@@ -197,8 +197,8 @@ class BoundedStream(StreamingResponse):
         return max(0.0, min(cap, self.deadline - time.monotonic()))
 
     async def stream_response(self, send) -> None:
-        async def bounded(message) -> None:
-            wait = self._left(STREAM_SEND_WAIT)
+        async def bounded(message, lifetime: bool = True) -> None:
+            wait = self._left(STREAM_SEND_WAIT) if lifetime else STREAM_SEND_WAIT
             if wait <= 0:
                 raise _SendStalled()
             try:
@@ -208,7 +208,12 @@ class BoundedStream(StreamingResponse):
 
         body = self.body_iterator
         try:
-            await bounded({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers})
+            # The headers always go out (bounded by the send wait only): a
+            # response that ends before them would get the server's own 500,
+            # sent outside the security headers. A lapsed lifetime then ends
+            # the stream at once, before any event.
+            await bounded({"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers},
+                          lifetime=False)
             while True:
                 wait = self._left(STREAM_STEP_WAIT)
                 if wait <= 0:

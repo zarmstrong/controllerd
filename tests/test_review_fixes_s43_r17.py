@@ -121,3 +121,21 @@ def test_make_fixtures_refuses_users_json_without_session_json(monkeypatch):
     except SystemExit as exc:
         rc = exc.code
     assert rc == 2 and generated == []
+
+
+# Round 18: a lifetime that lapsed before the first send meant no response
+# at all, and the server's own 500 (no security headers) in its place.
+def test_a_lapsed_stream_still_sends_its_headers_then_ends():
+    async def events():
+        yield "data: x\n\n"
+
+    response = web.BoundedStream(events(), media_type="text/event-stream")
+    response.deadline = time.monotonic() - 1  # already lapsed
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(response.stream_response(send))
+    assert sent and sent[0]["type"] == "http.response.start" and sent[0]["status"] == 200
+    assert not any(m.get("body") for m in sent[1:])  # no event after the lifetime
