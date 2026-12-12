@@ -112,7 +112,9 @@ class Recording:
             object.__getattribute__(self, "events").append(("docker", name))
         return value
 
-    def _guard(self, services, what, cmd=()):
+    def _guard(self, services, what, cmd=(), floor=None):
+        # (floor: stage 3d, the replicas an up keeps at least; this fake's
+        # guard counts none, so no --scale is added.)
         self.events.append(("guard", what))
 
     def compose_argv(self):

@@ -2083,7 +2083,7 @@ def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
     assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "proxy_trust", "status",
                      "update_service", "self_update_helper", "compose_target_env", "target_binding",
-                     "storage_readiness"]
+                     "recreation_safety", "storage_readiness"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
     # Stage 2b: right after browser_boundaries, needing only a healthy
@@ -2106,6 +2106,11 @@ def test_registry_is_ordered_documented_and_validated():
     binding = next(s for s in scenarios.REGISTRY if s.name == "target_binding")
     assert binding.requires == ("status", "update_service")
     assert names.index("target_binding") == names.index("compose_target_env") + 1
+    # Stage 3d: after target_binding (qapp up to date, the owner's selection
+    # adopted), before storage_readiness, which must stay last.
+    recreation = next(s for s in scenarios.REGISTRY if s.name == "recreation_safety")
+    assert recreation.requires == ("status", "update_service")
+    assert names.index("recreation_safety") == names.index("target_binding") + 1
     reg = []
 
     def a(c):
@@ -2563,3 +2568,22 @@ def test_target_binding_cleanup_restores_the_compose_file_and_removes_its_dirs(t
     # scenario already failed).
     with pytest.raises(errors.ScenarioFailed, match="cleanup failed: restoring"):
         scenarios._binding_cleanup(ctx, root, tmp_path / "missing-dir" / "top.yml", extra, b"o", None)
+
+
+# -- stage 3d: recreation_safety's helpers ---------------------------------------------------------
+
+def test_running_replicas_lists_running_ids_and_refuses_unreadable_items():
+    items = [{"Id": "b" * 64, "State": {"Running": True}}, {"Id": "a" * 64, "State": {"Running": True}},
+             {"Id": "c" * 64, "State": {"Running": False, "Status": "exited"}}]
+    assert scenarios.running_replicas(items) == ["a" * 64, "b" * 64]
+    assert scenarios.running_replicas([]) == []
+    # An inspect that failed (None) or an item without an ID is never "not running".
+    for bad in (None, {"State": {"Running": True}}, "x"):
+        with pytest.raises(errors.ScenarioFailed, match="couldn't be inspected"):
+            scenarios.running_replicas([items[0], bad])
+
+
+def test_joiner_names_are_per_target_and_run_and_carry_the_prefix():
+    assert scenarios.joiner_name("qapp", "123-1-ab") == "qual-joiner-qapp-123-1-ab"
+    assert scenarios.joiner_name("qapp", "r1") != scenarios.joiner_name("qtfd", "r1")
+    assert scenarios.joiner_name("qtfd", "r1").startswith(scenarios.JOINER)

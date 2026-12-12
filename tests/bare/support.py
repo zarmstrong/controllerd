@@ -141,8 +141,11 @@ class Sandbox:
                   "com.docker.compose.config-hash": "0" * 64,
                   "com.docker.compose.project.working_dir": str(self.compose),
                   "com.docker.compose.project.config_files": str(self.compose / "docker-compose.yml")}
+        # (State: stage 3d's check before an `up` counts the running replicas
+        # and refuses an item without one, as a read it can't trust.)
         (self.fake / "inspect.json").write_text(json.dumps(
             [{"Name": f"/stack-{s}-1", "Id": f"{s}-id", "Image": i, "HostConfig": {},
+              "State": {"Status": "running", "Running": True},
               "Config": {"Labels": {**labels, "com.docker.compose.service": s}}} for s, i in ids.items()]))
         # Created long after any test commit: the images count as current.
         (self.fake / "images.json").write_text(json.dumps(

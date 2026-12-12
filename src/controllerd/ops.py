@@ -6,9 +6,9 @@ import contextlib
 import os
 import threading
 import time
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
-from . import binding, engine, helperenv, procs
+from . import binding, checkoutlock, engine, helperenv, procs
 from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
@@ -35,6 +35,20 @@ def _changed_after(files: Sequence[str], when: float) -> bool:
 
 SELF_UPDATE_LOGS = 10
 INCOMPLETE = engine.INCOMPLETE
+
+# The `up` commands controllerd runs, as Docker.recreation reads what they
+# act on (dockerctl.command_closure): a build's (the services and what
+# compose starts along) and a pull's (the services only).
+UP_BUILD = ("up", "-d", "--build")
+UP_NO_DEPS = ("up", "-d", "--no-deps")
+
+
+def _replicas(found) -> List[str]:
+    """A running()/active() entry as a list of containers (a test's fake may
+    give one name as a string)."""
+    if not found:
+        return []
+    return [found] if isinstance(found, str) else list(found)
 # _CONTAINER_ENV (the console container's own variables, not the environment
 # it was given) and _HELPER_SET (set for the helper itself): helperenv.py.
 
@@ -341,6 +355,13 @@ class Ops:
         # Set when update_all stopped on a recheck refusal: what it says
         # (which repo, what was rebuilt before it, what wasn't attempted).
         self.stopped: str = ""
+        # Stage 3d: the checkout locks this Ops holds (their paths), and until
+        # when (time.monotonic()) taking one may wait (0: one try; the CLI
+        # sets it from --wait-lock, the self-update helper's included).
+        self._checkout_locks: set = set()
+        self.checkout_wait_until: float = 0.0
+        # What the last `up` was told to keep (_up_kept): service -> replicas.
+        self.kept_replicas: Dict[str, int] = {}
 
     # -- the target binding (stage 3c) ----------------------------------------------
     def target_gate(self, action: bool) -> binding.Verdict:
@@ -649,6 +670,99 @@ class Ops:
         outcome("succeeded" if code == 0 else code)
         return code
 
+    # -- recreation safety (stage 3d) ------------------------------------------------
+    def _check_recreation(self, cmd: Sequence[str], names: Sequence[str],
+                          floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+        """Before an `up` (cmd: its subcommand and options, UP_BUILD or
+        UP_NO_DEPS) of names, early and read-only (before any marker write;
+        Docker's guard checks again right before the command):
+        Docker.recreation, from the compose config and every container on
+        the daemon read now. A container that joined one `up` may recreate
+        refuses (a TargetRefusal naming it and saying what this run did
+        so far), and so does a read that fails. Returns the replicas `up`
+        is to keep (service -> count, at least floor's)."""
+        self.cancel.check()
+        try:
+            return dict(self.docker.recreation(list(cmd), sorted(set(names)), floor))
+        except TargetRefused as exc:
+            raise self._refusal(str(exc)) from None
+        except DockerError as exc:
+            raise self._refusal("can't verify which containers join the ones `docker compose up` may recreate: "
+                                f"{exc}") from None
+
+    def _up_kept(self, names: Sequence[str], run: Callable[[], int], command: str,
+                 recheck: Optional[Callable[[], None]], early: Dict[str, int]) -> int:
+        """A compose `up` (run) of names through _compose_action, keeping
+        replicas (stage 3d; shared by pull and build): Docker counts them
+        again in its last check right before the command and passes
+        `--scale` for each (Docker.last_scales); early: _check_recreation's
+        count, what is checked afterwards when the Docker doesn't say (a
+        test's fake). self.kept_replicas: what `up` was told to keep, for
+        short_of_replicas once it exits 0."""
+        if hasattr(self.docker, "last_scales"):
+            self.docker.last_scales = None  # (set again by this up, if it gets that far)
+        self.kept_replicas = dict(early)
+        code = self._compose_action(UP, names, run, command=command, recheck=recheck)
+        told = getattr(self.docker, "last_scales", None)
+        if told is not None:
+            self.kept_replicas = dict(told)
+        return code
+
+    def short_of_replicas(self, must_run: Sequence[str] = ()) -> List[str]:
+        """After an `up` that exited 0 (_up_kept): the services with fewer
+        running replicas than it was told to keep (and those of must_run
+        with none), read now; logged with the `docker compose logs` to
+        read. A read that fails counts them all as short (can't tell)."""
+        kept = dict(self.kept_replicas)
+        wanted = {s: max(kept.get(s) or 0, 1 if s in must_run else 0) for s in set(kept) | set(must_run)}
+        wanted = {s: n for s, n in wanted.items() if n}
+        if not wanted:
+            return []
+        self.cancel.check()
+        try:
+            running = self.docker.running()
+        except DockerError as exc:
+            self.log(f"Couldn't read what runs after the restart ({exc}); can't tell whether "
+                     f"{', '.join(sorted(wanted))} run as before")
+            return sorted(wanted)
+        down = sorted(s for s, n in wanted.items() if len(_replicas(running.get(s))) < n)
+        if down:
+            what = ", ".join(f"{s} ({len(_replicas(running.get(s)))} of {wanted[s]})" for s in down)
+            self.log(f"Not (fully) running after the restart: {what}; check `docker compose logs {' '.join(down)}`")
+        return down
+
+    # -- the checkout lock (stage 3d) ----------------------------------------------
+    @contextlib.contextmanager
+    def checkout_lock(self, repo: RepoInfo) -> Iterator[None]:
+        """Hold repo's checkout lock (checkoutlock.py: `controllerd.lock` in
+        its common git directory, shared by its worktrees and by every
+        controllerd instance) for the body, on top of the run lock the
+        caller holds. Re-entrant within this Ops (switch -> update ->
+        build -> the hand-off take it once). Waits up to
+        checkout_wait_until (time.monotonic(); 0: no wait, one try),
+        cancellably. Held elsewhere: checkoutlock.CheckoutBusy (a
+        store.Busy). The file can't be used, or the git directory can't be
+        found: ActionError. Released when the body ends, whatever ends it."""
+        try:
+            common = Git(repo.path, cancel=self.cancel).common_dir()
+        except GitError as exc:
+            raise ActionError(f"{repo.name}: can't find its git directory for the checkout lock ({exc})") from None
+        path = checkoutlock.lock_path(common)
+        if path in self._checkout_locks:
+            yield  # (held by this Ops already: released by the outer one)
+            return
+        wait = max(0.0, self.checkout_wait_until - time.monotonic()) if self.checkout_wait_until else 0.0
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(checkoutlock.hold(common, repo.path, timeout=wait, cancel=self.cancel))
+            except checkoutlock.LockRefused as exc:
+                raise ActionError(f"{repo.name}: {exc}") from None
+            self._checkout_locks.add(path)
+            try:
+                yield
+            finally:
+                self._checkout_locks.discard(path)
+
     # -- discovery ------------------------------------------------------------
     def repos(self, refresh: bool = False) -> List[RepoInfo]:
         if self._repos is None or refresh:
@@ -888,7 +1002,11 @@ class Ops:
         held = sorted(p for p in group["pull_policy"] if p in ("never", "build"))
         if held:
             raise ActionError(f"{ref}: pull_policy {'/'.join(held)} in the compose file says not to pull it")
-        self._refuse_joined(ref, names, services, self.docker.active(oneoff=True))
+        # Stage 3d: what `up --no-deps` recreates afterwards, early and
+        # read-only: a container that joined one of them (anywhere on the
+        # daemon, one-offs included) refuses before anything is pulled.
+        self._check_recreation(UP_NO_DEPS, names, {
+            n: max(len(_replicas(group["containers"].get(n))), len(_replicas(active_before.get(n)))) for n in names})
         row = next((r for r in (self.store.snapshot() or {}).get("images") or [] if r.get("ref") == ref), None)
         expected = ((row or {}).get("remote") or {}).get("digest", "")
         # The containers compose recreates after the pull must be this selection's.
@@ -911,9 +1029,15 @@ class Ops:
         if moved:
             raise ActionError(f"the compose file changed during the pull ({', '.join(moved)} no longer run {ref}); "
                               "run a check, then update")
-        # And what runs now: a service that joins these may have (re)started
-        # during the pull.
-        self._refuse_joined(ref, names, now, self.docker.active(oneoff=True))
+        # Every replica, also one in restart backoff: --scale is what stays.
+        active = self.docker.active()
+        scales = {n: max(len(_replicas(group["containers"].get(n))), len(_replicas(active_before.get(n))),
+                         len(_replicas(active.get(n)))) for n in names}
+        # And what runs now: a container that joins these may have (re)started
+        # during the pull (stage 3d: read again, before the snapshot write
+        # below; Docker's guard checks once more right before up, and counts
+        # the replicas then too).
+        early = self._check_recreation(UP_NO_DEPS, names, scales)
         pulled = images.local_tag(self.docker, ref)
         if pulled is not None:
             # A pull asks the registry too: what it got is the newest answer,
@@ -924,29 +1048,23 @@ class Ops:
                 self.log(f"Note: {ref} changed on the registry since the check; pulled {digest[:19]}..., "
                          "not the image the changelog shown describes (newer, or rolled back)")
         before_ids = {n: set(self._container_ids([n], active_before)) for n in names}
-        # Every replica, also one in restart backoff: --scale is what stays.
-        active = self.docker.active()
-        scales = {n: max(len(group["containers"].get(n) or []), len(active_before.get(n) or []), len(active.get(n) or []))
-                  for n in names}
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
         # And the binding, fresh, right before up: the selection may have
         # changed during the pull (stage 3c, review rounds 4 and 6).
-        code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
+        code = self._up_kept(names, lambda: self.docker.up_no_deps(
             names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
-            command="docker compose up --no-deps",
-            recheck=lambda: self.recheck_binding("recreating the pulled services", then="pull again"))
+            "docker compose up --no-deps",
+            lambda: self.recheck_binding("recreating the pulled services", then="pull again"), early)
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
         self.cancel.check()
-        running = self.docker.running()
-        # Every replica that ran before (or was restarting) must run again.
-        down = [n for n in names if len(running.get(n) or []) < max(scales.get(n) or 0, 1)]
-        if down:
-            self.log(f"Not (fully) running after the restart: {', '.join(down)}; "
-                     f"check `docker compose logs {' '.join(down)}`")
+        # Every replica that ran before (or was restarting) must run again,
+        # and each of these at least once.
+        if self.short_of_replicas(must_run=names):
             return False
+        running = self.docker.running()
         pinned = images.pinned_digest(ref)
         if pulled is not None or pinned:
             on = self.docker.container_images([c for n in names for c in running.get(n, [])])
@@ -980,31 +1098,6 @@ class Ops:
     def _container_ids(self, names: List[str], running: dict) -> List[str]:
         info = self.docker.container_info([c for n in names for c in running.get(n) or []])
         return [i.get("id", "") for i in info.values() if i.get("id")]
-
-    def _refuse_joined(self, ref: str, names: List[str], services: dict, running: dict) -> None:
-        """Refuse when another running service shares the network, IPC/PID
-        namespace or volumes of names: recreating names alone cuts it off."""
-        from . import images
-
-        live = self.docker.container_info([c for cs in running.values() for c in cs])
-        # `docker compose run` containers: up leaves them alone, also those of
-        # the services it recreates, so they stay on what they joined.
-        replicas = self.docker.active()
-        oneoffs = {c for cs in running.values() for c in cs} - {c for cs in replicas.values() for c in cs}
-        targets = {c for n in names for c in replicas.get(n) or []}
-        ids = [live[c].get("id", "") for c in targets if c in live]
-        joined = images.joined_by(services, running, names, ids)
-        # As the containers were created, too: a compose edit since doesn't
-        # detach a running container from what it joined.
-        joined += sorted({
-            (f"{s} (a `docker compose run` container)" if c in oneoffs else s)
-            for s, cs in running.items() for c in cs
-            if (s not in names or c in oneoffs) and s not in joined
-            and any(j in targets or any(i.startswith(j) for i in ids if i) for j in (live.get(c) or {}).get("joins") or [])
-        })
-        if joined:
-            raise ActionError(f"{ref}: {', '.join(joined)} share(s) the network, IPC/PID namespace or volumes of "
-                              f"{', '.join(names)}; restarting those alone would cut them off. Update them together by hand")
 
     def _note_pulled(self, ref: str, pulled: dict) -> None:
         """Record what a pull got as the registry's latest answer for ref."""
@@ -1251,9 +1344,17 @@ class Ops:
 
         require_clean: part of an automatic update or switch, which only ever
         deploys committed code; a manual rebuild may include local edits.
-        """
+
+        Under the repo's checkout lock (stage 3d; checkout_lock), taken
+        before anything else reads or builds from it."""
         self.require_actions()
         self.target_gate(action=True)
+        with self.checkout_lock(repo):
+            return self._build(repo, services, require_clean, expect_head)
+
+    def _build(self, repo: RepoInfo, services: Optional[Sequence[str]], require_clean: bool,
+               expect_head: str) -> bool:
+        """build(), its checkout lock held."""
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -1335,6 +1436,12 @@ class Ops:
             # recreate (these, and dependencies it starts along) must be the
             # selection's. Before the markers below, so a refusal writes nothing.
             self._verify_target([*others, *deps])
+            # Stage 3d, also read-only and before the markers: a container
+            # that joined one `up --build` may recreate (these and what it
+            # starts along) refuses with nothing written. Docker's guard
+            # checks again right before `up`, from a fresh read, and counts
+            # the replicas to keep (--scale) there.
+            early = self._check_recreation(UP_BUILD, others)
             # The binding again, fresh, is checked right before each compose
             # command below (stage 3c; there, after the markers, the last git
             # checks and Docker's own label checks: review round 6), so a
@@ -1384,9 +1491,9 @@ class Ops:
                 if code == 0:
                     # Again after the no-cache build (it can take minutes),
                     # right before `up` (review rounds 4 and 6).
-                    code = self._compose_action(
-                        UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
-                        command="docker compose up --build", recheck=recheck)
+                    # Every replica kept (stage 3d: --scale, shared with pull).
+                    code = self._up_kept(others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
+                                         "docker compose up --build", recheck, early)
             except BaseException as exc:
                 # `up` never started: a refusal of the last git checks above,
                 # a cancel or interrupt there (git.rev, git.changes), Docker's
@@ -1427,6 +1534,11 @@ class Ops:
                 self._record_started(repo, started_along, head, moved, config_moved, started)
                 self._note_outcome(marking, f"marked {records} as incomplete, then updated them after the build")
                 self.log(f"Built and restarted: {', '.join(others)}")
+                # Every replica that ran (or restarted, or was paused) before
+                # `up` runs again (stage 3d, as after a pull): otherwise the
+                # build failed, naming them.
+                if self.short_of_replicas():
+                    ok = False
                 if require_clean and moved:
                     # Can't be undone (the containers are restarted), but an
                     # automatic update must not report success for it.
@@ -1504,7 +1616,19 @@ class Ops:
     def _self_update(self, repo: RepoInfo, require_clean: bool = False, approved: str = "") -> bool:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
-        which builds later: it refuses edits made in the meantime."""
+        which builds later: it refuses edits made in the meantime.
+
+        Called with the repo's checkout lock held (stage 3d): by build(),
+        or by run_deferred_self_update for update all's deferred hand-off,
+        which takes it (held by another process: the hand-off is refused,
+        CheckoutBusy). The order of the two locks: this process holds the
+        run lock, then the checkout lock; it launches the helper, then lets
+        go of the checkout lock (when the build or the deferred hand-off
+        returns) and of the run lock (when its CLI command or console job
+        ends). The helper (`controllerd build --wait-lock=SELF_UPDATE_WAIT`)
+        takes the run lock first, waiting for it, then the checkout lock,
+        waiting at most what is left of the same SELF_UPDATE_WAIT; so the
+        console never holds the checkout lock when its helper needs it."""
         self.require_actions()
         self.target_gate(action=True)
         image = self.docker.own_image()
@@ -1776,9 +1900,16 @@ class Ops:
             )
 
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
-        """On main/master: fast-forward to origin and rebuild what changed."""
+        """On main/master: fast-forward to origin and rebuild what changed.
+        Under the repo's checkout lock (stage 3d) from before its fetch
+        through its last compose command."""
         self.require_actions()
         self.target_gate(action=True)
+        with self.checkout_lock(repo):
+            return self._update(repo, force_build)
+
+    def _update(self, repo: RepoInfo, force_build: bool) -> bool:
+        """update(), its checkout lock held."""
         self.cancel.check()
         # Before the fetch and merge: a selection that doesn't match the live
         # containers refuses with the checkout untouched (build checks again).
@@ -1825,9 +1956,15 @@ class Ops:
         return self.build(repo, targets, require_clean=True, expect_head=approved)
 
     def switch(self, repo: RepoInfo) -> bool:
-        """Check out main/master, fast-forward it and rebuild every running service."""
+        """Check out main/master, fast-forward it and rebuild every running
+        service. Under the repo's checkout lock (stage 3d), as update()."""
         self.require_actions()
         self.target_gate(action=True)
+        with self.checkout_lock(repo):
+            return self._switch(repo)
+
+    def _switch(self, repo: RepoInfo) -> bool:
+        """switch(), its checkout lock held."""
         self.cancel.check()
         self.verify_repo(repo)  # as in update()
         st = self.status(repo)
@@ -1953,13 +2090,24 @@ class Ops:
         # repos'), then its own (review round 7).
         self._steps_before, self._pending_steps = self._pending_steps, []
         self._steps_from = len(self._done)
-        return self._self_update(repo, require_clean, head)
+        try:
+            # The checkout lock again (stage 3d): its update let go of it.
+            with self.checkout_lock(repo):
+                return self._self_update(repo, require_clean, head)
+        except checkoutlock.CheckoutBusy as exc:
+            # Stage 3d: another process acts on the console's checkout now.
+            # Not launched; the run's other results stand (its caller
+            # reports "console rebuild not started").
+            self.log(f"{repo.name}: the console's rebuild is not handed off: {exc}")
+            return False
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
         """Pull and rebuild every repo that is on main/master and safe to update.
 
         Repos on other branches are left alone on purpose; repos that couldn't
-        be checked (fetch or git errors) count as failures.
+        be checked (fetch or git errors) count as failures, and so do those
+        whose checkout lock another process holds (stage 3d: skipped, the
+        rest go on).
         """
         # Before the check's fetch: the whole stack must match the selection
         # (refused, nothing is fetched, recorded or saved).
@@ -1987,7 +2135,9 @@ class Ops:
                 result = self.update_one(st.path)
                 if result == QUEUED:
                     console_repo = st.name  # settled below
-            except (ActionError, GitError) as exc:
+            except (ActionError, GitError, checkoutlock.CheckoutBusy) as exc:
+                # (CheckoutBusy, stage 3d: another process acts on this
+                # repo's checkout; the other repos go on.)
                 self.log(f"skipped: {exc}")
                 result = f"skipped: {exc}"
             results.append((st.name, result))

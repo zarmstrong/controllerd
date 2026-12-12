@@ -16,8 +16,9 @@ Read-only commands it answers:
                                               (FAKE_DOCKER_NO_ENV_RESOLUTION=unknown: an unknown flag)
   docker info --format INFO_ID_FORMAT         <dir>/daemon-id, else DAEMON_ID
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
-  docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
+  docker ps -a -q --no-trunc [--filter label=KEY[=VALUE]]...
                                               Ids of the <dir>/inspect.json items carrying all those labels
+                                              (every item without a filter)
   docker ps --no-trunc --filter label=... [...] --format PS_FORMAT
                                               the same, running ones only: "ID project service"
   docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
@@ -185,7 +186,9 @@ def _ps(args, argv) -> int:
         rest, fmt, running_only = args[1:-2], PS_FORMAT, True
     else:
         return _refuse(argv)
-    if not rest or len(rest) % 2:
+    # (No filter at all: every container on the daemon, stage 3d's read
+    # before an `up`, Docker.recreation.)
+    if len(rest) % 2 or (not rest and fmt is not None):
         return _refuse(argv)
     wanted = []
     for opt, value in zip(rest[::2], rest[1::2]):

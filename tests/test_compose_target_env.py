@@ -564,10 +564,13 @@ def test_project_and_files_on_every_compose_command(tmp_path, monkeypatch):
     subs = [argv[len(prefix):] for argv, _, _ in calls]
     assert ["pull", "--policy", "always", "--", "app"] in subs
     # Every `up` passes --remove-orphans=false (review round 3: controllerd
-    # never lets Compose remove orphans).
-    assert ["up", "-d", "--no-deps", "--pull", "never", "--remove-orphans=false", "--", "app"] in subs
+    # never lets Compose remove orphans), and, from stage 3d, `--scale` for
+    # the replicas each service runs now (proj-app-1: one), so none is
+    # scaled back to the compose file's count.
+    assert ["up", "-d", "--no-deps", "--pull", "never", "--scale", "app=1", "--remove-orphans=false", "--",
+            "app"] in subs
     assert ["build", "--no-cache", "--", "app"] in subs
-    assert ["up", "-d", "--build", "--remove-orphans=false", "--", "app"] in subs
+    assert ["up", "-d", "--build", "--scale", "app=1", "--remove-orphans=false", "--", "app"] in subs
     assert ["config", "--format", "json"] in subs and ["config", "--environment"] in subs
     logged = [line for line in lines if line.startswith("$ ")]
     assert len(logged) == 4
@@ -602,10 +605,23 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     assert [c[0][4:] for c in verify] == reads
     assert len(ours) == len(before) + 1 + 1 * 4 == 14
     assert ours[:5] == before[:5]
+
+    # Stage 3d, the one deliberate difference: every `up` that verified its
+    # target also passes `--scale` for the replicas running now (here
+    # stack-app-1: app=1, counted by the guard right before it); a bare
+    # Docker checks nothing, so passes none.
+    def scaled(argv):
+        if argv[4:5] != ["up"]:
+            return argv
+        at = argv.index("--remove-orphans=false")
+        return [*argv[:at], "--scale", "app=1", *argv[at:]]
+
     for i in range(4):
         assert [c[0][4:] for c in ours[6 + 2 * i:7 + 2 * i]] == reads
-        assert ours[7 + 2 * i] == before[5 + i]
-    assert our_lines == before_lines
+        argv, cwd, env = before[5 + i]
+        assert ours[7 + 2 * i] == (scaled(argv), cwd, env)
+    assert our_lines == [line.replace(" --remove-orphans=false", " --scale app=1 --remove-orphans=false")
+                         for line in before_lines]
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
         assert env == {**procs.base_env(), **with_pwd}

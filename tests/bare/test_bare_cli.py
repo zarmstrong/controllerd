@@ -86,8 +86,10 @@ class CliDispatch(SandboxTest):
         self.assertOk(res)
         self.assertEqual(self.box.git(self.co, "rev-parse", "HEAD"), sha)
         # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
+        # --scale app=1: stage 3d, the replicas running now are kept (one here).
         self.assertEqual(self.mutations(),
-                         [["compose", "--profile", "*", "up", "-d", "--build", "--remove-orphans=false", "--", "app"]])
+                         [["compose", "--profile", "*", "up", "-d", "--build", "--scale", "app=1",
+                           "--remove-orphans=false", "--", "app"]])
         built = json.loads((self.box.data / "state.json").read_text())["built"]
         self.assertEqual(built["app"]["sha"], sha)
 
@@ -95,8 +97,30 @@ class CliDispatch(SandboxTest):
         res = self.box.run("build", "stack", "--services", "web")
         self.assertOk(res)
         # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
+        # --scale web=1: stage 3d, the replicas running now are kept (one here).
         self.assertEqual(self.mutations(),
-                         [["compose", "--profile", "*", "up", "-d", "--build", "--remove-orphans=false", "--", "web"]])
+                         [["compose", "--profile", "*", "up", "-d", "--build", "--scale", "web=1",
+                           "--remove-orphans=false", "--", "web"]])
+
+    def test_a_held_checkout_lock_refuses_build_busy(self):
+        # Stage 3d: another process (here this test) holds the checkout's
+        # lock (<git common dir>/controllerd.lock): Busy, exit 75, no compose
+        # command; released, the same build runs.
+        import os
+
+        path = self.co / ".git" / "controllerd.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            res = self.box.run("build", "stack", "--services", "web")
+        finally:
+            os.close(fd)
+        self.assertOk(res, 75)
+        self.assertIn(f"the checkout {self.co} is busy", res.stderr)
+        self.assertIn("another controllerd instance", res.stderr)
+        self.assertEqual(self.mutations(), [])
+        self.assertOk(self.box.run("build", "stack", "--services", "web"))
+        self.assertEqual(len(self.mutations()), 1)
 
     def test_switch(self):
         self.box.git(self.co, "switch", "-q", "-c", "feature")
@@ -213,7 +237,8 @@ class ComposeTargetEnv(SandboxTest):
         prefix = ["compose", "-p", "stack", "-f", self.top, "--profile", "*"]
         self.assertTrue(compose and all(c[:len(prefix)] == prefix for c in compose), compose)
         # --remove-orphans=false: review round 3, controllerd never lets Compose remove orphans.
-        up = prefix + ["up", "-d", "--build", "--remove-orphans=false", "--", "app"]
+        # --scale app=1: stage 3d, the replicas running now are kept (one here).
+        up = prefix + ["up", "-d", "--build", "--scale", "app=1", "--remove-orphans=false", "--", "app"]
         self.assertIn(up, compose)
         # The live labels were read before the build.
         # Only containers Compose manages (config-hash: its getDefaultFilters).
@@ -351,7 +376,9 @@ class TargetBinding(SandboxTest):
         self.assertOk(res)
         self.assertIn("Docker daemon ID:  FAKE:DAEMON:0000", res.stdout)
         self.assertIn("Current binding: no binding yet.", res.stdout)
-        self.assertIn("stack-app-1 (app, ?)", res.stdout)
+        # (running: stage 3d's fake inspect items carry their State, which
+        # the check before an `up` needs; the items had none before.)
+        self.assertIn("stack-app-1 (app, running)", res.stdout)
         self.assertEqual(self.listing(), before)
         digest = self.box.digest(res.stdout)
         res = self.box.run("adopt", "--confirm", digest)

@@ -1,0 +1,786 @@
+"""Stage 3d of issue #12 (`fix!: keep replicas and joined containers safe
+when recreating`):
+
+1. every `up` controllerd runs keeps the replicas that run now (running,
+   restarting or paused; `docker compose run` one-offs aside): `--scale
+   <service>=<count>` for each service it may act on, counted by Docker's
+   guard right before the command, and the action fails when fewer run
+   afterwards (shared by build and pull: Ops._up_kept/short_of_replicas);
+2. an `up` refuses when an active container anywhere on the daemon (another
+   project, none, a one-off of any project) joined the network, IPC or PID
+   namespace or the volumes of a container it may recreate: early and
+   read-only (nothing written), and again in the guard right before the
+   command (markers put back, no compose process);
+3. Compose's volume prompt is never answered: stdin /dev/null, no -y/--yes;
+4. the checkout lock (checkoutlock.py): update, switch, build and the
+   self-update's hand-off and helper build hold `<git common dir>/
+   controllerd.lock`; another holder makes them refuse Busy before any
+   fetch, merge or compose command.
+
+Fake-backed only: FakeDocker (conftest; its up models Compose's scaling),
+the real Docker on a fake daemon behind procs.run/procs.stream (git real),
+and the bare fake `docker` executable for the stdin check."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import threading
+import time
+import types
+
+import pytest
+from conftest import FakeDocker, git
+from test_compose_target_env import container
+from test_images import ImageDocker, details
+from test_review_fixes_s3a_r1 import console_for, ctx_for, refs, services_of
+from test_review_fixes_s3a_r3 import GitDaemon
+
+from controllerd import checkoutlock, cli, dockerctl, engine, procs
+from controllerd.composeenv import ComposeTarget
+from controllerd.dockerctl import Docker, TargetRefused
+from controllerd.gitrepo import Git
+from controllerd.jobs import FAILED, JobManager
+from controllerd.ops import SELF_UPDATE_WAIT, ActionError, Ops, TargetRefusal
+from controllerd.store import Busy, Store
+
+OLD = "sha256:" + "0" * 64
+REAL_POPEN = subprocess.Popen
+
+
+def _ops(settings, docker, lines=None):
+    lines = [] if lines is None else lines
+    return Ops(settings, Store(settings.data_dir), lines.append, docker=docker), lines
+
+
+def _app_id(docker, name="app_c"):
+    return docker.container_info([name])[name]["id"]
+
+
+def _foreign(name, host, project="", service="", oneoff=False, status="running"):
+    """A container of another project (or none) as `docker inspect` gives it."""
+    labels = {}
+    if project:
+        labels = {"com.docker.compose.project": project, "com.docker.compose.service": service,
+                  "com.docker.compose.config-hash": "1" * 64, "com.docker.compose.oneoff": "True" if oneoff else "False"}
+    return {"Id": f"{name}-" + "9" * 40, "Name": f"/{name}", "Image": OLD, "HostConfig": host,
+            "State": {"Status": status, "Running": status == "running"}, "Config": {"Labels": labels}}
+
+
+def _built(settings):
+    path = settings.data_dir / "state.json"
+    return json.loads(path.read_text()).get("built") if path.exists() else None
+
+
+# -- 1. replicas kept (FakeDocker: its `up` scales as Compose does) ------------------------------------
+
+def test_build_keeps_a_scaled_service_and_a_scaled_dependency_it_starts_along(settings, checkout, docker_for):
+    docker = docker_for(running={"app": ["app_c", "app_c2"], "web": "web_c", "db": ["db_c", "db_c2"]},
+                        deps={"app": ["db"]}, image_only=["db"])
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    # Counted right before `up` (the guard): the service and the dependency
+    # `up --build` starts along, each kept at 2; web isn't acted on.
+    assert docker.scaled == [{"app": 2, "db": 2}]
+    assert docker.running_map["app"] == ["app_c", "app_c2"] and docker.running_map["db"] == ["db_c", "db_c2"]
+    assert ops.kept_replicas == {"app": 2, "db": 2}
+    assert docker.recreation_reads == [["up", "-d", "--build"], ["up", "-d", "--build"]]  # early, then the guard
+
+
+def test_without_scale_the_fake_scales_back_as_compose_does(checkout, docker_for):
+    """The fake's model of Compose (what the build above relies on): an up
+    without --scale leaves one replica."""
+    docker = docker_for(running={"app": ["app_c", "app_c2"], "web": "web_c"})
+    docker._keep(["app"], {})
+    assert docker.running_map["app"] == ["app_c"]
+
+
+def test_build_counts_restarting_and_paused_replicas_but_not_one_offs(settings, checkout, docker_for):
+    docker = docker_for(running={"app": "app_c", "web": "web_c"})
+    docker.restarting = {"app": ["app_c2"]}  # in restart backoff: still a replica
+    docker.paused = {"web": ["web_c2"]}
+    docker.oneoffs = {"app": ["app_run_1"], "web": ["web_run_1"]}  # `docker compose run`: never counted
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
+    assert docker.scaled == [{"app": 2, "web": 2}]
+    assert sorted(docker.running_map["app"]) == ["app_c", "app_c2"] and sorted(docker.running_map["web"]) == [
+        "web_c", "web_c2"]
+
+
+def test_a_replica_missing_after_up_fails_the_build_naming_it(settings, checkout, docker_for):
+    docker = docker_for(running={"app": ["app_c", "app_c2"], "web": "web_c"})
+    docker.lose_replicas = True  # one replica comes back after the recreation
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Not (fully) running after the restart: app (1 of 2)" in line and "docker compose logs app" in line
+               for line in lines), lines
+    # The build itself ran and its records were written (the image was built).
+    assert docker.builds == [["app"]] and _built(settings)["app"]["tree"] != engine.INCOMPLETE
+
+
+def test_a_pull_keeps_the_replicas_the_guard_counts_right_before_up(settings):
+    """Pull through the shared helper: a replica that starts after Ops' own
+    reads, before `up`, is counted by the guard (Docker.last_scales) and
+    must run again afterwards."""
+    run = {"db_c": details("sha256:m", "mariadb", OLD), "db_c2": details("sha256:m", "mariadb", OLD)}
+    # (The pull gets the image that runs: the fake's up recreates only db_c.)
+    docker = ImageDocker({"db": "mariadb:10.11"}, run, local={"mariadb:10.11": details("sha256:m", "mariadb", OLD)})
+    docker.running_map["db"] = ["db_c"]
+    real_verify = docker.verify_target
+
+    def verify(services, also=()):
+        real_verify(services, also)
+        if len(docker.verified) == 2:  # right before up: a second replica appears
+            docker.running_map["db"] = ["db_c", "db_c2"]
+
+    docker.verify_target = verify
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("mariadb:10.11") is True, lines
+    assert docker.scales == [{"db": 1}]  # what Ops passed (its reads)
+    assert docker.last_scales == {"db": 2} and ops.kept_replicas == {"db": 2}  # what the guard kept
+    docker.running_map["db"] = ["db_c"]
+    ops2, lines2 = _ops(settings, docker)
+    ops2.kept_replicas = {"db": 2}
+    assert ops2.short_of_replicas(must_run=["db"]) == ["db"]
+
+
+# -- 1b. through the real Docker: the argv ------------------------------------------------------------
+
+class Live(FakeDocker):
+    """FakeDocker for discovery and what runs; the target checks, the
+    recreation reads and `up` go through a real Docker on the fake daemon."""
+
+    def __init__(self, services, real, daemon, **kw):
+        self.__dict__["real"] = real
+        self.__dict__["daemon"] = daemon
+        self.__dict__["before_up"] = None
+        super().__init__(services, **kw)
+
+    last_scales = property(lambda self: self.real.last_scales,
+                           lambda self, value: setattr(self.real, "last_scales", value))
+
+    @property
+    def command_started(self):
+        return getattr(self.real, "command_started", True)
+
+    def verify_target(self, services, also=()):
+        super().verify_target(services, also)
+        self.real.verify_target(services, also)
+
+    def recreation(self, cmd, services, floor=None):
+        self.__dict__.setdefault("recreation_reads", []).append(list(cmd))
+        return self.real.recreation(cmd, services, floor)
+
+    def up_build(self, services, log, cancel=None):
+        if self.before_up is not None:
+            self.before_up()
+        return self.real.up_build(services, log, cancel)
+
+
+def _live(settings, checkout, monkeypatch, running, extra=()):
+    compose = settings.compose_dir
+    compose.mkdir(parents=True, exist_ok=True)
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    containers = [container(name, svc, working_dir=compose, config_files="x")
+                  for svc, names in running.items() for name in ([names] if isinstance(names, str) else names)]
+    cfg = {"app": {"build": {"context": str(checkout / "app")}, "depends_on": {"db": {"condition": "service_started"}}},
+           "web": {"build": {"context": str(checkout / "web")}}, "db": {"image": "postgres:16"}}
+    daemon = GitDaemon(containers=[*containers, *extra], services=cfg).install(monkeypatch)
+    real = Docker(compose, ComposeTarget("inherit"))
+    docker = Live(services_of(checkout), real, daemon, running=running, deps={"app": ["db"]}, image_only=["db"])
+    return docker, daemon
+
+
+def _streams(daemon):
+    return [argv for kind, argv, _cwd, _env in daemon.calls if kind == "stream"]
+
+
+def test_the_build_argv_scales_every_replica_the_guard_counted(settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1", "stack-app-2"], "web": ["stack-web-1"], "db": ["stack-db-1", "stack-db-2"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    (argv,) = _streams(daemon)
+    assert argv[-10:] == ["up", "-d", "--build", "--scale", "app=2", "--scale", "db=2", "--remove-orphans=false",
+                          "--", "app"]
+    # One daemon-wide read of every container right before it (the labels and the joiners).
+    reads = [a for _k, a, _c, _e in daemon.calls if a[:3] == ["docker", "ps", "-a"]]
+    assert ["docker", "ps", "-a", "-q", "--no-trunc"] in reads
+
+
+def test_a_joiner_that_appears_before_the_last_check_is_refused_with_the_markers_put_back(
+        settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    joiner = _foreign("sidecar", {"NetworkMode": "container:stack-app-1-id"})
+    docker.before_up = lambda: daemon.containers.append(joiner)  # after the early check, before the guard
+    ops, _lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert "sidecar (no Compose project) joins the network namespace of stack-app-1 (service app)" in msg
+    assert "Update them together by hand" in msg
+    assert "then put them back (`docker compose up` never started)" in msg
+    assert _streams(daemon) == []  # no compose process
+    assert (_built(settings) or {}) == (before or {})  # the incomplete markers put back
+    assert docker.recreation_reads == [["up", "-d", "--build"]]  # the early check passed
+
+
+def test_a_failed_inspect_in_the_last_check_refuses(settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    docker.before_up = lambda: setattr(daemon, "inspect_error", "Error response from daemon: i/o timeout")
+    ops, _lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal, match="can't verify .*docker inspect failed: Error response from daemon"):
+        ops.build(ops.find("checkout"), ["app"])
+    assert _streams(daemon) == [] and (_built(settings) or {}) == (before or {})
+
+
+def test_an_unreadable_item_refuses_as_cant_verify(tmp_path, monkeypatch):
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    d = Docker(compose, ComposeTarget("inherit"))
+    item = container("stack-app-1", "app", working_dir=compose, config_files="x")
+    del item["State"]
+    GitDaemon(containers=[item], services={"app": {"image": "x/app:1"}}).install(monkeypatch)
+    with pytest.raises(TargetRefused, match="can't verify which containers join .*without its ID, state"):
+        d.recreation(["up", "-d", "--no-deps"], ["app"])
+
+
+# -- 2. joiners (FakeDocker: the real rule, dockerctl.recreation_check) -------------------------------
+
+def _host(kind, ref):
+    return {"VolumesFrom": [f"{ref}:ro"]} if kind == "volumes_from" else {
+        {"network": "NetworkMode", "ipc": "IpcMode", "pid": "PidMode"}[kind]: f"container:{ref}"}
+
+
+WHAT = {"network": "the network namespace", "ipc": "the IPC namespace", "pid": "the PID namespace",
+        "volumes_from": "the volumes"}
+
+
+@pytest.mark.parametrize("kind", ["network", "ipc", "pid", "volumes_from"])
+@pytest.mark.parametrize("ref", ["name", "slash-name", "id", "id-prefix"])
+@pytest.mark.parametrize("owner", ["other-project", "no-project", "one-off"])
+def test_build_refuses_a_joiner_before_anything_is_written(owner, ref, kind, settings, checkout, docker_for):
+    docker = docker_for()
+    target = {"name": "app_c", "slash-name": "/app_c", "id": _app_id(docker), "id-prefix": _app_id(docker)[:12]}[ref]
+    if owner == "one-off":
+        docker.oneoffs = {"web": ["web_run_1"]}
+        docker.host_config = {"web_run_1": _host(kind, target)}
+        who = "web_run_1 (a `docker compose run` container of project stack)"
+    elif owner == "other-project":
+        docker.foreign = [_foreign("other-x-1", _host(kind, target), project="other", service="x")]
+        who = "other-x-1 (project other, service x)"
+    else:
+        docker.foreign = [_foreign("sidecar", _host(kind, target))]
+        who = "sidecar (no Compose project)"
+    ops, _lines = _ops(settings, docker)
+    head = git(checkout, "rev-parse", "HEAD")
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert f"{who} joins {WHAT[kind]} of app_c (service app)" in msg
+    assert "Update them together by hand" in msg and "nothing was changed" in msg
+    assert docker.builds == [] and docker.recreation_reads == [["up", "-d", "--build"]]  # the early check
+    assert _built(settings) is None and git(checkout, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("owner", ["other-project", "no-project", "one-off"])
+def test_pull_refuses_a_joiner_anywhere_on_the_daemon(owner, settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest"}, run)
+    vpn = docker.container_info(["vpn_c"])["vpn_c"]["id"]
+    if owner == "one-off":
+        docker.oneoffs = {"vpn": ["vpn_run_1"]}  # one-offs of the pulled service itself are never exempt
+        docker.host_config = {"vpn_run_1": {"NetworkMode": f"container:{vpn}"}}
+        who = "vpn_run_1 (a `docker compose run` container of project stack)"
+    elif owner == "other-project":
+        docker.foreign = [_foreign("media-qbit-1", {"NetworkMode": f"container:{vpn}"}, project="media", service="qbit")]
+        who = "media-qbit-1 (project media, service qbit)"
+    else:
+        docker.foreign = [_foreign("qbit", {"NetworkMode": f"container:{vpn[:12]}"})]
+        who = "qbit (no Compose project)"
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert f"{who} joins the network namespace of vpn_c (service vpn)" in str(exc.value)
+    assert "Update them together by hand" in str(exc.value) and "nothing was changed" in str(exc.value)
+    assert docker.pulls == [] and docker.ups == []
+
+
+def test_a_replica_of_a_service_in_the_set_joining_by_service_is_allowed(settings, checkout, docker_for):
+    class Sharing(FakeDocker):
+        def compose_services(self):
+            out = super().compose_services()
+            out["web"]["shares"] = ["app"]  # network_mode: service:app
+            return out
+
+    docker = Sharing(services_of(checkout))
+    docker.host_config = {"web_c": {"NetworkMode": f"container:{_app_id(docker)}"}}
+    ops, lines = _ops(settings, docker)
+    # Both recreated together: Compose re-resolves service:app for web.
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is True, lines
+    # app alone: web would stay on app's old container.
+    with pytest.raises(TargetRefusal, match=r"web_c \(project stack, service web\) joins the network namespace of "
+                                            r"app_c \(service app\)"):
+        _ops(settings, docker)[0].build(ops.find("checkout"), ["app"])
+
+
+def test_a_compose_file_join_of_a_running_service_refuses_too(settings, checkout, docker_for):
+    """images.joined_by over the fresh config: web's compose file joins app
+    (service:app) while its container was created otherwise."""
+    class Sharing(FakeDocker):
+        def compose_services(self):
+            out = super().compose_services()
+            out["web"]["shares"] = ["app"]
+            return out
+
+    docker = Sharing(services_of(checkout))
+    with pytest.raises(TargetRefusal, match="service web of project stack .*joins one of them"):
+        _ops(settings, docker)[0].build(_ops(settings, docker)[0].find("checkout"), ["app"])
+    assert docker.builds == []
+
+
+def test_stopped_joiners_and_shared_named_volumes_dont_refuse(settings, checkout, docker_for):
+    docker = docker_for()
+    volume = {"Binds": ["shared:/data"], "Mounts": [{"Type": "volume", "Name": "shared", "Destination": "/data"}]}
+    docker.host_config = {"app_c": dict(volume), "web_c": dict(volume)}
+    docker.foreign = [_foreign("backup", dict(volume)),  # mounts the same named volume: fine
+                      _foreign("old-sidecar", {"NetworkMode": "container:app_c"}, status="exited")]  # not active
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+
+
+def test_recreation_check_rules_directly():
+    items = [
+        {"Id": "a" * 64, "Name": "/stack-app-1", "State": {"Status": "running"}, "HostConfig": {},
+         "Config": {"Labels": {"com.docker.compose.project": "stack", "com.docker.compose.service": "app",
+                               "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": "False"}}},
+        # The self-update helper (a `docker run` of an image Compose built): no config-hash, not a replica.
+        {"Id": "h" * 64, "Name": "/controllerd-self-update-x", "State": {"Status": "running"}, "HostConfig": {},
+         "Config": {"Labels": {"com.docker.compose.project": "stack", "com.docker.compose.service": "app"}}},
+        {"Id": "b" * 64, "Name": "/stack-app-2", "State": {"Status": "restarting"}, "HostConfig": {},
+         "Config": {"Labels": {"com.docker.compose.project": "stack", "com.docker.compose.service": "app",
+                               "com.docker.compose.config-hash": "x"}}},  # no oneoff label: a replica (isNotOneOff)
+        {"Id": "c" * 64, "Name": "/stack-app-3", "State": {"Status": "exited"}, "HostConfig": {},
+         "Config": {"Labels": {"com.docker.compose.project": "stack", "com.docker.compose.service": "app",
+                               "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": "False"}}},
+    ]
+    assert dockerctl.recreation_check(items, "stack", ["app"], {}) == {"app": 2}
+    assert dockerctl.recreation_check(items, "stack", ["app"], {}, floor={"app": 3}) == {"app": 3}
+    assert dockerctl.recreation_check(items, "stack", ["web"], {}) == {}  # no replica: no --scale
+    assert dockerctl.recreation_check(items, "other", ["app"], {}) == {}
+    with pytest.raises(ValueError):
+        dockerctl.recreation_check([*items, {"Id": "d" * 64, "Name": "/x", "HostConfig": {}}], "stack", ["app"], {})
+    assert dockerctl.with_scales(["docker", "compose", "up", "-d", "--remove-orphans=false", "--", "app"],
+                                 {"web": 1, "app": 2}) == [
+        "docker", "compose", "up", "-d", "--scale", "app=2", "--scale", "web=1", "--remove-orphans=false", "--", "app"]
+
+
+# -- 3. Compose's volume prompt: stdin /dev/null, never -y/--yes ------------------------------------------
+
+def test_every_compose_command_has_no_terminal_input_and_no_yes(tmp_path, monkeypatch):
+    from fakes import fake_docker
+
+    compose = tmp_path / "compose"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    labels = {"com.docker.compose.project": "stack", "com.docker.compose.oneoff": "False",
+              "com.docker.compose.config-hash": "0" * 64, "com.docker.compose.service": "app",
+              "com.docker.compose.project.working_dir": str(compose)}
+    (fake / "config.json").write_text(json.dumps({"name": "stack", "services": {"app": {"image": "x/app:1"}}}))
+    (fake / "ps.json").write_text(json.dumps(
+        {"Service": "app", "Name": "stack-app-1", "State": "running", "Labels": "com.docker.compose.oneoff=False"}))
+    (fake / "inspect.json").write_text(json.dumps([{"Name": "/stack-app-1", "Id": "app-id", "Image": OLD,
+                                                    "HostConfig": {}, "State": {"Status": "running"},
+                                                    "Config": {"Labels": labels}}]))
+    fake_docker.install(str(tmp_path / "bin"))
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_DOCKER_DIR", str(fake))
+    monkeypatch.setenv("FAKE_DOCKER_MUTATIONS", "1")
+    seen = []
+
+    def popen(args, *a, **kw):
+        seen.append((list(args), kw.get("stdin", "unset")))
+        return REAL_POPEN(args, *a, **kw)
+
+    monkeypatch.setattr(procs.subprocess, "Popen", popen)
+    lines = []
+    for d in (Docker(compose), Docker(compose, ComposeTarget("inherit"))):
+        d.compose_services()
+        d.running()
+        for act in (lambda: d.pull(["app"], lines.append), lambda: d.up_no_deps(["app"], lines.append, scales={"app": 1}),
+                    lambda: d.build_no_cache(["app"], lines.append), lambda: d.up_build(["app"], lines.append)):
+            d.verify_target(["app"])
+            assert act() == 0
+    compose_calls = [(argv, stdin) for argv, stdin in seen if argv[:2] == ["docker", "compose"]]
+    subs = {tuple(argv[4:6]) for argv, _ in compose_calls}
+    assert {("pull", "--policy"), ("up", "-d"), ("build", "--no-cache"), ("config", "--format")} <= subs
+    assert len([1 for argv, _ in compose_calls if "--build" in argv]) == 2
+    for argv, stdin in seen:
+        assert stdin is subprocess.DEVNULL, argv  # nothing can answer a prompt
+        assert "-y" not in argv and "--yes" not in argv and not any(a.startswith("--yes=") for a in argv), argv
+
+
+# -- 4. the checkout lock ---------------------------------------------------------------------------------
+
+@contextlib.contextmanager
+def held(checkout):
+    """Another holder of the checkout's lock: another open file of it, flocked."""
+    path = os.path.join(str(checkout), ".git", checkoutlock.LOCK_NAME)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield path
+    finally:
+        os.close(fd)
+
+
+def free(checkout) -> bool:
+    """Whether nobody holds the checkout's lock now (checked from another open file)."""
+    path = os.path.join(str(checkout), ".git", checkoutlock.LOCK_NAME)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _switchable(checkout, upstream):
+    git(checkout, "switch", "-q", "-c", "feature")
+    upstream.push("app/x.txt", "new\n")
+
+
+@pytest.mark.parametrize("action", ["update", "switch", "build"])
+def test_a_held_checkout_lock_refuses_busy_before_any_fetch_merge_or_compose(action, settings, checkout, upstream,
+                                                                              docker_for):
+    if action == "switch":
+        _switchable(checkout, upstream)
+    else:
+        upstream.push("app/x.txt", "new\n")
+    docker = docker_for()
+    ops, _lines = _ops(settings, docker)
+    repo = ops.find("checkout")
+    before = refs(checkout)
+    with held(checkout) as path:
+        with pytest.raises(checkoutlock.CheckoutBusy) as exc:
+            getattr(ops, action)(repo)
+    assert isinstance(exc.value, Busy)
+    assert str(checkout) in str(exc.value) and "another controllerd instance" in str(exc.value)
+    assert path in str(exc.value)
+    assert refs(checkout) == before  # no fetch (remote ref, FETCH_HEAD), merge or switch
+    assert docker.builds == [] and docker.no_cache_builds == [] and docker.__dict__.get("recreation_reads") is None
+    assert _built(settings) is None and not ops.attempted()
+    assert free(checkout)
+
+
+def test_a_child_process_holding_the_lock_refuses_and_its_release_lets_it_run(settings, checkout, docker_for):
+    path = os.path.join(str(checkout), ".git", checkoutlock.LOCK_NAME)
+    child = subprocess.Popen(
+        [os.sys.executable, "-c", "import fcntl, os, sys; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); "
+         "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); sys.stdin.read()", path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        docker = docker_for()
+        ops, _lines = _ops(settings, docker)
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            ops.build(ops.find("checkout"), ["app"])
+        assert docker.builds == []
+    finally:
+        child.stdin.close()
+        child.wait(10)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert docker.builds == [["app"]]
+
+
+def test_the_lock_is_held_while_compose_runs_and_released_after_success_failure_refusal_and_cancel(
+        settings, checkout, docker_for):
+    seen = []
+
+    class Watching(FakeDocker):
+        def up_build(self, services, log, cancel=None):
+            seen.append(free(checkout))
+            if getattr(self, "cancel_now", False):
+                cancel.cancel()
+                cancel.check()
+            return super().up_build(services, log, cancel)
+
+    docker = Watching(services_of(checkout))
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines  # success
+    assert seen == [False] and free(checkout)
+    docker.build_code = 1
+    assert _ops(settings, docker)[0].build(ops.find("checkout"), ["app"]) is False  # failure
+    assert free(checkout)
+    docker.build_code = 0
+    docker.foreign = [_foreign("sidecar", {"NetworkMode": "container:app_c"})]
+    with pytest.raises(TargetRefusal):  # refusal
+        _ops(settings, docker)[0].build(ops.find("checkout"), ["app"])
+    assert free(checkout)
+    docker.foreign = []
+    docker.cancel_now = True
+    with pytest.raises(procs.Cancelled):  # cancel
+        _ops(settings, docker)[0].build(ops.find("checkout"), ["app"])
+    assert free(checkout)
+
+
+def test_switch_and_update_take_it_once_for_the_whole_action(settings, checkout, upstream, docker_for):
+    _switchable(checkout, upstream)
+    seen = []
+
+    class Watching(FakeDocker):
+        def up_build(self, services, log, cancel=None):
+            seen.append(free(checkout))
+            return super().up_build(services, log, cancel)
+
+    docker = Watching(services_of(checkout))
+    ops, lines = _ops(settings, docker)
+    assert ops.switch(ops.find("checkout")) is True, lines  # switch -> build, re-entrant
+    assert seen == [False] and free(checkout) and docker.builds
+    assert git(checkout, "branch", "--show-current") == "main"
+
+
+def test_a_worktree_and_its_main_checkout_share_one_lock(settings, checkout, tmp_path):
+    wt = tmp_path / "wt"
+    git(checkout, "worktree", "add", "-q", "-b", "side", str(wt))
+    assert Git(str(wt)).common_dir() == os.path.realpath(str(checkout / ".git"))
+    ops, _lines = _ops(settings, FakeDocker({}))
+    with held(checkout):
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            with ops.checkout_lock(engine.RepoInfo(str(wt))):
+                pass
+    with ops.checkout_lock(engine.RepoInfo(str(wt))):
+        assert not free(checkout)  # held through the worktree, on the main checkout's .git
+        with ops.checkout_lock(engine.RepoInfo(str(checkout))):  # the same lock: re-entrant, no self-deadlock
+            pass
+        assert not free(checkout)
+    assert free(checkout)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "dangling-symlink", "directory", "fifo"])
+def test_a_lock_path_that_isnt_a_regular_file_refuses(kind, settings, checkout, tmp_path, docker_for):
+    path = checkout / ".git" / checkoutlock.LOCK_NAME
+    target = tmp_path / "elsewhere"
+    if kind == "symlink":
+        target.write_text("")
+        os.symlink(target, path)
+    elif kind == "dangling-symlink":
+        os.symlink(target, path)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+    docker = docker_for()
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(ActionError) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    assert str(path) in str(exc.value)
+    assert ("symbolic link" if "symlink" in kind else "not a regular file") in str(exc.value)
+    assert docker.builds == [] and _built(settings) is None
+    if kind == "dangling-symlink":
+        assert not target.exists()  # never created through the link
+    assert os.path.islink(path) if "symlink" in kind else not path.is_file()  # left as it was
+
+
+def test_a_read_only_git_directory_refuses(settings, checkout, docker_for):
+    if os.geteuid() == 0:
+        pytest.skip("root writes into a read-only directory")
+    gitdir = checkout / ".git"
+    mode = stat.S_IMODE(gitdir.stat().st_mode)
+    os.chmod(gitdir, 0o555)
+    try:
+        ops, _lines = _ops(settings, docker_for())
+        with pytest.raises(ActionError, match="can't be created or opened"):
+            ops.build(ops.find("checkout"), ["app"])
+    finally:
+        os.chmod(gitdir, mode)
+
+
+@pytest.mark.parametrize("umask", [0, 0o277])
+def test_the_lock_file_is_created_0600_whatever_the_umask_and_kept(umask, settings, checkout, docker_for):
+    path = checkout / ".git" / checkoutlock.LOCK_NAME
+    assert not path.exists()
+    old = os.umask(umask)
+    try:
+        ops, lines = _ops(settings, docker_for())
+        assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    finally:
+        os.umask(old)
+    st = path.lstat()
+    assert stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o600 and st.st_size == 0
+    path.write_text("left by the owner\n")  # never truncated or replaced: the same inode, the same bytes
+    assert _ops(settings, docker_for())[0].build(ops.find("checkout"), ["app"]) is True
+    assert path.lstat().st_ino == st.st_ino and path.read_text() == "left by the owner\n"
+    assert git(checkout, "status", "--porcelain") == ""  # .git is never part of the work tree
+
+
+def test_owner_audit_never_creates_the_lock(tmp_path, monkeypatch):
+    from test_owner_audit import Deployment
+
+    deploy = Deployment(tmp_path, monkeypatch)
+    res = deploy.run()
+    assert res.returncode == 0, res.stderr
+    assert str(deploy.checkout) in deploy.report()["incumbent"]["computed"]["repos"]  # it read the checkout
+    assert not (deploy.checkout / ".git" / checkoutlock.LOCK_NAME).exists()
+
+
+# -- the self-update hand-off ---------------------------------------------------------------------------
+
+def _console(pristine_settings, upstream, tmp_path):
+    from test_review_s3c_r8 import _console_only
+
+    return _console_only(pristine_settings, upstream, tmp_path)
+
+
+def test_the_hand_off_still_launches_and_lets_go_of_the_lock(pristine_settings, upstream, tmp_path):
+    s, checkout, docker = _console(pristine_settings, upstream, tmp_path)
+    ops, lines = _ops(s, docker)
+    assert ops.build(ops.find(str(checkout))) is True, lines
+    (args,) = docker.detached
+    assert f"--wait-lock={SELF_UPDATE_WAIT}" in args  # the helper waits for both locks, bounded
+    assert free(checkout)  # let go when the build returned, before the run lock (the helper's turn)
+
+
+def test_a_held_lock_refuses_the_hand_off(pristine_settings, upstream, tmp_path):
+    s, checkout, docker = _console(pristine_settings, upstream, tmp_path)
+    ops, lines = _ops(s, docker)
+    repo = ops.find(str(checkout))
+    with held(checkout):
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            ops.build(repo)
+        assert docker.detached == [] and docker.__dict__.get("probed") is None
+        # update all's deferred hand-off takes it again (its update let go):
+        # refused, reported as not started.
+        ops2, lines2 = _ops(s, docker)
+        ops2._pending_self_update = (repo, False, git(checkout, "rev-parse", "HEAD"))
+        assert ops2.run_deferred_self_update() is False
+        assert any("is not handed off" in line and "is busy" in line for line in lines2), lines2
+        assert docker.detached == []
+    ops3, lines3 = _ops(s, docker)
+    ops3._pending_self_update = (repo, False, git(checkout, "rev-parse", "HEAD"))
+    assert ops3.run_deferred_self_update() is True, lines3
+    assert len(docker.detached) == 1 and free(checkout)
+
+
+def test_the_helpers_build_waits_for_the_lock_within_its_wait(pristine_settings, upstream, tmp_path, monkeypatch):
+    """The helper's `controllerd build --wait-lock=N` takes the run lock,
+    then waits for the checkout lock with what is left of N (here a holder
+    lets go after half a second); with no wait, Busy at once."""
+    s, checkout, docker = _console(pristine_settings, upstream, tmp_path)
+    s = dataclasses.replace(s, in_container=False)  # the helper: CONTROLLERD_IN_CONTAINER=0
+    import controllerd.ops
+
+    monkeypatch.setattr(controllerd.ops.Docker, "from_settings", lambda *_a, **_k: docker)
+    args = types.SimpleNamespace(wait_lock=0, repo=str(checkout), services="controllerd", require_clean=False,
+                                 expect_head="", helper="")
+    with held(checkout):
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            cli.cmd_build(s, Store(s.data_dir), args)
+    assert docker.builds == []
+    holder = held(checkout)
+    holder.__enter__()
+    timer = threading.Timer(0.5, lambda: holder.__exit__(None, None, None))
+    timer.start()
+    try:
+        started = time.monotonic()
+        assert cli.cmd_build(s, Store(s.data_dir), types.SimpleNamespace(**{**vars(args), "wait_lock": 10})) == 0
+        assert 0.4 <= time.monotonic() - started < 10
+    finally:
+        timer.join()
+    assert docker.builds == [["controllerd"]] and free(checkout)
+
+
+# -- public entry points: the CLI and the console ---------------------------------------------------------
+
+def _patched(monkeypatch, docker):
+    import controllerd.ops
+
+    monkeypatch.setattr(controllerd.ops.Docker, "from_settings", lambda *_a, **_k: docker)
+
+
+def test_cli_build_and_switch_refuse_busy(settings, checkout, upstream, docker_for, monkeypatch):
+    _switchable(checkout, upstream)
+    docker = docker_for()
+    _patched(monkeypatch, docker)
+    before = refs(checkout)
+    with held(checkout):
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            cli.cmd_switch(settings, Store(settings.data_dir),
+                           types.SimpleNamespace(wait_lock=0, repo=str(checkout), yes=True))
+        with pytest.raises(checkoutlock.CheckoutBusy):
+            cli.cmd_build(settings, Store(settings.data_dir), types.SimpleNamespace(
+                wait_lock=0, repo=str(checkout), services="app", require_clean=False, expect_head="", helper=""))
+    assert refs(checkout) == before  # switch: no status fetch either
+    assert docker.builds == [] and _built(settings) is None
+
+
+def test_cli_main_maps_a_busy_checkout_to_exit_75(monkeypatch, capsys):
+    def busy(*_a):
+        raise checkoutlock.CheckoutBusy("/opt/app", "/opt/app/.git/controllerd.lock")
+
+    monkeypatch.setattr(cli, "cmd_build", busy)
+    assert cli.main(["build", "app"]) == 75
+    err = capsys.readouterr().err
+    assert "the checkout /opt/app is busy" in err and "another controllerd instance" in err
+
+
+def test_cli_update_skips_a_busy_repo(settings, checkout, upstream, docker_for, monkeypatch, capsys):
+    upstream.push("app/x.txt", "new\n")
+    docker = docker_for()
+    _patched(monkeypatch, docker)
+    head = git(checkout, "rev-parse", "HEAD")
+    with held(checkout):
+        code = cli.cmd_update(settings, Store(settings.data_dir),
+                              types.SimpleNamespace(wait_lock=0, dry_run=False, no_prompt=True))
+    out = capsys.readouterr().out
+    assert code == 1 and "skipped: the checkout" in out and "is busy" in out
+    assert git(checkout, "rev-parse", "HEAD") == head and docker.builds == []  # no merge, no build
+
+
+@pytest.mark.parametrize("action", ["build", "update", "switch"])
+def test_console_repo_jobs_end_failed_busy(action, settings, checkout, upstream, docker_for, monkeypatch):
+    if action == "switch":
+        _switchable(checkout, upstream)
+    else:
+        upstream.push("app/x.txt", "new\n")
+    docker = docker_for()
+    console, refreshed = console_for(settings, docker, monkeypatch)
+    before = refs(checkout)
+    manager = JobManager(Store(settings.data_dir))
+    with held(checkout):
+        job = manager.submit(action, action, "owner", console.job_repo(action, str(checkout)))
+        for _ in range(500):
+            if manager.current() is None:
+                break
+            time.sleep(0.02)
+    job = manager.get(job.id)
+    assert job.status == FAILED and "is busy" in job.summary
+    log = manager.read_log(job.id)[0]
+    assert "Busy: the checkout" in log and "Traceback" not in log
+    assert refs(checkout) == before and docker.builds == [] and refreshed == []
+
+
+def test_console_update_all_skips_a_busy_repo(settings, checkout, upstream, docker_for, monkeypatch):
+    upstream.push("app/x.txt", "new\n")
+    docker = docker_for()
+    console, _refreshed = console_for(settings, docker, monkeypatch)
+    head = git(checkout, "rev-parse", "HEAD")
+    lines = []
+    with held(checkout):
+        result = console.job_update_all(ctx_for(lines))
+    assert result.ok is False and git(checkout, "rev-parse", "HEAD") == head and docker.builds == []
+    assert any(line.startswith("skipped: the checkout") for line in lines), lines

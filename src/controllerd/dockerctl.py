@@ -76,6 +76,182 @@ class DockerError(Exception):
     pass
 
 
+# Stage 3d: the states in which a container is a replica of its service (and
+# still holds what it joined): running, in restart backoff, or paused, as
+# Docker.active() counts them.
+ACTIVE_STATES = frozenset({"running", "restarting", "paused"})
+# What a container's HostConfig joins, as a refusal names it.
+_JOIN_KEYS = (("NetworkMode", "the network namespace"), ("IpcMode", "the IPC namespace"),
+              ("PidMode", "the PID namespace"))
+
+
+def _labels(item: dict) -> dict:
+    labels = (item.get("Config") or {}).get("Labels") if isinstance(item.get("Config"), dict) else None
+    return labels if isinstance(labels, dict) else {}
+
+
+def _live(item) -> tuple:
+    """(ID, name, state, labels, host config) of a `docker inspect` item;
+    ValueError when it lacks one of them (a read that can't be trusted)."""
+    if not isinstance(item, dict):
+        raise ValueError("docker inspect gave something other than a container")
+    cid = item.get("Id")
+    state = item.get("State")
+    host = item.get("HostConfig")
+    if not isinstance(cid, str) or not cid or not isinstance(state, dict) or not isinstance(state.get("Status"), str) \
+            or not isinstance(host, dict):
+        raise ValueError("docker inspect gave a container without its ID, state or host configuration")
+    name = str(item.get("Name") or cid).lstrip("/")
+    return cid, name, state["Status"].lower(), _labels(item), host
+
+
+def _joined_refs(host: dict) -> List[Tuple[str, str]]:
+    """What a container joined when it was created, from its HostConfig:
+    (what, the container's name or ID as given) for each of NetworkMode,
+    IpcMode, PidMode `container:<ref>`, and each VolumesFrom entry
+    (`<ref>[:ro|rw]`)."""
+    out = []
+    for key, what in _JOIN_KEYS:
+        value = str(host.get(key) or "")
+        if value.startswith("container:") and value[len("container:"):]:
+            out.append((what, value[len("container:"):]))
+    volumes = host.get("VolumesFrom") or []
+    if not isinstance(volumes, list):
+        raise ValueError("docker inspect gave a VolumesFrom that isn't a list")
+    for entry in volumes:
+        ref = str(entry).split(":", 1)[0]
+        if ref:
+            out.append(("the volumes", ref))
+    return out
+
+
+def _is_replica(labels: dict, project: str) -> bool:
+    """A container Compose counts as a replica of its service in project:
+    project and service labels, Compose's config-hash label (Compose lists
+    only those, getDefaultFilters; a `docker run` of an image Compose built,
+    the self-update helper, inherits the project and service labels but not
+    that one), and not a `docker compose run` one-off (isNotOneOff: no
+    oneoff label, or "False"). docker/compose v5.8.0 pkg/compose/containers.go."""
+    return (labels.get(composeenv.PROJECT_LABEL) == project and bool(labels.get(composeenv.SERVICE_LABEL))
+            and composeenv.CONFIG_HASH_LABEL in labels
+            and labels.get("com.docker.compose.oneoff", "False") == "False")
+
+
+def _who(name: str, labels: dict) -> str:
+    """A container as a refusal names it: its name and whose it is."""
+    project = labels.get(composeenv.PROJECT_LABEL) or ""
+    service = labels.get(composeenv.SERVICE_LABEL) or ""
+    if str(labels.get("com.docker.compose.oneoff", "")).lower() == "true":
+        return f"{name} (a `docker compose run` container" + (f" of project {project}" if project else "") + ")"
+    if project:
+        return f"{name} (project {project}" + (f", service {service}" if service else "") + ")"
+    return f"{name} (no Compose project)"
+
+
+def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], shares: Dict[str, Sequence[str]],
+                     floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
+    """Stage 3d, before a compose `up` that may recreate the services acted
+    (what it acts on: Docker.recreation) in project, from a fresh
+    daemon-wide `docker inspect` of every container (items, any state):
+
+    The replicas `up` keeps: for each service acted, its running,
+    restarting or paused replicas (_is_replica: not `docker compose run`
+    one-offs), at least floor's count (pull's earlier reads); returned as
+    service -> count for those with one or more (`up --scale`). Without
+    --scale, Compose scales a service back to its compose-file count
+    (docker/compose v5.8.0 reconcileService/getScale).
+
+    Refused (TargetRefused, naming each joiner, what it joins and whose it
+    is; nothing runs): an active container anywhere on the daemon (another
+    project, none, a one-off of any project, this one's included) that
+    joined the network, IPC or PID namespace or the volumes (HostConfig
+    NetworkMode/IpcMode/PidMode `container:<ref>`, VolumesFrom) of one of
+    those replicas: a recreated container is a new one, and the joiner
+    stays on the old one's. A ref matches by full ID, ID prefix, or name
+    (with or without its leading "/"). The replicas of the services acted
+    are exempt (Compose recreates them along and re-resolves their
+    service:x); one-offs never are. And by the compose file (shares:
+    service -> what it joins, dockerctl._shared_with), as
+    images.joined_by reads it: an active service outside acted that joins
+    one of them (service:x or container:<ref>), or one inside that joins
+    one of their containers by a fixed container:<ref>. Named volumes
+    several services mount aren't joins: the volume outlives the
+    recreation. ValueError for an item it can't read (the caller refuses:
+    can't verify)."""
+    from . import images
+
+    acted = sorted(set(acted))
+    parsed = [_live(item) for item in items]
+    replicas: Dict[str, List[Tuple[str, str]]] = {}  # service -> [(ID, name)] of its active replicas (any service)
+    for cid, name, state, labels, _host in parsed:
+        if state in ACTIVE_STATES and _is_replica(labels, project):
+            replicas.setdefault(labels[composeenv.SERVICE_LABEL], []).append((cid, name))
+    targets = {cid: (name, svc) for svc in acted for cid, name in replicas.get(svc) or []}
+    by_name = {name: cid for cid, (name, _svc) in targets.items()}
+
+    def target_of(ref: str) -> Optional[str]:
+        ref = ref.strip()
+        if not ref:
+            return None
+        if ref in targets:
+            return ref
+        bare = ref.lstrip("/")
+        if bare in by_name:
+            return by_name[bare]
+        hits = [cid for cid in targets if cid.startswith(ref)]
+        return hits[0] if hits else None
+
+    joiners: List[str] = []
+    reported = set()  # names of the containers reported live
+    for cid, name, state, labels, host in parsed:
+        if state not in ACTIVE_STATES or cid in targets:
+            continue  # (a replica of a service acted: exempt; one-offs never are replicas)
+        for what, ref in _joined_refs(host):
+            hit = target_of(ref)
+            if hit is not None:
+                joiners.append(f"{_who(name, labels)} joins {what} of {targets[hit][0]} (service {targets[hit][1]})")
+                reported.add(name)
+    running = {svc: [name for _cid, name in cs] for svc, cs in replicas.items()}
+    # The compose file's joins too (images.joined_by), as far as a live one
+    # above didn't already name the service's containers.
+    joined = images.joined_by({s: {"shares": list(v)} for s, v in shares.items()}, running, acted, list(targets))
+    for svc in joined:
+        if not set(running.get(svc) or []) <= reported:
+            joiners.append(f"service {svc} of project {project} (its compose network_mode, ipc, pid or volumes_from "
+                           "joins one of them)")
+    if joiners:
+        raise TargetRefused(
+            f"{'; '.join(joiners)}. `docker compose up` may recreate "
+            + (f"service {acted[0]}" if len(acted) == 1 else f"services {', '.join(acted)}")
+            + ", which would cut off what joined the containers it replaces (they stay on the old ones). Update "
+              "them together by hand")
+    floor = floor or {}
+    counts = {svc: max(len(replicas.get(svc) or []), int(floor.get(svc) or 0)) for svc in acted}
+    return {svc: n for svc, n in counts.items() if n >= 1}
+
+
+_JOINS_UNVERIFIED = "can't verify which containers join the ones `docker compose up` may recreate"
+
+
+def _managed_items(items: Sequence[dict]) -> List[dict]:
+    """The items of a daemon-wide read that `docker ps --filter
+    label=<service> --filter label=<config-hash>` lists
+    (Docker._labelled_containers: what Compose manages)."""
+    return [item for item in items
+            if composeenv.SERVICE_LABEL in _labels(item) and composeenv.CONFIG_HASH_LABEL in _labels(item)]
+
+
+def with_scales(cmd: Sequence[str], scales: Dict[str, int]) -> List[str]:
+    """cmd (a compose `up`) with `--scale <service>=<count>` for each of
+    scales, sorted, among its options: before --remove-orphans=false (or
+    the "--" that ends them)."""
+    cmd = list(cmd)
+    args = [a for s, n in sorted(scales.items()) for a in ("--scale", f"{s}={n}")]
+    at = cmd.index(composeenv.NO_ORPHAN_REMOVAL) if composeenv.NO_ORPHAN_REMOVAL in cmd else (
+        cmd.index("--") if "--" in cmd else len(cmd))
+    return [*cmd[:at], *args, *cmd[at:]]
+
+
 class TargetRefused(DockerError):
     """The Compose selection doesn't match the live project (or may not be
     used for actions at all): the compose command was not run. What the
@@ -268,6 +444,10 @@ class Docker:
         # round 9). What it raises ends the command before its process
         # exists. None: nothing to call.
         self.before_start: Optional[Callable[[], None]] = None
+        # The replicas the last `up` was told to keep (`--scale`, service ->
+        # count; stage 3d), set right before its process starts; None when
+        # no up got that far.
+        self.last_scales: Optional[Dict[str, int]] = None
 
     # Ops._compose_action hands its last re-check to before_start (a Docker
     # that doesn't say so, a test's fake, gets it called right before).
@@ -317,7 +497,8 @@ class Docker:
             raise ValueError(f"not a read-only docker query: {args[:1]}")
         return self._run(["docker", *args], timeout=timeout, cancel=cancel, grace=grace)
 
-    def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = ()) -> None:
+    def _guard(self, services: Sequence[str], what: str, cmd: Sequence[str] = (),
+               floor: Optional[Dict[str, int]] = None) -> Optional[Dict[str, int]]:
         """Right before compose pulls, builds or recreates: the selection may
         act, verify_target() covered these services (callers verify before
         they change anything), and the live labels still match, read again
@@ -326,9 +507,18 @@ class Docker:
         verified with them (another client may have recreated a container
         since, say during a long build). Fails closed: services nobody
         verified are refused, and so is anything it can't read (a docker
-        command that fails or times out, unparsable output): a TargetRefused, raised before the command starts."""
+        command that fails or times out, unparsable output): a TargetRefused, raised before the command starts.
+
+        For an `up` (stage 3d), then recreation() from the same config read
+        and a fresh read of every container: a container that joined one
+        `up` may recreate refuses here too, and the replicas to keep are
+        counted as late as they can be (returned: service -> count, at
+        least floor's; None for a pull or build). A bare Docker returns
+        floor as it is."""
+        sub = list(cmd)[len(self.compose_argv()):] if cmd else ["up"]
+        is_up = sub[:1] == ["up"]
         if self.target is None:
-            return
+            return {s: n for s, n in (floor or {}).items() if n} if is_up else None
         refused = self.target.actions_refused()
         if refused:
             raise TargetRefused(refused)
@@ -338,14 +528,22 @@ class Docker:
             raise TargetRefused(f"not running docker compose {what}: the live containers of "
                                 f"{', '.join(missing)} were not checked against the Compose selection first")
         self._verified = None  # until this check passes, nothing counts as verified
+        scales = None
         with _Unverifiable():
             data = self._config_data()
             # What this command acts on per the config read now (a depends_on
             # added during a long build counts), with what was verified before.
-            sub = list(cmd)[len(self.compose_argv()):] if cmd else ["up"]
             checked = sorted(verified | command_closure(sub, services, data["services"]))
-            self._check_target(self.target, checked, [], data)
+            if is_up:
+                # One read of every container for both checks (stage 3d):
+                # the labels of those Compose manages, and what joined one.
+                items = self._inspect_listed([], "can't verify the Compose target")
+                self._check_target(self.target, checked, [], data, _managed_items(items))
+                scales = self._recreation_from(sub, services, floor, data, items)
+            else:
+                self._check_target(self.target, checked, [], data)
         self._verified = frozenset(checked)
+        return scales
 
     def verify_target(self, services: Sequence[str], also: Sequence[str] = ()) -> None:
         """Refuse (TargetRefused) unless the live containers of services match
@@ -389,11 +587,15 @@ class Docker:
             raise TargetRefused("can't verify the Compose target: docker compose config reported no services map")
         return {"name": project, "services": services}
 
-    def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict) -> None:
-        """target_problems for services/also against the config read (data)."""
+    def _check_target(self, target: ComposeTarget, services: Sequence[str], also: Sequence[str], data: dict,
+                      containers: Optional[List[dict]] = None) -> None:
+        """target_problems for services/also against the config read (data),
+        and the Compose-managed containers (_labelled_containers, read now
+        unless containers gives them)."""
         working_dir = composeenv.expected_working_dir(target)
+        containers = self._labelled_containers() if containers is None else containers
         problems = composeenv.target_problems(target, data["name"], working_dir, services,
-                                              self._labelled_containers(), also=also, compose_dir=self.compose_dir)
+                                              containers, also=also, compose_dir=self.compose_dir)
         if problems:
             raise TargetRefused("the Compose selection doesn't match the running stack: " + "; ".join(problems))
 
@@ -406,13 +608,17 @@ class Docker:
         project and service labels (the self-update helper). target_problems
         applies the same rule to what inspect returns. One removed in between
         is skipped; any other failure refuses."""
-        res = self._run(["docker", "ps", "-a", "-q", "--no-trunc",
-                         "--filter", f"label={composeenv.SERVICE_LABEL}",
-                         "--filter", f"label={composeenv.CONFIG_HASH_LABEL}"],
-                        timeout=60, cancel=self.cancel)
+        return self._inspect_listed(["--filter", f"label={composeenv.SERVICE_LABEL}",
+                                     "--filter", f"label={composeenv.CONFIG_HASH_LABEL}"],
+                                    "can't verify the Compose target")
+
+    def _inspect_listed(self, filters: Sequence[str], why: str) -> List[dict]:
+        """`docker inspect` of every container `docker ps -a -q --no-trunc
+        <filters>` lists (any state). One removed in between is skipped;
+        any other failure refuses (TargetRefused, starting with why)."""
+        res = self._run(["docker", "ps", "-a", "-q", "--no-trunc", *filters], timeout=60, cancel=self.cancel)
         if res.returncode != 0:
-            raise TargetRefused("can't verify the Compose target: docker ps failed: "
-                                + (res.stderr.strip().splitlines() or ["?"])[-1])
+            raise TargetRefused(f"{why}: docker ps failed: " + (res.stderr.strip().splitlines() or ["?"])[-1])
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
         if not ids:
             return []
@@ -430,8 +636,39 @@ class Docker:
         missing = [_NO_SUCH_CONTAINER.search(line) for line in errors]
         gone = bool(errors) and all(m is not None and m.group(1) in asked for m in missing)
         if not isinstance(items, list) or (res.returncode != 0 and not gone):
-            raise TargetRefused("can't verify the Compose target: docker inspect failed: " + (errors or ["?"])[-1])
+            raise TargetRefused(f"{why}: docker inspect failed: " + (errors or ["?"])[-1])
         return [item for item in items if isinstance(item, dict)]
+
+    # -- what an `up` may recreate (stage 3d) -------------------------------------------
+    def recreation(self, cmd: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]] = None,
+                   data: Optional[dict] = None) -> Dict[str, int]:
+        """recreation_check for a compose `up` (cmd: the subcommand and its
+        options, as command_closure takes them) of services: what it acts
+        on from the compose config read now (data: that read, when the
+        caller just made it), and every container on the daemon from a
+        fresh `docker ps -a` + `docker inspect` (no caching between
+        commands). Returns the replicas to keep (service -> count, at least
+        floor's); TargetRefused when something joined one of them, or when
+        anything can't be read (can't verify). Read-only.
+
+        A bare Docker(compose_dir) (tests) reads nothing and refuses
+        nothing, as its _guard: floor is returned as it is."""
+        if self.target is None:
+            return {s: n for s, n in (floor or {}).items() if n}
+        with _Unverifiable():
+            data = self._config_data() if data is None else data
+            return self._recreation_from(cmd, services, floor, data, self._inspect_listed([], _JOINS_UNVERIFIED))
+
+    def _recreation_from(self, cmd: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]],
+                         data: dict, items: List[dict]) -> Dict[str, int]:
+        """recreation() from a config read (data) and `docker inspect` items
+        of every container (items) the caller just read."""
+        acted = command_closure(cmd, services, data["services"])
+        shares = {str(n): _shared_with(s) for n, s in data["services"].items() if isinstance(s, dict)}
+        try:
+            return recreation_check(items, data["name"], sorted(acted), shares, floor)
+        except ValueError as exc:  # an item it can't read
+            raise TargetRefused(f"{_JOINS_UNVERIFIED}: {exc}") from None
 
     # -- the target binding's facts (binding.py, stage 3c) --------------------------
     def daemon_id(self) -> str:
@@ -754,12 +991,18 @@ class Docker:
         # a newer one a service's pull_policy (always) would fetch again.
         # Compose resolves the tag when it creates the containers; another
         # client retagging meanwhile is caught by the check afterwards.
-        scale_args = [a for s, n in sorted((scales or {}).items()) for a in ("--scale", f"{s}={n}")]
-        cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never", *scale_args,
+        # (scales: at least these; the guard counts the replicas again right
+        # before the command and passes the larger count, stage 3d.)
+        cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never",
                composeenv.NO_ORPHAN_REMOVAL, "--", *services]
-        return self._stream(cmd, services, "up", log, cancel)
+        return self._stream(cmd, services, "up", log, cancel, floor=scales)
 
     def up_build(self, services: Sequence[str], log: procs.LogFn, cancel: Optional[procs.CancelToken] = None) -> int:
+        """Rebuild and recreate services and what compose starts along with
+        them (depends_on, service: build contexts). Every replica that runs
+        (or restarts, or is paused) now is kept: `--scale` for each of them,
+        counted by the guard right before the command (stage 3d; without
+        it, Compose scales a service back to its compose-file count)."""
         # "--" keeps a service name from ever being read as an option.
         cmd = [*self.compose_argv(), "up", "-d", "--build", composeenv.NO_ORPHAN_REMOVAL, "--", *services]
         return self._stream(cmd, services, "up --build", log, cancel)
@@ -769,7 +1012,7 @@ class Docker:
         return self._stream(cmd, services, "build", log, cancel)
 
     def _stream(self, cmd: List[str], services: Sequence[str], what: str, log: procs.LogFn,
-                cancel: Optional[procs.CancelToken]) -> int:
+                cancel: Optional[procs.CancelToken], floor: Optional[Dict[str, int]] = None) -> int:
         """A compose pull/build/up: guarded, logged (never its environment),
         streamed. command_started: whether the compose process was actually
         started, set by procs.stream right after Popen (inside its deferred-
@@ -777,9 +1020,17 @@ class Docker:
         cancel during the guard's reads or after them but before the start,
         or a failed start ran nothing; so does a refusal of before_start,
         called last, after the command's log line (a log write can block)
-        and the environment are done: only the process spawn follows it."""
+        and the environment are done: only the process spawn follows it.
+
+        An `up` gets `--scale` for the replicas its guard counted (floor:
+        at least these), and last_scales says which (stage 3d: the caller
+        checks them after it)."""
         self.command_started = False
-        self._guard(services, what, cmd)
+        self.last_scales = None
+        scales = self._guard(services, what, cmd, floor)
+        if scales is not None:
+            cmd = with_scales(cmd, scales)
+            self.last_scales = dict(scales)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         env = self.env()
         hook = self.on_command_start

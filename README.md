@@ -32,7 +32,12 @@ the same command the repos' `build.sh` scripts use.
   switched automatically (untracked files are fine).
 - Switching is refused when main/master is checked out in another worktree.
 - The CLI and the console share one lock (`data/run.lock`), so only one run
-  touches git or Compose at a time.
+  touches git or Compose at a time; every action on a checkout also locks
+  that checkout (`.git/controllerd.lock`), so another controllerd instance
+  can't act on it at the same time.
+- Rebuilds and pulls keep the replicas that run, and refuse while another
+  container shares the namespaces or volumes of one they may recreate
+  ("Replicas, joined containers and the checkout lock" under Deploy).
 - The console never rebuilds its own container in place: it starts a
   short-lived helper container from its own image that does it, so the build
   survives the restart.
@@ -220,8 +225,11 @@ GitHub API allows 60 requests an hour, so set `CONTROLLERD_GITHUB_TOKEN` (a
 read-only token with no scopes is enough).
 
 **Pull & restart** runs `docker compose pull -- <services>` and
-`docker compose up -d --no-deps -- <services>` for every running service that
-uses the image (dependencies are left alone). The console never pulls its own
+`docker compose up -d --no-deps --scale <service>=<replicas> -- <services>`
+for every running service that uses the image (dependencies are left alone;
+the replicas that run are kept, and a container that joined one of them
+refuses the pull: "Replicas, joined containers and the checkout lock" under
+Deploy). The console never pulls its own
 image. Discord announces each new image once per digest; newer version tags
 are only shown in the console.
 
@@ -1623,6 +1631,87 @@ binding is simply checked again.
 snapshot, AI summaries, Settings-page values, job logs and the adopted
 target (`target-binding.json`, `instance.json`). It must be the same path on the host and in the
 container (`/opt/controllerd/data`).
+
+### Replicas, joined containers and the checkout lock
+
+**Replicas stay as they are.** Without `--scale`, `docker compose up`
+scales a service back to its compose-file count (1 by default), so a
+rebuild would remove the extra replicas of a service started with `docker
+compose up --scale`. Every `up` controllerd runs (a build's `up --build`, a
+pull's `up --no-deps`, and the self-update helper's build) passes `--scale
+<service>=<count>` for each service it may act on: for a build, the
+selected services and what `up` starts along with them (`depends_on`,
+`service:` build contexts); for a pull, the pulled services. The count is
+the service's running, restarting and paused replicas (`docker compose run`
+containers aren't replicas), read right before the command (for a pull, at
+least what it counted earlier). After `up`, each of those services must run
+at least that many replicas again; otherwise the build or pull fails, naming
+them and the `docker compose logs` to read. So a changed `deploy.replicas`
+(or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
+scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
+
+**Containers that joined a recreated one.** A container that shares
+another container's network, IPC or PID namespace (`network_mode:
+service:x`, `container:<name or ID>`, `docker run --network container:...`,
+likewise `ipc`/`pid`) or took its volumes (`volumes_from`) stays on the old
+container when Compose recreates that one, and loses it. Every `up`
+controllerd runs refuses when such a container is running, restarting or
+paused anywhere on the daemon: in another Compose project, with no project
+(a plain `docker run`), or a `docker compose run` container of any project,
+this one's included. It looks at what each container joined when it was
+created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
+`VolumesFrom`, matched by container name, full ID or ID prefix) and at the
+compose file (a running service outside what `up` acts on that joins one of
+them through `service:` or `container:`). The replicas of services the same
+`up` recreates are exempt: Compose recreates them along and re-resolves their
+`service:x`. The check runs early, before a build or pull writes anything
+(an update's or switch's fast-forward comes before its build and stays: the
+refusal lists it, as every refusal lists the steps taken), and again right
+before the command from a fresh read of every container; a refusal there starts no
+Compose process and puts back the build records a build had marked. A read
+that fails refuses too ("can't verify which containers join ..."). The
+refusal names each such container, whose it is, what it joins, and says to
+update them together by hand: stop or remove the joined containers, run the
+update, then start them again. Named volumes that several services or
+projects mount aren't joins and never refuse: the volume outlives the
+recreation.
+
+**Named volumes are never recreated by controllerd.** Compose deletes and
+recreates a named volume whose definition changed only after a yes at its
+prompt ("Volume ... exists but doesn't match configuration in compose file.
+Recreate (data will be lost)?"). controllerd runs every compose command
+with its input from `/dev/null` and never passes `-y`/`--yes`, so nothing
+answers yes: such a volume is left as it is.
+
+**The checkout lock.** Two controllerd instances with different data
+directories have different run locks, so both could otherwise fetch, merge
+and build the same checkout at once. Every action that changes a checkout
+or builds from it takes `controllerd.lock` in that checkout's git directory
+(`git rev-parse --git-common-dir`: a checkout and its linked worktrees share
+one), on top of the run lock: `update` (from before its fetch through its
+last compose command), `switch`, `build`, update all (per repo), the
+console's self-update hand-off and its helper's build. It is held until the
+action's last compose command for that checkout has ended, and released
+however the action ends. Checks (they only fetch) and image pulls (no
+checkout) don't take it. It is taken without waiting: if another process
+holds it, the action refuses as **Busy** (the CLI exits 75, "the checkout
+\<path> is busy: another controllerd instance (one with a different data
+directory) or another process is acting on it"; a console job ends failed
+with that message; update all skips that repo and goes on with the
+others). The CLI's `--wait-lock SECONDS` bounds the wait for both locks
+together. The self-update helper, which waits up to 10 minutes for the run
+lock while the console's job ends, takes the checkout lock after it, within
+what is left of those 10 minutes; the console lets go of the checkout lock
+before its job ends, so the helper never waits on it. The file is created
+on first use, mode `0600` whatever the umask, and never removed, truncated
+or replaced; git ignores it (it is inside `.git`) and the working tree stays
+clean. controllerd refuses (naming the path) a lock path that is a symbolic
+link or not a regular file, or one it can't create or open (a read-only
+`.git`). A controllerd from before this version doesn't know the lock.
+
+**Known limitation.** Two instances acting on the same Compose project from
+*different* checkouts (each built from its own clone) aren't detected: the
+lock is per checkout.
 
 ### Data directory checks
 

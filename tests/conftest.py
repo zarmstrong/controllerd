@@ -278,6 +278,7 @@ class FakeDocker:
         self.compose_dir = "/tmp"
         self.verified = []  # services of each verify_target call, in order
         self.verified_also = []  # and the services it checked stack-wide (also=)
+        self.last_scales = None  # what the last up was told to keep (Docker.last_scales; stage 3d)
 
     # Stage 3c (binding.py): what Docker.binding_facts reads from the
     # daemon. Fixed values, so one binding (adopt_fixture) matches every
@@ -318,23 +319,116 @@ class FakeDocker:
         return dict(self.running_map)
 
     def active(self, oneoff=False):
-        """running() plus containers in restart backoff (self.restarting)."""
+        """running() plus containers in restart backoff (self.restarting) or
+        paused (self.paused)."""
         out = {k: list(v) if isinstance(v, list) else [v] for k, v in self.running_map.items()}
-        for svc, cs in getattr(self, "restarting", {}).items():
+        for svc, cs in [*getattr(self, "restarting", {}).items(), *getattr(self, "paused", {}).items()]:
             out[svc] = out.get(svc, []) + list(cs)
         if oneoff:
             for svc, cs in getattr(self, "oneoffs", {}).items():  # `docker compose run` containers
                 out[svc] = out.get(svc, []) + list(cs)
-        if not getattr(self, "restarting", None) and not (oneoff and getattr(self, "oneoffs", None)):
+        if not getattr(self, "restarting", None) and not getattr(self, "paused", None) and not (
+                oneoff and getattr(self, "oneoffs", None)):
             return dict(self.running_map)  # as running() gives it
         return out
 
     def images(self, containers):
         return {c: (self.image_ids.get(c, f"sha256:{c}"), self.created.get(c, time.time() + 3600)) for c in containers}
 
+    # -- stage 3d: what an `up` may recreate, as Docker.recreation reads it ----------------
+    # foreign: `docker inspect` items of other containers on the daemon
+    # (other projects, none, one-offs given in full; fake_containers-style
+    # dicts with HostConfig); host_config: container -> its HostConfig
+    # (otherwise its joins, as ImageDocker's, are VolumesFrom entries);
+    # lose_replicas: up leaves one replica of each service it acted on.
+    def container_info(self, containers):
+        """container -> {id, image, joins, platform}; the ID derived from the
+        name and the image ID it runs (a recreation on another image, a new ID)."""
+        import hashlib
+
+        out = {}
+        for c in containers:
+            image = self.image_ids.get(c, f"sha256:{c}")
+            out[c] = {"id": hashlib.sha256(f"{c}\0{image}".encode()).hexdigest(), "image": image,
+                      "joins": list(getattr(self, "joins", {}).get(c, [])), "platform": {}}
+        return out
+
+    def live_items(self):
+        """Every container on the fake daemon as `docker inspect` gives it:
+        this project's (running, restarting, paused; one-offs), then foreign."""
+        items = []
+        groups = [(self.running_map, "running", False), (getattr(self, "restarting", {}), "restarting", False),
+                  (getattr(self, "paused", {}), "paused", False), (getattr(self, "oneoffs", {}), "running", True)]
+        for mapping, state, oneoff in groups:
+            for svc, cs in mapping.items():
+                for c in ([cs] if isinstance(cs, str) else list(cs)):
+                    info = self.container_info([c]).get(c) or {}
+                    host = getattr(self, "host_config", {}).get(c)
+                    if host is None:
+                        host = {"VolumesFrom": list(info.get("joins") or [])}
+                    items.append({
+                        "Id": info.get("id") or c, "Name": "/" + c, "Image": info.get("image", ""),
+                        "State": {"Status": state, "Running": state != "exited"}, "HostConfig": host,
+                        "Config": {"Labels": {"com.docker.compose.project": self.PROJECT,
+                                              "com.docker.compose.service": svc,
+                                              "com.docker.compose.config-hash": "0" * 64,
+                                              "com.docker.compose.oneoff": "True" if oneoff else "False"}}})
+        return items + list(getattr(self, "foreign", []))
+
+    def _acted(self, cmd, services):
+        """What an `up` (cmd) of services acts on: Ops._closure's rule
+        unless --no-deps (as dockerctl.command_closure)."""
+        cfg = self.compose_services()
+        seen, stack = set(services), list(services)
+        while stack and "--no-deps" not in cmd:
+            entry = cfg.get(stack.pop()) or {}
+            for dep in list(entry.get("depends_on") or []) + list((entry.get("build") or {}).get("service_contexts", [])):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        return sorted(seen)
+
+    def recreation(self, cmd, services, floor=None):
+        """Docker.recreation over this fake daemon (the real check,
+        dockerctl.recreation_check). recreation_reads: each call's cmd."""
+        from controllerd import dockerctl
+
+        self.__dict__.setdefault("recreation_reads", []).append(list(cmd))
+        fail = getattr(self, "recreation_error", None)
+        if fail is not None:
+            raise dockerctl.TargetRefused(fail)
+        shares = {n: list(s.get("shares") or []) for n, s in self.compose_services().items()}
+        return dockerctl.recreation_check(self.live_items(), self.PROJECT, self._acted(cmd, services), shares, floor)
+
+    def _keep(self, acted, scales):
+        """What `up` leaves running of the services it acted on: scales'
+        count of each (`--scale`), else the compose file's (1); restarting
+        and paused replicas recreated running. Services that ran one
+        replica stay as they were (their running_map entry untouched)."""
+        for svc in acted:
+            before = [*(lambda v: [v] if isinstance(v, str) else list(v or []))(self.running_map.get(svc)),
+                      *getattr(self, "restarting", {}).get(svc, []), *getattr(self, "paused", {}).get(svc, [])]
+            if not before:
+                continue
+            n = 1 if getattr(self, "lose_replicas", False) else int(scales.get(svc) or 1)
+            if len(before) == 1 and n == 1 and not isinstance(self.running_map.get(svc), list) \
+                    and svc in self.running_map:
+                continue
+            names = (before + [f"{svc}_c{i}" for i in range(len(before) + 1, n + 1)])[:n]
+            self.running_map[svc] = names
+            getattr(self, "restarting", {}).pop(svc, None)
+            getattr(self, "paused", {}).pop(svc, None)
+
     def up_build(self, services, log, cancel=None):
+        # As Docker.up_build: its guard's recreation check right before the
+        # command (stage 3d: refused, nothing runs), then `--scale` for every
+        # replica it counted.
+        scales = self.recreation(["up", "-d", "--build"], services)
+        self.last_scales = dict(scales)
+        self.__dict__.setdefault("scaled", []).append(dict(scales))
         self.builds.append(list(services))
         log("$ docker compose up -d --build " + " ".join(services))
+        self._keep(self._acted(["up"], services), scales)
         return self.build_code
 
     def build_no_cache(self, services, log, cancel=None):

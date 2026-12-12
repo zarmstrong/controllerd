@@ -189,6 +189,10 @@ class ImageDocker(FakeDocker):
         return self.pull_code
 
     def up_no_deps(self, services, log, cancel=None, scales=None):
+        # As Docker.up_no_deps: its guard's recreation check right before
+        # the command (stage 3d), counting the replicas again (at least
+        # scales, what Ops passed).
+        self.last_scales = self.recreation(["up", "-d", "--no-deps"], services, scales)
         self.ups.append(list(services))
         self.scales.append(dict(scales or {}))
         for s in services:  # compose recreates them on what the tag points at

@@ -59,6 +59,18 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   adopt hint, a console check job ends refused and is recorded in the job
   history with its log; the dashboard shows the last saved snapshot under
   the banner)
+- `src/controllerd/checkoutlock.py`: the checkout lock (stage 3d;
+  stdlib only): `controllerd.lock` in a repo's common git directory
+  (worktrees share it), taken without waiting (or within the CLI's
+  `--wait-lock`) on top of the run lock by update, switch, build, the
+  self-update hand-off and its helper's build (`Ops.checkout_lock`,
+  re-entrant per Ops); created O_NOFOLLOW, 0600 whatever the umask, never
+  removed, truncated or replaced; a link, non-regular file or unopenable
+  path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
+  75). The replicas kept (`--scale`) and the joined-container refusal
+  before every `up` live in `dockerctl.py` (`recreation_check`, run early
+  by `Ops._check_recreation` and again in `Docker._guard` right before the
+  command)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment
@@ -181,7 +193,10 @@ Exceptions outside pytest only:
 
 - Git operations on managed repos are limited to fetch, `merge --ff-only` and
   `switch`. Never add reset, stash, clean or force options.
-- Every action that touches git or Compose runs under `Store.run_lock()`.
+- Every action that touches git or Compose runs under `Store.run_lock()`;
+  every action that changes a checkout or builds from it also holds that
+  checkout's lock (`Ops.checkout_lock`, checkoutlock.py). Checks and image
+  pulls don't take it.
 - The console's static assets are served under a strict CSP: no inline scripts
   or styles, and no third-party CDNs.
 - Commit titles follow Conventional Commits (`feat:`, `fix:`, `chore(deps):`).
