@@ -15,9 +15,11 @@ or rewrites anything).
 The installed git must be MIN_GIT (2.37) or later: transfer.credentialsInUrl
 is that version's, and an older git ignores it and connects with the
 credentials. git_env() asks `git version` once per process (git_version:
-from the root directory, no GIT_* variable or config file) and refuses
-(GitTooOld, a GitPolicyError) with an older or unreadable one: no git
-command runs.
+from the root directory, no GIT_* variable or config file, within
+VERSION_TIMEOUT, under the cancel token and grace of the git command that
+needs it; a cancelled read caches nothing; one read at a time, others wait
+for it) and refuses (GitTooOld, a GitPolicyError) with an older or
+unreadable one: no git command runs.
 
 The overlay:
 - transfer.credentialsInUrl=die, always: git refuses to use a remote URL
@@ -59,6 +61,7 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import procs
@@ -71,6 +74,15 @@ SSH_REWRITE = "CONTROLLERD_GITHUB_SSH_REWRITE"
 MIN_GIT = (2, 37)
 # Git whose safe.directory understands a trailing /* (everything under it).
 PREFIX_TRUST_GIT = (2, 46)
+# Seconds `git version` may run (git_version); it reads nothing, so a slow
+# one is stalled.
+VERSION_TIMEOUT = 10.0
+# Seconds a caller waits for another caller's running probe: VERSION_TIMEOUT
+# plus a timed-out probe's cleanup with procs' default grace (the group's
+# SIGTERM-to-SIGKILL grace, then pipe holders, at most 2 * 5 + 2), and margin.
+VERSION_WAIT = VERSION_TIMEOUT + procs.GRACE + 12.0 + 8.0
+# How often such a waiter checks its own cancel token.
+WAIT_SLICE = 0.05
 # Upper bound for an inherited GIT_CONFIG_COUNT (git's own is INT_MAX).
 MAX_INHERITED = 1000
 
@@ -160,31 +172,79 @@ def _version_env() -> Dict[str, str]:
     return env
 
 
-def git_version() -> Optional[Tuple[int, int, int]]:
+def _probe(cancel: Optional[procs.CancelToken], grace: float) -> Optional[Tuple[int, int, int]]:
+    """One `git version` run (see git_version). Raises Cancelled."""
+    try:
+        res = procs.run(["git", "version"], cwd=os.sep, timeout=VERSION_TIMEOUT, env=_version_env(),
+                        cancel=cancel, grace=grace)
+    except OSError:
+        return None
+    return parse_version(res.stdout) if res.returncode == 0 and isinstance(res.stdout, str) else None
+
+
+def git_version(cancel: Optional[procs.CancelToken] = None,
+                grace: float = procs.GRACE) -> Optional[Tuple[int, int, int]]:
     """The installed git's version, asked once per process: `git version`
     from the root directory (no checkout around it to discover) with
-    _version_env (no repository or config file). None when it can't be
-    read (treated as too old)."""
-    with _version_lock:
-        if "value" not in _version:
-            try:
-                res = procs.run(["git", "version"], cwd=os.sep, timeout=30, env=_version_env())
-                found = parse_version(res.stdout) if res.returncode == 0 and isinstance(res.stdout, str) else None
-            except OSError:
-                found = None
+    _version_env (no repository or config file), within VERSION_TIMEOUT.
+    None when it can't be read (treated as too old).
+
+    The probe runs under the cancel token and grace of the git call that
+    needs it (review round 3): a job's Cancel or the ref watcher's shutdown
+    stops it (procs.Cancelled raised, nothing cached: a later call probes
+    again). One probe at a time: a caller that finds one running waits for
+    it (in short slices, checking its own token: Cancelled), at most
+    VERSION_WAIT; when the probe ends with a version, that's the answer;
+    when it was cancelled, the waiter runs its own probe. A waiter whose
+    wait runs out gets GitPolicyError (nothing cached; the probe goes on
+    and caches its result)."""
+    while True:
+        with _version_lock:
+            if "value" in _version:
+                return _version["value"]  # type: ignore[return-value]
+            running = _version.get("probe")
+            if running is None:
+                running = _version["probe"] = threading.Event()
+                mine = True
+            else:
+                mine = False
+        if not mine:
+            give_up = time.monotonic() + VERSION_WAIT
+            while not running.wait(min(WAIT_SLICE, max(0.0, give_up - time.monotonic()))):
+                if cancel is not None:
+                    cancel.check()
+                if time.monotonic() >= give_up:
+                    raise GitPolicyError(
+                        f"git's version is still being read (`git version`, started by another git command, "
+                        f"for more than {VERSION_WAIT:.0f}s): no git command runs until it is known; try again")
+            if cancel is not None:
+                cancel.check()
+            continue  # its result is cached, or it was cancelled: probe again
+        try:
+            found = _probe(cancel, grace)
+        except BaseException:
+            # Cancelled (or interrupted): nothing cached, a later call probes again.
+            with _version_lock:
+                _version.pop("probe", None)
+            running.set()
+            raise
+        with _version_lock:
             _version["value"] = found
-        return _version["value"]  # type: ignore[return-value]
+            _version.pop("probe", None)
+        running.set()
+        return found
 
 
 def _shown_version(found: Optional[Tuple[int, int, int]]) -> str:
     return ".".join(map(str, found)) if found else "of a version controllerd can't read"
 
 
-def check_git() -> None:
+def check_git(cancel: Optional[procs.CancelToken] = None, grace: float = procs.GRACE) -> None:
     """GitTooOld unless the installed git is MIN_GIT or later (asked once
-    per process, git_version): before any git command that could reach a
+    per process, git_version, under cancel and grace: those of the git
+    command about to run): before any git command that could reach a
     remote or read a checkout, which is every one git_env() is built for."""
-    found = git_version()
+    found = git_version(cancel=cancel, grace=grace)
     if found is None or found[:2] < MIN_GIT:
         need = ".".join(map(str, MIN_GIT))
         raise GitTooOld(
@@ -193,11 +253,12 @@ def check_git() -> None:
             f"Install git {need} or later (docs/getting-started.md, Requirements)")
 
 
-def _check_prefix_trust(safe: Sequence[str]) -> None:
+def _check_prefix_trust(safe: Sequence[str], cancel: Optional[procs.CancelToken] = None,
+                        grace: float = procs.GRACE) -> None:
     first = next((i for i, e in enumerate(safe) if e.endswith("/*")), None)
     if first is None:
         return
-    found = git_version()
+    found = git_version(cancel=cancel, grace=grace)
     if found is None or found[:2] < PREFIX_TRUST_GIT:
         have = _shown_version(found)
         need = ".".join(map(str, PREFIX_TRUST_GIT))
@@ -208,19 +269,20 @@ def _check_prefix_trust(safe: Sequence[str]) -> None:
 
 # -- the overlay ---------------------------------------------------------------------------
 
-def overlay() -> List[Tuple[str, str]]:
+def overlay(cancel: Optional[procs.CancelToken] = None, grace: float = procs.GRACE) -> List[Tuple[str, str]]:
     """controllerd's own (key, value) entries, in order (GitPolicyError
-    when they can't be built, GitTooOld on a git older than MIN_GIT)."""
+    when they can't be built, GitTooOld on a git older than MIN_GIT;
+    Cancelled when cancel fires while the version is read)."""
     try:
         rewrite = ssh_rewrite()
     except ConfigError as exc:
         raise GitPolicyError(str(exc)) from None
-    check_git()  # (before any entry: an older git ignores CREDENTIALS_IN_URL)
+    check_git(cancel, grace)  # (before any entry: an older git ignores CREDENTIALS_IN_URL)
     entries = [CREDENTIALS_IN_URL]
     if rewrite:
         entries.append(GITHUB_SSH)
     safe = safe_directories()
-    _check_prefix_trust(safe)
+    _check_prefix_trust(safe, cancel, grace)
     # The reset first (see the module docstring), then the setting's.
     entries.append(("safe.directory", ""))
     entries.extend(("safe.directory", entry) for entry in safe)
@@ -377,9 +439,12 @@ def _environment(entries: Sequence[Tuple[str, str]], source: Optional[Dict[str, 
     return env
 
 
-def git_env(source: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+def git_env(source: Optional[Dict[str, str]] = None, cancel: Optional[procs.CancelToken] = None,
+            grace: float = procs.GRACE) -> Dict[str, str]:
     """The whole environment of a git command: source (default
     procs.base_env(): this process's environment, no prompts, LC_ALL=C)
     with its process config kept in front and controllerd's overlay after
-    it. Raises GitPolicyError when the overlay can't be built."""
-    return _environment(overlay(), source)
+    it. Raises GitPolicyError when the overlay can't be built. cancel and
+    grace: the git command's own, for the first `git version` read
+    (git_version: Cancelled when cancel fires during it)."""
+    return _environment(overlay(cancel, grace), source)

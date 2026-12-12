@@ -829,17 +829,22 @@ class Settings:
         if broken:
             values["ai_settings_problem"] = BROKEN
         values["saved_seen"] = seen
-        # One dict update: a thread reading the settings meanwhile sees the
-        # old values or the new ones (summary.py copies them per request).
-        self.__dict__.update(values)
         # Stage 4a: these values are redacted from everything shown or
-        # stored (git output, errors, job logs, notices: redact.clean), each
-        # under its setting's name: a new value replaces the old one there
-        # (which stays redacted as retired), so the current values always are.
-        redact.remember("CONTROLLERD_DISCORD_WEBHOOK_URL", self.discord_webhook_url)
-        redact.remember("CONTROLLERD_GITHUB_TOKEN", self.github_token)
+        # stored (git output, errors, job logs, notices, AI requests:
+        # redact.clean), each under its setting's name: a new value replaces
+        # the old one there (which stays redacted as retired), so the current
+        # values always are. Registered BEFORE the new values are published
+        # (review round 3): a thread that reads the new key can't use it
+        # while the sanitizer knows only the old one. A save that fails after
+        # this leaves the new values redacted, which is harmless.
+        redact.remember("CONTROLLERD_DISCORD_WEBHOOK_URL", values.get("discord_webhook_url", self.discord_webhook_url))
+        redact.remember("CONTROLLERD_GITHUB_TOKEN", values.get("github_token", self.github_token))
         # The key in use (the Settings page's or the .env's) and the .env's own.
-        redact.remember("CONTROLLERD_AI_API_KEY", self.ai_api_key, env.get("ai_api_key"))
+        redact.remember("CONTROLLERD_AI_API_KEY", values.get("ai_api_key", self.ai_api_key), env.get("ai_api_key"))
+        # One dict update, the only place new values become visible: a thread
+        # reading the settings meanwhile sees the old values or the new ones
+        # (summary.py copies them per request).
+        self.__dict__.update(values)
 
     # Host headers the console answers (host[:port] entries, normalized).
     # None: derived from public_url; () (explicitly empty): serve refuses.

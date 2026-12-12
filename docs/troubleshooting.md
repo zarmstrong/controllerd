@@ -119,8 +119,12 @@ older. List the exact checkout paths instead.
 **`controllerd needs git 2.37 or later and this git is ...`**: every git
 command refuses with an older git (it would ignore
 `transfer.credentialsInUrl` and connect with a password from a remote URL),
-or one whose `git version` controllerd can't read. Usually the host's git,
-for the CLI: upgrade it.
+or one whose `git version` controllerd can't read (it gets 10 seconds).
+Usually the host's git, for the CLI: upgrade it.
+
+**`git's version is still being read ...`**: another git command started
+`git version` and it hasn't answered yet; nothing ran. Try again; if it
+repeats, `git version` itself hangs on this machine.
 
 ## Another insteadOf rule takes precedence
 

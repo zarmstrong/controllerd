@@ -103,8 +103,12 @@ settings are documented in `docs/` (see "Documentation" below).
   rejects (`valid_key`: git_config_parse_key's rules), dropped with a
   warning naming the variable): git >= 2.37 (`MIN_GIT`, `check_git`: the
   version read once per process, `git version` from `/` with no GIT_*
-  variable or config file; older or unreadable: `GitTooOld`, no git
-  command runs), `transfer.credentialsInUrl=die` always, the
+  variable or config file, within `VERSION_TIMEOUT`, under the cancel
+  token and grace of the git call that needs it (run_git → git_env →
+  check_git → git_version; cancelled: Cancelled, nothing cached); one
+  probe at a time, others wait for it, bounded (`VERSION_WAIT`), checking
+  their own token, and probe themselves if it was cancelled; older or
+  unreadable: `GitTooOld`, no git command runs), `transfer.credentialsInUrl=die` always, the
   `url.git@github.com:.insteadOf` rewrite only with
   `CONTROLLERD_GITHUB_SSH_REWRITE` in os.environ (never the .env file;
   before each fetch/ls-remote `Git.check_transport` reads the URL git
@@ -121,7 +125,8 @@ settings are documented in `docs/` (see "Documentation" below).
   percent-encoded too, conservatively) and controllerd's own secret values
   (`remember(name, ...)` per setting, from config.Settings: a name's new
   values replace its old ones, which stay redacted as retired, bounded; a
-  current value is never dropped; a text ending in cut user information,
+  current value is never dropped; every non-empty value, whatever its
+  length; `Settings.apply_saved` registers before it publishes; a text ending in cut user information,
   `scheme://a:b` with no @ and no host:port shape, is masked too: a
   second guard). External text is cleaned where it comes in, before any
   cut (git output in gitrepo.py, GitHub answers in

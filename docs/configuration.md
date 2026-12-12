@@ -70,8 +70,10 @@ controllerd needs **git 2.37 or later** (the image has it; check the host's,
 which the host CLI uses, with `git version`): `transfer.credentialsInUrl`,
 below, is that version's, and an older git ignores it and connects with the
 credentials. The version is read once per process, before the first git
-command; with an older git, or one whose version can't be read, every git
-command refuses with `controllerd needs git 2.37 or later and this git is ...`.
+command (`git version`, at most 10 seconds; cancelling the job or check
+that started it stops it, and the next git command reads it again); with an
+older git, or one whose version can't be read, every git command refuses with
+`controllerd needs git 2.37 or later and this git is ...`.
 
 | Variable | Default | |
 |---|---|---|
@@ -87,7 +89,11 @@ webhook URL, the GitHub token, the AI API key) before anything is saved,
 logged, shown or sent (an AI summary request included, whatever it
 summarizes); text an older version saved is cleaned when it is shown. A
 secret's current value is always removed, however often it changed; its
-recent earlier values are too. The repository link on the dashboard comes
+recent earlier values are too. Every value is removed whatever its length,
+and a new one is known before anything can use it (a Settings page save
+registers it first). The cost of a very short value (a 3-character API key):
+the same characters are masked in ordinary text too (`abc` in `abcdef` shows
+as `<redacted>def`). The repository link on the dashboard comes
 from the remote itself, so a masked user name doesn't hide it, and it never
 carries user information. A checkout another user owns is reported as such
 ([Troubleshooting](troubleshooting.md#git-refuses-a-checkout-owned-by-another-user)).

@@ -29,7 +29,11 @@ It removes:
   limit drops or refuses them); the values a name had before stay redacted
   too (an old key may still be in a log), the MAX_RETIRED most recently
   replaced ones, the oldest forgotten first.
-  Values shorter than MIN_SECRET aren't: they would mangle ordinary text.
+  Every non-empty value is redacted, however short (review round 3: the
+  settings accept a key of any length, and a short one kept would reach
+  snapshots, logs and AI requests). The accepted cost: a tiny value (a
+  3-character key) is also masked where the same characters are ordinary
+  text ("abc" in "abcdef" becomes "<redacted>def").
 """
 
 from __future__ import annotations
@@ -41,7 +45,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 MASK = "***"  # what replaces a URL's user information
 SECRET_MASK = "<redacted>"  # what replaces a known secret value
-MIN_SECRET = 8
 # Forms (a value as written and percent-encoded) of replaced values kept
 # redacted; the current values of every name don't count against it.
 MAX_RETIRED = 64
@@ -73,12 +76,15 @@ _retired: List[str] = []  # forms of replaced values, oldest first (at most MAX_
 
 
 def _forms(values: Sequence[Optional[str]]) -> Tuple[str, ...]:
+    """The forms (as written, percent-encoded) of every non-empty value,
+    whatever its length: a short one over-masks ordinary text, the accepted
+    cost of never letting a short key through."""
     out: List[str] = []
     for value in values:
         if not isinstance(value, str):
             continue
         value = value.strip()
-        if len(value) < MIN_SECRET:
+        if not value:
             continue
         for form in (value, urllib.parse.quote(value, safe=""), urllib.parse.quote(value)):
             if form not in out:

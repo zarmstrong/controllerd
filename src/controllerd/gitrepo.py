@@ -35,8 +35,10 @@ def run_git(args: Sequence[str], glob: bool = False, **kw):
     config overlay (no credentials in URLs, the opt-in GitHub SSH rewrite,
     the trusted directories). kw: procs.run's (timeout, cancel, protect,
     binary, grace). Raises GitPolicyError, starting nothing, when the
-    overlay can't be built."""
-    return procs.run([*(GIT_GLOB if glob else GIT), *args], env=gitpolicy.git_env(), **kw)
+    overlay can't be built. The overlay's first `git version` read runs
+    under this command's cancel token and grace (Cancelled stops it too)."""
+    env = gitpolicy.git_env(cancel=kw.get("cancel"), grace=kw.get("grace", procs.GRACE))
+    return procs.run([*(GIT_GLOB if glob else GIT), *args], env=env, **kw)
 
 
 # What CONTROLLERD_GITHUB_SSH_REWRITE turns https://github.com/ into.

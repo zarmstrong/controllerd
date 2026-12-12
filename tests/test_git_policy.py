@@ -285,9 +285,10 @@ def test_owner_audit_child_picks_up_the_audited_revisions_policy():
 GIT_SPAWN = re.compile(r"""\*\s*\(?\s*GIT(?:_GLOB)?\b|[\[(]\s*["']git["']\s*[,\]]""")
 ALLOWED_SITES = {
     # (file, the line's text, stripped): what it is.
-    ("src/controllerd/gitrepo.py", 'return procs.run([*(GIT_GLOB if glob else GIT), *args], env=gitpolicy.git_env(), **kw)'):
+    ("src/controllerd/gitrepo.py", 'return procs.run([*(GIT_GLOB if glob else GIT), *args], env=env, **kw)'):
         "run_git: the one helper",
-    ("src/controllerd/gitpolicy.py", 'res = procs.run(["git", "version"], cwd=os.sep, timeout=30, env=_version_env())'):
+    ("src/controllerd/gitpolicy.py",
+     'res = procs.run(["git", "version"], cwd=os.sep, timeout=VERSION_TIMEOUT, env=_version_env(),'):
         "the version check: from /, no GIT_* variable or config file (it reads no repository)",
     ("tools/owner_audit_child.py", 'return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout,'):
         "the audit's guard queries: the audited revision's git_env",
@@ -620,9 +621,13 @@ def test_redact_strips_url_user_information(text, want):
 
 
 def test_redact_known_secrets_one_pass():
-    redact.remember("A", "abcdefgh-secret", "abcdefgh-secret-longer", "short", None)
+    redact.remember("A", "abcdefgh-secret", "abcdefgh-secret-longer", "short", "", "  ", None)
     assert redact.clean("x abcdefgh-secret-longer y abcdefgh-secret z") == "x <redacted> y <redacted> z"
-    assert redact.clean("short stays") == "short stays"
+    # Review round 3: a short value is redacted too (it used to stay: under
+    # 8 characters a value was ignored, so a short key leaked); an empty or
+    # blank one registers nothing.
+    assert redact.clean("short stays") == "<redacted> stays"
+    assert redact.clean("  a b ") == "  a b "
     redact.remember("B", "p@ss/w rd:1234")
     assert redact.clean("v=p%40ss%2Fw%20rd%3A1234") == "v=<redacted>"
 
@@ -728,7 +733,7 @@ def test_prefix_entries_need_git_2_46(settings, monkeypatch, output, ok):
 
 def test_exact_entries_need_no_prefix_trust_git(settings, monkeypatch):
     # (Every git command needs MIN_GIT, 2.37; only a /* entry needs 2.46.)
-    monkeypatch.setattr(gitpolicy, "git_version", lambda: (2, 37, 0))
+    monkeypatch.setattr(gitpolicy, "git_version", lambda **kw: (2, 37, 0))
     with_safe(settings, "/opt/exact")
     assert overlay_of(gitpolicy.git_env())[-1] == ("safe.directory", "/opt/exact")
 
@@ -740,7 +745,7 @@ def test_the_version_check_uses_real_git():
 
 
 def test_a_prefix_entry_refuses_every_git_command_on_an_old_git(settings, docker_for, monkeypatch, tmp_path):
-    monkeypatch.setattr(gitpolicy, "git_version", lambda: (2, 43, 0))
+    monkeypatch.setattr(gitpolicy, "git_version", lambda **kw: (2, 43, 0))
     with_safe(settings, str(tmp_path) + "/*")
     git(tmp_path, "init", "-q")
     with pytest.raises(GitPolicyError, match=r"CONTROLLERD_GIT_SAFE_DIRECTORIES\[0\].*2\.46"):
