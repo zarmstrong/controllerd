@@ -120,11 +120,15 @@ def fence_lines(text: str) -> List[Tuple[int, str]]:
 
 def fence_problems(text: str) -> List[Tuple[int, str]]:
     """(line number, why) for each line inside a code block that starts with
-    backticks but isn't the bare ``` that closes it: where such a line
-    closes a block or not differs between Markdown readers."""
+    backticks but isn't the bare ``` that closes it, and each fence line
+    indented four spaces or more (that's an indented code block's text, not
+    a fence, outside a list): where such a line opens or closes a block
+    differs between Markdown readers."""
     problems, fenced = [], False
     for n, line in enumerate(text.split("\n"), 1):
         stripped = line.strip()
+        if stripped.startswith("```") and len(line) - len(line.lstrip(" \t")) >= 4:
+            problems.append((n, "a ``` fence indented four spaces or more"))
         if fenced and stripped == "```":
             fenced = False
         elif fenced and stripped.startswith("```"):
@@ -160,6 +164,8 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
         return heading
     if REF_DEF.match(line):
         return "a reference-style link definition"
+    if "\\`" in line:  # an escape GitHub honours outside code; spans can't tell
+        return "an escaped backtick"
     prose = _masked(line, spans)
     if "`" in prose:
         return "a `code` span that never closes"

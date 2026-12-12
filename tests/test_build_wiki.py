@@ -258,6 +258,10 @@ REFUSED = {
     # next; an entity in a heading changes GitHub's anchor.
     "backticks in separate list items": "- First `\n- [gone](gone.md)\n- Last `\n",
     "entity in a heading": "## A &amp; B\n",
+    # Review r12: an escaped backtick isn't a code delimiter; a fence
+    # indented four spaces is an indented code block's text.
+    "escaped backticks": "\\`[gone](gone.md)\\`\n",
+    "indented fence lines": "    ```\n\n[gone](gone.md)\n\n    ```\n",
 }
 
 
