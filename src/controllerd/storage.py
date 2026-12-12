@@ -62,6 +62,7 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 KNOWN_FILES = frozenset({
     "state.json", "snapshot.json", "users.json", "session.key", "settings.json", "jobs.json", "notified.json",
+    "sessions.json", "login_limits.json", "totp.json", "audit.log", "audit.log.1",
     # Stage 3c (binding.py): the adopted Compose target, and this data
     # directory's instance marker. Older images ignore both.
     "target-binding.json", "instance.json",

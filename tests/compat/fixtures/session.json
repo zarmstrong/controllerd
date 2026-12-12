@@ -9,9 +9,11 @@
     "u": "owner",
     "fp": "0db4f941ddbcfb50",
     "csrf": "frozen-csrf-token",
-    "t": 1790000000
+    "t": 1790000000,
+    "sid": "frozen-session-id"
   },
-  "cookie": "eyJ1IjogIm93bmVyIiwgImZwIjogIjBkYjRmOTQxZGRiY2ZiNTAiLCAiY3NyZiI6ICJmcm96ZW4tY3NyZi10b2tlbiIsICJ0IjogMTc5MDAwMDAwMH0=.arE7gA.WwX4SBlnWXwj1FOn11MiUMJ2p1g",
+  "sid": "frozen-session-id",
+  "cookie": "eyJ1IjogIm93bmVyIiwgImZwIjogIjBkYjRmOTQxZGRiY2ZiNTAiLCAiY3NyZiI6ICJmcm96ZW4tY3NyZi10b2tlbiIsICJ0IjogMTc5MDAwMDAwMCwgInNpZCI6ICJmcm96ZW4tc2Vzc2lvbi1pZCJ9.arE7gA.P053LpB2hE_so9ZIUv_-7yNCvQA",
   "cookie_name": "controllerd_session",
   "cookie_path": "/",
   "samesite": "strict",

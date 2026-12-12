@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/zarmstrong/controllerd/compare/v0.7.0...v0.8.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **console:** sessions from before this change are signed out once; CONTROLLERD_SESSION_MAX_AGE is now an absolute lifetime from sign-in, no longer renewed by use.
+
+### Features
+
+* **console:** server-side sessions, persistent sign-in limits and HSTS ([#43](https://github.com/zarmstrong/controllerd/issues/43)) ([827e097](https://github.com/zarmstrong/controllerd/commit/827e0975bc24db0f49d8e6d5986e694e5c3e451b))
+* **console:** two-factor sign-in, sign-in alerts and an audit log ([#47](https://github.com/zarmstrong/controllerd/issues/47)) ([1b65084](https://github.com/zarmstrong/controllerd/commit/1b65084dbc29c2d0727787785ef31c8d219aa5ae))
+
 ## [0.7.0](https://github.com/zarmstrong/controllerd/compare/v0.6.0...v0.7.0) (2026-12-12)
 
 

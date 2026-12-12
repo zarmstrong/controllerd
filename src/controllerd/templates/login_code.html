@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Two-factor sign-in · controllerd{% endblock %}
+{% block body_class %}login-page{% endblock %}
+{% block body %}
+<main class="login-shell">
+  <div class="login-glow" aria-hidden="true"></div>
+  <section class="login-card">
+    <div class="brand brand-lg brand-wordmark">
+      <h1><img src="/static/logo-wordmark.png" alt="controllerd" width="248" height="69"></h1>
+      <p>Two-factor sign-in{% if username %} for {{ username }}{% endif %}</p>
+    </div>
+
+    {% if error %}
+    <div class="alert" role="alert">{{ error }}</div>
+    {% endif %}
+
+    <form method="post" action="/login/code" class="login-form" autocomplete="off">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>
+        <span>Code from your authenticator app, or a recovery code</span>
+        <input name="code" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"
+               maxlength="64" required autofocus>
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Sign in</button>
+    </form>
+    <p class="login-foot">The password step lasts {{ minutes }} minutes. <a href="/login">Start over</a></p>
+  </section>
+</main>
+{% endblock %}

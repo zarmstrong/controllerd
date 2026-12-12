@@ -5,6 +5,7 @@
 
 <main class="layout">
   <section class="main-col">
+    {% if flash %}<p class="alert flash" role="status">{{ flash }}</p>{% endif %}
     <div id="tabs">{% include "_tabs.html" %}</div>
 
     <div class="toolbar">
@@ -63,17 +64,6 @@
 
 <div class="toast" id="toast" role="status" hidden></div>
 
-{# Asks before an action runs. An in-page dialog, not window.confirm(): browsers
-   let a user suppress a page's native dialogs, which silently cancels the action. #}
-<dialog class="modal" id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
-  <div class="modal-body">
-    <h2 class="modal-title" id="confirm-title">Are you sure?</h2>
-    <p class="modal-message" id="confirm-message"></p>
-    <div class="modal-actions">
-      <button type="button" class="btn btn-secondary" id="confirm-no" data-default="Cancel">{{ icon("close") }}<span>Cancel</span></button>
-      <button type="button" class="btn btn-primary" id="confirm-yes">{{ icon("check") }}<span>Continue</span></button>
-    </div>
-  </div>
-</dialog>
+{% include "_confirm.html" %}
 {% endblock %}
 {% block scripts %}<script src="/static/app.js?v={{ asset_version }}" defer></script>{% endblock %}

@@ -53,6 +53,13 @@ AI_LIMITS = {
 # client is counted per network of this length (a /64 is one subscriber).
 LOGIN_IPV6_PREFIX = (64, 32, 128)
 
+# CONTROLLERD_SESSION_IDLE_TIMEOUT: (default, lowest, highest) in seconds:
+# 12 hours, 5 minutes, 400 days (the longest cookie lifetime browsers keep).
+SESSION_IDLE_TIMEOUT = (12 * 3600, 300, 400 * 24 * 3600)
+# CONTROLLERD_HSTS_MAX_AGE: (default for an https public URL, lowest,
+# highest) in seconds: one year, 0 (no header), two years.
+HSTS_MAX_AGE = (365 * 24 * 3600, 0, 2 * 365 * 24 * 3600)
+
 
 # The providers' own APIs (an empty base URL means these).
 PROVIDERS = {"openai": "https://api.openai.com/v1", "anthropic": "https://api.anthropic.com/v1"}
@@ -709,7 +716,8 @@ class Settings:
     fetch_timeout: int
     # Mark the session cookie Secure (the console is served over HTTPS).
     cookie_secure: bool
-    # Session lifetime in seconds.
+    # A session's absolute lifetime in seconds, from its sign-in (also the
+    # cookie's Max-Age); use doesn't extend it.
     session_max_age: int
     # Git remote whose main/master is tracked.
     remote: str = "origin"
@@ -800,8 +808,33 @@ class Settings:
     # IPv6 sign-in clients are counted per network of this prefix length
     # (auth.client_identity); IPv4 ones per address.
     login_ipv6_prefix: int = LOGIN_IPV6_PREFIX[0]
+    # A session unused (no page load or action) this many seconds is signed
+    # out. Longer than session_max_age: effectively session_max_age.
+    session_idle_timeout: int = SESSION_IDLE_TIMEOUT[0]
+    # Strict-Transport-Security max-age; None: derived from public_url
+    # (HSTS_DEFAULT for https, 0 = no header otherwise). See hsts().
+    hsts_max_age: Optional[int] = None
+    # Refuse a sign-in by a user without two-factor sign-in (totp.py), even
+    # with the right password.
+    require_totp: bool = False
+    # Discord alerts about sign-ins (alerts.py); None: on when
+    # discord_webhook_url is set. See signin_alerts_on().
+    signin_alerts: Optional[bool] = None
+
+    def signin_alerts_on(self) -> bool:
+        """Whether sign-in alerts go out: CONTROLLERD_SIGNIN_ALERTS, by
+        default on when there is a Discord webhook (never without one)."""
+        wanted = bool(self.discord_webhook_url) if self.signin_alerts is None else self.signin_alerts
+        return bool(wanted and self.discord_webhook_url)
 
     def __post_init__(self) -> None:
+        for name, value, (_, lo, hi) in (("CONTROLLERD_SESSION_IDLE_TIMEOUT", self.session_idle_timeout,
+                                          SESSION_IDLE_TIMEOUT),
+                                         ("CONTROLLERD_HSTS_MAX_AGE", self.hsts_max_age, HSTS_MAX_AGE)):
+            if value is None and name == "CONTROLLERD_HSTS_MAX_AGE":
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+                raise ConfigError(f"{name} must be a whole number from {lo} to {hi}")
         low, high = LOGIN_IPV6_PREFIX[1:]
         if (isinstance(self.login_ipv6_prefix, bool) or not isinstance(self.login_ipv6_prefix, int)
                 or not low <= self.login_ipv6_prefix <= high):
@@ -829,6 +862,18 @@ class Settings:
             return parse_origin(self.public_url, trailing_slash=True)
         except ValueError:
             return None
+
+    def hsts(self) -> int:
+        """The Strict-Transport-Security max-age every response gets (0: no
+        header). Unset: a year for an https public URL, otherwise 0."""
+        if self.hsts_max_age is not None:
+            return self.hsts_max_age
+        origin = self.public_origin()
+        return HSTS_MAX_AGE[0] if origin is not None and origin.scheme == "https" else 0
+
+    def session_idle(self) -> int:
+        """The idle timeout in effect: never longer than the absolute lifetime."""
+        return min(self.session_idle_timeout, self.session_max_age)
 
     def hosts(self) -> Tuple[Authority, ...]:
         """The Host headers the console answers in enforce mode."""
@@ -922,6 +967,14 @@ class Settings:
             compose_files=parse_compose_files(files),
             trusted_proxies=parse_trusted_proxies(proxies),
             login_ipv6_prefix=_env_int("CONTROLLERD_LOGIN_IPV6_PREFIX", *LOGIN_IPV6_PREFIX),
+            session_idle_timeout=_env_int("CONTROLLERD_SESSION_IDLE_TIMEOUT", *SESSION_IDLE_TIMEOUT),
+            # Unset or empty: derived from the public URL (Settings.hsts).
+            hsts_max_age=(None if not _get("CONTROLLERD_HSTS_MAX_AGE", "").strip()
+                          else _env_int("CONTROLLERD_HSTS_MAX_AGE", *HSTS_MAX_AGE)),
+            require_totp=_env_bool("CONTROLLERD_REQUIRE_TOTP", False),
+            # Unset or empty: on when CONTROLLERD_DISCORD_WEBHOOK_URL is set.
+            signin_alerts=(None if not _get("CONTROLLERD_SIGNIN_ALERTS", "").strip()
+                           else _env_bool("CONTROLLERD_SIGNIN_ALERTS", True)),
         )
         problem = settings._origin_problem()
         if problem:

@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import unittest
@@ -430,7 +431,8 @@ class StorageChecks(SandboxTest):
         (self.box.data / "state.json").write_text("{}")
         os.chmod(self.box.data, 0o770)
         before = self.listing()
-        for args in (["status", "--no-fetch"], ["set-password", "--username", "x"], ["build", "stack"]):
+        for args in (["status", "--no-fetch"], ["set-password", "--username", "x"], ["build", "stack"],
+                     ["sign-out", "--all"], ["unlock", "--all"]):
             with self.subTest(cmd=args[0]):
                 res = self.box.run(*args, input="")
                 self.assertOk(res, 2)
@@ -446,6 +448,273 @@ class StorageChecks(SandboxTest):
         self.assertIn("install -d -m 700", res.stderr)
         self.assertFalse((self.box.tmp / "missing").exists())
         self.assertEqual(self.box.docker_calls(), [])
+
+
+class SessionsAndLimits(SandboxTest):
+    """sign-out and unlock (and set-password leaving session records alone)
+    on a bare interpreter: stdlib only, through the data directory's checks."""
+
+    KEY_A, KEY_B, KEY_C = "a" * 64, "b" * 64, "c" * 64
+
+    def write(self, name, doc) -> None:
+        path = self.box.data / name
+        path.write_text(json.dumps(doc))
+        path.chmod(0o600)
+
+    def write_sessions(self) -> None:
+        rec = {"fp": "f", "created": 1, "seen": 1, "ip": "192.0.2.1", "ua": "x"}
+        self.write("sessions.json", {"sessions": {
+            self.KEY_A: dict(rec, u="owner"), self.KEY_B: dict(rec, u="owner"), self.KEY_C: dict(rec, u="other"),
+            "not-a-key": dict(rec, u="owner"), "d" * 64: "malformed"}})
+
+    def sessions(self) -> dict:
+        return json.loads((self.box.data / "sessions.json").read_text())["sessions"]
+
+    def limits(self) -> dict:
+        return json.loads((self.box.data / "login_limits.json").read_text())
+
+    def mode(self, name) -> int:
+        return (self.box.data / name).stat().st_mode & 0o777
+
+    def test_sign_out_one_user_then_everyone(self):
+        self.write_sessions()
+        res = self.box.run("sign-out", "--username", "owner")
+        self.assertOk(res)
+        self.assertIn("Signed out 2 sessions of owner.", res.stdout)
+        self.assertEqual(sorted(self.sessions()), [self.KEY_C])  # malformed records dropped too
+        self.assertEqual(self.mode("sessions.json"), 0o600)
+        res = self.box.run("sign-out", "--all")
+        self.assertOk(res)
+        self.assertIn("Signed out 1 session of every user.", res.stdout)
+        self.assertEqual(self.sessions(), {})
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_sign_out_without_a_file_and_bad_options(self):
+        res = self.box.run("sign-out", "--username", "nobody")
+        self.assertOk(res)
+        self.assertIn("Signed out 0 sessions of nobody.", res.stdout)
+        for args in ([], ["--all", "--username", "owner"]):
+            with self.subTest(args=args):
+                self.assertOk(self.box.run("sign-out", *args), 2)
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_set_password_leaves_the_records_to_lapse(self):
+        # PR #43 (owner's call): set-password no longer deletes session
+        # records; the new password's fingerprint already signs them out.
+        self.write_sessions()
+        before = (self.box.data / "sessions.json").read_bytes()
+        res = self.box.run("set-password", "--username", "owner", input="a long enough password\n" * 2)
+        self.assertOk(res)
+        self.assertEqual((self.box.data / "sessions.json").read_bytes(), before)
+
+    def test_unlock_records_normalized_requests(self):
+        res = self.box.run("unlock", "--username", "Owner")
+        self.assertOk(res)
+        self.assertIn("within about 5 seconds", res.stdout)
+        self.assertOk(self.box.run("unlock", "--client", "2001:db8::1"))
+        self.assertOk(self.box.run("unlock", "--client", "2001:db8:1:2::1", CONTROLLERD_LOGIN_IPV6_PREFIX="48"))
+        self.assertOk(self.box.run("unlock", "--client", "::ffff:192.0.2.7"))
+        cleared = [(e["kind"], e["key"]) for e in self.limits()["cleared"]]
+        self.assertEqual(cleared, [("user", "user:owner"), ("client", "ip:2001:db8::/64"),
+                                   ("client", "ip:2001:db8:1::/48"), ("client", "ip:192.0.2.7")])
+        self.assertEqual(self.mode("login_limits.json"), 0o600)
+        self.assertOk(self.box.run("unlock", "--all"))
+        self.assertEqual(self.limits()["cleared"][-1]["kind"], "all")
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_unlock_drops_the_named_keys_saved_attempts(self):
+        self.write("login_limits.json", {"version": 1, "clients": {"ip:192.0.2.7": [1.0], "ip:192.0.2.8": [1.0]},
+                                         "users": {"user:owner": [1.0], "user:other": [1.0]}})
+        self.assertOk(self.box.run("unlock", "--username", "OWNER"))
+        self.assertOk(self.box.run("unlock", "--client", "192.0.2.7"))
+        saved = self.limits()
+        self.assertEqual((sorted(saved["users"]), sorted(saved["clients"])), (["user:other"], ["ip:192.0.2.8"]))
+        self.assertOk(self.box.run("unlock", "--all"))
+        saved = self.limits()
+        self.assertEqual((saved["users"], saved["clients"]), ({}, {}))
+
+    def test_unlock_refuses_bad_input(self):
+        for args in ([], ["--all", "--client", "192.0.2.1"], ["--client", "not an address"],
+                     ["--username", "x" * 200], ["--username", ""]):
+            with self.subTest(args=args):
+                self.assertOk(self.box.run("unlock", *args), 2)
+        self.assertFalse((self.box.data / "login_limits.json").exists())
+
+
+def _code(secret: str, t: float) -> str:
+    """RFC 6238 (SHA1, 6 digits, 30 s), written here independently of controllerd."""
+    import base64
+    import hashlib
+    import hmac
+    import struct
+
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    mac = hmac.new(key, struct.pack(">Q", int(t // 30)), hashlib.sha1).digest()
+    offset = mac[-1] & 0x0F
+    return str((struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7FFFFFFF) % 1_000_000).zfill(6)
+
+
+class TwoFactorAndAudit(SandboxTest):
+    """controllerd totp and controllerd audit on a bare interpreter."""
+
+    PASSWORD = "a long enough password"
+    SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertOk(self.box.run("set-password", "--username", "owner", input=f"{self.PASSWORD}\n" * 2))
+
+    def totp_doc(self) -> dict:
+        return json.loads((self.box.data / "totp.json").read_text())
+
+    def write(self, name, text) -> None:
+        path = self.box.data / name
+        path.write_text(text)
+        path.chmod(0o600)
+
+    def audit(self, *args) -> list:
+        res = self.box.run("audit", "--json", *args)
+        self.assertOk(res)
+        return [json.loads(line) for line in res.stdout.splitlines()]
+
+    def enable_with_secret(self, *extra):
+        import time
+
+        return self.box.run("totp", "enable", "--username", "owner", "--secret", self.SECRET,
+                            "--code", _code(self.SECRET, time.time()), *extra)
+
+    def test_enable_asks_for_a_code_on_the_terminal_and_prints_recovery_codes_once(self):
+        import time
+
+        self.write("sessions.json", json.dumps({"sessions": {"a" * 64: {
+            "u": "owner", "fp": "f", "created": 1, "seen": 1, "ip": "192.0.2.1", "ua": "x"}}}))
+        proc = subprocess.Popen([sys.executable, "-m", "controllerd", "totp", "enable", "--username", "owner"],
+                                cwd=self.box.tmp, env=self.box.env(), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        try:
+            uri = ""
+            while not uri:
+                line = proc.stdout.readline()
+                self.assertTrue(line, "no setup link printed")
+                if "otpauth://totp/" in line:
+                    uri = line.strip()
+            self.assertRegex(uri, r"^otpauth://totp/controllerd:owner\?secret=[A-Z2-7]{32}&issuer=controllerd$")
+            secret = uri.split("secret=")[1].split("&")[0]
+            out, err = proc.communicate(_code(secret, time.time()) + "\n", timeout=60)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("Two-factor sign-in turned on for owner.", out)
+        self.assertIn("Signed out 1 session of owner.", out)
+        codes = re.findall(r"^\s+([2-9a-z]{5}-[2-9a-z]{5})$", out, re.M)
+        self.assertEqual(len(codes), 10)
+        entry = self.totp_doc()["users"]["owner"]
+        self.assertEqual(entry["secret"], secret)
+        self.assertEqual(len(entry["recovery"]), 10)
+        raw = (self.box.data / "totp.json").read_text()
+        for code in codes:
+            self.assertNotIn(code, raw)
+        self.assertEqual((self.box.data / "totp.json").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads((self.box.data / "sessions.json").read_text())["sessions"], {})
+        # status never shows the secret or the codes
+        res = self.box.run("totp", "status")
+        self.assertOk(res)
+        self.assertIn("owner: on since", res.stdout)
+        self.assertIn("10 recovery codes left", res.stdout)
+        self.assertNotIn(secret, res.stdout)
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_a_wrong_code_stores_nothing(self):
+        res = self.box.run("totp", "enable", "--username", "owner", input="000000\n111111\n222222\n")
+        self.assertOk(res, 1)
+        self.assertIn("NOT turned on", res.stderr)
+        self.assertFalse((self.box.data / "totp.json").exists())
+        res = self.box.run("totp", "enable", "--username", "owner", "--secret", self.SECRET, "--code", "abc")
+        self.assertOk(res, 1)
+        self.assertFalse((self.box.data / "totp.json").exists())
+
+    def test_enable_refusals(self):
+        for args, code in ((["--username", "nobody"], 2), (["--username", "owner", "--code", "123456"], 2),
+                           (["--username", "owner", "--secret", "not base32!", "--code", "123456"], 2)):
+            with self.subTest(args=args):
+                self.assertOk(self.box.run("totp", "enable", *args), code)
+        self.assertOk(self.enable_with_secret())
+        res = self.box.run("totp", "enable", "--username", "owner", input="")
+        self.assertOk(res, 2)
+        self.assertIn("--replace", res.stderr)
+        import time
+
+        other = "KRSXG5CTMVRXEZLUKRSXG5CTMVRXEZLU"
+        res = self.box.run("totp", "enable", "--username", "owner", "--replace", "--secret", other, "--code",
+                           _code(other, time.time()))
+        self.assertOk(res)
+        self.assertIn("Two-factor sign-in replaced for owner.", res.stdout)
+        self.assertEqual(self.totp_doc()["users"]["owner"]["secret"], other)
+
+    def test_recovery_codes_disable_and_status(self):
+        self.assertOk(self.enable_with_secret())
+        before = self.totp_doc()["users"]["owner"]["recovery"]
+        res = self.box.run("totp", "recovery-codes", "--username", "owner")
+        self.assertOk(res)
+        self.assertEqual(len(re.findall(r"^\s+[2-9a-z]{5}-[2-9a-z]{5}$", res.stdout, re.M)), 10)
+        self.assertFalse(set(before) & set(self.totp_doc()["users"]["owner"]["recovery"]))
+        self.assertOk(self.box.run("totp", "recovery-codes", "--username", "nobody"), 2)
+        self.assertOk(self.box.run("totp", "disable", "--username", "owner"))
+        self.assertNotIn("owner", self.totp_doc()["users"])
+        res = self.box.run("totp", "disable", "--username", "owner")
+        self.assertOk(res)
+        self.assertIn("nothing changed", res.stdout)
+        res = self.box.run("totp", "status")
+        self.assertIn("owner: off", res.stdout)
+
+    def test_a_damaged_entry_and_an_unreadable_file(self):
+        self.write("totp.json", json.dumps({"users": {"owner": {"secret": "x"}}}))
+        res = self.box.run("totp", "status")
+        self.assertOk(res)
+        self.assertIn("owner: DAMAGED entry", res.stdout)
+        self.assertOk(self.box.run("totp", "recovery-codes", "--username", "owner"), 1)
+        self.assertOk(self.box.run("totp", "enable", "--username", "owner", input=""), 2)  # needs --replace
+        self.write("totp.json", "{not json")
+        for args in (["status"], ["disable", "--username", "owner"], ["recovery-codes", "--username", "owner"]):
+            with self.subTest(args=args):
+                res = self.box.run("totp", *args)
+                self.assertOk(res, 1)
+                self.assertIn("not valid JSON", res.stderr)
+        self.assertEqual((self.box.data / "totp.json").read_text(), "{not json")  # never rewritten
+
+    def test_the_audit_log_on_a_bare_interpreter(self):
+        self.assertOk(self.enable_with_secret())
+        self.assertOk(self.box.run("sign-out", "--username", "owner"))
+        self.assertOk(self.box.run("unlock", "--all"))
+        self.assertOk(self.box.run("totp", "disable", "--username", "owner"))
+        with open(self.box.data / "audit.log", "ab") as fh:
+            fh.write(b"not json\n{\"t\": \"x\"}\n")
+        self.assertOk(self.box.run("set-password", "--username", "other", input=f"{self.PASSWORD}\n" * 2))
+        found = self.audit()
+        self.assertEqual([e["event"] for e in found],
+                         ["password_set", "totp_disabled", "unlock", "signout_everywhere", "totp_enabled",
+                          "password_set"])
+        self.assertTrue(all(e["client"] == "cli" for e in found))
+        self.assertEqual(found[0]["user"], "other")
+        self.assertEqual([e["event"] for e in self.audit("--user", "other")], ["password_set"])
+        self.assertEqual(len(self.audit("--limit", "2")), 2)
+        res = self.box.run("audit")
+        self.assertOk(res)
+        self.assertIn("totp_enabled  user=owner  client=cli", res.stdout)
+        self.assertNotIn(self.SECRET, (self.box.data / "audit.log").read_text())
+        self.assertEqual((self.box.data / "audit.log").stat().st_mode & 0o777, 0o600)
+        for bad in ("0", "-1", "x"):
+            with self.subTest(limit=bad):
+                self.assertOk(self.box.run("audit", "--limit", bad), 2)
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_audit_without_a_log(self):
+        (self.box.data / "audit.log").unlink()  # setUp's set-password wrote one entry
+        res = self.box.run("audit")
+        self.assertOk(res)
+        self.assertIn("No audit entries.", res.stdout)
 
 
 if __name__ == "__main__":

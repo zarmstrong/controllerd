@@ -650,11 +650,33 @@ def test_shutdown_with_pending_signals(stack):
 
 
 def test_the_scheduler_join_fits_the_shutdown_budget():
+    """The scheduler's join is counted from the start of Console.stop, so it
+    overlaps the job's wind-down (jobs.SHUTDOWN_WAIT) rather than adding to
+    it: the shutdown budget tests (test_readiness, test_sessions) hold as
+    they are."""
     from controllerd import cli, proxytrust
 
     grace = re.search(r"stop_grace_period:\s*(\d+)s", (Path(__file__).parents[1] / "compose.yaml").read_text())
-    assert grace and (jobs_mod.SHUTDOWN_WAIT + proxytrust.CLOSE_WAIT + web.SCHEDULER_JOIN + cli.GRACEFUL_SHUTDOWN
+    assert web.SCHEDULER_JOIN <= jobs_mod.SHUTDOWN_WAIT
+    assert grace and (jobs_mod.SHUTDOWN_WAIT + proxytrust.CLOSE_WAIT + cli.GRACEFUL_SHUTDOWN
                       + 5 <= int(grace.group(1)))
+
+
+def test_the_scheduler_join_overlaps_the_job_wind_down(stack, monkeypatch):
+    st = stack
+    joins = []
+    monkeypatch.setattr(st.console.jobs, "shutdown", lambda *a, **k: time.sleep(web.SCHEDULER_JOIN + 0.2))
+
+    class Thread:
+        def join(self, timeout=None):
+            joins.append(timeout)
+
+    real = st.console.scheduler_thread
+    st.console.scheduler_thread = Thread()
+    st.console.stop()
+    st.console.scheduler_thread = real
+    real.join(5)
+    assert joins == [0.0]  # its time was spent while the job wound down
 
 
 def test_check_repos_needs_no_job(stack):
