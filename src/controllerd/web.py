@@ -1227,8 +1227,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return await too_many(request, wait, shown)
         try:
             state, found = await console.hash_gate.run(client.key, check_code, username, pending["fp"], code,
-                                                       (pending["id"], pending["at"]), pending["e"],
-                                                       refund=lambda: console.limits.refund(held))
+                                                       (pending["id"], pending["at"]), pending["e"], shown,
+                                                       who.client, refund=lambda: console.limits.refund(held))
         except hashgate.Refused:
             response = await refusal_page(request, "The server is busy. Try again in a few seconds.", 429, shown)
             response.headers["Retry-After"] = str(hashgate.RETRY_AFTER)
@@ -1268,10 +1268,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             note_lockout(client, user_key)
             return await asyncio.to_thread(code_page, request, "That code isn't right. Enter the current code from "
                                            "your app, or a recovery code.", 401)
-        if found.kind == "recovery":
-            # Spent whatever happens next.
-            console.audit.record("recovery_used", shown, who.client, alerts.recovery_detail("signin", found.left))
-            console.alerts.send(alerts.recovery_text(username, who.client, found.left, "signin"))
+        # (A recovery code's use was audited and alerted by check_code
+        # itself, right after it was spent.)
         console.limits.succeeded(held)
         how = "password and authenticator code" if found.kind == "totp" else "password and recovery code"
         # Decided on the entry whose code was accepted (found.ident):
@@ -1323,7 +1321,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             return UNREADABLE, ""
         return found, totp.ident(entry)
 
-    def check_code(username: str, fingerprint: str, code: str, pending: Tuple[str, int], entry_ident: str):
+    def check_code(username: str, fingerprint: str, code: str, pending: Tuple[str, int], entry_ident: str,
+                   shown: str = "", client_addr: Optional[str] = None):
         """On a hash worker: the pending sign-in's code. ("stale", None) if
         the password changed (or the user is gone) since it was checked;
         else (the user's two-factor state, TOO_LARGE or UNREADABLE, its
@@ -1331,7 +1330,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         pending sign-in's completion (pending: its id and issue time; a
         marker that completed already is refused, and so is one decided on
         another entry than entry_ident) are one locked update of
-        totp.json."""
+        totp.json. A recovery code spent here is audited and alerted here,
+        at once: the request may be cancelled (shutdown) while this thread
+        runs on."""
         current = console.users.fingerprint(username)
         if current is None or not sessions.same(current, fingerprint):
             return "stale", None
@@ -1345,6 +1346,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             console.log.event("totp", "read", f"couldn't use {totp.FILE} ({type(exc).__name__}); refusing the "
                                               "sign-ins that need it")
             return UNREADABLE, None
+        if found.ok and found.kind == "recovery":
+            # Spent whatever happens next.
+            console.audit.record("recovery_used", shown or username, client_addr,
+                                 alerts.recovery_detail("signin", found.left))
+            console.alerts.send(alerts.recovery_text(username, client_addr, found.left, "signin"))
         return found.state, found
 
     def two_factor_as_decided(username: str, decided: str) -> bool:

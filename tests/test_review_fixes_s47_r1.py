@@ -1,4 +1,4 @@
-"""Regressions from review round 1 of PR #47 (#44 rebased onto main): the
+"""Regressions from review rounds 1-2 of PR #47 (#44 rebased onto main): the
 Settings page's two-factor changes."""
 
 import threading
@@ -71,3 +71,27 @@ def test_an_enrolment_that_lapses_while_waiting_isnt_enabled(app, store, clock, 
     r = post(c, "/api/totp/confirm", {"password": OTHER_PASSWORD, "code": totp.code_at(key, clock.now)}, token)
     assert r.status_code == 400 and "timed out" in r.json()["error"]
     assert totp.state(store, "other") == (totp.NONE, None)
+
+
+# r2#3: a recovery code spent at the sign-in code step was audited and
+# alerted by the request after the worker returned; a request cancelled
+# meanwhile spent the code with neither. The worker queues them now.
+def test_a_recovery_code_spent_at_sign_in_is_reported_by_the_worker(app, store, clock, secret, monkeypatch):
+    from test_totp_web import browser, code_step, password_step
+
+    console = app.state.console
+    request_threads, recorded = [], []
+    real_succeeded = console.limits.succeeded
+    monkeypatch.setattr(console.limits, "succeeded",
+                        lambda held: request_threads.append(threading.current_thread()) or real_succeeded(held))
+    real_record = console.audit.record
+    monkeypatch.setattr(console.audit, "record",
+                        lambda event, *a, **k: recorded.append((event, threading.current_thread()))
+                        or real_record(event, *a, **k))
+    c = browser(app)
+    assert password_step(c).status_code == 303
+    request_threads.clear()
+    r = code_step(c, secret.codes[0])
+    assert r.status_code == 303, r.text
+    [(event, thread)] = [(e, t) for e, t in recorded if e == "recovery_used"]
+    assert request_threads and thread is not request_threads[-1]
