@@ -198,9 +198,8 @@ def test_r2_2a_pruning_keeps_the_cap_and_removes_only_regular_files(settings, tm
 # -- 2b: the docs state the helper log's residual window plainly -------------------------------------
 
 def test_r2_2b_readme_states_the_helper_logs_residual_window():
-    readme = (REPO / "README.md").read_text()
-    start = readme.index("### Data directory checks")
-    section = readme[start:readme.index("\n## ", start)]
+    # The section moved from README.md to its own page (docs pass).
+    section = (REPO / "docs" / "data-directory.md").read_text()
     flat = " ".join(section.split())
     assert "creates the log file `0600` and exclusively" in flat
     assert "the helper's shell then reopens it by path" in flat

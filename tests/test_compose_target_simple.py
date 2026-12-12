@@ -1,6 +1,6 @@
 """The live-label checks without CONTROLLERD_COMPOSE_FILES: controllerd no
 longer predicts the working directory Compose's own file selection would
-use, it checks that the live containers are consistent (README.md,
+use, it checks that the live containers are consistent (docs/compose-target.md,
 "Compose target and environment"):
 
 1. every Compose-managed, non-one-off container of the effective project

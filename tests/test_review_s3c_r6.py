@@ -260,7 +260,8 @@ def test_r6_a_docker_calls_its_hook_after_the_guard(settings, monkeypatch):
 
 
 def test_r6_a_the_readme_names_the_remaining_window():
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    # The section moved to docs/target-binding.md (docs pass, PR #42).
+    readme = (Path(__file__).resolve().parents[1] / "docs" / "target-binding.md").read_text()
     assert "Compose reads the files itself a moment later; a change in\nthat moment isn't caught." in readme
 
 
@@ -514,7 +515,8 @@ def test_r6_e_the_refusal_says_checks_are_blocked(pristine_settings):
 
 def test_r6_e_no_doc_says_reads_always_run():
     root = Path(__file__).resolve().parents[1]
-    readme = (root / "README.md").read_text()
+    # The docs moved from README.md to docs/ (docs pass, PR #42).
+    readme = "\n".join(p.read_text() for p in [root / "README.md", *sorted((root / "docs").glob("*.md"))])
     assert "--dry-run`) always run" not in readme and "Status and checks still work" not in readme
     for path in sorted((root / "src" / "controllerd").glob("*.py")):
         assert "Status and checks still work" not in path.read_text(), path.name

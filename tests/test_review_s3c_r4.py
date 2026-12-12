@@ -312,7 +312,8 @@ def test_r4_d_the_banner_says_the_job_is_recorded_and_it_is(unadopted_console):
 
 def test_r4_d_the_docs_make_no_nothing_saved_claim():
     root = Path(__file__).resolve().parents[1]
-    readme = (root / "README.md").read_text()
+    # The docs moved from README.md to docs/ (docs pass, PR #42).
+    readme = "\n".join(p.read_text() for p in [root / "README.md", *sorted((root / "docs").glob("*.md"))])
     assert "nothing in the data directory changes" not in readme
     assert "recorded in the job history (`jobs.json`)" in readme
     for path in [*sorted((root / "src" / "controllerd").glob("*.py")),

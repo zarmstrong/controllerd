@@ -120,7 +120,7 @@ def test_enable_stores_only_hashes_and_the_documented_shape(store):
 
 
 def test_a_frozen_document_reads_as_written(store):
-    """The format a later version must keep reading (README, "Two-factor sign-in")."""
+    """The format a later version must keep reading (docs/two-factor.md, "Two-factor sign-in")."""
     (store.dir / totp.FILE).write_text(json.dumps({"users": {"zach": {
         "secret": rfc_secret(), "last_step": 5, "enabled_at": 1700000000,
         "recovery": [totp.recovery_hash("abcde-fghjk")]}}}))
