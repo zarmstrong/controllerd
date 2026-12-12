@@ -8,7 +8,7 @@ console's top bar links to them, and `CHANGELOG.md` lists them all.
 controllerd is below 1.0, so a minor release (0.5 → 0.6) can carry breaking
 changes. They're listed here with what to do before upgrading.
 
-## After 0.7.0: server-side sessions
+## 0.8.0: server-side sessions
 
 Sessions are now recorded on the server (`sessions.json`), so cookies from
 before have no session id: everyone signs in once after the upgrade. A
@@ -20,6 +20,10 @@ session also ends after 12 hours without a page load or action
 off). After a rollback, sessions you signed out work again until their
 cookies expire; change the password to be sure
 ([Sessions](security.md#sessions)).
+
+0.8.0 also adds optional two-factor sign-in, Discord sign-in alerts and an
+audit log; nothing changes until you turn them on
+([Two-factor sign-in and audit log](two-factor.md)).
 
 ## 0.7.0: adopt the Compose target
 
@@ -96,7 +100,7 @@ name you reach it by, add the names the log reports, then switch back to
 Check out the previous release's tag and rebuild:
 
 ```bash
-cd /opt/controllerd && git switch --detach v0.6.0 && ./build.sh
+cd /opt/controllerd && git switch --detach v0.7.0 && ./build.sh
 ```
 
 The previous release reads what a newer one writes (the test suite pins the
