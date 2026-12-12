@@ -279,6 +279,20 @@ class FakeDocker:
         self.verified = []  # services of each verify_target call, in order
         self.verified_also = []  # and the services it checked stack-wide (also=)
 
+    # Stage 3c (binding.py): what Docker.binding_facts reads from the
+    # daemon. Fixed values, so one binding (adopt_fixture) matches every
+    # FakeDocker, and the fake daemon behind procs.run in its defaults
+    # (test_compose_target_env.Daemon: project "stack", this daemon ID);
+    # tests that change the target set self.facts.
+    DAEMON_ID = "fake-daemon-id"
+    PROJECT = "stack"
+
+    def binding_facts(self):
+        facts = {"daemon": self.DAEMON_ID, "project": self.PROJECT, "environment": {}, "service_env_files": [],
+                 "containers": [], "remote": ""}
+        facts.update(getattr(self, "facts", {}))
+        return facts
+
     def verify_target(self, services, also=()):
         """The live containers match the Compose selection (Docker.verify_target
         refuses otherwise; test_compose_target_env.py covers that)."""
@@ -353,8 +367,44 @@ def upstream(tmp_path):
     return Upstream(tmp_path / "up")
 
 
-@pytest.fixture
-def settings(tmp_path):
+ADOPTED: dict = {}  # data dir -> {name: bytes} of what adopt_fixture last wrote there
+
+
+def adopt_fixture(settings, docker=None):
+    """Stage 3c: bind settings' Compose target in its data directory, as
+    `controllerd adopt --show` then `--confirm` do (binding.plan, then
+    binding.apply: the real code path; the target checks are left to the
+    tests of each action), against a FakeDocker (default: any; their
+    binding facts are fixed) or the Docker a test uses. Without
+    CONTROLLERD_COMPOSE_FILES the compose directory gets a
+    docker-compose.yml first if it has no compose file (adopt binds a file
+    selection; tests that write their own overwrite it, a content edit).
+    Returns the binding written."""
+    from controllerd import binding
+    from controllerd.store import Store
+
+    compose_dir = Path(settings.compose_dir)
+    compose_dir.mkdir(parents=True, exist_ok=True)
+    if not settings.compose_files and not any(
+            (compose_dir / n).is_file() for n in binding.DEFAULT_FILES + binding.OVERRIDE_FILES):
+        (compose_dir / "docker-compose.yml").write_text("services: {}\n")
+    store = Store(settings.data_dir)
+    written = binding.apply(store, binding.plan(settings, store, docker or FakeDocker({}), undo=False))
+    data = Path(settings.data_dir)
+    ADOPTED[str(data)] = {n: (data / n).read_bytes() for n in (binding.BINDING, binding.INSTANCE)}
+    return written
+
+
+def adoption_kept(data_dir, files: dict) -> dict:
+    """files (name -> bytes, as data_files() lists a data directory) without
+    the binding adopt_fixture wrote there, when it is still byte for byte
+    what it wrote: "nothing written" assertions then hold as before stage
+    3c, and a changed binding still shows."""
+    kept = ADOPTED.get(str(Path(data_dir)), {})
+    return {n: b for n, b in files.items() if not (n in kept and kept[n] == b)}
+
+
+def _fixture_settings(tmp_path) -> Settings:
     # Stage 3b: the data directory exists before anything uses it.
     (tmp_path / "data").mkdir(mode=0o700, exist_ok=True)
     return Settings(
@@ -379,6 +429,27 @@ def settings(tmp_path):
 
 
 @pytest.fixture
+def pristine_settings(tmp_path):
+    """The settings fixture's values with nothing written yet: an empty data
+    directory and no compose directory (tests of a fresh data directory's
+    startup, stage 3b, and of an unadopted target, stage 3c)."""
+    return _fixture_settings(tmp_path)
+
+
+@pytest.fixture
+def settings(tmp_path):
+    # Stage 3c: checks and actions need an adopted Compose target (a fresh
+    # data directory's checks are blocked until `controllerd adopt`). The shared
+    # fixture's data directory is adopted for the FakeDocker target, through
+    # the real adopt path (adopt_fixture: a compose.yaml in the compose
+    # directory, then target-binding.json and instance.json, and logs/ from
+    # the Store). Tests that need nothing written use pristine_settings.
+    made = _fixture_settings(tmp_path)
+    adopt_fixture(made)
+    return made
+
+
+@pytest.fixture
 def checkout(upstream, tmp_path):
     return upstream.clone(tmp_path / "checkout")
 
@@ -396,7 +467,7 @@ def docker_for(checkout):
     return make
 
 
-__all__ = ["git", "commit", "FakeDocker", "Upstream", "os"]
+__all__ = ["git", "commit", "FakeDocker", "Upstream", "adopt_fixture", "adoption_kept", "os"]
 
 
 def fake_compose(cfg, env=None):

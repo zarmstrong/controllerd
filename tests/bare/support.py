@@ -41,6 +41,9 @@ class Sandbox:
         self.data.mkdir(mode=0o700)
         self.compose = self.tmp / "compose"
         self.compose.mkdir()
+        # The top-level file the fake stack's labels name (Compose's native
+        # discovery finds it; stage 3c's adopt binds it).
+        (self.compose / "docker-compose.yml").write_text("services: {}\n")
         self.opt = self.tmp / "opt"
         self.opt.mkdir()
         self.fake = self.tmp / "fake"
@@ -145,6 +148,32 @@ class Sandbox:
         (self.fake / "images.json").write_text(json.dumps(
             [{"Id": i, "Created": "2099-01-01T00:00:00Z", "RepoTags": ["postgres:16"] if s == "db" else []}
              for s, i in ids.items()]))
+
+    # -- stage 3c: the target binding ----------------------------------------------------
+    def adopt(self, undo: bool = False, **env) -> str:
+        """`controllerd adopt --show`, then `--confirm` with the digest it
+        printed (the real CLI on this interpreter); returns that digest. The
+        docker calls they made are then forgotten (docker_calls() lists what
+        the test's own commands run)."""
+        extra = ["--undo"] if undo else []
+        show = self.run("adopt", *extra, "--show", **env)
+        if show.returncode != 0:
+            raise AssertionError(f"adopt --show failed:\n{show.stdout}\n{show.stderr}")
+        digest = self.digest(show.stdout)
+        done = self.run("adopt", *extra, "--confirm", digest, **env)
+        if done.returncode != 0:
+            raise AssertionError(f"adopt --confirm failed:\n{done.stdout}\n{done.stderr}")
+        if self.docker_log.exists():
+            self.docker_log.unlink()
+        return digest
+
+    @staticmethod
+    def digest(text: str) -> str:
+        """The digest `adopt --show` printed."""
+        found = [line.split(":", 1)[1].strip() for line in text.splitlines() if line.startswith("Digest:")]
+        if len(found) != 1:
+            raise AssertionError(f"no digest in:\n{text}")
+        return found[0]
 
     def docker_calls(self) -> list:
         if not self.docker_log.exists():

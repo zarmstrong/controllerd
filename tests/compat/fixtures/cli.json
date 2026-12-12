@@ -1,5 +1,59 @@
 {
   "commands": {
+    "adopt": [
+      {
+        "default": 0,
+        "dest": "wait_lock",
+        "flags": [
+          "--wait-lock"
+        ],
+        "handler": "cmd_adopt",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": "float"
+      },
+      {
+        "default": false,
+        "dest": "show",
+        "flags": [
+          "--show"
+        ],
+        "handler": "cmd_adopt",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": null,
+        "dest": "confirm",
+        "flags": [
+          "--confirm"
+        ],
+        "handler": "cmd_adopt",
+        "hidden": false,
+        "kind": "_StoreAction",
+        "nargs": null,
+        "required": false,
+        "type": null
+      },
+      {
+        "default": false,
+        "dest": "undo",
+        "flags": [
+          "--undo"
+        ],
+        "handler": "cmd_adopt",
+        "hidden": false,
+        "kind": "_StoreTrueAction",
+        "nargs": 0,
+        "required": false,
+        "type": null
+      }
+    ],
     "build": [
       {
         "default": 0,

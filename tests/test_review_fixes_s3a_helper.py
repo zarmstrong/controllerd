@@ -22,7 +22,7 @@ import dataclasses
 import os
 
 import pytest
-from test_compose_target_env import Daemon, container
+from test_compose_target_env import Daemon, adopt, container
 
 from controllerd import composeenv, engine
 from controllerd.composeenv import ComposeTarget
@@ -60,6 +60,7 @@ def _stack(settings, tmp_path, monkeypatch, mode):
         container(f"{STACK}-controllerd-1", "controllerd", working_dir=compose, config_files=top),
         container(f"{STACK}-app-1", "app", working_dir=compose, config_files=top),
     ]).install(monkeypatch)
+    adopt(s, daemon)  # stage 3c: actions need the target adopted (this daemon's)
     return s, daemon
 
 

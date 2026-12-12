@@ -1676,6 +1676,14 @@ def status_ctx(tmp_path, check_writes=None):
     snap.write_text(json.dumps(good))  # what status --json saved
 
     def exec_(argv, _input):
+        # Stage 3c: the fixture's target is adopted first (show, then
+        # confirm exactly the digest shown).
+        command = argv[len(argv) - argv[::-1].index("controllerd"):]  # after the container's name
+        ctx.state.setdefault("execs", []).append(command)
+        if command[:2] == ["adopt", "--show"]:
+            return Result(argv, 0, "The Compose target ...\nDigest: %s\n" % ("ab" * 32), "")
+        if command[:2] == ["adopt", "--confirm"]:
+            return Result(argv, 0, "Adopted: generation 1", "")
         if "status" in argv:
             return Result(argv, 0, json.dumps(good), "")
         if "check" in argv:
@@ -1693,7 +1701,11 @@ def status_ctx(tmp_path, check_writes=None):
 def test_status_requires_check_to_write_a_clean_snapshot(tmp_path):
     """Codex r2: status --json already saves snapshot.json, so a check that
     writes nothing (or writes errors) must not pass."""
-    assert "up to date" in scenarios.status(status_ctx(tmp_path / "a", check_writes=lambda g: g))
+    ctx = status_ctx(tmp_path / "a", check_writes=lambda g: g)
+    assert "up to date" in scenarios.status(ctx)
+    # Stage 3c: adopted first, confirming the digest --show printed.
+    assert [e[:2] for e in ctx.state["execs"]][:3] == [["adopt", "--show"], ["adopt", "--confirm"], ["status", "--json"]]
+    assert ctx.state["execs"][1][2] == "ab" * 32
     with pytest.raises(errors.ScenarioFailed, match="did not write snapshot.json"):
         scenarios.status(status_ctx(tmp_path / "b"))
 
@@ -2070,7 +2082,8 @@ def test_results_file_is_created_exclusively(tmp_path):
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
     assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "proxy_trust", "status",
-                     "update_service", "self_update_helper", "compose_target_env", "storage_readiness"]
+                     "update_service", "self_update_helper", "compose_target_env", "target_binding",
+                     "storage_readiness"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
     # Stage 2b: right after browser_boundaries, needing only a healthy
@@ -2088,6 +2101,11 @@ def test_registry_is_ordered_documented_and_validated():
     # signed-in session to check it survives.
     storage = next(s for s in scenarios.REGISTRY if s.name == "storage_readiness")
     assert storage.requires == ("health", "bootstrap_login") and names[-1] == "storage_readiness"
+    # Stage 3c: after compose_target_env (which adopts the owner's selection
+    # again last), on the fixture's real stack with data directories of its own.
+    binding = next(s for s in scenarios.REGISTRY if s.name == "target_binding")
+    assert binding.requires == ("status", "update_service")
+    assert names.index("target_binding") == names.index("compose_target_env") + 1
     reg = []
 
     def a(c):
@@ -2461,3 +2479,87 @@ def test_count_lines():
     assert scenarios.count_lines(logs, line) == 1
     assert scenarios.count_lines(logs + line + "\n", line) == 2
     assert scenarios.count_lines("", line) == 0
+
+
+# -- stage 3c: the target binding's helpers ----------------------------------------------
+
+def test_parse_digest_takes_exactly_one_digest_line():
+    digest = "0123456789abcdef" * 4
+    assert scenarios.parse_digest(f"Current binding: ...\nDigest: {digest}\n  controllerd adopt --confirm {digest}\n") == digest
+    assert scenarios.parse_digest("no digest here") == ""
+    assert scenarios.parse_digest(f"Digest: {digest}\nDigest: {digest}\n") == ""  # ambiguous
+    assert scenarios.parse_digest(f"Digest: {digest[:-1]}\n") == ""
+    assert scenarios.parse_digest(f"Digest: {digest.upper()}\n") == ""
+
+
+def test_adopt_confirms_exactly_the_digest_shown(tmp_path):
+    d = FakeDaemon()
+    ctx = make_ctx(tmp_path, d)
+    seen = []
+    digest = "cd" * 32
+
+    def exec_(argv, _input):
+        seen.append(argv)
+        if "--show" in argv:
+            return Result(argv, 0, f"...\nDigest: {digest}\n", "")
+        return Result(argv, 0, "Adopted", "")
+
+    d.handlers.append((lambda a: a[1:2] == ["exec"], exec_))
+    assert scenarios.adopt(ctx, env={"CONTROLLERD_DATA_DIR": "/opt/x"}, undo=True) == digest
+    assert seen == [
+        ["docker", "exec", "-e", "CONTROLLERD_DATA_DIR=/opt/x", "controllerd", "controllerd", "adopt", "--undo",
+         "--show", "--wait-lock", "120"],
+        ["docker", "exec", "-e", "CONTROLLERD_DATA_DIR=/opt/x", "controllerd", "controllerd", "adopt", "--undo",
+         "--confirm", digest, "--wait-lock", "120"],
+    ]
+    d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 0, "nothing", ""))]
+    with pytest.raises(errors.ScenarioFailed, match="printed no digest"):
+        scenarios.adopt(ctx)
+    d.handlers[:] = [(lambda a: a[1:2] == ["exec"], lambda a, i: Result(a, 1, "", "controllerd: nothing to undo"))]
+    with pytest.raises(errors.ScenarioFailed, match="adopt --show failed"):
+        scenarios.adopt(ctx, undo=True)
+
+
+def test_expect_refused_wants_exit_1_naming_the_reason(tmp_path):
+    ctx = make_ctx(tmp_path, FakeDaemon())
+    with pytest.raises(errors.ScenarioFailed, match="it must refuse"):
+        scenarios.expect_refused(ctx, Result([], 0, "", ""), "build", ("adopt --show",))
+    with pytest.raises(errors.ScenarioFailed, match="naming adopt --show"):
+        scenarios.expect_refused(ctx, Result([], 1, "", "controllerd: failed"), "build", ("adopt --show",))
+    with pytest.raises(errors.ScenarioFailed, match="exit 2"):
+        scenarios.expect_refused(ctx, Result([], 2, "", "adopt --show"), "build", ("adopt --show",))
+    assert scenarios.expect_refused(ctx, Result([], 1, "", "run `controllerd adopt --show`"), "build",
+                                    ("adopt --show",)) == "build"
+
+
+def test_with_include_adds_an_entry_to_the_block_list():
+    text = (REPO / "qualification" / "fixtures" / "owner" / "docker" / "docker-compose.yml").read_text()
+    added = scenarios.with_include(text, "/opt/docker/qual-binding-include.yml")
+    assert "include:\n  - /opt/docker/qual-binding-include.yml\n  - /opt/controllerd/compose.yaml\n" in added
+    assert added.replace("  - /opt/docker/qual-binding-include.yml\n", "", 1) == text
+    sys.path.insert(0, str(REPO / "src"))
+    from controllerd import binding
+
+    # controllerd's own reader reads both for certain, and sees the change.
+    before, after = binding.read_includes(text), binding.read_includes(added)
+    assert before[0] == after[0] == "entries" and len(after[1]) == len(before[1]) + 1
+    with pytest.raises(errors.ScenarioFailed, match="no block-style include"):
+        scenarios.with_include("services: {}\n", "/x.yml")
+
+
+def test_target_binding_cleanup_restores_the_compose_file_and_removes_its_dirs(tmp_path):
+    ctx = make_ctx(tmp_path, FakeDaemon())
+    root = tmp_path / "qual-binding-x"
+    (root / "fresh" / "logs").mkdir(parents=True)
+    (root / "fresh" / "target-binding.json").write_text("{}")
+    top = tmp_path / "docker-compose.yml"
+    top.write_text("changed")
+    extra = tmp_path / "qual-binding-include.yml"
+    extra.write_text("services: {}\n")
+    scenarios._binding_cleanup(ctx, root, top, extra, b"original", None)
+    assert top.read_bytes() == b"original" and not extra.exists() and not root.exists()
+    scenarios._binding_cleanup(ctx, root, top, extra, b"original", None)  # nothing left: fine
+    # A file that can't be put back is a failure of its own (a note when the
+    # scenario already failed).
+    with pytest.raises(errors.ScenarioFailed, match="cleanup failed: restoring"):
+        scenarios._binding_cleanup(ctx, root, tmp_path / "missing-dir" / "top.yml", extra, b"o", None)

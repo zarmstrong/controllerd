@@ -72,6 +72,8 @@ def test_interrupt_does_not_wait_for_notify_lock(tmp_path):
             def find(self, repo):
                 return repo
             find_for_action = find  # cmd_build's lookup (the stack check only when not found)
+            def target_gate(self, action):  # stage 3c: cmd_build's binding check (matched)
+                pass
             def build(self, *a, **k):
                 print("building", flush=True)
                 time.sleep(60)

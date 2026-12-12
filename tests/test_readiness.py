@@ -436,10 +436,10 @@ def test_create_app_builds_a_ready_console(settings, scheduled):
     assert len(scheduled) == 1
 
 
-def test_a_fresh_start_writes_only_what_the_console_needs(settings):
-    create_app(settings, start_scheduler=False)
+def test_a_fresh_start_writes_only_what_the_console_needs(pristine_settings):
+    create_app(pristine_settings, start_scheduler=False)
     # No run lock, markers or state: the key (and its lock), jobs.json, logs/.
-    assert sorted(os.listdir(settings.data_dir)) == ["jobs.json", "logs", "session.key", "session.key.lock"]
+    assert sorted(os.listdir(pristine_settings.data_dir)) == ["jobs.json", "logs", "session.key", "session.key.lock"]
 
 
 # -- a damaged key: cold, untouched, until repaired ----------------------------------------------------
@@ -540,7 +540,7 @@ def test_stopped_while_a_check_passes_requests_no_restart():
 
 # -- shutdown in cold mode ------------------------------------------------------------------------------
 
-def test_shutdown_during_a_cold_outage_is_prompt(settings, monkeypatch, fast_retry):
+def test_shutdown_during_a_cold_outage_is_prompt(pristine_settings, monkeypatch, fast_retry):
     """stage 3b: recovery re-execs (owner decision). The cold app on a real
     server (off the main thread: uvicorn installs no handlers there):
     SIGTERM as uvicorn gets it ends serving promptly, the check (a docker
@@ -561,7 +561,7 @@ def test_shutdown_during_a_cold_outage_is_prompt(settings, monkeypatch, fast_ret
     checker = readiness.Checker(check, log=lambda line: None)
     checker.start()
     assert checker.first(10) == readiness.First(False)
-    app = web.create_cold_app(settings, checker)
+    app = web.create_cold_app(pristine_settings, checker)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, proxy_headers=False, access_log=False,
                             log_level="warning", timeout_graceful_shutdown=5)
     server = cli.console_server(config)
@@ -578,7 +578,7 @@ def test_shutdown_during_a_cold_outage_is_prompt(settings, monkeypatch, fast_ret
     assert not thread.is_alive() and time.monotonic() - began < 5
     assert checker._thread is not None and not checker._thread.is_alive()
     assert server.stop_signal == 15 and not server.restart_requested
-    assert sorted(os.listdir(settings.data_dir)) == []  # nothing written, ever
+    assert sorted(os.listdir(pristine_settings.data_dir)) == []  # nothing written, ever
 
 
 def test_a_signal_after_a_restart_request_is_kept_and_never_forces_exit():

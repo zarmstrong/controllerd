@@ -27,7 +27,8 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   host/origin/link parsing they share with the console (stdlib only)
 - `src/controllerd/composeenv.py`: the Compose target and environment every
   docker/compose command uses (isolated allowlist or inherit, `-p`/`-f`,
-  the live-label checks before pull/build/up; stdlib only).
+  the live-label checks before pull/build/up; Compose's git/OCI remote
+  loaders off in both modes, `NO_REMOTE_LOADERS`; stdlib only).
   `dockerctl.Docker.from_settings()` is the only production constructor.
   Without `CONTROLLERD_COMPOSE_FILES` it doesn't predict Compose's file
   selection (no port of compose-go's discovery, env-file parsing or remote
@@ -39,6 +40,25 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   directory or a parent of it; (3) a project with no containers passes
   unless (2). With FILES set: the first file's directory and exact
   `config_files`
+- `src/controllerd/binding.py`: the adopted Compose target (stage 3c;
+  stdlib only, the bare CLI's `controllerd adopt` uses it). The target's
+  inputs (daemon ID, project, canonical compose dir, env mode and
+  pass-through names, the file selection and its include/env-file closure:
+  paths and kinds only, never contents or environment values beyond the
+  four file-selection controls; file selection, include resolution and env
+  files ported from Docker Compose v5.8.0 / compose-go v2.17.0), a strict
+  `include:` reader that refuses (can't verify, naming the file and the
+  construct) whatever it doesn't read for certain, the evidence and digest
+  `adopt --show` prints, `target-binding.json`/`instance.json` (through
+  `store.py`), and `evaluate`: the comparison every check and action runs
+  first under the run lock (`Ops.target_gate`), with legacy auto-adoption.
+  Not matched: actions refuse before any git or compose change, and checks
+  are blocked (`Ops.check` raises `ops.CheckBlocked` right after the gate:
+  no git command, registry/GitHub request, AI summary, notice or check
+  result written; the CLI's `status`/`check` exit 1 with the reason and the
+  adopt hint, a console check job ends refused and is recorded in the job
+  history with its log; the dashboard shows the last saved snapshot under
+  the banner)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

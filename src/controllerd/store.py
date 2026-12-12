@@ -22,9 +22,28 @@ from typing import Any, Callable, Iterator, Optional, Tuple
 
 from . import storage
 
+# The most bytes read_bytes reads of a data file by default (target-binding.json
+# and instance.json among them): a larger one is refused, never read.
+READ_LIMIT = 4 << 20
+
+
+def encode(data: Any) -> str:
+    """A JSON document as Store writes it (ASCII: its length is its size in bytes)."""
+    return json.dumps(data, indent=2, sort_keys=True)
+
 
 class Busy(Exception):
     """Another controllerd run holds the lock."""
+
+
+class TooLarge(storage.StorageError):
+    """read_bytes: a data file larger than what is read back (label: the
+    file as messages name it; size: its size in bytes; limit: the bound).
+    binding.py reads it as a damaged binding or instance.json."""
+
+    def __init__(self, label: str, size: int, limit: int) -> None:
+        super().__init__(f"{label} is larger than {limit} bytes ({size} bytes)")
+        self.label, self.size, self.limit = label, size, limit
 
 
 def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
@@ -211,12 +230,13 @@ class Store:
                 os.close(dfd)
 
     @staticmethod
-    def prune_logs(dir_fd: int, pattern: str, keep: int) -> None:
+    def prune_logs(dir_fd: int, pattern: str, keep: int, spare: str = "") -> None:
         """Remove all but the last `keep` names (sorted) matching pattern in
         dir_fd (logs/ as opened by open_logs): only regular files, looked at
         and unlinked relative to dir_fd, never through a link (anything else
-        under such a name is left alone, though it still counts)."""
-        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern))
+        under such a name is left alone, though it still counts). spare: a
+        name left out (never removed, not counted), say the log just made."""
+        names = sorted(n for n in os.listdir(dir_fd) if fnmatch.fnmatchcase(n, pattern) and n != spare)
         for name in names[:max(0, len(names) - keep)]:
             try:
                 st = os.lstat(name, dir_fd=dir_fd)
@@ -278,7 +298,7 @@ class Store:
             return default
 
     def _write(self, name: str, data: Any) -> None:
-        atomic_write(self.dir / name, json.dumps(data, indent=2, sort_keys=True))
+        atomic_write(self.dir / name, encode(data))
 
     def update(self, name: str, default: Any, fn: Callable[[Any], Any]) -> Any:
         with self._flock(name + ".lock", None):
@@ -290,6 +310,35 @@ class Store:
 
     def read(self, name: str, default: Any) -> Any:
         return self._read(name, default)
+
+    def read_bytes(self, name: str, limit: int = READ_LIMIT) -> Optional[bytes]:
+        """A data file's bytes as they are (checked as every entry), None
+        when it is missing; TooLarge (a StorageError) when it is larger
+        than limit."""
+        try:
+            fd = storage.open_file(self._path(name), os.O_RDONLY, self._label(name))
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(limit + 1)
+            size = os.fstat(fh.fileno()).st_size if len(raw) > limit else 0
+        if len(raw) > limit:
+            raise TooLarge(self._label(name), max(size, len(raw)), limit)
+        return raw
+
+    def exists(self, name: str) -> bool:
+        """Whether anything at all holds name in the data directory (lstat)."""
+        try:
+            os.lstat(self._path(name))
+        except FileNotFoundError:
+            return False
+        return True
+
+    def create(self, name: str, data: Any) -> bool:
+        """Write a new JSON document exclusively (storage.create_new_file:
+        whole or not at all, mode 0600, never replacing anything): False
+        when something already holds name."""
+        return storage.create_new_file(self.dir, name, encode(data))
 
     def write(self, name: str, data: Any) -> None:
         self._write(name, data)

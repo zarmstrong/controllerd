@@ -24,8 +24,8 @@ import inspect
 import types
 
 import pytest
-from conftest import FakeDocker, git
-from test_compose_target_env import Daemon, container, data_files
+from conftest import FakeDocker, adoption_kept, git
+from test_compose_target_env import Daemon, adopt, container, data_files
 
 from controllerd import cli, composeenv, ops as ops_module, procs, web
 from controllerd.composeenv import ComposeTarget
@@ -66,8 +66,9 @@ def refs(checkout):
 
 
 def written(settings):
-    """Files written to the data dir, the run lock aside."""
-    return set(data_files(settings.data_dir)) - {"run.lock"}
+    """Files written to the data dir, the run lock aside (and the binding
+    the fixture adopted, stage 3c, while it is unchanged)."""
+    return set(adoption_kept(settings.data_dir, data_files(settings.data_dir))) - {"run.lock"}
 
 
 def services_of(checkout):
@@ -104,6 +105,7 @@ def _wrong_project(settings, tmp_path, monkeypatch, containers):
     s = dataclasses.replace(settings, compose_dir=compose, compose_project="stack2", check_images=False)
     daemon = StackDaemon(project="stack2", containers=containers(compose),
                          services={"app": {"image": "x/app:1"}, "db": {"image": "postgres:16"}}).install(monkeypatch)
+    adopt(s, daemon)  # stage 3c: this selection, adopted (its target checks are what these tests try)
     return s, daemon
 
 
