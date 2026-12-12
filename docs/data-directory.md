@@ -15,8 +15,7 @@ and `serve`. `--help` and `--version` need nothing.
   mount must not start over with empty users, records and key): create it
   once with `install -d -m 700 /opt/controllerd/data`.
 - **It must be the running user's and private.** Owned by the effective
-  user controllerd runs as, not group- or world-writable (refused: `chmod
-  700` it). A looser but safe mode (`0755`) is tightened to `0700` once every
+  user controllerd runs as, not group- or world-writable (refused: `chmod 700` it). A looser but safe mode (`0755`) is tightened to `0700` once every
   check passed; if that chmod fails, controllerd refuses. The configured
   path may be a symlink to the directory; it is resolved once.
 - **Its known entries must be safe.** `state.json`, `snapshot.json`,
@@ -98,8 +97,7 @@ thread as before, so a filesystem that stalls there still delays `serve`.
 identity unverified, the wrong mount, a failing filesystem check or a
 damaged `session.key`), takes too long, or the writes after it fail,
 `serve` starts without its console: it answers `GET /healthz` with `200 ok`
-(so a reverse proxy keeps routing to it), `GET /readyz` with `503 not
-ready`, and every other request with `503` and `Retry-After: 5`, before any
+(so a reverse proxy keeps routing to it), `GET /readyz` with `503 not ready`, and every other request with `503` and `Retry-After: 5`, before any
 session cookie is read. It writes nothing to the data directory, creates no
 session key, reads no users, starts no scheduler, takes no run lock and
 runs no git or Compose. It logs why to stderr (the first time, when the

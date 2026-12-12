@@ -27,14 +27,12 @@ and that `PWD` is set to the compose directory (the value Compose used
 itself when `PWD` was unset, as it is in the console).
 An install that set `COMPOSE_REMOVE_ORPHANS` (in its environment or in
 `/opt/docker/.env`) to have controllerd's updates clean up orphan containers
-loses that: run `docker compose up -d --remove-orphans` (or `docker compose
-down`) yourself when you want them gone.
+loses that: run `docker compose up -d --remove-orphans` (or `docker compose down`) yourself when you want them gone.
 
 ## Environment
 
 **Environment.** Every `docker` and `docker compose` command controllerd
-runs (reads, actions, `docker inspect`, the self-update helper's `docker
-run`, its clean-up) gets one environment; git keeps its own (the whole
+runs (reads, actions, `docker inspect`, the self-update helper's `docker run`, its clean-up) gets one environment; git keeps its own (the whole
 process environment). Values are never logged or stored.
 
 - `inherit`: controllerd's whole process environment, with `LC_ALL=C` and
@@ -71,8 +69,7 @@ process environment). Values are never logged or stored.
   remote reference, which controllerd can't bind" (`adopt --show`, checks
   and actions). Include a local copy instead.
 
-The self-update helper gets the console's variables by name (`docker run -e
-NAME`, no value on the command line), these settings included, and applies
+The self-update helper gets the console's variables by name (`docker run -e NAME`, no value on the command line), these settings included, and applies
 the same policy to its own build. The values the console uses for
 `CONTROLLERD_COMPOSE_ENV_MODE`, `_FILES`, `_PROJECT` and `_PASSTHROUGH` always
 go with it, even when the console read them from its `.env` file
@@ -82,16 +79,14 @@ private names (`CONTROLLERD_HELPER_COMPOSE_ENV_MODE`, `_FILES`, `_PROJECT`,
 in either mode, so the helper's Compose interpolates what the console's did
 (the settings' own names reach it only when they are in the console's
 process environment, like any other variable). It doesn't get the console's `HOME` and
-`PATH`: Docker gives it the image's (`ENV`), else its defaults. And `docker
-run -e NAME` can't unset a variable: a name the console doesn't have keeps
+`PATH`: Docker gives it the image's (`ENV`), else its defaults. And `docker run -e NAME` can't unset a variable: a name the console doesn't have keeps
 the image's value (say `PYTHON_VERSION`). Its `sh -c` (dash) exports `PWD`
 (the image's working directory), owns the shell variables listed above, and
 drops every variable whose name isn't a shell variable name
 (`[A-Za-z_][A-Za-z0-9_]*`: `APP.TAG`, `A-B` never reach the helper's
 controllerd). So before launching the helper the console reads the helper's
 environment back: it runs a throwaway container started exactly as the
-helper is (the same image, `-e` names and launch environment, `--entrypoint
-sh` and script; `--rm`, no network, no mounts, named after the helper with
+helper is (the same image, `-e` names and launch environment, `--entrypoint sh` and script; `--rm`, no network, no mounts, named after the helper with
 `-envprobe`), whose script runs `python3` to print its environment instead
 of `controllerd build` (bounded by a timeout; the values stay in memory,
 never logged or written). It applies the same policy to that environment
@@ -102,8 +97,7 @@ ones it sets for the helper; any other `CONTROLLERD_*` name is compared like
 every variable), or the probe fails or times out (its container is then
 removed), the self-update is refused before anything is launched or
 written, naming the variables (never their values). Make both match: don't override a variable
-in the console's environment (its compose `environment:` or `docker run
--e`) that the image sets otherwise, set it in the image (`ENV`), or leave
+in the console's environment (its compose `environment:` or `docker run -e`) that the image sets otherwise, set it in the image (`ENV`), or leave
 it out of what Compose gets (a name the helper's shell drops can only be
 renamed or left out). `PWD` never differs: a console started
 without a shell has none and the helper's shell exports its own (the
@@ -127,8 +121,7 @@ every `docker compose up` it runs, the self-update helper's included, passes
 `--remove-orphans=false`, which Compose prefers over `COMPOSE_REMOVE_ORPHANS`.
 So `COMPOSE_REMOVE_ORPHANS`, from the environment or a `.env`, is ignored for
 controllerd's commands, in both modes; `COMPOSE_IGNORE_ORPHANS` still
-silences Compose's orphan warning. To clean up orphans, run `docker compose
-up -d --remove-orphans` (or `docker compose down`) yourself.
+silences Compose's orphan warning. To clean up orphans, run `docker compose up -d --remove-orphans` (or `docker compose down`) yourself.
 
 ## Refusals
 
@@ -154,8 +147,7 @@ changed"):
   right before any compose pull/build/up.
 - when the live containers don't match the selection. Checked:
   - for the whole stack before `controllerd update` (not `--dry-run`) and
-    the console's "update all" fetch anything, and before `controllerd
-    pull`'s first check when there is no snapshot yet: every service
+    the console's "update all" fetch anything, and before `controllerd pull`'s first check when there is no snapshot yet: every service
     `docker compose config` reports. A selection that names a project with
     no containers, next to the stack's own started from the compose
     directory or one of its parents (with files set: from the first file's
@@ -228,18 +220,15 @@ changed"):
   The refusal names the container, the label, what it expected and found,
   and the setting to fix (`CONTROLLERD_COMPOSE_FILES`,
   `CONTROLLERD_COMPOSE_PROJECT=<the project found>`). Anything that can't be
-  read (`docker compose config` or `docker ps` fails or times out, `docker
-  inspect` fails for a reason other than a container that just went away,
+  read (`docker compose config` or `docker ps` fails or times out, `docker inspect` fails for a reason other than a container that just went away,
   unparsable output) refuses too ("can't verify the Compose target"),
   right before a compose command as well: the command doesn't start, and
   the build records a build had marked incomplete are put back as they were
-  (likewise when the job is cancelled before `up` started: `build
-  --no-cache` alone recreates no container).
+  (likewise when the job is cancelled before `up` started: `build --no-cache` alone recreates no container).
 
   A refusal after the action already attempted a step that may have changed
   something lists each step with its known outcome: "Steps taken before
-  this refusal: ...". Every attempt counts, whatever its outcome: a `git
-  fetch` that started ("fetched origin for \<repo>", or "tried to fetch
+  this refusal: ...". Every attempt counts, whatever its outcome: a `git fetch` that started ("fetched origin for \<repo>", or "tried to fetch
   origin for \<repo> (it failed; some remote-tracking refs may have
   moved)": git fetch isn't atomic), a write to the status snapshot or the
   build records ("saved the status snapshot", "recorded assumed builds for

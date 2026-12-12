@@ -271,6 +271,11 @@ REFUSED = {
     # Review r15: a heading is a block of its own, so its backtick doesn't
     # pair with one in the paragraph below.
     "backtick in a heading pairing below": "## Example `\n[gone](gone.md)\n`\n",
+    # Review r16: spans may not wrap at all (block boundaries such as `_ _ _`
+    # or an indented code block can't then pair backticks across them).
+    "backticks paired across a spaced rule": "Example `\n_ _ _\n[gone](gone.md)\n`\n",
+    "backticks paired across an indented code block": "Example `\n\n    code\n[gone](gone.md) `\n",
+    "code span wrapped onto the next line": "Run `docker compose\nup` now.\n",
 }
 
 
@@ -287,13 +292,15 @@ def test_unusual_markdown_forms_are_refused(tmp_path, form):
 def test_plain_forms_still_pass_and_wrapped_code_spans_stay_examples(tmp_path):
     docs = _docs(tmp_path, {
         "README.md": "# Index\n\n[a](a.md) ![shot](images/shot.png)\n",
+        # Review r16: code spans must close on their line (a wrapped one is
+        # refused, see REFUSED), so the example spans here are one-liners.
         "a.md": "# Page A\n\n## More\n\nWrite links as `[x](gone.md#nope)`, or as a\n"
-                "``[y](also-gone.md) example that\nwraps``. See [More](#more).\n\n"
+                "``[y](also-gone.md) example`` that doesn't wrap. See [More](#more).\n\n"
                 "```bash\necho '[z](gone.md)'\n```\n",
     })
     assert docs.errors() == []
     out = docs.rewrite(docs.texts["a.md"], "o/r", "main")
-    assert "`[x](gone.md#nope)`" in out and "``[y](also-gone.md) example that\nwraps``" in out
+    assert "`[x](gone.md#nope)`" in out and "``[y](also-gone.md) example``" in out
     assert "[More](#more)" in out and "echo '[z](gone.md)'" in out
 
 

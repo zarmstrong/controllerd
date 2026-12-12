@@ -80,10 +80,8 @@ found and how that differs from the approved one.
   **Not managed** line under the source repos: it names each skipped service
   and why (its build context is outside `/opt`, isn't a git checkout, or the
   checkout is outside `/opt`).
-- **Error: a fetch failed.** git's message says why. `Host key verification
-  failed`: add the host to `/root/.ssh/known_hosts`
-  ([Getting started](getting-started.md#5-check-git-access)). `Permission
-  denied (publickey)`: root's key can't read that repo. The image fetches
+- **Error: a fetch failed.** git's message says why. `Host key verification failed`: add the host to `/root/.ssh/known_hosts`
+  ([Getting started](getting-started.md#5-check-git-access)). `Permission denied (publickey)`: root's key can't read that repo. The image fetches
   `https://github.com/` remotes over SSH too. A slow remote may need a longer
   `CONTROLLERD_FETCH_TIMEOUT`.
 - **`origin has no main or master branch`.** controllerd follows `main` or
@@ -109,8 +107,7 @@ has the full rules and their limits.
 The job log says why and whether anything was done before the refusal
 ("nothing was changed", or a list of the steps already taken).
 
-- **`CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but
-  CONTROLLERD_COMPOSE_FILES is not set`**: set `CONTROLLERD_COMPOSE_FILES` to
+- **`CONTROLLERD_COMPOSE_ENV_MODE is isolated (the default) but CONTROLLERD_COMPOSE_FILES is not set`**: set `CONTROLLERD_COMPOSE_FILES` to
   the stack's top-level compose file(s), or set
   `CONTROLLERD_COMPOSE_ENV_MODE=inherit`.
 - **A container's labels don't match** (another project, a different working

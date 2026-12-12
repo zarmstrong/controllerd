@@ -61,7 +61,8 @@ wiki: the next publish overwrites it.
   `configuration.md#strict-values`); the wiki build rewrites the links to wiki
   page names.
 - Keep to plain Markdown: `[text](target)` links with the whole link on one
-  line and no title, triple-backtick fences, and `code` spans that close.
+  line and no title, triple-backtick fences, and `code` spans that close on
+  the same line.
   The check refuses titled, `<...>`, reference-style and wrapped links,
   four-backtick and `~~~` fences, a line starting with backticks inside a
   code block (other than the bare closing one), and raw HTML tags with an

@@ -12,8 +12,7 @@ and actions refuse. Editing what's *in* the compose files needs nothing.
 Compose target they would use with the one adopted for this data directory
 (`data/target-binding.json`) first. Until a target is adopted, or while it
 doesn't match, nothing acts: `update`, `build`, `switch`, `pull`, the
-console's buttons and the self-update helper refuse (`run controllerd adopt
---show`), and checks are blocked (exit 1; they read no repo and save
+console's buttons and the self-update helper refuse (`run controllerd adopt --show`), and checks are blocked (exit 1; they read no repo and save
 no check result). An existing install with build records
 or a snapshot, `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and
 `CONTROLLERD_COMPOSE_FILES` unset is adopted automatically by its first
@@ -87,8 +86,7 @@ other install (a fresh data directory, isolated mode, explicit files) runs
   `CONTROLLERD_COMPOSE_FILES`), none when `COMPOSE_DISABLE_ENV_FILE` is
   true (`1`, `t`, `true`...; a value Go's `strconv.ParseBool` rejects, or
   one set in a `.env` file rather than controllerd's environment, can't be
-  verified, as above). And the services' `env_file` paths (`docker compose config
-  --no-env-resolution`; left out with a Compose that lacks the flag).
+  verified, as above). And the services' `env_file` paths (`docker compose config --no-env-resolution`; left out with a Compose that lacks the flag).
   Paths, and whether each exists and is a file or a directory: never
   contents.
 
@@ -143,8 +141,7 @@ inputs changes the selection too); and again right before each of an
 action's Compose steps, as its last step, after everything else that step
 does first (the incomplete-build markers, which a refusal there puts back,
 the last git checks, and Docker's own label checks): before the no-cache
-`build` (for services with build secrets) and again before the `docker
-compose up --build` that follows it, or before that `up --build` alone, of
+`build` (for services with build secrets) and again before the `docker compose up --build` that follows it, or before that `up --build` alone, of
 a build, update or switch; before the `docker compose pull` of a pull and
 again before the `docker compose up --no-deps` that follows it; and before
 the self-update hand-off, both before its environment probe container and
@@ -207,8 +204,7 @@ key or session.
 
 ## Undo
 
-**Undo.** `controllerd adopt --undo --show`, then `adopt --undo --confirm
-<digest>` puts back the binding before the current one, as a new
+**Undo.** `controllerd adopt --undo --show`, then `adopt --undo --confirm <digest>` puts back the binding before the current one, as a new
 generation (nothing is ever deleted). Undoing the first adoption leaves the
 data directory unbound: actions stay refused until the next `adopt`, and
 legacy adoption never comes back (`instance.json` stays). Undo doesn't move
@@ -220,8 +216,7 @@ settings and files too.
 **Unadopted or mismatched: checks are blocked.** While the target isn't
 adopted, doesn't match its binding, can't be compared with it (a damaged
 `target-binding.json`) or can't be verified, a check (CLI `status`,
-`status --no-fetch`, `status --json`, `check`, `check --notify`, `update
---dry-run`; the console's manual and scheduled checks; the image rows'
+`status --no-fetch`, `status --json`, `check`, `check --notify`, `update --dry-run`; the console's manual and scheduled checks; the image rows'
 refresh) reads only what the comparison needs: `docker info`, the compose
 config reads (with Compose's remote loaders off: no remote compose file is
 fetched) and whether the selected files exist. It runs no git command,
@@ -230,12 +225,8 @@ changelog cache, AI summary, Discord notice or `notified.json`, and then
 reports the verdict:
 
 - **CLI**: `status` and `check` print the reason and the hint on stderr
-  (`controllerd: check blocked: the Compose target isn't adopted (no
-  binding yet). No repo was read and no check result was saved; run
-  `controllerd adopt --show` (in a container: `docker exec -it controllerd
-  controllerd adopt --show`) to review the target, then adopt it`) and exit
-  1. `status --json` prints `{"target": {"state", "reason", "differences",
-  ...}, "error": ...}` (no `repos`) and exits 1 too. Actions refuse as
+  (``controllerd: check blocked: the Compose target isn't adopted (no binding yet). No repo was read and no check result was saved; run `controllerd adopt --show` (in a container: `docker exec -it controllerd controllerd adopt --show`) to review the target, then adopt it``)
+  and exit 1. `status --json` prints `{"target": {"state", "reason", "differences", ...}, "error": ...}` (no `repos`) and exits 1 too. Actions refuse as
   before (exit 1).
 - **Console**: the dashboard shows the last saved check (from before the
   target stopped matching, if any) under a banner naming the state, the
@@ -267,8 +258,7 @@ pass against a local daemon (the live labels of the project's
 Compose-managed containers, for every service `docker compose config`
 reports; no repo is discovered or read for them, so a check whose
 adoption fails is blocked having run no git command), the first check or
-action that holds the run lock adopts the target as it is (`how:
-auto-legacy`), logs one line and goes on as matched. Never at startup, never by `serve`'s readiness check,
+action that holds the run lock adopts the target as it is (`how: auto-legacy`), logs one line and goes on as matched. Never at startup, never by `serve`'s readiness check,
 `tools/owner-audit.py` or `adopt --show`. Anything else stays unbound until
 `controllerd adopt`.
 

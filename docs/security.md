@@ -103,8 +103,7 @@ Before a request reaches the session or any page, the console checks:
 
 - **Host.** Every request needs exactly one well-formed `Host` header (a
   missing, repeated or malformed one gets `400` in both modes), and in
-  `enforce` mode it must be one of `CONTROLLERD_ALLOWED_HOSTS` (`400 Unknown
-  host` otherwise). An entry without a port matches only a `Host` without
+  `enforce` mode it must be one of `CONTROLLERD_ALLOWED_HOSTS` (`400 Unknown host` otherwise). An entry without a port matches only a `Host` without
   one; an entry with a port matches only that port. Unset, the list is the
   host of `CONTROLLERD_PUBLIC_URL` (with its port if the URL names a
   non-default one). `serve` refuses to start with neither set.
@@ -324,8 +323,7 @@ address and don't wait for the lookup.
   comma-separated value refuses the sign-in with `400` (before anything is
   counted), never falling back to the proxy's own address. HAProxy:
   `http-request set-header X-Real-IP %[src]` (`set-header` replaces), and
-  for Cloudflare traffic `http-request set-header X-Real-IP
-  %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }`
+  for Cloudflare traffic `http-request set-header X-Real-IP %[req.hdr(CF-Connecting-IP)] if { req.hdr(CF-Connecting-IP) -m found }`
   (only on a frontend that really is behind Cloudflare). nginx:
   `proxy_set_header X-Real-IP $remote_addr;`.
 - **Pass the external `Host` on unchanged** (the console checks it; see

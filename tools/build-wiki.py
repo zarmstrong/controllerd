@@ -50,76 +50,35 @@ LINK = re.compile(r"(!?\[[^\]]*\]\()([^)\s<>]+)(\))")
 FENCE = re.compile(r"^```[\w+.-]*[ \t]*$")
 OTHER_FENCE = re.compile(r"^(````|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-# An inline code span: a run of backticks, then the same run again, within
-# one paragraph (it may wrap onto the next line). GitHub renders no link
-# inside one, so links there are examples: neither checked nor rewritten.
+# An inline code span: a run of backticks, then the same run again, on one
+# line. GitHub renders no link inside one, so links there are examples:
+# neither checked nor rewritten.
 # The opening and closing runs must be the same length and not part of a
 # longer run (no backtracking to a shorter one), as in GFM.
-CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)")
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
-# A setext underline or thematic break (`---`, `===`, `***`): refused, and a
-# block boundary either way.
+# A setext underline or thematic break (`---`, `===`, `***`): refused.
 RULE_LINE = re.compile(r"^ {0,3}(?:=+|-+|\*+|_+)[ \t]*$")
-BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|\|)")
 # Any raw HTML tag: refused in docs/ (the wiki rewrite doesn't touch HTML,
 # and a tag may span lines). In the top-level README the href/src values are
 # checked, however quoted, across the lines of a paragraph.
 HTML_TAG = re.compile(r"(?<!\\)<[a-z][\w-]*(?=[\s/>]|$)", re.I | re.M)
 HTML_ATTR = re.compile(r"""\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))""", re.I)
 SUPPORTED = ("use a plain [text](page.md) link (no title, no <...>, on one line), "
-             "a plain ``` fence and closed `code` spans")
+             "a plain ``` fence and `code` spans that close on the same line")
 
 Spans = List[Tuple[int, int]]
 
 
 def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
     """(line number, line, code spans) of every line outside fenced code
-    blocks. Code spans are found per paragraph (lines up to a blank line or
-    a fence), so a span that wraps onto the next line is masked on both."""
+    blocks. Code spans are found per line: one that doesn't close on its
+    line leaves a backtick behind, which unsupported() refuses. (Markdown
+    lets a span wrap within a paragraph, but where a paragraph ends is what
+    the checker kept getting wrong: list items, headings, rules.)"""
     result: List[Tuple[int, str, Spans]] = []
-    block: List[Tuple[int, str]] = []
-
-    def flush():
-        if not block:
-            return
-        joined = "\n".join(line for _, line in block)
-        starts, pos = [], 0
-        for _, line in block:
-            starts.append(pos)
-            pos += len(line) + 1
-        for i, (n, line) in enumerate(block):
-            lo, hi = starts[i], starts[i] + len(line)
-            spans = [(max(s, lo) - lo, min(e, hi) - lo) for s, e in
-                     (m.span() for m in CODE_SPAN.finditer(joined)) if s < hi and e > lo]
-            result.append((n, line, spans))
-        block.clear()
-
-    fenced = False
-    for n, line in enumerate(text.split("\n"), 1):
-        # Inside a block only a bare ``` closes it (a ```python line there is
-        # content, and fence_problems() refuses it).
-        if (line.strip() == "```") if fenced else FENCE.match(line.strip()):
-            flush()
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
-        if not line.strip():
-            flush()
-            result.append((n, line, []))
-        else:
-            # A list item, heading, quote or table row starts a new block:
-            # a code span never runs across block boundaries.
-            if RULE_LINE.match(line):
-                flush()
-                result.append((n, line, []))
-                continue
-            if BLOCK_START.match(line):
-                flush()
-            block.append((n, line))
-            if HEADING.match(line):
-                flush()  # a heading is a block of its own line
-    flush()
+    for n, line in outside_fences(text):
+        result.append((n, line, [m.span() for m in CODE_SPAN.finditer(line)]))
     return result
 
 
@@ -183,7 +142,7 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
         return "an escaped backtick"
     prose = _masked(line, spans)
     if "`" in prose:
-        return "a `code` span that never closes"
+        return "a `code` span that doesn't close on the same line"
     # Every "](" must belong to a plain link on this line: a title, a <...>
     # target, a target or text wrapped onto another line all fail this.
     plain = {m.start() + len(m.group(1)) - 2 for m in LINK.finditer(prose)}
