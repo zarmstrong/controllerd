@@ -500,8 +500,47 @@ def test_shutdown_waits_out_a_detached_pipe_holder(stack, tmp_path):
     wait_for(gone, timeout=2, what="the holder to be gone (killed, then reaped by init)")
 
 
+def test_shutdown_waits_out_a_holder_that_hands_the_pipe_on(stack, tmp_path):
+    """The detached holder answers SIGTERM by starting a process that
+    inherits the pipe and ignores SIGTERM: stop_pipe_holders kills the
+    holder after the grace, finds the new holder and stops it too, all
+    within REF_WATCH_JOIN (review round 3)."""
+    st = stack
+    holder_pid, child_pid = tmp_path / "holder.pid", tmp_path / "child.pid"
+    child = tmp_path / "child.sh"
+    child.write_text(f"trap '' TERM\necho $$ > {child_pid}\nexec sleep 30\n")
+    holder = tmp_path / "holder.sh"
+    holder.write_text(f"trap 'sh {child} &' TERM\necho $$ > {holder_pid}\nwhile :; do sleep 0.1; done\n")
+    script = tmp_path / "upload-pack-with-handoff"
+    script.write_text(f"#!/bin/sh\nsetsid sh {holder} >/dev/null &\nexit 1\n")
+    script.chmod(0o755)
+    git(st.path["alpha"], "config", "remote.origin.uploadpack", str(script))
+    st.console.ref_watch.interval = 0.01
+    st.console.ref_watch_thread = refwatch.thread_for(st.console.ref_watch)
+    st.console.ref_watch_thread.start()
+    wait_for(lambda: holder_pid.exists() and holder_pid.read_text().strip(), timeout=10, what="the holder to start")
+    t0 = time.monotonic()
+    st.console.stop()
+    assert time.monotonic() - t0 < web.REF_WATCH_JOIN + 1
+    assert not st.console.ref_watch_thread.is_alive()
+    pids = [int(holder_pid.read_text())] + ([int(child_pid.read_text())] if child_pid.exists() else [])
+
+    def gone():
+        for pid in pids:
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                pass
+        return True
+
+    wait_for(gone, timeout=2, what="the holder and its handoff to be gone")
+
+
 def test_the_ref_watch_join_fits_the_shutdown_budget():
-    assert web.REF_WATCH_JOIN >= procs.DRAIN + refwatch.STOP_GRACE
+    # procs.run after a stopped listing: DRAIN, stop_pipe_holders' budget
+    # (2 * grace + 2), the group's grace.
+    assert web.REF_WATCH_JOIN > procs.DRAIN + (2 * refwatch.STOP_GRACE + 2.0) + refwatch.STOP_GRACE
     assert web.REF_WATCH_JOIN <= jobs_mod.SHUTDOWN_WAIT  # overlaps the job wind-down (test_signals' budget)
 
 

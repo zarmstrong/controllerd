@@ -43,9 +43,11 @@ FORM_FIELDS = 10  # fields a login/logout form may carry
 SCHEDULER_JOIN = 2.0  # seconds stop() waits for the scheduler thread to return
 # Seconds stop() waits for the ref watch thread (counted from the start of
 # stop, like SCHEDULER_JOIN): a listing stopped by shutdown may still read a
-# detached pipe holder's output for procs.DRAIN, then stop it with the
-# watch's grace (review round 2).
-REF_WATCH_JOIN = procs.DRAIN + refwatch.STOP_GRACE + 1.0
+# detached pipe holder's output for procs.DRAIN, then spend up to
+# stop_pipe_holders' budget (2 * grace + 2 s: holders that hand the pipe on
+# to new processes while being stopped) and its group's own grace, all with
+# the watch's STOP_GRACE; plus slack (review rounds 2 and 3).
+REF_WATCH_JOIN = procs.DRAIN + (2 * refwatch.STOP_GRACE + 2.0) + refwatch.STOP_GRACE + 2.0
 # Seconds shutdown waits for the sign-in limits' final save (a stalled disk
 # can't hold it longer; inside compose.yaml's stop_grace_period).
 SAVE_WAIT = 3.0
