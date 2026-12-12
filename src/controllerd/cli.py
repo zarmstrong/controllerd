@@ -14,6 +14,7 @@ import time
 from typing import Callable, List, Optional
 
 from . import __version__, binding, engine, images, procs, notify, storage, summary
+from .checkoutlock import CheckoutBusy
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
@@ -161,6 +162,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
     raised: Optional[BaseException] = None
     if not args.dry_run:
         require_actions(settings)  # before the check's fetch (a dry run only reads)
+    _lock_budget(ops, args)
     with store.run_lock(timeout=args.wait_lock):
         try:
             if not args.dry_run:
@@ -189,7 +191,9 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                     if result == "failed":
                         failures += 1
                     done.append((st.name, result))
-                except (ActionError, GitError) as exc:
+                except (ActionError, GitError, CheckoutBusy) as exc:
+                    # (CheckoutBusy, stage 3d: another process acts on this
+                    # checkout; skipped as update all does, the rest go on.)
                     print(c(f"   skipped: {exc}", "31"))
                     failures += 1
                     done.append((st.name, "skipped"))
@@ -236,7 +240,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                     try:
                         if not ops.switch(ops.find(s.path)):
                             failures += 1
-                    except (ActionError, GitError) as exc:
+                    except (ActionError, GitError, CheckoutBusy) as exc:
                         print(c(f"  {s.name}: {exc}", "31"))
                         failures += 1
             if ops.run_deferred_self_update() is False:
@@ -347,9 +351,18 @@ def _after_action(ops: Ops, store: Store, targets) -> None:
         notify.outdate(store)
 
 
+def _lock_budget(ops: Ops, args) -> None:
+    """--wait-lock bounds the wait for both locks an action takes (stage 3d):
+    the run lock, then the checkout lock with what is left of it (0: no
+    wait). The self-update helper's build waits SELF_UPDATE_WAIT this way."""
+    wait = float(getattr(args, "wait_lock", 0) or 0)
+    ops.checkout_wait_until = time.monotonic() + wait if wait > 0 else 0.0
+
+
 def cmd_build(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     raised: Optional[BaseException] = None
+    _lock_budget(ops, args)
     with store.run_lock(timeout=args.wait_lock):
         if getattr(args, "helper", "") and store.helper_cancelled(args.helper):
             print("This self-update was called off by the console; not building.")
@@ -382,16 +395,22 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     raised: Optional[BaseException] = None
     require_actions(settings)  # before the status's fetch
+    _lock_budget(ops, args)
     with store.run_lock(timeout=args.wait_lock):
         try:
             ops.target_gate(action=True)  # stage 3c: before anything else
             repo = ops.find_for_action(args.repo)
-            ops.verify_repo(repo)  # before the status's fetch (switch checks again)
-            st = ops.status(repo)
-            if not args.yes and sys.stdin.isatty():
-                if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} and build?"):
-                    return 1
-            return 0 if ops.switch(repo) else 1
+            # Stage 3d: the checkout lock from before the status's fetch
+            # through the switch's last compose command (switch takes it
+            # again, within this hold).
+            with ops.checkout_lock(repo):
+                ops.verify_repo(repo)  # before the status's fetch (switch checks again)
+                st = ops.status(repo)
+                if not args.yes and sys.stdin.isatty():
+                    if not ask(f"Switch {repo.name} from {st.branch or 'detached HEAD'} to {st.default_branch} "
+                               "and build?"):
+                        return 1
+                return 0 if ops.switch(repo) else 1
         except BaseException as exc:
             raised = exc
             raise

@@ -60,6 +60,42 @@ settings are documented in `docs/` (see "Documentation" below).
   adopt hint, a console check job ends refused and is recorded in the job
   history with its log; the dashboard shows the last saved snapshot under
   the banner)
+- `src/controllerd/checkoutlock.py`: the checkout lock (stage 3d;
+  stdlib only): `controllerd.lock` in a repo's common git directory
+  (worktrees share it), taken without waiting (or within the CLI's
+  `--wait-lock`) on top of the run lock by update, switch, build, the
+  self-update hand-off and its helper's build (`Ops.checkout_lock`,
+  re-entrant per Ops: a lock path is held when the file there has the
+  (st_dev, st_ino) of one held, `checkoutlock.Held`, so a git directory
+  moved while held stays held; with the locks of the repo's initialized submodules,
+  recursively, and of managed repos inside its tree, sorted by lock path:
+  `Ops.checkout_lock_set`, read again once all are held: more needed,
+  all released and taken again in order, `CHECKOUT_LOCK_TRIES`); created O_NOFOLLOW, 0600 whatever the umask, never
+  removed, truncated or replaced; a link, non-regular file or unopenable
+  path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
+  75). The replicas kept (`--scale`) and the joined-container refusal
+  before every `up` live in `dockerctl.py` (`recreation_check`, run early
+  by `Ops._check_recreation` and again in `Docker._stream` after the log
+  line and env(), right before before_start (the binding's re-check stays
+  the last step before Popen), re-reading the
+  compose config too and repeating the label check (`_check_target`) from
+  the same two reads; nothing logged in procs.stream's on_start: the log
+  line has `SCALE_PLACEHOLDER`, Ops logs the values after the process
+  ended; what `up` acts on is `up_closure`: runtime
+  dependencies, never build-only contexts; joiner refs resolve against
+  every container, followed through containers in any state (same join
+  kind, `MAX_JOIN_HOPS`); an unresolved, ambiguous (an ID prefix of
+  several containers, whichever they are) or stale one (resolves to a
+  container created after the joiner took it) refuses as can't verify;
+  a replica's `volumes_from` naming a service acted is exempt only by the
+  full ID Compose writes, one live ref per entry, and not at all beside a
+  fixed `container:` volumes_from entry;
+  a name swapped to an OLDER container passes (no rename history: the
+  documented limit, pinned by a test); one-shots of
+  `service_completed_successfully` that exited 0 during the `up` count as
+  kept, told by the daemon's own times against the late read (new
+  container, or StartedAt/FinishedAt changed; never controllerd's clock):
+  `Docker.one_shot_replicas`)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment
@@ -205,7 +241,10 @@ Exceptions outside pytest only:
 
 - Git operations on managed repos are limited to fetch, `merge --ff-only` and
   `switch`. Never add reset, stash, clean or force options.
-- Every action that touches git or Compose runs under `Store.run_lock()`.
+- Every action that touches git or Compose runs under `Store.run_lock()`;
+  every action that changes a checkout or builds from it also holds that
+  checkout's lock (`Ops.checkout_lock`, checkoutlock.py). Checks and image
+  pulls don't take it.
 - The console's static assets are served under a strict CSP: no inline scripts
   or styles, and no third-party CDNs.
 - Commit titles follow Conventional Commits (`feat:`, `fix:`, `chore(deps):`).

@@ -98,7 +98,8 @@ def container(name, service, project="stack", working_dir="", config_files="", o
         labels["com.docker.compose.project.config_files"] = str(config_files)
     labels.update(extra)
     return {"Id": f"{name}-id", "Name": f"/{name}", "Image": "sha256:" + "1" * 64, "HostConfig": {},
-            "Config": {"Labels": labels}, "State": {"Status": "running"}}
+            "Config": {"Labels": labels}, "Created": "2026-01-01T00:00:00.123456789Z",
+            "State": {"Status": "running", "StartedAt": "2026-01-01T00:00:01.123456789Z"}}
 
 
 # `docker run` options (of those controllerd passes) that take a value.
@@ -565,10 +566,13 @@ def test_project_and_files_on_every_compose_command(tmp_path, monkeypatch):
     subs = [argv[len(prefix):] for argv, _, _ in calls]
     assert ["pull", "--policy", "always", "--", "app"] in subs
     # Every `up` passes --remove-orphans=false (review round 3: controllerd
-    # never lets Compose remove orphans).
-    assert ["up", "-d", "--no-deps", "--pull", "never", "--remove-orphans=false", "--", "app"] in subs
+    # never lets Compose remove orphans), and, from stage 3d, `--scale` for
+    # the replicas each service runs now (proj-app-1: one), so none is
+    # scaled back to the compose file's count.
+    assert ["up", "-d", "--no-deps", "--pull", "never", "--scale", "app=1", "--remove-orphans=false", "--",
+            "app"] in subs
     assert ["build", "--no-cache", "--", "app"] in subs
-    assert ["up", "-d", "--build", "--remove-orphans=false", "--", "app"] in subs
+    assert ["up", "-d", "--build", "--scale", "app=1", "--remove-orphans=false", "--", "app"] in subs
     assert ["config", "--format", "json"] in subs and ["config", "--environment"] in subs
     logged = [line for line in lines if line.startswith("$ ")]
     assert len(logged) == 4
@@ -601,12 +605,39 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     # files, not from `config --environment` (review round 2, finding 4).
     reads = [["config", "--format", "json"]]
     assert [c[0][4:] for c in verify] == reads
-    assert len(ours) == len(before) + 1 + 1 * 4 == 14
+    # (+1 read per action: the guard's labels; +1 per `up`: its last check
+    # reads the config again right before it starts, stage 3d review round 2.)
+    assert len(ours) == len(before) + 1 + 1 * 4 + 2 == 16
     assert ours[:5] == before[:5]
+
+    # Stage 3d, the one deliberate difference: every `up` that verified its
+    # target also passes `--scale` for the replicas running now (here
+    # stack-app-1: app=1, counted right before it starts, before only the
+    # binding's re-check, stage 3d review round 6); a bare
+    # Docker checks nothing, so passes none.
+    def scaled(argv):
+        if argv[4:5] != ["up"]:
+            return argv
+        at = argv.index("--remove-orphans=false")
+        return [*argv[:at], "--scale", "app=1", *argv[at:]]
+
+    at = 6
     for i in range(4):
-        assert [c[0][4:] for c in ours[6 + 2 * i:7 + 2 * i]] == reads
-        assert ours[7 + 2 * i] == before[5 + i]
+        argv, cwd, env = before[5 + i]
+        late = reads if argv[4:5] == ["up"] else []  # an up's last check: the config again
+        assert [c[0][4:] for c in ours[at:at + 1 + len(late)]] == reads + late
+        at += 1 + len(late)
+        assert ours[at] == (scaled(argv), cwd, env)
+        at += 1
+    assert at == len(ours)
+    # The command's line is logged before the last read (the replicas,
+    # counted right before the start: stage 3d review round 1), so with a
+    # placeholder where --scale goes, a bare Docker's too; nothing is logged
+    # once it started (review round 3: Ops logs the values after it ended).
     assert our_lines == before_lines
+    ups = [line for line in our_lines if " up " in line]
+    assert len(ups) == 2 and all(f" {dockerctl.SCALE_PLACEHOLDER} --remove-orphans=false -- app" in line
+                                 for line in ups), ups
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
         assert env == {**procs.base_env(), **with_pwd}

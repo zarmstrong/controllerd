@@ -112,7 +112,9 @@ class Recording:
             object.__getattribute__(self, "events").append(("docker", name))
         return value
 
-    def _guard(self, services, what, cmd=()):
+    def _guard(self, services, what, cmd=(), floor=None):
+        # (floor: stage 3d, the replicas an up keeps at least; this fake's
+        # guard counts none, so no --scale is added.)
         self.events.append(("guard", what))
 
     def compose_argv(self):
@@ -257,6 +259,39 @@ def test_r6_a_docker_calls_its_hook_after_the_guard(settings, monkeypatch):
     d.before_start = lambda: order.append("recheck")
     d.pull(["app"], lambda _l: None)
     assert order == ["guard", "recheck", "process"]
+
+
+@pytest.mark.parametrize("cmd", ["pull", "up-build", "up-no-deps"])
+def test_r6_a_the_hook_stays_last_through_the_real_guard_and_an_ups_late_read(cmd, tmp_path, monkeypatch):
+    """The same, without stubbing _guard (stage 3d review round 6): the
+    real guard on a fake daemon, and for an `up` its late read of the
+    config and every container (stage 3d) too; the hook still runs after
+    all of them, right before the process. Old (3d rounds 1 to 5): an up's
+    late read came after the hook."""
+    from test_compose_target_env import Daemon, container
+
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files="x")]).install(
+        monkeypatch)
+    d = Docker(compose, composeenv.ComposeTarget("inherit"))
+    d.before_start = lambda: daemon.calls.append(("recheck", [], None, None))
+    d.verify_target(["app"])
+    daemon.calls.clear()
+    if cmd == "pull":
+        assert d.pull(["app"], lambda _l: None) == 0
+    elif cmd == "up-build":
+        assert d.up_build(["app"], lambda _l: None) == 0
+    else:
+        assert d.up_no_deps(["app"], lambda _l: None, scales={"app": 1}) == 0
+    kinds = daemon.kinds()
+    assert kinds[-2:] == ["recheck", "stream"], daemon.calls
+    reads = [a for k, a, _c, _e in daemon.calls if k == "run"]
+    assert reads and kinds.index("recheck") > max(i for i, k in enumerate(kinds) if k == "run")
+    if cmd != "pull":  # the late read (every container) came before the hook
+        assert reads[-2][:3] == ["docker", "ps", "-a"] and "--filter" not in reads[-2]
+        assert reads[-1][:4] == ["docker", "inspect", "--type", "container"]
 
 
 def test_r6_a_the_readme_names_the_remaining_window():
@@ -423,15 +458,24 @@ def test_r6_c_cancelled_after_a_merge_that_adds_an_include(pristine_settings, up
         return out
 
     monkeypatch.setattr(gitrepo.Git, "mutate", mutate)
+    # Left out of both listings: what the sign-in writes. audit.log (and its
+    # lock) among them: the console's audit writer is a daemon thread behind
+    # a queue, so the sign-in's line may land after `before` was listed
+    # (it did once in CI: 0 bytes before, the signin line after). The
+    # assertion is about what the job saves, which is none of these. The
+    # writer is flushed before `before` too, so the data directory itself
+    # (an entry of the listing) isn't changed by audit files created late.
+    signin = ("logs", "users", "session", "audit.log")
     with TestClient(app, base_url="http://testserver") as client:
         login(client)
+        assert console.audit.flush(5)
         data = Path(s.data_dir)
         with Store(s.data_dir).run_lock():
-            before = {k: v for k, v in listing(data).items() if not k.startswith(("logs", "users", "session"))}
+            before = {k: v for k, v in listing(data).items() if not k.startswith(signin)}
             with pytest.raises(procs.Cancelled):
                 console.job_repo("update", str(checkout))(ctx)
         assert git(checkout, "rev-parse", "HEAD") == git(checkout, "rev-parse", "refs/remotes/origin/main")  # merged
-        after = {k: v for k, v in listing(data).items() if not k.startswith(("logs", "users", "session"))}
+        after = {k: v for k, v in listing(data).items() if not k.startswith(signin)}
         assert after == before  # nothing saved (no snapshot, record or notice)
         assert docker.builds == []
         assert console.target["state"] == binding.MISMATCHED

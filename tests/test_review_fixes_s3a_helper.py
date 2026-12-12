@@ -89,9 +89,15 @@ def test_the_helper_passes_its_own_checks_while_it_runs(mode, settings, tmp_path
     lines = []
     assert docker.up_build(["controllerd"], lines.append) == 0  # guarded: the labels read again
     assert [c[1][-1] for c in daemon.calls if c[0] == "stream"] == ["controllerd"]
-    # Only Compose's containers are listed (getDefaultFilters' config-hash).
+    # Only Compose's containers are listed (getDefaultFilters' config-hash)
+    # for the label checks. Stage 3d: right before an `up` starts, a second
+    # read lists every container (the containers that joined one it may
+    # recreate can be anyone's; Docker._late_recreation); the helper still
+    # passed above.
     listings = [c[1] for c in daemon.calls if c[1][:3] == ["docker", "ps", "-a"]]
-    assert listings and all(f"label={composeenv.CONFIG_HASH_LABEL}" in argv for argv in listings)
+    everything = ["docker", "ps", "-a", "-q", "--no-trunc"]
+    assert everything in listings
+    assert listings and all(f"label={composeenv.CONFIG_HASH_LABEL}" in argv for argv in listings if argv != everything)
 
 
 def test_the_label_query_selects_composes_containers(settings, tmp_path, monkeypatch):

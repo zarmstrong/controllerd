@@ -263,6 +263,29 @@ class Upstream:
         return dest
 
 
+_JOIN_KEYS = ("network_mode", "ipc", "pid", "volumes_from")
+
+
+def _raw_joins(entry: dict) -> dict:
+    """A FakeDocker compose_services() entry as `config --format json`
+    gives its joins (what dockerctl.recreation_check reads): its own
+    network_mode/ipc/pid/volumes_from when it sets any; otherwise from its
+    "shares" list (dockerctl._shared_with's form): the first service named
+    as network_mode `service:<it>`, the others as volumes_from, a
+    `container:<ref>` entry as network_mode `container:<ref>` when the
+    network_mode is free (else volumes_from)."""
+    if any(k in entry for k in _JOIN_KEYS):
+        return dict(entry)
+    raw = dict(entry)
+    for share in entry.get("shares") or []:
+        value = share if share.startswith("container:") else f"service:{share}"
+        if "network_mode" not in raw:
+            raw["network_mode"] = value
+        else:
+            raw.setdefault("volumes_from", []).append(share)
+    return raw
+
+
 class FakeDocker:
     def __init__(self, services, running=None, created=None, deps=None, image_only=(), image_ids=None):
         self.services = services  # name -> {context, dockerfile}
@@ -278,6 +301,8 @@ class FakeDocker:
         self.compose_dir = "/tmp"
         self.verified = []  # services of each verify_target call, in order
         self.verified_also = []  # and the services it checked stack-wide (also=)
+        self.last_scales = None  # what the last up was told to keep (Docker.last_scales; stage 3d)
+        self.last_one_shots = frozenset()  # (Docker.last_one_shots: stage 3d review round 2)
 
     # Stage 3c (binding.py): what Docker.binding_facts reads from the
     # daemon. Fixed values, so one binding (adopt_fixture) matches every
@@ -317,24 +342,224 @@ class FakeDocker:
     def running(self):
         return dict(self.running_map)
 
+    def running_with_ids(self):
+        """Docker.running_with_ids over this fake: running() and each
+        container's ID (container_info's: derived from the name and the
+        image it runs), from that one running() call."""
+        found = self.running()
+        names = [c for v in found.values() for c in ([v] if isinstance(v, str) else list(v or []))]
+        return found, {c: (self.container_info([c]).get(c) or {}).get("id", "") for c in names}
+
+    def _known_containers(self):
+        """Every container name this fake has (any state)."""
+        out = set()
+        for mapping in (self.running_map, getattr(self, "restarting", {}), getattr(self, "paused", {}),
+                        getattr(self, "oneoffs", {}), getattr(self, "exited", {})):
+            for cs in mapping.values():
+                out.update([cs] if isinstance(cs, str) else list(cs or []))
+        for pairs in getattr(self, "finished", {}).values():
+            out.update(n for n, _code in pairs)
+        out.update(getattr(self, "run_map", {}) or {})
+        return sorted(out)
+
+    def container_images_by_id(self, ids):
+        """Docker.container_images_by_id over this fake: ID -> image of the
+        containers it has now; an ID none has (removed, or recreated: a new
+        ID) is left out. by_id_reads: the IDs of each call."""
+        self.__dict__.setdefault("by_id_reads", []).append(sorted(ids))
+        out = {}
+        for c in self._known_containers():
+            info = self.container_info([c]).get(c)
+            if info and info.get("id") in ids:
+                out[info["id"]] = info.get("image", "")
+        return out
+
     def active(self, oneoff=False):
-        """running() plus containers in restart backoff (self.restarting)."""
+        """running() plus containers in restart backoff (self.restarting) or
+        paused (self.paused)."""
         out = {k: list(v) if isinstance(v, list) else [v] for k, v in self.running_map.items()}
-        for svc, cs in getattr(self, "restarting", {}).items():
+        for svc, cs in [*getattr(self, "restarting", {}).items(), *getattr(self, "paused", {}).items()]:
             out[svc] = out.get(svc, []) + list(cs)
         if oneoff:
             for svc, cs in getattr(self, "oneoffs", {}).items():  # `docker compose run` containers
                 out[svc] = out.get(svc, []) + list(cs)
-        if not getattr(self, "restarting", None) and not (oneoff and getattr(self, "oneoffs", None)):
+        if not getattr(self, "restarting", None) and not getattr(self, "paused", None) and not (
+                oneoff and getattr(self, "oneoffs", None)):
             return dict(self.running_map)  # as running() gives it
         return out
 
+    def _image_of(self, c):
+        """The image ID container c runs: image_ids', else one per service
+        (stage 3d review round 12: Compose creates a service's replicas
+        from one image), sha256:<its first container> (running, then
+        restarting, paused, exited); a container of no service, its own."""
+        if c in self.image_ids:
+            return self.image_ids[c]
+        groups = {}
+        for mapping in (self.running_map, getattr(self, "restarting", {}), getattr(self, "paused", {}),
+                        getattr(self, "exited", {})):
+            for svc, cs in mapping.items():
+                groups.setdefault(svc, []).extend([cs] if isinstance(cs, str) else list(cs or []))
+        for cs in groups.values():
+            if c in cs:
+                return f"sha256:{cs[0]}"
+        return f"sha256:{c}"
+
     def images(self, containers):
-        return {c: (self.image_ids.get(c, f"sha256:{c}"), self.created.get(c, time.time() + 3600)) for c in containers}
+        return {c: (self._image_of(c), self.created.get(c, time.time() + 3600)) for c in containers}
+
+    # -- stage 3d: what an `up` may recreate, as Docker.recreation reads it ----------------
+    # foreign: `docker inspect` items of other containers on the daemon
+    # (other projects, none, one-offs given in full; fake_containers-style
+    # dicts with HostConfig); exited: service -> this project's exited
+    # containers of it; host_config: container -> its HostConfig
+    # (otherwise its joins, as ImageDocker's, are VolumesFrom entries);
+    # lose_replicas: up leaves one replica of each service it acted on.
+    def container_info(self, containers):
+        """container -> {id, image, joins, platform}; the ID derived from the
+        name and the image ID it runs (a recreation on another image, a new ID)."""
+        import hashlib
+
+        out = {}
+        for c in containers:
+            image = self._image_of(c)
+            out[c] = {"id": hashlib.sha256(f"{c}\0{image}".encode()).hexdigest(), "image": image,
+                      "joins": list(getattr(self, "joins", {}).get(c, [])), "platform": {}}
+        return out
+
+    def live_items(self):
+        """Every container on the fake daemon as `docker inspect` gives it:
+        this project's (running, restarting, paused; one-offs), then foreign."""
+        items = []
+        groups = [(self.running_map, "running", False), (getattr(self, "restarting", {}), "restarting", False),
+                  (getattr(self, "paused", {}), "paused", False), (getattr(self, "oneoffs", {}), "running", True),
+                  (getattr(self, "exited", {}), "exited", False)]  # stopped replicas: never counted, still recreated
+        for mapping, state, oneoff in groups:
+            for svc, cs in mapping.items():
+                for c in ([cs] if isinstance(cs, str) else list(cs)):
+                    info = self.container_info([c]).get(c) or {}
+                    host = getattr(self, "host_config", {}).get(c)
+                    if host is None:
+                        host = {"VolumesFrom": list(info.get("joins") or [])}
+                    items.append({
+                        "Id": info.get("id") or c, "Name": "/" + c, "Image": info.get("image", ""),
+                        # (one instant for all, started a second later: every join current)
+                        "Created": "2026-01-01T00:00:00.123456789Z",
+                        "State": {"Status": state, "Running": state != "exited",
+                                  "StartedAt": "2026-01-01T00:00:01.123456789Z"}, "HostConfig": host,
+                        "Config": {"Labels": {"com.docker.compose.project": self.PROJECT,
+                                              "com.docker.compose.service": svc,
+                                              "com.docker.compose.config-hash": "0" * 64,
+                                              "com.docker.compose.oneoff": "True" if oneoff else "False"}}})
+        return items + list(getattr(self, "foreign", []))
+
+    def _acted(self, cmd, services):
+        """What an `up` (cmd) of services acts on, as dockerctl.up_closure:
+        the services and their depends_on, transitively, unless --no-deps;
+        never a service: build context only (Compose builds those, but
+        doesn't recreate them; stage 3d review round 1)."""
+        cfg = self.compose_services()
+        seen, stack = set(services), list(services)
+        while stack and "--no-deps" not in cmd:
+            entry = cfg.get(stack.pop()) or {}
+            for dep in list(entry.get("depends_on") or []):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        return sorted(seen)
+
+    def recreation(self, cmd, services, floor=None):
+        """Docker.recreation over this fake daemon (the real check,
+        dockerctl.recreation_check). recreation_reads: each call's cmd."""
+        from controllerd import dockerctl
+
+        self.__dict__.setdefault("recreation_reads", []).append(list(cmd))
+        fail = getattr(self, "recreation_error", None)
+        if fail is not None:
+            raise dockerctl.TargetRefused(fail)
+        return dockerctl.recreation_check(self.live_items(), self.PROJECT, self._acted(cmd, services),
+                                          {n: _raw_joins(s) for n, s in self.compose_services().items()}, floor)
+
+    def _keep(self, acted, scales):
+        """What `up` leaves running of the services it acted on: scales'
+        count of each (`--scale`), else the compose file's (1); restarting
+        and paused replicas recreated running. Services that ran one
+        replica stay as they were (their running_map entry untouched)."""
+        for svc in acted:
+            before = [*(lambda v: [v] if isinstance(v, str) else list(v or []))(self.running_map.get(svc)),
+                      *getattr(self, "restarting", {}).get(svc, []), *getattr(self, "paused", {}).get(svc, [])]
+            if not before:
+                continue
+            n = 1 if getattr(self, "lose_replicas", False) else int(scales.get(svc) or 1)
+            if len(before) == 1 and n == 1 and not isinstance(self.running_map.get(svc), list) \
+                    and svc in self.running_map:
+                continue
+            names = (before + [f"{svc}_c{i}" for i in range(len(before) + 1, n + 1)])[:n]
+            self.running_map[svc] = names
+            getattr(self, "restarting", {}).pop(svc, None)
+            getattr(self, "paused", {}).pop(svc, None)
+
+    # One-shots (stage 3d review round 2): conditions: dependant -> {dep:
+    # its depends_on condition} (default service_started); exits: service
+    # -> the exit code its replicas exit with during an `up` that acts on
+    # it (a migration: 0, or 1 when it fails); one_shot_error: the message
+    # a failed one_shot_replicas read raises.
+    def raw_config(self):
+        """The services as `config --format json` gives their depends_on."""
+        conditions = getattr(self, "conditions", {})
+        return {n: {"depends_on": {d: {"condition": conditions.get(n, {}).get(d, "service_started")}
+                                   for d in s.get("depends_on") or []}}
+                for n, s in self.compose_services().items()}
+
+    def _run_one_shots(self, acted):
+        """As the `up` that acts on them runs: each service of exits stops
+        with its code (Docker.one_shot_replicas reads them afterwards)."""
+        from controllerd import dockerctl
+
+        self.last_one_shots = dockerctl.completion_deps(acted, self.raw_config())
+        for svc, code in getattr(self, "exits", {}).items():
+            if svc in acted and svc in self.running_map:
+                found = self.running_map.pop(svc)
+                names = [found] if isinstance(found, str) else list(found)
+                self.__dict__.setdefault("finished", {})[svc] = [(n, code) for n in names]
+
+    def one_shot_containers(self, services):
+        """Docker.one_shot_containers over this fake: running replicas and
+        those that exited 0 during the last `up`, by name."""
+        from controllerd import dockerctl
+
+        self.__dict__.setdefault("one_shot_reads", []).append(sorted(services))
+        if getattr(self, "one_shot_error", None):
+            raise dockerctl.DockerError(self.one_shot_error)
+        out = {}
+        for svc in services:
+            found = self.running_map.get(svc)
+            got = {"running": sorted([found] if isinstance(found, str) else list(found or [])),
+                   "completed": sorted(n for n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)}
+            # (Docker's: each one's ID and image from that same read.)
+            info = self.container_info([*got["running"], *got["completed"]])
+            got["ids"] = {c: i["id"] for c, i in info.items()}
+            got["images"] = {c: i["image"] for c, i in info.items()}
+            out[svc] = got
+        return out
+
+    def one_shot_replicas(self, services):
+        """Docker.one_shot_replicas over this fake: the counts of
+        one_shot_containers."""
+        return {s: len(got["running"]) + len(got["completed"]) for s, got in self.one_shot_containers(services).items()}
 
     def up_build(self, services, log, cancel=None):
+        # As Docker.up_build: its guard's recreation check right before the
+        # command (stage 3d: refused, nothing runs), then `--scale` for every
+        # replica it counted.
+        scales = self.recreation(["up", "-d", "--build"], services)
+        self.last_scales = dict(scales)
+        self.__dict__.setdefault("scaled", []).append(dict(scales))
         self.builds.append(list(services))
         log("$ docker compose up -d --build " + " ".join(services))
+        acted = self._acted(["up"], services)
+        self._keep(acted, scales)
+        self._run_one_shots(acted)
         return self.build_code
 
     def build_no_cache(self, services, log, cancel=None):

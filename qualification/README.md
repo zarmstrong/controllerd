@@ -98,7 +98,10 @@ of the owner's), rendered with the run id:
 - `/opt/controllerd`: a git checkout of the revision (its origin is a bare
   repo under `/opt/qual-remotes`, so pushing to it simulates upstream
   commits), `data/` empty, root, 0700, and `.env` with synthetic values
-  (scheduled checks and registry lookups off;
+  (scheduled checks and registry lookups off; `recreation_safety` turns
+  registry lookups on for its own check and pull commands only, with
+  `docker exec -e CONTROLLERD_CHECK_IMAGES=1`, so the check saves qtfd's
+  image row and the pull can resolve it;
   `CONTROLLERD_COMPOSE_ENV_MODE=inherit`, the owner's mode); the console is the
   revision's own `compose.yaml`, **unmodified**, brought up by running
   `/opt/controllerd/build.sh`; `/root/.ssh` exists, empty, 0700;

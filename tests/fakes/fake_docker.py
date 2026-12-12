@@ -15,9 +15,10 @@ Read-only commands it answers:
                                               <dir>/config-no-env.json, else config.json
                                               (FAKE_DOCKER_NO_ENV_RESOLUTION=unknown: an unknown flag)
   docker info --format INFO_ID_FORMAT         <dir>/daemon-id, else DAEMON_ID
-  docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
-  docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
+  docker compose [--profile *] ps [--all|--no-trunc] --format json   <dir>/ps.json
+  docker ps -a -q --no-trunc [--filter label=KEY[=VALUE]]...
                                               Ids of the <dir>/inspect.json items carrying all those labels
+                                              (every item without a filter)
   docker ps --no-trunc --filter label=... [...] --format PS_FORMAT
                                               the same, running ones only: "ID project service"
   docker inspect [--type container] [--] NAME|ID...   matching items of <dir>/inspect.json
@@ -123,7 +124,8 @@ def _compose(args, argv) -> int:
     if sub == "config" and rest == ["--environment"]:
         sys.stdout.write(_read("environment.txt"))
         return 0
-    if sub == "ps" and rest in (["--format", "json"], ["--all", "--format", "json"]):
+    if sub == "ps" and rest in (["--format", "json"], ["--all", "--format", "json"],
+                                ["--no-trunc", "--format", "json"]):
         sys.stdout.write(_read("ps.json", "[]"))
         return 0
     if sub in ("up", "build", "pull") and os.environ.get("FAKE_DOCKER_MUTATIONS") == "1":
@@ -185,7 +187,9 @@ def _ps(args, argv) -> int:
         rest, fmt, running_only = args[1:-2], PS_FORMAT, True
     else:
         return _refuse(argv)
-    if not rest or len(rest) % 2:
+    # (No filter at all: every container on the daemon, stage 3d's read
+    # before an `up`, Docker.recreation.)
+    if len(rest) % 2 or (not rest and fmt is not None):
         return _refuse(argv)
     wanted = []
     for opt, value in zip(rest[::2], rest[1::2]):

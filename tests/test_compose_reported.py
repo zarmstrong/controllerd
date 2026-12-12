@@ -232,6 +232,13 @@ def test_started_dependency_uninspectable_keeps_marker(settings, checkout):
         def images(self, containers):
             return {} if "dep_c" in containers else super().images(containers)  # inspect failed
 
+        def container_images_by_id(self, ids):
+            # (Since review round 10 of 3d the image of a counted container
+            # is read by its ID: that read fails the same way.)
+            if self.container_info(["dep_c"])["dep_c"]["id"] in ids:
+                raise dockerctl.DockerError("docker inspect failed: i/o timeout")
+            return super().container_images_by_id(ids)
+
     services = {"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"},
                 "dep": {"context": str(checkout / "web"), "dockerfile": "Dockerfile"}}
     docker = Starting(services, running={"app": "app_c"}, deps={"app": ["dep"]})

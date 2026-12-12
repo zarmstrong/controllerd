@@ -1374,6 +1374,309 @@ def target_binding(ctx: Context) -> str:
     return "; ".join(done)
 
 
+# -- stage 3d: replicas, joined containers and the checkout lock ----------------------
+
+# Containers this scenario starts with `docker run` (run-labelled, so the
+# teardown finds one its cleanup missed): JOINER + what it joins + run id.
+JOINER = "qual-joiner-"
+CHECKOUT_LOCK = "controllerd.lock"  # in the checkout's common git directory (checkoutlock.py)
+BUSYBOX = "busybox:1.37"  # qtfd's image (qjob's too, but it ran and exited: not a running service)
+PULL_BUSYBOX = ("controllerd", "pull", BUSYBOX, "--yes", "--wait-lock", "120")
+CHECK = ("controllerd", "check", "--wait-lock", "120")
+# The fixture's console has registry image checks off (its env file:
+# CONTROLLERD_CHECK_IMAGES=0, so it never reaches a registry on its own), and
+# a check then saves no image rows: `controllerd pull` finds no image of a
+# running service. The commands that resolve and pull qtfd's image turn
+# them on for themselves only (docker exec -e): the check that saves the
+# row, and the pull, whose refresh afterwards keeps it. The pull needs the
+# registry anyway (Docker Hub, as the fixture's own image pulls).
+IMAGES_ON = {"CONTROLLERD_CHECK_IMAGES": "1"}
+# No --wait-lock: a held checkout lock refuses at once (Busy, exit 75).
+BUILD_QAPP_NOW = ("controllerd", "build", "qapp", "--services", "qapp")
+BUSY_EXIT = 75
+
+
+# How the line controllerd logs once an `up` has ended starts: the replicas
+# it passed as --scale (controllerd.ops.KEPT_REPLICAS, written by
+# ops.kept_replicas_line; tests keep them equal). The `up`'s own command
+# line shows a placeholder there, counted right before the start.
+KEPT_REPLICAS = "Kept the replicas: "
+KEPT_PASSED = " (passed as --scale)"
+
+
+def kept_replicas(output: str) -> Optional[Dict[str, int]]:
+    """The replicas the last `up` in a command's output was told to keep
+    (service -> count), from its "Kept the replicas" line: {} when it
+    passed none, None when there is no such line (or it can't be read)."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip().startswith(KEPT_REPLICAS)]
+    if not lines:
+        return None
+    text = lines[-1][len(KEPT_REPLICAS):]
+    if not text.endswith(KEPT_PASSED):
+        return {} if text.startswith("none was running") else None
+    out: Dict[str, int] = {}
+    for part in text[:-len(KEPT_PASSED)].split(", "):
+        service, _, count = part.rpartition(" ")
+        if not service or not count.isdigit():
+            return None
+        out[service] = int(count)
+    return out
+
+
+def joiner_name(target: str, run_id: str) -> str:
+    """The name of the container that joins target's network namespace."""
+    return f"{JOINER}{target}-{run_id}"
+
+
+def running_replicas(items: List[Optional[dict]]) -> List[str]:
+    """The IDs of the running ones of `docker inspect` items, sorted;
+    ScenarioFailed for an item that couldn't be read (None or no Id)."""
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("Id"):
+            raise ScenarioFailed("a container of the service couldn't be inspected")
+        if (item.get("State") or {}).get("Running"):
+            out.append(str(item["Id"]))
+    return sorted(out)
+
+
+def _replicas(ctx: Context, service: str) -> List[str]:
+    return running_replicas([ctx.inspect(i) for i in ctx.service_containers(service)])
+
+
+def _scale(ctx: Context, service: str, count: int, tfd: bool = False) -> None:
+    """The owner's way to scale a service (`docker compose up --scale`, no
+    rebuild or recreation of what runs); qtfd from tfd.yml directly, as the
+    fixture started it (its labels name that file)."""
+    files = ("-f", str(ctx.layout.compose_dir / "tfd.yml"), "-p", ctx.project) if tfd else ()
+    ctx.must(ctx.compose(*files, "up", "-d", "--no-deps", "--no-build", "--pull", "never", "--no-recreate",
+                         "--scale", f"{service}={count}", service, timeout=300),
+             f"docker compose up --scale {service}={count}")
+
+
+def _expect_replicas(ctx: Context, service: str, count: int, when: str) -> List[str]:
+    found = _replicas(ctx, service)
+    if len(found) != count:
+        raise ScenarioFailed(f"{service} runs {len(found)} replica(s) {when}, not {count}")
+    return found
+
+
+def image_lines(snap: object, output: str = "") -> List[str]:
+    """What a check said about registry images, for a failure message: the
+    lines of its output (output) that mention an image, then its saved
+    snapshot's images_error and one line per image row (ref, label,
+    services, error), as `controllerd status` shows them."""
+    lines = [line.strip() for line in (output or "").splitlines() if "image" in line.lower() and line.strip()]
+    snap = snap if isinstance(snap, dict) else {}
+    if snap.get("images_error"):
+        lines.append(f"images_error: {snap['images_error']}")
+    rows = snap.get("images")
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        extra = [f"services {', '.join(map(str, row.get('services') or [])) or '-'}"]
+        if row.get("error"):
+            extra.append(str(row["error"]))
+        lines.append(f"{row.get('ref')}: {row.get('label') or row.get('state') or '?'} ({'; '.join(extra)})")
+    if not (isinstance(rows, list) and rows) and not snap.get("images_error"):
+        lines.append("no image rows")
+    return lines
+
+
+def image_row(snap: object, ref: str) -> Optional[dict]:
+    """The snapshot's image row for ref (None when it has none)."""
+    rows = snap.get("images") if isinstance(snap, dict) else None
+    hits = [r for r in rows if isinstance(r, dict) and r.get("ref") == ref] if isinstance(rows, list) else []
+    return hits[0] if len(hits) == 1 else None
+
+
+def _check_images(ctx: Context, ref: str) -> List[str]:
+    """`controllerd check` with image checks on (IMAGES_ON), then the row
+    it saved for ref (snapshot.json); ScenarioFailed naming what the check
+    said about images when it fails or has no such row. Returns those
+    lines (for a later failure message)."""
+    res = console_exec(ctx, *CHECK, timeout=600, env=IMAGES_ON)
+    try:
+        snap = json.loads((ctx.layout.data / "snapshot.json").read_text())
+    except (OSError, ValueError):
+        snap = None
+    said = image_lines(snap, res.out + "\n" + res.err)
+    if not res.ok or image_row(snap, ref) is None:
+        why = f"failed (exit {res.code}): {res.tail(ctx.redact, 4)}" if not res.ok else f"saved no row for {ref}"
+        raise ScenarioFailed(f"controllerd check (image checks on) {why}; its images: "
+                             + ctx.redact(" | ".join(said)))
+    return said
+
+
+def _start_joiner(ctx: Context, target: str, container_id: str) -> str:
+    name = joiner_name(target, ctx.run_id)
+    ctx.must(ctx.docker("run", "-d", "--name", name, "--label", f"{RUN_LABEL}={ctx.run_id}",
+                        "--network", f"container:{container_id}", "busybox:1.37", "sleep", "3600", timeout=120),
+             f"starting {name}")
+    return name
+
+
+def _recreation_replicas(ctx: Context) -> str:
+    """qapp and qtfd scaled to 2 keep both replicas through an update's
+    build (qapp recreated on a new image) and through a pull of qtfd's image."""
+    _scale(ctx, "qapp", 2)
+    before = _expect_replicas(ctx, "qapp", 2, "after `docker compose up --scale qapp=2`")
+    for cid in before:
+        ctx.note_image((ctx.inspect(cid) or {}).get("Image", ""))
+    new = push_change(ctx, "qapp", "VERSION", "4\n", "qapp: version 4")
+    ctx.must(console_exec(ctx, *UPDATE, timeout=1200), "controllerd update --no-prompt (qapp scaled to 2)")
+    if ctx.head(ctx.layout.repo("qapp")) != new:
+        raise ScenarioFailed(f"/opt/qapp is not at the pushed {new[:12]} after the update")
+    after = _expect_replicas(ctx, "qapp", 2, "after the update's build")
+    if set(after) & set(before):
+        raise ScenarioFailed("the update did not recreate both qapp replicas on the new image")
+    for cid in after:
+        ctx.note_image((ctx.inspect(cid) or {}).get("Image", ""))
+    lock = ctx.layout.repo("qapp") / ".git" / CHECKOUT_LOCK
+    try:
+        st = os.lstat(lock)
+    except OSError as exc:
+        raise ScenarioFailed(f"the update left no checkout lock at {lock}: {_describe(exc)}") from None
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+        raise ScenarioFailed(f"{lock} is not a regular file of mode 0600 ({oct(st.st_mode)})")
+
+    _scale(ctx, "qtfd", 2, tfd=True)
+    tfd_before = _expect_replicas(ctx, "qtfd", 2, "after `docker compose up --scale qtfd=2`")
+    said = _check_images(ctx, BUSYBOX)
+    res = console_exec(ctx, *PULL_BUSYBOX, timeout=900, env=IMAGES_ON)
+    if not res.ok:
+        raise ScenarioFailed(f"controllerd pull {BUSYBOX} failed (exit {res.code}): {res.tail(ctx.redact, 4)}; "
+                             "the check's images: " + ctx.redact(" | ".join(said)))
+    tfd_after = _expect_replicas(ctx, "qtfd", 2, "after the pull")
+    how = "recreated on the pulled image" if set(tfd_after).isdisjoint(tfd_before) else (
+        "already on the pulled image, left running" if tfd_after == tfd_before else "partly recreated")
+    # (The replica count above is the evidence; this is what the pull says it
+    # passed: logged once its `up` ended, the command line has a placeholder.)
+    told = kept_replicas(res.out)
+    if not told or told.get("qtfd") != 2:
+        raise ScenarioFailed(f"the pull's `up` didn't pass --scale qtfd=2 (it logged {told!r} as kept): "
+                             f"{res.tail(ctx.redact, 4)}")
+    return (f"qapp scaled to 2: the update built {new[:12]} and recreated both (2 running, --scale kept); "
+            f"{lock.name} created 0600; qtfd scaled to 2 kept both through a pull ({how})")
+
+
+def _recreation_joiners(ctx: Context, joiners: List[str]) -> str:
+    """A container that joined qapp's (qtfd's) network namespace makes the
+    build (the pull) refuse, naming it, with the services' containers left
+    as they were."""
+    qapp = _expect_replicas(ctx, "qapp", 2, "before the joiner")
+    name = _start_joiner(ctx, "qapp", qapp[0])
+    joiners.append(name)
+    res = console_exec(ctx, *BUILD_QAPP, timeout=600)
+    expect_refused(ctx, res, "build with a container joined to qapp", (name, "Update them together by hand"))
+    if _replicas(ctx, "qapp") != qapp:
+        raise ScenarioFailed("the refused build recreated qapp")
+    tfd = _expect_replicas(ctx, "qtfd", 2, "before the joiner")
+    other = _start_joiner(ctx, "qtfd", tfd[0])
+    joiners.append(other)
+    # The actions since the last pull (the refused build among them) may
+    # have refreshed the snapshot with image checks off (no image rows):
+    # check again with them on, so the pull resolves the image and reaches
+    # the joiner check.
+    said = _check_images(ctx, BUSYBOX)
+    res = console_exec(ctx, *PULL_BUSYBOX, timeout=600, env=IMAGES_ON)
+    try:
+        expect_refused(ctx, res, "pull with a container joined to qtfd", (other, "Update them together by hand"))
+    except ScenarioFailed as exc:
+        raise ScenarioFailed(f"{exc}; the check's images: " + ctx.redact(" | ".join(said))) from None
+    if _replicas(ctx, "qtfd") != tfd:
+        raise ScenarioFailed("the refused pull recreated qtfd")
+    _remove_joiners(ctx, joiners)
+    return f"{name} refused the build and {other} the pull, naming them; qapp and qtfd untouched"
+
+
+def _recreation_busy(ctx: Context) -> str:
+    """Another process holding qapp's checkout lock (this harness, as a
+    second controllerd instance with its own data directory would) makes a
+    build of it refuse Busy (exit 75) with qapp untouched; released, the
+    same build runs and keeps both replicas."""
+    import fcntl
+
+    lock = ctx.layout.repo("qapp") / ".git" / CHECKOUT_LOCK
+    qapp = _expect_replicas(ctx, "qapp", 2, "before the lock is held")
+    fd = os.open(lock, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))  # never created here
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = console_exec(ctx, *BUILD_QAPP_NOW, timeout=600)
+        text = res.out + "\n" + res.err
+        if res.code != BUSY_EXIT or "is busy" not in text or "another controllerd instance" not in text:
+            raise ScenarioFailed(f"the build while another process held {lock.name}: exit {res.code}, not Busy "
+                                 f"({BUSY_EXIT}): {res.tail(ctx.redact, 4)}")
+        if _replicas(ctx, "qapp") != qapp:
+            raise ScenarioFailed("the build refused as Busy recreated qapp")
+    finally:
+        os.close(fd)
+    ctx.must(console_exec(ctx, *BUILD_QAPP_NOW, timeout=1200), "the build once the lock was released")
+    _expect_replicas(ctx, "qapp", 2, "after the build once the lock was released")
+    return f"with {lock.name} held elsewhere the build refused Busy (exit {BUSY_EXIT}), qapp untouched; released, it ran"
+
+
+def _remove_joiners(ctx: Context, joiners: List[str]) -> List[str]:
+    """`docker rm -f` each joiner; the problems, as notes."""
+    problems = []
+    for name in list(joiners):
+        try:
+            res = ctx.docker("rm", "-f", name, timeout=60, quiet=True)
+        except CommandTimeout:
+            problems.append(f"removing {name}: timed out")
+            continue
+        if res.ok or "no such container" in (res.err + res.out).lower():
+            joiners.remove(name)
+        else:
+            problems.append(f"removing {name}: exit {res.code}")
+    return problems
+
+
+def _recreation_cleanup(ctx: Context, joiners: List[str], failure) -> None:
+    """Joiners removed; qapp and qtfd back to one replica each (no
+    recreation); failures become notes."""
+    problems = _remove_joiners(ctx, joiners)
+    for service, tfd in (("qapp", False), ("qtfd", True)):
+        try:
+            _scale(ctx, service, 1, tfd=tfd)
+        except (ScenarioFailed, CommandTimeout) as exc:
+            problems.append(f"scaling {service} back to 1: {_describe(exc)}")
+    if problems:
+        ctx.runner.log("recreation_safety cleanup: " + "; ".join(problems))
+    if failure is not None:
+        _add_cleanup_notes(failure, problems)
+    elif problems:
+        raise ScenarioFailed("cleanup failed: " + "; ".join(problems))
+
+
+@scenario("recreation_safety", requires=("status", "update_service"))
+def recreation_safety(ctx: Context) -> str:
+    """Stage 3d, on the fixture's real stack: (1) qapp scaled to 2 with the
+    owner's `docker compose up --scale` keeps both replicas through
+    `controllerd update` (a pushed commit: both recreated on the new image),
+    which creates qapp's .git/controllerd.lock 0600; qtfd scaled to 2 keeps
+    both through `controllerd pull busybox:1.37` (its `up` passes --scale
+    qtfd=2); (2) a `docker run --network container:<qapp replica>` makes
+    `controllerd build qapp` refuse naming it, and one joined to qtfd makes
+    the pull refuse, the services' container IDs unchanged; (3) while
+    another process holds qapp's checkout lock, `controllerd build qapp`
+    refuses Busy (exit 75) with qapp untouched, and runs once it is
+    released. The joiners are removed and both services scaled back to one."""
+    joiners: List[str] = []
+    done: List[str] = []
+    failure = None
+    try:
+        done.append(_recreation_replicas(ctx))
+        done.append(_recreation_joiners(ctx, joiners))
+        done.append(_recreation_busy(ctx))
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _recreation_cleanup(ctx, joiners, failure)
+    return "; ".join(done)
+
+
 # -- stage 3b: storage checks, cold outage and readiness ----------------------------
 
 STORAGE_PROBE = "qual-storage-"  # + case + run id: run-labelled console containers

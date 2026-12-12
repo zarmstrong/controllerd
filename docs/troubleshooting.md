@@ -123,6 +123,37 @@ The job log says why and whether anything was done before the refusal
   is, on purpose.
 - **Another run holds the lock** (CLI exit 75): a check or another action is
   running. Wait, or pass `--wait-lock SECONDS`.
+- **`the checkout <path> is busy`** (CLI exit 75): another controllerd
+  instance (one with a different data directory) or another process holds
+  that checkout's lock. Wait, or pass `--wait-lock SECONDS`
+  ([The checkout lock](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
+- **A container joins one the action would recreate** (it shares its
+  network, IPC or PID namespace, or its volumes, directly or through
+  another container, even a stopped one: the refusal names the chain), or
+  **can't verify which containers join ...** (a reference that names no
+  container, an ID prefix several containers share, or one created after
+  the joiner joined, so the original was renamed or replaced): run the
+  update, then recreate each joiner so it joins the new container; starting
+  it again isn't enough (one that names the old container by its full ID
+  can't start, and a `volumes_from` joiner keeps the old volumes). For a
+  Compose service, in the compose directory:
+  `docker compose up -d --force-recreate <donor service> <joiner service>`.
+  For a container started with `docker run`: remove it and run it again
+  with the same options. controllerd refuses the update while a joiner
+  runs; a stopped one doesn't count
+  ([Containers that joined a recreated one](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
+  A name swapped between containers (the one joined renamed, an older one
+  renamed to its old name) isn't detected: Docker keeps no rename history.
+  After such renames, recreate the joiners yourself after an update.
+- **controllerd doesn't update a container that shares another
+  container's network, IPC or PID namespace**: a service with
+  `network_mode: service:<donor>` (or `ipc`/`pid`) shares the namespace of
+  a container the action would recreate or restart, even when the action
+  updates both. Compose can restart the donor without recreating the
+  joiner, which then stays cut off, so controllerd leaves the pair to you.
+  In the compose directory, run the command the message gives:
+  `docker compose up -d --force-recreate <donor service> <joiner service>`
+  ([Containers that share a namespace are updated by hand](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
 - **The console's self-update is refused because the console's and the
   helper's environments differ**: a variable set in the console's
   `environment:` or `.env` overrides one the image sets. The message names it;

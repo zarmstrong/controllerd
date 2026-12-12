@@ -11,6 +11,7 @@ import traceback
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from .checkoutlock import CheckoutBusy
 from .dockerctl import DockerError
 from .gitrepo import MUTATE_TIMEOUT, GitError
 from .ops import ActionError
@@ -181,6 +182,11 @@ class JobManager:
         except Cancelled:
             status, summary = CANCELLED, "cancelled"
             ctx.log("Cancelled.")
+        except CheckoutBusy as exc:
+            # Stage 3d: the run lock was this job's; a repo's checkout lock
+            # wasn't (another controllerd instance or process acts on it).
+            status, summary = FAILED, str(exc)
+            ctx.log(f"Busy: {exc}")
         except Busy as exc:
             status, summary = FAILED, str(exc)
             ctx.log(f"Not started: {exc} (a CLI run may be holding the lock)")

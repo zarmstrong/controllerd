@@ -7,7 +7,7 @@ import time
 
 from conftest import FakeDocker
 
-from controllerd.dockerctl import Docker
+from controllerd.dockerctl import Docker, DockerError
 from controllerd.ops import Ops
 from controllerd.store import Store
 
@@ -35,6 +35,13 @@ def test_changed_during_build_without_image_stays_stale(settings, checkout):
 
         def images(self, containers):
             return {} if self.blind else super().images(containers)
+
+        def container_images_by_id(self, ids):
+            # (Since review round 10 of 3d the image of a counted container
+            # is read by its ID: that read fails too.)
+            if self.blind:
+                raise DockerError("docker inspect failed: i/o timeout")
+            return super().container_images_by_id(ids)
 
     docker = Blind({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
     ops, _ = make_ops(settings, docker)

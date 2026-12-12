@@ -27,8 +27,9 @@ that runs on the host.
 
 ## How it works
 
-- [How it works](how-it-works.md): repo states, safety rules, when a service
-  needs a rebuild, cancelling.
+- [How it works](how-it-works.md): repo states, safety rules, replicas,
+  joined containers and the checkout lock, when a service needs a rebuild,
+  cancelling.
 - [Registry images](registry-images.md): new-image checks and how the
   changelogs are compiled.
 - [Console security](security.md): sessions, sign-in limits, Host and
