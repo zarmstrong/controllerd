@@ -2081,9 +2081,10 @@ def test_results_file_is_created_exclusively(tmp_path):
 
 def test_registry_is_ordered_documented_and_validated():
     names = [s.name for s in scenarios.REGISTRY]
+    # (stage 4a added git_trust before storage_readiness)
     assert names == ["identity", "health", "bootstrap_login", "browser_boundaries", "proxy_trust", "status",
                      "update_service", "self_update_helper", "compose_target_env", "target_binding",
-                     "recreation_safety", "storage_readiness"]
+                     "recreation_safety", "git_trust", "storage_readiness"]
     for i, s in enumerate(scenarios.REGISTRY):
         assert s.doc and set(s.requires) <= set(names[:i])
     # Stage 2b: right after browser_boundaries, needing only a healthy
@@ -2111,6 +2112,11 @@ def test_registry_is_ordered_documented_and_validated():
     recreation = next(s for s in scenarios.REGISTRY if s.name == "recreation_safety")
     assert recreation.requires == ("status", "update_service")
     assert names.index("recreation_safety") == names.index("target_binding") + 1
+    # Stage 4a: inside the console, after status (the fixture's root-owned
+    # checkouts pass without blanket trust), before storage_readiness.
+    trust_git = next(s for s in scenarios.REGISTRY if s.name == "git_trust")
+    assert trust_git.requires == ("health", "status")
+    assert names.index("git_trust") == names.index("storage_readiness") - 1
     reg = []
 
     def a(c):
@@ -2678,3 +2684,47 @@ def test_check_images_runs_with_image_checks_on_and_explains_a_missing_row(saved
             assert "failed (exit 1)" in msg
     assert seen == [["docker", "exec", "-e", "CONTROLLERD_CHECK_IMAGES=1", "controllerd",
                      "controllerd", "check", "--wait-lock", "120"]]
+
+
+# -- stage 4a: git_trust's probe ---------------------------------------------------------------
+
+def _git_trust_probe(tmp_path, phase, **env):
+    """scenarios.GIT_TRUST_PY as the scenario runs it in the console, here
+    against this revision's src/ and the local git (no Docker)."""
+    run_env = dict(os.environ, PYTHONPATH=str(REPO / "src"), PYTHONDONTWRITEBYTECODE="1", **env)
+    res = subprocess.run([sys.executable, "-c", scenarios.GIT_TRUST_PY, phase, str(tmp_path / "gittrust")],
+                         env=run_env, capture_output=True, text=True, timeout=120)
+    return res
+
+
+def _probe_json(res):
+    assert res.returncode == 0, res.stderr
+    return json.loads(res.stdout.strip().splitlines()[-1])
+
+
+def test_git_trust_probe_credential_phase(tmp_path):
+    res = _git_trust_probe(tmp_path, "credential")
+    assert _probe_json(res) == {"status": "failed", "refused": True, "masked": True, "connected": False,
+                                "leaked": False}
+    assert "qualuser" not in res.stdout + res.stderr
+    assert _probe_json(_git_trust_probe(tmp_path, "cleanup")) == {"removed": True}
+    assert not (tmp_path / "gittrust").exists()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="the probe chowns its checkout to another uid (root only)")
+def test_git_trust_probe_owned_phase(tmp_path):
+    unlisted = _probe_json(_git_trust_probe(tmp_path, "owned"))
+    owned = unlisted["path"]
+    assert unlisted["result"] == "ownership" and "CONTROLLERD_GIT_SAFE_DIRECTORIES" in unlisted["message"]
+    assert os.stat(owned).st_uid == 4242
+    exact = _probe_json(_git_trust_probe(tmp_path, "owned", CONTROLLERD_GIT_SAFE_DIRECTORIES=json.dumps([owned])))
+    assert exact["result"] == "ok" and exact["setting"] == [owned]
+    prefix = _git_trust_probe(tmp_path, "owned",
+                              CONTROLLERD_GIT_SAFE_DIRECTORIES=json.dumps([str(tmp_path / "gittrust") + "/*"]))
+    version = tuple(int(p) for p in exact["git"].split("."))
+    if version[:2] >= (2, 46):  # the image's git (2.47): accepted
+        assert _probe_json(prefix)["result"] == "ok"
+    else:  # an older local git: the entry refuses, naming it and the version needed
+        assert prefix.returncode != 0
+        assert "CONTROLLERD_GIT_SAFE_DIRECTORIES[0]" in prefix.stderr and "2.46" in prefix.stderr
+    assert _probe_json(_git_trust_probe(tmp_path, "cleanup")) == {"removed": True}

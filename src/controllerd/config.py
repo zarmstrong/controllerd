@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Mapping, Optional, Tuple, Union
 
+from . import redact
 from .fsutil import read_text
 from .helperenv import CONTAINER_ENV, HELPER_SET, HELPER_SETTING_NAMES, SCRIPT_SET, SETTING_NAMES, SHELL_SET
 from .urlpolicy import Authority, Origin, parse_authority, parse_origin
@@ -389,8 +390,9 @@ _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = _get(name, None)
+def parse_bool(raw: Optional[str], name: str, default: bool) -> bool:
+    """A boolean setting's value (unset or blank: default); ConfigError,
+    naming the variable and never the value, on anything else."""
     if raw is None or raw.strip() == "":
         return default
     word = raw.strip().lower()
@@ -399,6 +401,10 @@ def _env_bool(name: str, default: bool) -> bool:
     if word in _FALSE:
         return False
     raise ConfigError(f"{name} must be a boolean: 1, true, yes, on or 0, false, no, off")
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    return parse_bool(_get(name, None), name, default)
 
 
 def _env_int(name: str, default: int, low: int, high: int) -> int:
@@ -485,6 +491,44 @@ def parse_public_url(raw: str, name: str = "CONTROLLERD_PUBLIC_URL") -> str:
         return str(parse_origin(text, trailing_slash=True))
     except ValueError as exc:
         raise ConfigError(f"{name} must be an http(s)://host[:port] root URL with no path: {exc}") from None
+
+
+GIT_SAFE_DIRECTORIES = "CONTROLLERD_GIT_SAFE_DIRECTORIES"
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def parse_git_safe_directories(entries, name: str = GIT_SAFE_DIRECTORIES) -> Tuple[str, ...]:
+    """The checkouts git may use although another user owns them (stage 4a;
+    gitpolicy.py turns each into a safe.directory entry): canonical
+    absolute paths (no //, ., .. or trailing slash), each one exactly, or
+    such a path followed by /* for everything under it. Refused, naming
+    the entry's index and never its text: a non-string, an empty or
+    relative entry, *, / and /* (they'd trust every directory), any other
+    wildcard, control characters, and an entry that repeats an earlier one."""
+    out: List[str] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, str):
+            raise ConfigError(f"{name}[{i}] must be a string")
+        if not entry:
+            raise ConfigError(f"{name}[{i}] is empty")
+        if _CONTROL_CHARS.search(entry):
+            raise ConfigError(f"{name}[{i}] contains a control character")
+        under = entry.endswith("/*")
+        path = entry[:-2] if under else entry
+        if entry == "*" or path in ("", "/"):
+            raise ConfigError(f"{name}[{i}] would trust every directory (*, / and /* are refused): "
+                              "list the checkouts' own paths")
+        if "*" in path:
+            raise ConfigError(f"{name}[{i}] has a wildcard: only a trailing /* (everything under a directory) "
+                              "is allowed")
+        if not path.startswith("/"):
+            raise ConfigError(f"{name}[{i}] must be an absolute path")
+        if any(part in ("", ".", "..") for part in path.split("/")[1:]):
+            raise ConfigError(f"{name}[{i}] must be a canonical path (no //, ., .. or trailing /)")
+        if entry in out:
+            raise ConfigError(f"{name}[{i}] duplicates an earlier entry")
+        out.append(entry)
+    return tuple(out)
 
 
 HOST_CHECK_MODES = ("enforce", "report")
@@ -788,6 +832,9 @@ class Settings:
         # One dict update: a thread reading the settings meanwhile sees the
         # old values or the new ones (summary.py copies them per request).
         self.__dict__.update(values)
+        # Stage 4a: these values are redacted from everything shown or
+        # stored (git output, errors, job logs, notices: redact.clean).
+        redact.remember(self.discord_webhook_url, self.github_token, self.ai_api_key, env.get("ai_api_key"))
 
     # Host headers the console answers (host[:port] entries, normalized).
     # None: derived from public_url; () (explicitly empty): serve refuses.
@@ -824,6 +871,10 @@ class Settings:
     # Discord alerts about sign-ins (alerts.py); None: on when
     # discord_webhook_url is set. See signin_alerts_on().
     signin_alerts: Optional[bool] = None
+    # Checkouts owned by another user that git may still use (stage 4a:
+    # safe.directory entries in gitpolicy's overlay). () trusts nothing:
+    # git's own rule applies (the checkout must be this user's).
+    git_safe_directories: Tuple[str, ...] = ()
 
     def signin_alerts_on(self) -> bool:
         """Whether sign-in alerts go out: CONTROLLERD_SIGNIN_ALERTS, by
@@ -849,6 +900,7 @@ class Settings:
         self.compose_env_passthrough = parse_compose_passthrough(self.compose_env_passthrough)
         self.compose_project = parse_compose_project(self.compose_project)
         self.compose_files = parse_compose_files(self.compose_files)
+        self.git_safe_directories = parse_git_safe_directories(self.git_safe_directories)
         # Entries may be given as strings (tests, from_env): normalize them.
         if self.allowed_hosts is not None:
             self.allowed_hosts = parse_allowed_hosts(self.allowed_hosts)
@@ -934,6 +986,7 @@ class Settings:
         passthrough = _env_json_list("CONTROLLERD_COMPOSE_ENV_PASSTHROUGH") or []
         files = _env_json_list("CONTROLLERD_COMPOSE_FILES") or []
         proxies = _env_json_list("CONTROLLERD_TRUSTED_PROXIES") or []
+        safe_dirs = _env_json_list("CONTROLLERD_GIT_SAFE_DIRECTORIES") or []
         settings = cls(
             repo_root=Path(_get("CONTROLLERD_REPO_ROOT", "/opt")),
             compose_dir=Path(_get("CONTROLLERD_COMPOSE_DIR", "/opt/docker")),
@@ -980,10 +1033,17 @@ class Settings:
             # Unset or empty: on when CONTROLLERD_DISCORD_WEBHOOK_URL is set.
             signin_alerts=(None if not _get("CONTROLLERD_SIGNIN_ALERTS", "").strip()
                            else _env_bool("CONTROLLERD_SIGNIN_ALERTS", True)),
+            git_safe_directories=parse_git_safe_directories(safe_dirs),
         )
         problem = settings._origin_problem()
         if problem:
             raise ConfigError(problem)
+        # Stage 4a: every git process this process starts gets the overlay
+        # these settings decide (gitpolicy.py), whichever entry point loaded
+        # them; CONTROLLERD_GITHUB_SSH_REWRITE is checked here too (read from
+        # the process environment only, never from the .env file).
+        from . import gitpolicy  # (gitpolicy imports this module)
+        gitpolicy.configure(settings)
         settings.apply_saved()
         return settings
 
@@ -1008,5 +1068,8 @@ _SETTING_NAME = re.compile(r"CONTROLLERD_[A-Z0-9_]+")
 # sets for the helper (helperenv.HELPER_SET). The helper/console Compose
 # environment parity check leaves exactly these out (helperenv.
 # parity_differences); any other CONTROLLERD_* name is compared.
+# CONTROLLERD_GITHUB_SSH_REWRITE (stage 4a) is controllerd's too, but
+# gitpolicy.py reads it from the process environment, not from_env.
 CONTROLLERD_NAMES = (_names_read(Settings.from_env.__func__.__code__)
-                     | frozenset(SETTING_NAMES) | frozenset(HELPER_SETTING_NAMES.values()) | frozenset(HELPER_SET))
+                     | frozenset(SETTING_NAMES) | frozenset(HELPER_SETTING_NAMES.values()) | frozenset(HELPER_SET)
+                     | frozenset({"CONTROLLERD_GITHUB_SSH_REWRITE"}))

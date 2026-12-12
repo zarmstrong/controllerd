@@ -11,6 +11,7 @@ import traceback
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional
 
+from . import redact
 from .checkoutlock import CheckoutBusy
 from .dockerctl import DockerError
 from .gitrepo import MUTATE_TIMEOUT, GitError
@@ -64,7 +65,9 @@ class JobContext:
         with self._lock:
             try:
                 for part in str(line).splitlines() or [""]:
-                    self._fh.write(f"{stamp} {part}\n")
+                    # Stage 4a: no URL credentials or secret values in the
+                    # log (git's and compose's output, errors), line by line.
+                    self._fh.write(f"{stamp} {redact.clean(part)}\n")
             except (OSError, ValueError):
                 pass  # a full disk or closed log must not break the job itself
 
@@ -200,7 +203,7 @@ class JobManager:
             ctx.close()
             with self._lock:
                 job.status = status
-                job.summary = summary or job.summary
+                job.summary = redact.clean(summary) or job.summary  # saved in jobs.json (stage 4a)
                 job.finished = time.time()
                 self._current = None
                 try:

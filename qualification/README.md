@@ -207,7 +207,22 @@ docstrings.
    undoing that first adoption leaves builds refused with `instance.json`
    kept. The compose file is put back byte for byte and the directories
    removed.
-11. `storage_readiness` (issue #12 stage 3b): console containers from the
+11. `git_trust` (issue #12 stage 4a), inside the console (the image's own
+   git and controllerd code, `docker exec controllerd python3 -c`): the
+   image's system git config sets no `safe.directory` and no
+   `url.*.insteadOf` (the fixture's checkouts are root-owned like the
+   console, so `status` passed without them and the fixture needs no
+   `CONTROLLERD_GIT_SAFE_DIRECTORIES`); a console job fetching a scratch repo
+   whose origin URL carries a password (generated in the container, never on
+   a command line) fails with git's plaintext-credentials refusal before any
+   connection (a loopback listener in the container sees none), and neither
+   the password nor the user name is in the job log or `jobs.json`; a scratch
+   checkout chowned to uid 4242 is refused as ownership (the message names
+   `CONTROLLERD_GIT_SAFE_DIRECTORIES`, never "not a git checkout") until its
+   exact path is listed (`docker exec -e`), and accepted under a trailing
+   `/*` entry too (the image's git is 2.46 or later). The scratch directory
+   (`/tmp/qual-gittrust` in the console) is removed afterwards.
+12. `storage_readiness` (issue #12 stage 3b): console containers from the
    run's console image (`docker run`, run-labelled, the fixture network and
    the console's `.env`): with a data directory in the container's own
    filesystem, `/healthz` 200 (with and without Host), `/readyz` 503, pages
@@ -230,7 +245,7 @@ docstrings.
    `controllerd build` runs the new storage check (identity role helper, by
    runtime ID and the `/opt` bind) before it builds; a refusal there leaves
    no "Built and restarted" in the helper's log and fails that scenario.
-11. `teardown_scope` (always, last): after the teardown nothing with the run's
+13. `teardown_scope` (always, last): after the teardown nothing with the run's
    labels (or a helper, or an image the run recorded) remains as of the
    check, and every resource that predates the run still exists.
 

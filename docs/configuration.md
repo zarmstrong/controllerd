@@ -53,6 +53,29 @@ Settings page, which overrides `.env` and needs no restart.
 `CONTROLLERD_PUBLIC_URL` must be a root URL (`https://controllerd.example`,
 optionally with a port and a trailing `/`; no path, query or credentials).
 
+## Git trust and transport
+
+controllerd passes its own git settings to every git command it runs (the
+console, `docker exec controllerd controllerd ...`, the host CLI and the
+self-update helper alike), as process config added after any the
+environment already carries, so an inherited `GIT_CONFIG_PARAMETERS` or
+`git -c` can't undo them. The image's git config trusts and rewrites nothing.
+
+| Variable | Default | |
+|---|---|---|
+| `CONTROLLERD_GIT_SAFE_DIRECTORIES` | `[]` | JSON array of checkouts git may use although another user than the one controllerd runs as owns them, e.g. `'["/opt/app", "/opt/tools/*"]'`. Each entry is a checkout's exact absolute path (its real path, symbolic links resolved; no `//`, `.`, `..` or trailing `/`), or such a path followed by `/*` for every checkout under it. `*`, `/`, `/*`, relative paths, empty entries, other wildcards, control characters and duplicates are refused. `[]` trusts nothing: git's own rule applies (the checkout must be owned by the user controllerd runs as). Trust from the system or global git config (`safe.directory`) doesn't count: controllerd resets it and lists only these. A `/*` entry needs git 2.46 or later (the image has it; the host's git may not): with an older git every git command refuses, naming the entry, instead of misreading it |
+| `CONTROLLERD_GITHUB_SSH_REWRITE` | `0` | fetch `https://github.com/` remotes over SSH (`git@github.com:`), with the image's SSH key (boolean). **Read only from the process environment**, never from the `.env` file the CLI reads: the console gets it from its compose `env_file`, the CLI on the host only when you export it in the shell (otherwise the host's own transport and credentials apply). It is never inferred from `CONTROLLERD_IN_CONTAINER` |
+
+Always on: a remote URL with a password in it (`https://user:password@host/...`)
+is refused by git before it connects (`transfer.credentialsInUrl=die`); use a
+credential helper instead ([Troubleshooting](troubleshooting.md#a-remote-url-has-credentials-in-it)).
+Whatever git prints, controllerd strips the user information of every URL
+(`https://***@host/...`) and the values of its own secrets (the Discord
+webhook URL, the GitHub token, the AI API key) before anything is saved,
+logged, shown or sent; text an older version saved is cleaned when it is
+shown. A checkout another user owns is reported as such
+([Troubleshooting](troubleshooting.md#git-refuses-a-checkout-owned-by-another-user)).
+
 ## Strict values
 
 Every setting is checked when any

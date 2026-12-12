@@ -1,11 +1,15 @@
 # System git config for the controllerd image.
-[safe]
-	# The /opt checkouts are owned by root on the host; the container also runs
-	# as root, but git checks ownership per path, so trust every mounted repo.
-	directory = *
-[url "git@github.com:"]
-	# Some checkouts use https remotes, which need gh's credential helper on the
-	# host. The container has root's SSH key instead, so fetch them over SSH.
-	insteadOf = https://github.com/
+#
+# It trusts and rewrites nothing (stage 4a of issue #12). controllerd hands
+# every git command it runs its own settings instead (src/controllerd/
+# gitpolicy.py), whatever the entrypoint, so the console, `docker exec`, the
+# host CLI and the self-update helper behave alike:
+# - checkouts owned by another user than the one controllerd runs as are
+#   trusted only when listed in CONTROLLERD_GIT_SAFE_DIRECTORIES;
+# - https://github.com/ remotes are fetched over SSH only with
+#   CONTROLLERD_GITHUB_SSH_REWRITE=1 in the container's environment;
+# - a remote URL with a password in it is refused (transfer.credentialsInUrl).
+# See docs/configuration.md and docs/troubleshooting.md.
 [init]
+	# New repositories (none are made by controllerd itself) start on main.
 	defaultBranch = main

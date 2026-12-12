@@ -146,6 +146,14 @@ def install_network_guard(monkeypatch, tmp_root: str) -> None:
 @pytest.fixture(autouse=True)
 def git_env(tmp_path_factory, monkeypatch, request):
     sanitize_env(monkeypatch)
+    # Stage 4a: process-wide state a test may set (trusted directories, the
+    # cached git version, secret values to redact) starts empty each time.
+    from controllerd import gitpolicy, redact
+
+    gitpolicy.reset()
+    redact.forget_all()
+    request.addfinalizer(gitpolicy.reset)
+    request.addfinalizer(redact.forget_all)
     home = tmp_path_factory.mktemp("home")
     cfg = home / ".gitconfig"
     cfg.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")

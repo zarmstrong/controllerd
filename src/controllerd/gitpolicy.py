@@ -1,0 +1,308 @@
+"""The git configuration controllerd imposes on every git process (stage 4a;
+stdlib only, the bare CLI uses it).
+
+Every git command controllerd runs (gitrepo.py: discovery, checks, fetches,
+merges, switches, build reads, the checkout lock's common-dir read, the ref
+watch's ls-remote; tools/owner_audit_child.py's own queries) gets its
+environment from git_env(): procs.base_env() (no prompts, the strict
+GIT_SSH_COMMAND where the image sets it, LC_ALL=C) plus a protected config
+overlay passed as GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n>.
+It is built here in code, so the console, `docker exec controllerd
+controllerd ...`, the host CLI and the self-update helper all get it,
+whatever their entrypoint or image config (docker/gitconfig no longer trusts
+or rewrites anything).
+
+The overlay:
+- transfer.credentialsInUrl=die, always: git refuses to use a remote URL
+  that carries a password (before connecting anywhere).
+- url.git@github.com:.insteadOf=https://github.com/, only when
+  CONTROLLERD_GITHUB_SSH_REWRITE is true in this process's environment
+  (os.environ, never the .env file: the console gets it from its compose
+  env_file; the host CLI keeps the host's own transport unless the owner
+  exports it in the shell).
+- safe.directory: an empty value first, then one entry per
+  CONTROLLERD_GIT_SAFE_DIRECTORIES entry (config.Settings, handed over by
+  configure()). Git reads safe.directory only from protected config
+  (system, global and command-line, which this overlay is) and an empty
+  value resets the list collected so far, so the reset drops whatever the
+  system or global config (or an inherited overlay) trusted, `*` included:
+  what controllerd trusts is exactly its setting. With the setting empty,
+  git's own ownership rule applies (the checkout must belong to the user
+  controllerd runs as). An entry ending in /* (everything under a
+  directory) needs git 2.46 or later: with an older git every git command
+  refuses (GitPolicyError) rather than pass an entry git would misread.
+
+"Protected": process config already in the environment (GIT_CONFIG_COUNT
+entries, then GIT_CONFIG_PARAMETERS, which is how `git -c` passes config
+on, in the order git itself applies them) is kept, but moved in front of
+controllerd's entries, all in GIT_CONFIG_COUNT form; GIT_CONFIG_PARAMETERS is
+removed (git applies it after GIT_CONFIG_COUNT, so it would win). Later
+entries win for single-valued keys, so an inherited entry can't override
+controllerd's. An inherited overlay that is malformed (a count that isn't a
+number, a missing key or value, a GIT_CONFIG_PARAMETERS git couldn't parse)
+is dropped as a whole, with a warning naming the variable (never a value):
+git would refuse to run at all with it.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import threading
+from typing import Dict, List, Optional, Sequence, Tuple
+
+from . import procs
+from .config import GIT_SAFE_DIRECTORIES, ConfigError, parse_bool
+
+SSH_REWRITE = "CONTROLLERD_GITHUB_SSH_REWRITE"
+# Git whose safe.directory understands a trailing /* (everything under it).
+PREFIX_TRUST_GIT = (2, 46)
+# Upper bound for an inherited GIT_CONFIG_COUNT (git's own is INT_MAX).
+MAX_INHERITED = 1000
+
+CREDENTIALS_IN_URL = ("transfer.credentialsInUrl", "die")
+GITHUB_SSH = ("url.git@github.com:.insteadOf", "https://github.com/")
+
+COUNT = "GIT_CONFIG_COUNT"
+PARAMETERS = "GIT_CONFIG_PARAMETERS"
+_KEY = "GIT_CONFIG_KEY_"
+_VALUE = "GIT_CONFIG_VALUE_"
+
+
+class GitError(Exception):
+    """A git command failed (gitrepo.GitError is this class). Its message
+    went through redact.clean: no URL credentials or secret values."""
+
+
+class GitPolicyError(GitError):
+    """controllerd's git policy can't be applied (an invalid
+    CONTROLLERD_GITHUB_SSH_REWRITE, a /* entry on a git that doesn't
+    understand it): no git command runs. Names settings, never values."""
+
+
+_state: Dict[str, object] = {"safe": ()}
+_version_lock = threading.Lock()
+_version: Dict[str, object] = {}  # "value": the installed git's (major, minor, patch) or None
+_warned: set = set()
+
+
+def configure(settings) -> None:
+    """Adopt settings' CONTROLLERD_GIT_SAFE_DIRECTORIES for every later git
+    command of this process, and check CONTROLLERD_GITHUB_SSH_REWRITE now
+    (config.Settings.from_env calls this: ConfigError, naming the variable,
+    on an invalid value)."""
+    _state["safe"] = tuple(settings.git_safe_directories)
+    ssh_rewrite()
+
+
+def reset() -> None:
+    """Back to the defaults (tests): no trusted directories, version unknown."""
+    _state["safe"] = ()
+    with _version_lock:
+        _version.clear()
+    _warned.clear()
+
+
+def safe_directories() -> Tuple[str, ...]:
+    return tuple(_state["safe"])  # type: ignore[arg-type]
+
+
+def ssh_rewrite() -> bool:
+    """CONTROLLERD_GITHUB_SSH_REWRITE, from this process's environment only
+    (deliberately not config._get: the app's .env file never turns it on).
+    ConfigError on a value that isn't a boolean."""
+    return parse_bool(os.environ.get(SSH_REWRITE), SSH_REWRITE, False)
+
+
+# -- the installed git's version ------------------------------------------------------
+
+_VERSION_RE = re.compile(r"git version (\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def parse_version(text: str) -> Optional[Tuple[int, int, int]]:
+    """(major, minor, patch) from `git version` output ("git version
+    2.43.0", "git version 2.39.5 (Apple Git-154)", "2.45.1.windows.1");
+    None when it can't be read (treated as too old)."""
+    m = _VERSION_RE.match((text or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def git_version() -> Optional[Tuple[int, int, int]]:
+    """The installed git's version, asked once per process (`git version`,
+    with the overlay minus safe.directory: it reads no repository)."""
+    with _version_lock:
+        if "value" not in _version:
+            try:
+                res = procs.run(["git", "version"], timeout=30, env=_environment(_entries(trust=False)))
+                found = parse_version(res.stdout) if res.returncode == 0 else None
+            except OSError:
+                found = None
+            _version["value"] = found
+        return _version["value"]  # type: ignore[return-value]
+
+
+def _check_prefix_trust(safe: Sequence[str]) -> None:
+    first = next((i for i, e in enumerate(safe) if e.endswith("/*")), None)
+    if first is None:
+        return
+    found = git_version()
+    if found is None or found[:2] < PREFIX_TRUST_GIT:
+        have = ".".join(map(str, found)) if found else "of a version controllerd can't read"
+        need = ".".join(map(str, PREFIX_TRUST_GIT))
+        raise GitPolicyError(
+            f"{GIT_SAFE_DIRECTORIES}[{first}] ends in /* (everything under a directory), which needs git {need} "
+            f"or later, and this git is {have}: list each checkout's exact path instead")
+
+
+# -- the overlay ---------------------------------------------------------------------------
+
+def _entries(trust: bool = True) -> List[Tuple[str, str]]:
+    try:
+        rewrite = ssh_rewrite()
+    except ConfigError as exc:
+        raise GitPolicyError(str(exc)) from None
+    entries = [CREDENTIALS_IN_URL]
+    if rewrite:
+        entries.append(GITHUB_SSH)
+    if trust:
+        safe = safe_directories()
+        _check_prefix_trust(safe)
+        # The reset first (see the module docstring), then the setting's.
+        entries.append(("safe.directory", ""))
+        entries.extend(("safe.directory", entry) for entry in safe)
+    return entries
+
+
+def overlay() -> List[Tuple[str, str]]:
+    """controllerd's own (key, value) entries, in order (GitPolicyError
+    when they can't be built)."""
+    return _entries()
+
+
+def _warn(name: str) -> None:
+    if name in _warned:
+        return
+    _warned.add(name)
+    try:
+        print(f"controllerd: ignoring the inherited {name}: git couldn't parse it (dropped as a whole; "
+              "its values aren't shown)", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # a closed stderr must not stop the git command
+
+
+def _count_entries(env: Dict[str, str]) -> Optional[List[Tuple[str, str]]]:
+    """GIT_CONFIG_COUNT's entries as git reads them; None when git would
+    refuse them (a count that isn't a number, a missing or empty key, a
+    missing value)."""
+    raw = env.get(COUNT, "")
+    if raw == "":
+        return []  # git reads an empty count as 0
+    if not re.fullmatch(r"[0-9]{1,9}", raw) or int(raw) > MAX_INHERITED:
+        return None
+    out = []
+    for i in range(int(raw)):
+        key, value = env.get(f"{_KEY}{i}"), env.get(f"{_VALUE}{i}")
+        if not key or value is None:
+            return None
+        out.append((key, value))
+    return out
+
+
+def _sq_step(text: str, i: int) -> Tuple[Optional[str], int]:
+    """git's sq_dequote_step: a single-quoted word starting at i (with
+    '\\'' and '\\!' resuming the quote). Returns (word, index after it) or
+    (None, _) when malformed; index len(text) at the end of the string."""
+    if i >= len(text) or text[i] != "'":
+        return None, i
+    out = []
+    i += 1
+    while True:
+        if i >= len(text):
+            return None, i  # unterminated
+        c = text[i]
+        if c != "'":
+            out.append(c)
+            i += 1
+            continue
+        i += 1  # out of the quote
+        if i + 2 < len(text) and text[i] == "\\" and text[i + 1] in "'!" and text[i + 2] == "'":
+            out.append(text[i + 1])
+            i += 3
+            continue
+        return "".join(out), i
+
+
+def parse_parameters(text: str) -> Optional[List[Tuple[str, str]]]:
+    """GIT_CONFIG_PARAMETERS ('key=value' words, or 'key'='value' and
+    'key'= since git 2.31) as git parses it; None when git would refuse it.
+    A key without a value (git's implicit true) becomes "true": a COUNT
+    entry has no such form, and for the boolean keys that allow it "true"
+    means the same."""
+    out = []
+    i = 0
+    while i < len(text):
+        key, i = _sq_step(text, i)
+        if key is None:
+            return None
+        if i >= len(text) or text[i].isspace():
+            name, sep, value = key.partition("=")  # old style: 'key=value' (or 'key')
+            out.append((name, value if sep else "true"))
+        elif text[i] == "=":
+            i += 1
+            if i < len(text) and text[i] == "'":
+                value, i = _sq_step(text, i)
+                if value is None or (i < len(text) and not text[i].isspace()):
+                    return None
+                out.append((key, value))
+            elif i >= len(text) or text[i].isspace():
+                out.append((key, "true"))  # 'key'= : implicit true
+            else:
+                return None
+        else:
+            return None
+        while i < len(text) and text[i].isspace():
+            i += 1
+    if any(not k for k, _ in out):
+        return None
+    return out
+
+
+def _inherited(env: Dict[str, str]) -> List[Tuple[str, str]]:
+    found: List[Tuple[str, str]] = []
+    if COUNT in env:
+        entries = _count_entries(env)
+        if entries is None:
+            _warn(f"{COUNT}/{_KEY}<n>/{_VALUE}<n>")
+        else:
+            found.extend(entries)
+    if PARAMETERS in env:
+        entries = parse_parameters(env[PARAMETERS])
+        if entries is None:
+            _warn(PARAMETERS)
+        else:
+            found.extend(entries)
+    return found
+
+
+def _environment(entries: Sequence[Tuple[str, str]], source: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    env = procs.base_env() if source is None else dict(source)
+    inherited = _inherited(env)
+    for name in [k for k in env if k in (COUNT, PARAMETERS) or k.startswith((_KEY, _VALUE))]:
+        del env[name]
+    every = inherited + list(entries)
+    for n, (key, value) in enumerate(every):
+        env[f"{_KEY}{n}"] = key
+        env[f"{_VALUE}{n}"] = value
+    env[COUNT] = str(len(every))
+    return env
+
+
+def git_env(source: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """The whole environment of a git command: source (default
+    procs.base_env(): this process's environment, no prompts, LC_ALL=C)
+    with its process config kept in front and controllerd's overlay after
+    it. Raises GitPolicyError when the overlay can't be built."""
+    return _environment(overlay(), source)

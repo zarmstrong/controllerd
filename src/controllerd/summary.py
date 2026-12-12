@@ -25,7 +25,7 @@ import time
 import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-from . import engine, images
+from . import engine, images, redact
 from .config import MAX_TEXT, PROVIDERS, Settings, clean_text, saved_state  # noqa: F401 - PROVIDERS: summary.PROVIDERS for callers
 from .procs import Cancelled, CancelToken
 from .store import Busy
@@ -231,7 +231,9 @@ def _shown(listed: int, total: int) -> str:
 
 
 def _incoming_text(row: dict, settings: Optional[Settings] = None) -> str:
-    commits = row.get("incoming") or []
+    # Stage 4a: never URL credentials or secrets to the model (a snapshot
+    # an older version saved may hold commit text that wasn't cleaned).
+    commits = redact.clean_tree(row.get("incoming") or [])
     if not commits:
         return ""
     total = row.get("behind") or len(commits)

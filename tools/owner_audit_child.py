@@ -74,8 +74,18 @@ _error_secrets: dict = {}  # value -> name: possible secrets, redacted from erro
 _listdir = os.listdir  # (tests make a directory unreadable through this)
 
 
+# The audited revision's git environment builder (controllerd.gitpolicy.
+# git_env, stage 4a and later), set once its settings are read: the guard's
+# own git queries then see the checkouts as that revision's console does
+# (its safe.directory overlay, no credentials in URLs). None: a revision
+# without one (it relied on the image's git config), plain environment.
+_GIT_ENV = None
+
+
 def _git(args, timeout: float = 30) -> subprocess.CompletedProcess:
     env = dict(os.environ, LC_ALL="C", GIT_TERMINAL_PROMPT="0")
+    if _GIT_ENV is not None:
+        env = _GIT_ENV(env)
     return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout,
                           stdin=subprocess.DEVNULL, env=env)
 
@@ -548,6 +558,12 @@ def run(args) -> int:
     learn_error_secrets(revision_env_file_values(config, env_path))
     _install_signals(procs)
     settings = Settings.from_env()
+    global _GIT_ENV
+    try:
+        from controllerd import gitpolicy
+    except ImportError:  # an older revision: no git policy of its own
+        gitpolicy = None
+    _GIT_ENV = getattr(gitpolicy, "git_env", None)
     learn_secrets({"CONTROLLERD_DISCORD_WEBHOOK_URL": settings.discord_webhook_url or "",
                    "CONTROLLERD_GITHUB_TOKEN": settings.github_token or "",
                    # (getattr: an older revision under audit has no AI settings)

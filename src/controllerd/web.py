@@ -22,10 +22,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Red
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, alerts, audit, auth, binding, engine, hashgate, images, notify, procs, readiness, \
-    refwatch, sessions, settings_page, signals, summary, totp
+    redact, refwatch, sessions, settings_page, signals, summary, totp
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
@@ -383,6 +384,15 @@ def parse_json_object(body: bytes) -> dict:
     return value
 
 
+def _finalize(value):
+    """The templates' finalize (stage 4a): a string a page shows, through
+    redact.clean. Markup (macros, already escaped) is left as it is: its
+    own values went through here when it was rendered."""
+    if isinstance(value, str) and not isinstance(value, Markup):
+        return redact.clean(value)
+    return value
+
+
 def reltime(ts: Optional[float]) -> str:
     """How long ago ts was. Never raises: the readers bound saved times
     (0..sessions.MAX_TIME), and anything else shows as "" here."""
@@ -429,9 +439,10 @@ def _job_id(ctx) -> str:
 
 
 def _log_line(line: str) -> None:
-    """A line for the console's own log (stderr); never raises."""
+    """A line for the console's own log (stderr); never raises. Cleaned
+    (redact.clean, stage 4a): it may carry an error's text."""
     try:
-        print(line, file=sys.stderr, flush=True)
+        print(redact.clean(line), file=sys.stderr, flush=True)
     except (OSError, ValueError):
         pass
 
@@ -1076,6 +1087,11 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
     if not loading.apply_to(console.limits):
         console.saver.enabled = False  # the saved counts weren't read: never overwrite them
     templates = Jinja2Templates(directory=str(HERE / "templates"))
+    # Stage 4a: every value a page shows goes through redact.clean (no URL
+    # credentials or secret values), the saved snapshot's and jobs' text an
+    # older version stored verbatim included. Set before any template is
+    # compiled (jinja applies finalize at compile time).
+    templates.env.finalize = _finalize
     templates.env.filters["reltime"] = reltime
     templates.env.filters["clocktime"] = clocktime
     # Links built from data (registry labels, GitHub answers, git remotes):
@@ -2107,7 +2123,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         # audit_as: (event, detail) of the job just started, recorded under
         # the user the check above returned.
         console.audit.record(audit_as[0] or kind, current, session_client(request), audit_as[1])
-        return JSONResponse({"job": job.to_dict()}, status_code=202)
+        return JSONResponse({"job": redact.clean_tree(job.to_dict())}, status_code=202)
 
     @app.post("/api/check")
     def api_check(request: Request):
@@ -2199,7 +2215,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         job = console.jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404)
-        return {"job": job.to_dict()}
+        # (stage 4a: a summary an older version saved verbatim, cleaned here)
+        return {"job": redact.clean_tree(job.to_dict())}
 
     @app.get("/api/jobs/{job_id}/log")
     def api_job_log(request: Request, job_id: str):
@@ -2207,7 +2224,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         if console.jobs.get(job_id) is None:
             raise HTTPException(status_code=404)
         text, _ = console.jobs.read_log(job_id)
-        return PlainTextResponse(text)
+        # Line by line (stage 4a): a log an older version wrote verbatim.
+        return PlainTextResponse("".join(redact.clean(line) for line in text.splitlines(keepends=True)))
 
     @app.get("/api/jobs/{job_id}/stream")
     async def api_stream(request: Request, job_id: str):
@@ -2281,14 +2299,16 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                         if not await still_signed_in():
                             return
                     offset += len(line.encode("utf-8"))
-                    yield f"id: {offset}\ndata: {json.dumps(line.rstrip(chr(10)))}\n\n"
+                    # The offset counts the line as stored; what is sent is
+                    # cleaned (stage 4a: a log an older version wrote verbatim).
+                    yield f"id: {offset}\ndata: {json.dumps(redact.clean(line.rstrip(chr(10))))}\n\n"
                 if finished:
                     # Sending the last lines may have been slow: the closing
                     # event (the job's details) is checked like a line, and
                     # the session always, once.
                     if time.monotonic() >= expires or not await still_signed_in():
                         return
-                    payload = job.to_dict() if job else {}
+                    payload = redact.clean_tree(job.to_dict()) if job else {}
                     yield f"event: done\ndata: {json.dumps(payload)}\n\n"
                     return
                 if await request.is_disconnected() or console.stopping:

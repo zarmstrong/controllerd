@@ -96,6 +96,27 @@ settings are documented in `docs/` (see "Documentation" below).
   kept, told by the daemon's own times against the late read (new
   container, or StartedAt/FinishedAt changed; never controllerd's clock):
   `Docker.one_shot_replicas`)
+- `src/controllerd/gitpolicy.py`: the git config every git process gets
+  (stage 4a; stdlib only): `git_env()` is procs.base_env() plus a protected
+  `GIT_CONFIG_COUNT` overlay (inherited process config kept in front,
+  `GIT_CONFIG_PARAMETERS` folded in; a malformed one dropped with a
+  warning naming the variable): `transfer.credentialsInUrl=die` always, the
+  `url.git@github.com:.insteadOf` rewrite only with
+  `CONTROLLERD_GITHUB_SSH_REWRITE` in os.environ (never the .env file), an
+  empty `safe.directory` (reset) then `CONTROLLERD_GIT_SAFE_DIRECTORIES`
+  (config.py parses it; a `/*` entry needs git >= 2.46, checked once per
+  process, else `GitPolicyError`). `gitrepo.run_git` is the only git spawn
+  in src/ (tests/test_git_policy.py greps for others); `gitrepo.NotACheckout`
+  says why git won't work in a path (missing, inaccessible, not Git,
+  ownership), and discovery and actions report it as such
+- `src/controllerd/redact.py`: `clean()`, the one sanitizer for git output
+  and errors (stage 4a; stdlib only): URL user information (any scheme,
+  percent-encoded too, conservatively) and controllerd's own secret values
+  (`remember()`, from config.Settings). Every sink uses it: GitError text,
+  shown git output (subjects, bodies, remote URLs), snapshot rows
+  (`RepoStatus.to_dict`), job logs and summaries, the console's templates
+  (jinja `finalize`) and job APIs, notices, AI requests, the CLI; stored
+  legacy text is cleaned when shown, never rewritten
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

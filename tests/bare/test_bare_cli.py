@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -742,6 +743,69 @@ class TwoFactorAndAudit(SandboxTest):
         res = self.box.run("audit")
         self.assertOk(res)
         self.assertIn("No audit entries.", res.stdout)
+
+
+class GitTrust(SandboxTest):
+    """Stage 4a on a bare interpreter: the git overlay, credential URLs and
+    the two settings, through the CLI (no third-party imports)."""
+
+    SECRET = "bare-s3cr3t-password"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.co = self.box.upstream()
+        self.box.adopt()
+
+    def test_the_overlay_needs_only_the_standard_library(self):
+        code = ("import sys; from controllerd import gitpolicy, redact; env = gitpolicy.git_env(); "
+                "keys = [env[f'GIT_CONFIG_KEY_{i}'] for i in range(int(env['GIT_CONFIG_COUNT']))]; "
+                "print(' '.join(keys)); print(redact.clean('https://u:p@h/x')); "
+                f"print(sorted(m for m in sys.modules if m.split('.')[0] in {WEB!r}))")
+        res = subprocess.run([sys.executable, "-c", code], env=self.box.env(CONTROLLERD_GITHUB_SSH_REWRITE="1"),
+                             capture_output=True, text=True, timeout=60)
+        self.assertOk(res)
+        keys, cleaned, web = res.stdout.splitlines()
+        self.assertEqual(keys.split(), ["transfer.credentialsInUrl", "url.git@github.com:.insteadOf", "safe.directory"])
+        self.assertEqual(cleaned, "https://***@h/x")
+        self.assertEqual(web, "[]")
+
+    def test_a_credential_url_is_refused_and_never_shown(self):
+        self.box.git(self.co, "remote", "set-url", "origin", f"http://user:{self.SECRET}@127.0.0.1:9/x.git")
+        res = self.box.run("check")
+        self.assertOk(res)
+        res2 = self.box.run("status", "--json")
+        self.assertOk(res2)
+        row = json.loads(res2.stdout)["repos"][0]
+        self.assertIn("plaintext credentials", row["error"])
+        for text in (res.stdout, res.stderr, res2.stdout, res2.stderr, (self.box.data / "snapshot.json").read_text()):
+            self.assertNotIn(self.SECRET, text)
+            self.assertNotIn("user:", text)
+
+    def test_bad_git_settings_exit_2_naming_the_setting(self):
+        for name, value, message in (
+            ("CONTROLLERD_GITHUB_SSH_REWRITE", "sometimes-secretish", "CONTROLLERD_GITHUB_SSH_REWRITE must be a boolean"),
+            ("CONTROLLERD_GIT_SAFE_DIRECTORIES", '["/opt/a", "secretish"]',
+             "CONTROLLERD_GIT_SAFE_DIRECTORIES[1] must be an absolute path"),
+            ("CONTROLLERD_GIT_SAFE_DIRECTORIES", '["*"]', "CONTROLLERD_GIT_SAFE_DIRECTORIES[0] would trust every"),
+        ):
+            with self.subTest(name=name, value=value):
+                res = self.box.run("status", "--no-fetch", **{name: value})
+                self.assertOk(res, 2)
+                self.assertIn(f"controllerd: configuration error: {message}", res.stderr)
+                self.assertNotIn("secretish", res.stderr)
+
+    def test_ownership_is_reported_and_the_exact_path_trusts_it(self):
+        foreign = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}
+        res = self.box.run("status", "--json", "--no-fetch", **foreign)
+        self.assertOk(res)
+        skipped = json.loads(res.stdout)["skipped"]
+        self.assertTrue(skipped and all("owned by another user" in s["reason"] for s in skipped), skipped)
+        self.assertTrue(all("CONTROLLERD_GIT_SAFE_DIRECTORIES" in s["reason"] for s in skipped))
+        res = self.box.run("status", "--json", "--no-fetch",
+                           CONTROLLERD_GIT_SAFE_DIRECTORIES=json.dumps([os.path.realpath(self.co)]), **foreign)
+        self.assertOk(res)
+        snap = json.loads(res.stdout)
+        self.assertEqual((snap["skipped"], [r["name"] for r in snap["repos"]]), ([], [str(self.co)]))
 
 
 if __name__ == "__main__":

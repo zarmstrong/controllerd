@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-from . import __version__, binding, engine, images, procs, notify, storage, summary
+from . import __version__, binding, engine, images, procs, notify, redact, storage, summary
 from .checkoutlock import CheckoutBusy
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
@@ -33,7 +33,8 @@ def c(text: str, code: str) -> str:
 
 
 def log(line: str) -> None:
-    print(line, flush=True)
+    # Stage 4a: git's output and errors without URL credentials or secrets.
+    print(redact.clean(line), flush=True)
 
 
 def ask(question: str) -> bool:
@@ -44,6 +45,8 @@ def ask(question: str) -> bool:
 
 
 def print_status(snap: dict) -> None:
+    # Stage 4a: shown cleaned (an older version saved errors verbatim).
+    snap = redact.clean_tree(snap)
     repos = snap["repos"]
     width = max([len(r["name"]) for r in repos] + [4])
     for r in repos:
@@ -70,6 +73,7 @@ IMAGE_COLORS = {
 
 
 def print_images(snap: dict) -> None:
+    snap = redact.clean_tree(snap)
     rows = snap.get("images") or []
     if snap.get("images_error"):
         print()
@@ -101,6 +105,7 @@ def print_images(snap: dict) -> None:
 
 def print_changelog(row: dict, ai: Optional[dict] = None) -> None:
     """ai: which changelog (summary.CHANGELOG, .TAG_CHANGELOG) -> its cached AI summary."""
+    row, ai = redact.clean_tree(row), redact.clean_tree(ai)
     for which, title, cl in ((summary.CHANGELOG, "Changelog", row.get("changelog")),
                              (summary.TAG_CHANGELOG, f"Up to {(row.get('newer_tags') or ['?'])[0]}", row.get("tag_changelog"))):
         if not cl:
@@ -141,13 +146,13 @@ def cmd_status(settings: Settings, store: Store, args) -> int:
             verdict = ops.target_gate(action=False)
             if not verdict.matched:
                 blocked = CheckBlocked(verdict)
-                print(json.dumps({"target": verdict.to_dict(), "error": blocked.reason}, indent=2))
+                print(json.dumps(redact.clean_tree({"target": verdict.to_dict(), "error": blocked.reason}), indent=2))
                 raise blocked
             snap = engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
         else:
             snap = ops.check(fetch=not args.no_fetch)
     if args.json:
-        print(json.dumps(snap, indent=2))
+        print(json.dumps(redact.clean_tree(snap), indent=2))
     else:
         print()
         print_status(snap)
@@ -194,7 +199,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                 except (ActionError, GitError, CheckoutBusy) as exc:
                     # (CheckoutBusy, stage 3d: another process acts on this
                     # checkout; skipped as update all does, the rest go on.)
-                    print(c(f"   skipped: {exc}", "31"))
+                    print(c(f"   skipped: {redact.clean(str(exc))}", "31"))
                     failures += 1
                     done.append((st.name, "skipped"))
                 if ops.binding_refused:
@@ -241,7 +246,7 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         if not ops.switch(ops.find(s.path)):
                             failures += 1
                     except (ActionError, GitError, CheckoutBusy) as exc:
-                        print(c(f"  {s.name}: {exc}", "31"))
+                        print(c(f"  {s.name}: {redact.clean(str(exc))}", "31"))
                         failures += 1
             if ops.run_deferred_self_update() is False:
                 failures += 1
@@ -1513,7 +1518,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75
     except (ActionError, GitError, DockerError, binding.BindingError) as exc:
-        print(f"controllerd: {exc}", file=sys.stderr)
+        print(f"controllerd: {redact.clean(str(exc))}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print(file=sys.stderr)
