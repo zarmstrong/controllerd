@@ -34,7 +34,9 @@ the same command the repos' `build.sh` scripts use.
   that checkout (`.git/controllerd.lock`), so another controllerd instance
   can't act on it at the same time.
 - Rebuilds and pulls keep the replicas that run, and refuse while another
-  container shares the namespaces or volumes of one they may recreate
+  container shares the namespaces or volumes of one they may recreate, as
+  far as Docker's records show it: a name swapped between containers can
+  hide one
   ([Replicas, joined containers and the checkout lock](#replicas-joined-containers-and-the-checkout-lock)).
 - The console never rebuilds its own container in place: it starts a
   short-lived helper container from its own image that does it, so the build
@@ -84,10 +86,15 @@ at least that many replicas again; otherwise the build or pull fails, naming
 them and the `docker compose logs` to read. One exception: a one-shot that
 a service the same `up` acts on waits for with
 `depends_on: {<it>: {condition: service_completed_successfully}}` (a migration) is meant to
-exit, so its replicas that exited with code 0 since the `up` started count
-as kept. One that exited non-zero or is missing is still short. Which
-services those are comes from the compose config the last check read. A
-failed read counts everything short. So a changed `deploy.replicas`
+exit, so its replicas that exited with code 0 during the `up` count
+as kept. "During the `up`" is told from the daemon's own records, never
+from controllerd's clock (the daemon may run on another host whose clock
+is off): the container didn't exist at the last check (Compose created
+it), or its start or finish time (`State.StartedAt`, `State.FinishedAt`)
+changed since that check read it. One that exited non-zero, had already
+exited before the `up` (same times as at the last check), or is missing
+is still short. Which services those are comes from the compose config
+the last check read. A failed read counts everything short. So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
 scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
 
@@ -96,8 +103,8 @@ another container's network, IPC or PID namespace
 (`network_mode: service:x`, `container:<name or ID>`, `docker run --network container:...`,
 likewise `ipc`/`pid`) or took its volumes (`volumes_from`) stays on the old
 container when Compose recreates that one, and loses it. Every `up`
-controllerd runs refuses when such a container is running, restarting or
-paused anywhere on the daemon and joined any container of a service `up`
+controllerd runs refuses when it finds such a container running, restarting or
+paused anywhere on the daemon, joined to any container of a service `up`
 acts on, whatever that container's state (`up` also starts a stopped one
 as a new container, and removes the ones above the scale): in another Compose project, with no project
 (a plain `docker run`), or a `docker compose run` container of any project,
@@ -124,13 +131,28 @@ or removed and another one took its name) refuses as "can't verify", and
 so does one whose `Created` or `StartedAt` time can't be read, unless it
 names a container `up` acts on (then it refuses as a joiner anyway).
 
+**A known limit: a swapped name.** Docker keeps no record of renames, so
+one case looks exactly like a correct join and isn't caught. Say a sidecar
+C joined `container:vpn` (container A). Then A is renamed, and an *older*
+container B is renamed to `vpn`. C's reference now names B, which existed
+before C started, so it counts as current, and C isn't refused; recreating
+A then leaves C on the old A's namespace. Nothing `docker inspect` reports
+tells the two apart. A reference by full container ID can't be swapped
+(Docker never reuses an ID, and looks a full ID up before any name). A
+reference by name or by ID prefix can: a container renamed to that name
+(or to that prefix: a name wins over a prefix) is what it names from then
+on, and when that container is older than the joiner, the check takes it
+for the one joined. If you rename containers that others joined, stop or
+recreate those joiners yourself before an update; joins that must always
+be caught can name the container by its full ID.
+
 A join is also followed through the container it names, in any state: if C
 joined B's network namespace while B was in A's, C stays in A's even after
 B has stopped, and `volumes_from` copies B's volumes, including those B
 took from A. So a running C refuses when the chain (C -> B -> A, the same
 kind of join at every step) reaches a container `up` acts on; the refusal
 names the chain. Each step is resolved and checked for staleness the same
-way. A step that can't be verified (a reference that names nothing, a
+way, with the same limit (a swapped name at any step isn't caught). A step that can't be verified (a reference that names nothing, a
 stale one, B started again after C joined it, or a chain longer than 16
 steps) refuses as "can't verify". A loop of joins ends the chain. The
 replicas of the services `up` acts on are still exempt as joiners,
@@ -152,7 +174,7 @@ replicas and the joins. A refusal there starts no
 Compose process and puts back the build records a build had marked.
 Compose reads the compose files and the containers itself a moment after
 that last read; a change or a container that joins one in that moment
-isn't caught. A read
+isn't caught, and neither is a swapped name (the known limit above). A read
 that fails refuses too ("can't verify which containers join ..."). The
 refusal names each such container, whose it is, what it joins, and says to
 update them together by hand: stop or remove the joined containers, run the

@@ -212,7 +212,20 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     at each start; its Created for volumes, copied at create), which can't
     be the one it joined (the original was renamed or removed and another
     took the name); and one whose times can't be read, unless it resolves
-    to a target (refused as a joiner anyway). A join is followed through
+    to a target (refused as a joiner anyway).
+
+    A known limit (review round 4 of 3d; docs/how-it-works.md, "A known
+    limit: a swapped name"): Docker keeps no rename history, so a NAME
+    SWAP passes. C joined `container:vpn` (A); A is renamed and an OLDER
+    container B is renamed to `vpn`: C's ref resolves to B, created before
+    C took the join, so it counts as current, nothing refuses, and
+    recreating A leaves C on the old A's namespace. Nothing in `docker
+    inspect` tells it apart from a real join of B. A ref by full ID can't
+    be swapped (IDs aren't reused, and a full ID is looked up before any
+    name); a ref by name or ID prefix can (a name wins over a prefix),
+    whenever the container that took it is older than the joiner. So this
+    refuses the joiners it can see, not every container joined to a
+    target. A join is followed through
     the container it resolves to, in any state, while that one joins the
     same way in turn (C -> B -> A: C took B's namespace, which was A's,
     and keeps it after B exits; VolumesFrom copies B's mounts, those from
@@ -295,7 +308,8 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         registerMountPoints). Each hop is resolved as the daemon resolves
         it now (resolve) and must be current: the container it resolves
         to was created no later than the hop's holder took it (joined_at;
-        Docker keeps the ref as given and never tracks renames). Returns
+        Docker keeps the ref as given and never tracks renames; a swapped
+        name to an older container passes: the known limit above). Returns
         the findings: ("joins", text) when the chain reaches a target,
         ("unverified", text) when a hop can't be told apart from one."""
         out: List[Tuple[str, str]] = []
@@ -620,6 +634,32 @@ def completion_deps(acted, config: dict) -> frozenset:
     return frozenset(out)
 
 
+def _run_times(item: dict) -> Tuple[str, str]:
+    """A container's State.StartedAt and State.FinishedAt as the daemon
+    gave them (strings, compared as they are: never parsed, never set
+    against controllerd's clock)."""
+    status = item.get("State")
+    status = status if isinstance(status, dict) else {}
+    return str(status.get("StartedAt") or ""), str(status.get("FinishedAt") or "")
+
+
+def one_shot_times(items: Sequence[dict], project: str, services) -> Dict[str, Tuple[str, str]]:
+    """Of `docker inspect` items (the `up`'s last check: every container),
+    the containers of project's services (completion_deps; _is_replica,
+    any state): ID -> _run_times. After the `up`, a container that exited
+    0 counts as completed during it when it isn't here, or its times
+    differ (Docker.one_shot_replicas; review round 4 of 3d)."""
+    wanted = set(services)
+    out: Dict[str, Tuple[str, str]] = {}
+    if not wanted:
+        return out
+    for item in items:
+        cid, _name, _state, labels, _host = _live(item)
+        if labels.get(composeenv.SERVICE_LABEL) in wanted and _is_replica(labels, project):
+            out[cid] = _run_times(item)
+    return out
+
+
 def _subcommand(cmd: Sequence[str]) -> Tuple[str, List[str]]:
     """A compose command's subcommand and its options (before "--")."""
     args = list(cmd)  # the subcommand and its options: `docker compose -p .. -f ..` left out
@@ -686,10 +726,13 @@ class Docker:
         self.last_scales: Optional[Dict[str, int]] = None
         # Of the services the last `up` acted on, those another one waits
         # on with `condition: service_completed_successfully` (from the
-        # config its last check read; completion_deps), and the time its
-        # process was started: one_shot_replicas (review round 2 of 3d).
+        # config its last check read; completion_deps), and their
+        # containers as that check read them (one_shot_times: ID ->
+        # (State.StartedAt, State.FinishedAt) as the daemon gave them; None
+        # when no up got that far): one_shot_replicas (review rounds 2 and
+        # 4 of 3d).
         self.last_one_shots: frozenset = frozenset()
-        self.last_started_at: Optional[float] = None
+        self.last_one_shot_times: Optional[Dict[str, Tuple[str, str]]] = None
         self._up_project = ""
 
     # Ops._compose_action hands its last re-check to before_start (a Docker
@@ -806,7 +849,9 @@ class Docker:
         file changed since the check"); then the replicas and the joiners
         (_recreation_from). Records what Ops checks after the `up`
         (last_one_shots: the services an acted one waits on to complete,
-        from this config). Anything it can't read refuses (can't verify);
+        from this config; last_one_shot_times: their containers' IDs and
+        start/finish times from this read, one_shot_times; review round 4
+        of 3d). Anything it can't read refuses (can't verify);
         a refusal leaves nothing counted as verified."""
         try:
             with _Unverifiable():
@@ -821,7 +866,10 @@ class Docker:
                         f"the Compose file changed since the check: {', '.join(unchecked)} "
                         + ("wasn't" if len(unchecked) == 1 else "weren't") + " checked; nothing was started")
                 scales = self._recreation_from(sub, services, floor, data, items)
-                self.last_one_shots = completion_deps(up_closure(sub, services, data["services"]), data["services"])
+                one_shots = completion_deps(up_closure(sub, services, data["services"]), data["services"])
+                times = one_shot_times(items, data["name"], one_shots)
+                self.last_one_shots = one_shots
+                self.last_one_shot_times = times
                 self._up_project = data["name"]
                 return scales
         except BaseException:
@@ -946,25 +994,32 @@ class Docker:
         """After the last `up` (_stream) exited 0: for each of services
         (of last_one_shots), how many of its replicas (_is_replica, in the
         project that `up`'s last check read) run, plus how many exited
-        with code 0 at or after the time the `up` process was started
-        (last_started_at; State.ExitCode and State.FinishedAt): what
-        Compose waited for. One in restart backoff after such an exit
-        counts too (a restart policy restarts a one-shot that completed).
-        One that exited non-zero, or before the `up`, doesn't. From one
-        `docker ps -a` + `docker inspect` of the project's containers;
-        DockerError (TargetRefused) when that read fails or gives an
-        item it can't read."""
+        with code 0 (State.ExitCode) during the `up`: what Compose waited
+        for. One in restart backoff after such an exit counts too (a
+        restart policy restarts a one-shot that completed). One that
+        exited non-zero doesn't, nor one that had exited before the `up`.
+
+        "During the `up`" compares the daemon's own values, never a time
+        with controllerd's clock (the daemon may be another host's, its
+        clock behind or ahead; review round 4 of 3d): against the `up`'s
+        last check (last_one_shot_times, one_shot_times), a container that
+        wasn't there then (Compose created it), or whose State.StartedAt or
+        State.FinishedAt changed since (it ran, or finished, during the
+        `up`). One that already had exited, with the same times, doesn't
+        count. From one `docker ps -a` + `docker inspect` of the project's
+        containers; DockerError (TargetRefused) when that read fails or
+        gives an item it can't read."""
         wanted = set(services)
         out = {s: 0 for s in sorted(wanted)}
-        since = self.last_started_at
-        if not wanted or since is None or not self._up_project:
+        before = self.last_one_shot_times
+        if not wanted or before is None or not self._up_project:
             return out
         project = self._up_project
         items = self._inspect_listed(["--filter", f"label={composeenv.PROJECT_LABEL}={project}"],
                                      "can't read what runs after `docker compose up`")
         for item in items:
             try:
-                _cid, _name, state, labels, _host = _live(item)
+                cid, _name, state, labels, _host = _live(item)
             except ValueError as exc:
                 raise DockerError(f"can't read what runs after `docker compose up`: {exc}") from None
             service = labels.get(composeenv.SERVICE_LABEL)
@@ -974,8 +1029,8 @@ class Docker:
                 out[service] += 1
             elif state in ("exited", "restarting"):
                 status = item.get("State") or {}
-                finished = parse_docker_time(str(status.get("FinishedAt") or ""))
-                if status.get("ExitCode") == 0 and finished is not None and finished >= since:
+                ran = cid not in before or before[cid] != _run_times(item)
+                if status.get("ExitCode") == 0 and ran:
                     out[service] += 1
         return out
 
@@ -1349,7 +1404,7 @@ class Docker:
         An `up` (stage 3d) gets `--scale` for the replicas counted by the
         guard's late read (floor: at least these), and last_scales says
         which (the caller checks them after it; last_one_shots and
-        last_started_at, which of them may have exited 0 since). That
+        last_one_shot_times, which of them may have exited 0 during it). That
         read (the compose config, then every container), and its
         joiner refusal, is the very last step before procs.stream's Popen:
         after the log line, env() and before_start (review round 1 of 3d),
@@ -1365,7 +1420,7 @@ class Docker:
         self.command_started = False
         self.last_scales = None
         self.last_one_shots = frozenset()
-        self.last_started_at = None
+        self.last_one_shot_times = None
         late = self._guard(services, what, cmd, floor)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd if late is None else _with_scale_placeholder(cmd)))
         env = self.env()
@@ -1384,13 +1439,10 @@ class Docker:
             # moment after the spawn; a replica added or a container
             # joining one in that moment isn't seen (README, "Replicas,
             # joined containers and the checkout lock").
+            # (It records last_one_shot_times too: one_shot_replicas.)
             scales = late()
             cmd = with_scales(cmd, scales)
             self.last_scales = dict(scales)
-            # (A one-shot's exit counts after the `up` only from here on:
-            # one_shot_replicas. The daemon stamps FinishedAt with the same
-            # host clock when it runs on this host.)
-            self.last_started_at = time.time()
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=env, on_start=started)
 
     def own_image(self) -> Optional[str]:

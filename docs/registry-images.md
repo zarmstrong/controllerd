@@ -76,8 +76,8 @@ read-only token with no scopes is enough).
 **Pull & restart** runs `docker compose pull -- <services>` and
 `docker compose up -d --no-deps --scale <service>=<replicas> -- <services>`
 for every running service that uses the image (dependencies are left alone;
-the replicas that run are kept, and a container that joined one of them
-refuses the pull:
+the replicas that run are kept, and a container found joined to one of
+them refuses the pull (a name swapped between containers can hide one):
 [Replicas, joined containers and the checkout lock](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
 The console never pulls its own
 image. Discord announces each new image once per digest; newer version tags

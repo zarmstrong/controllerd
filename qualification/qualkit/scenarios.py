@@ -1396,6 +1396,33 @@ BUILD_QAPP_NOW = ("controllerd", "build", "qapp", "--services", "qapp")
 BUSY_EXIT = 75
 
 
+# How the line controllerd logs once an `up` has ended starts: the replicas
+# it passed as --scale (controllerd.ops.KEPT_REPLICAS, written by
+# ops.kept_replicas_line; tests keep them equal). The `up`'s own command
+# line shows a placeholder there, counted right before the start.
+KEPT_REPLICAS = "Kept the replicas: "
+KEPT_PASSED = " (passed as --scale)"
+
+
+def kept_replicas(output: str) -> Optional[Dict[str, int]]:
+    """The replicas the last `up` in a command's output was told to keep
+    (service -> count), from its "Kept the replicas" line: {} when it
+    passed none, None when there is no such line (or it can't be read)."""
+    lines = [line.strip() for line in (output or "").splitlines() if line.strip().startswith(KEPT_REPLICAS)]
+    if not lines:
+        return None
+    text = lines[-1][len(KEPT_REPLICAS):]
+    if not text.endswith(KEPT_PASSED):
+        return {} if text.startswith("none was running") else None
+    out: Dict[str, int] = {}
+    for part in text[:-len(KEPT_PASSED)].split(", "):
+        service, _, count = part.rpartition(" ")
+        if not service or not count.isdigit():
+            return None
+        out[service] = int(count)
+    return out
+
+
 def joiner_name(target: str, run_id: str) -> str:
     """The name of the container that joins target's network namespace."""
     return f"{JOINER}{target}-{run_id}"
@@ -1523,8 +1550,12 @@ def _recreation_replicas(ctx: Context) -> str:
     tfd_after = _expect_replicas(ctx, "qtfd", 2, "after the pull")
     how = "recreated on the pulled image" if set(tfd_after).isdisjoint(tfd_before) else (
         "already on the pulled image, left running" if tfd_after == tfd_before else "partly recreated")
-    if "--scale qtfd=2" not in res.out:
-        raise ScenarioFailed(f"the pull's `up` didn't pass --scale qtfd=2: {res.tail(ctx.redact, 4)}")
+    # (The replica count above is the evidence; this is what the pull says it
+    # passed: logged once its `up` ended, the command line has a placeholder.)
+    told = kept_replicas(res.out)
+    if not told or told.get("qtfd") != 2:
+        raise ScenarioFailed(f"the pull's `up` didn't pass --scale qtfd=2 (it logged {told!r} as kept): "
+                             f"{res.tail(ctx.redact, 4)}")
     return (f"qapp scaled to 2: the update built {new[:12]} and recreated both (2 running, --scale kept); "
             f"{lock.name} created 0600; qtfd scaled to 2 kept both through a pull ({how})")
 

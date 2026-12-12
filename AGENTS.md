@@ -80,9 +80,12 @@ settings are documented in `docs/` (see "Documentation" below).
   every container, followed through containers in any state (same join
   kind, `MAX_JOIN_HOPS`); an unresolved or stale one (resolves to a
   container created after the joiner took it) refuses as can't verify;
-  one-shots of
-  `service_completed_successfully` that exited 0 since the `up` count as
-  kept: `Docker.one_shot_replicas`)
+  a name swapped to an OLDER container passes (no rename history: the
+  documented limit, pinned by a test); one-shots of
+  `service_completed_successfully` that exited 0 during the `up` count as
+  kept, told by the daemon's own times against the late read (new
+  container, or StartedAt/FinishedAt changed; never controllerd's clock):
+  `Docker.one_shot_replicas`)
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

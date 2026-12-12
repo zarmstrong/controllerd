@@ -856,19 +856,37 @@ def test_a_one_shot_that_completes_lets_the_hand_off_run(code, pristine_settings
         assert any("migrate (0 of 1)" in line for line in lines), lines
 
 
-def _exits_during_up(monkeypatch, daemon, docker, name, code, finished="now"):
+def _stamp(when):
+    """A Docker timestamp (nanoseconds, UTC) for time.time()-style when."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(when)) + f".{int(when % 1 * 1e9):09d}Z"
+
+
+DAY = 86400.0
+
+
+def _exits_during_up(monkeypatch, daemon, docker, name, code, how="now"):
     """The fake daemon's compose `up`: name's container exits with code
-    (FinishedAt now, or long before the up) once the process started."""
+    once the process started. how: what the daemon's times say, by its own
+    clock: "now" (FinishedAt by this host's clock; StartedAt as before: it
+    was running), "behind"/"ahead" (FinishedAt a day before/after this
+    host's clock: a daemon on another host whose clock is off), "rerun"
+    (started and finished again, a day behind), "new" (Compose replaced it
+    with a new container, which ran a day behind)."""
     stream = daemon.stream
 
     def run(cmd, log, **kw):
         result = stream(cmd, log, **kw)
         if "up" in cmd:
-            when = time.time() if finished == "now" else time.time() - 3600
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(when)) + f".{int(when % 1 * 1e9):09d}Z"
+            when = time.time() + {"behind": -DAY, "ahead": DAY, "rerun": -DAY, "new": -DAY}.get(how, 0.0)
             for c in daemon.containers:
                 if c["Name"] == f"/{name}":
-                    c["State"] = {"Status": "exited", "Running": False, "ExitCode": code, "FinishedAt": stamp}
+                    started = c["State"].get("StartedAt", "")
+                    if how in ("rerun", "new"):
+                        started = _stamp(when - 5)
+                    c["State"] = {"Status": "exited", "Running": False, "ExitCode": code, "StartedAt": started,
+                                  "FinishedAt": _stamp(when)}
+                    if how == "new":
+                        c["Id"] = name + "-recreated-id"
             for svc, names in list(docker.running_map.items()):
                 if name in ([names] if isinstance(names, str) else names):
                     docker.running_map.pop(svc)
@@ -877,13 +895,20 @@ def _exits_during_up(monkeypatch, daemon, docker, name, code, finished="now"):
     monkeypatch.setattr(dockerctl.procs, "stream", run)
 
 
-@pytest.mark.parametrize("code,finished,ok", [(0, "now", True), (1, "now", False), (0, "before", False)])
-def test_through_the_real_docker_a_one_shot_counts_by_its_exit_code_and_time(code, finished, ok, settings, checkout,
-                                                                            monkeypatch):
+@pytest.mark.parametrize("code,how,ok", [(0, "now", True), (1, "now", False), (0, "behind", True), (0, "ahead", True),
+                                         (0, "rerun", True), (0, "new", True), (1, "behind", False),
+                                         (1, "new", False)])
+def test_through_the_real_docker_a_one_shot_counts_by_its_exit_code_and_the_daemons_times(code, how, ok, settings,
+                                                                                         checkout, monkeypatch):
+    """Review round 4 of 3d: a completion during the `up` is told by the
+    daemon's own times (a new container, or StartedAt/FinishedAt changed
+    since the last check read them), never against controllerd's clock: a
+    daemon whose clock is a day behind (the old rule's "exited before the
+    up") or ahead counts the same."""
     running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "migrate": ["stack-migrate-1"]}
     docker, daemon = _live(settings, checkout, monkeypatch, running, dep="migrate",
                            condition="service_completed_successfully")
-    _exits_during_up(monkeypatch, daemon, docker, "stack-migrate-1", code, finished)
+    _exits_during_up(monkeypatch, daemon, docker, "stack-migrate-1", code, how)
     ops, lines = _ops(settings, docker)
     assert ops.build(ops.find("checkout"), ["app"]) is ok, lines
     assert ops.kept_replicas == {"app": 1, "migrate": 1} and docker.last_one_shots == {"migrate"}
@@ -931,11 +956,74 @@ def test_a_pulls_no_deps_up_leaves_the_dependant_out_so_no_one_shot(tmp_path, mo
     d = Docker(compose, ComposeTarget("inherit"))
     d.verify_target(["migrate"])
     assert d.up_no_deps(["migrate"], lambda _l: None, scales={"migrate": 1}) == 0
-    assert d.last_one_shots == frozenset() and d.last_started_at is not None
+    assert d.last_one_shots == frozenset() and d.last_one_shot_times == {}  # (the last check ran: nothing to record)
     d.verify_target(["app", "migrate"])
     assert d.up_no_deps(["app", "migrate"], lambda _l: None) == 0
     assert d.last_one_shots == {"migrate"}  # both named: Compose waits for it
+    assert d.last_one_shot_times == {"stack-migrate-1-id": (STARTED, "")}
     assert dockerctl.completion_deps({"app"}, {"app": {"depends_on": ["migrate"]}}) == frozenset()
+
+
+def _completed_before(tmp_path, monkeypatch, finished):
+    """app waits on migrate (service_completed_successfully), whose one
+    container had exited 0 before the `up` (StartedAt STARTED, FinishedAt
+    finished, by the daemon's clock), and app_c runs."""
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    cfg = {"app": {"image": "x/app:1", "depends_on": {"migrate": {"condition": "service_completed_successfully"}}},
+           "migrate": {"image": "x/migrate:1"}}
+    migrate = container("stack-migrate-1", "migrate", working_dir=compose, config_files="x")
+    migrate["State"] = {"Status": "exited", "Running": False, "ExitCode": 0, "StartedAt": STARTED,
+                        "FinishedAt": finished}
+    daemon = GitDaemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files="x"), migrate],
+                       services=cfg).install(monkeypatch)
+    d = Docker(compose, ComposeTarget("inherit"))
+    d.verify_target(["app"])
+    return d, daemon, migrate
+
+
+@pytest.mark.parametrize("offset", [-DAY, DAY], ids=["daemon-behind", "daemon-ahead"])
+def test_a_one_shot_that_had_exited_0_before_the_up_with_its_times_unchanged_is_short(offset, tmp_path,
+                                                                                     monkeypatch):
+    """Review round 4 of 3d: an exit 0 the `up`'s last check already saw,
+    StartedAt and FinishedAt unchanged after it, isn't a completion during
+    the `up`, whatever the daemon's clock says (a day behind or ahead of
+    this host's); the same container with a FinishedAt changed by the
+    `up`, or a new one, is."""
+    finished = _stamp(time.time() + offset)
+    d, daemon, migrate = _completed_before(tmp_path, monkeypatch, finished)
+    assert d.up_build(["app"], lambda _l: None) == 0  # (the fake daemon's up changes nothing)
+    assert d.last_one_shots == {"migrate"}
+    assert d.last_one_shot_times == {"stack-migrate-1-id": (STARTED, finished)}
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 0}
+    # The same container, run again by the `up` (its FinishedAt changed;
+    # by the daemon's clock, still behind or ahead): completed during it.
+    migrate["State"] = {**migrate["State"], "FinishedAt": _stamp(dockerctl.parse_docker_time(finished) + 1.0)}
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 1}
+    migrate["State"] = {**migrate["State"], "FinishedAt": finished, "StartedAt": finished}
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 1}
+    # ... unless it exited non-zero.
+    migrate["State"] = {**migrate["State"], "ExitCode": 3}
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 0}
+    # A container the last check didn't see (Compose created it), exit 0,
+    # its times whatever they are: completed during the `up`.
+    migrate["State"] = {"Status": "exited", "Running": False, "ExitCode": 0, "StartedAt": STARTED,
+                        "FinishedAt": finished}
+    migrate["Id"] = "stack-migrate-1-new-id"
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 1}
+
+
+def test_without_the_last_checks_record_no_one_shot_counts(tmp_path, monkeypatch):
+    """An `up` that never got as far as its last check (refused, say)
+    records nothing, and nothing counts as completed."""
+    d, daemon, _migrate = _completed_before(tmp_path, monkeypatch, _stamp(time.time()))
+    d.before_start = lambda: (_ for _ in ()).throw(TargetRefused("refused late"))
+    with pytest.raises(TargetRefused, match="refused late"):
+        d.up_build(["app"], lambda _l: None)
+    assert d.last_one_shot_times is None
+    d._up_project = "stack"  # (even with a project from an earlier up)
+    assert d.one_shot_replicas(["migrate"]) == {"migrate": 0}
 
 
 # -- 3. Compose's volume prompt: stdin /dev/null, never -y/--yes ------------------------------------------
@@ -1534,6 +1622,46 @@ def test_a_ref_to_a_container_created_after_the_joiner_took_it_is_stale():
         dockerctl.recreation_check([_item("stack-app-1", "app", created=_t(5)),
                                     _item("sidecar", host={"NetworkMode": "container:stack-app-1"}, started=_t(3))],
                                    "stack", ["app"], {})
+
+
+def test_a_name_swapped_to_an_older_container_is_not_detected_the_documented_limit():
+    """Review round 4 of 3d pins a KNOWN LIMIT, documented in
+    docs/how-it-works.md ("A known limit: a swapped name") and the
+    recreation_check docstring: Docker keeps no rename history, so this
+    snapshot is ACCEPTED. Sidecar C joined `container:vpn` when that was A
+    (a replica of the service `up` acts on); A was renamed, and an older
+    container B renamed to `vpn`. C's ref resolves to B, created before C
+    started: current by the staleness rule, and B isn't a target. Making
+    this refuse (or changing the docs) is a deliberate change: update both
+    the docs and this test together."""
+    # A: the container C really joined, renamed since (now stack-app-1).
+    a = _item("stack-app-1", "app", created=_t(2), started=_t(2))
+    b = _item("vpn", created=_t(0), started=_t(0))  # older than C, renamed to "vpn" after C joined A
+    for ref in ("vpn", "/vpn"):
+        for key in ("NetworkMode", "IpcMode", "PidMode"):
+            c = _item("sidecar", host={key: f"container:{ref}"}, created=_t(3), started=_t(3))
+            assert dockerctl.recreation_check([a, b, c], "stack", ["app"], {}) == {"app": 1}
+        c = _item("sidecar", host={"VolumesFrom": [f"{ref}:ro"]}, created=_t(3), started=_t(3))
+        assert dockerctl.recreation_check([a, b, c], "stack", ["app"], {}) == {"app": 1}
+    # An ID-prefix ref is swapped the same way: B renamed to the prefix C
+    # used for A (a current name wins over an ID prefix).
+    prefix = a["Id"][:12]
+    b_prefix = _item(prefix, created=_t(0), started=_t(0))
+    c = _item("sidecar", host={"NetworkMode": f"container:{prefix}"}, created=_t(3), started=_t(3))
+    assert dockerctl.recreation_check([a, b_prefix, c], "stack", ["app"], {}) == {"app": 1}
+    # A full-ID ref can't be swapped: it is looked up before any name, and
+    # still finds A (a target): refused.
+    c = _item("sidecar", host={"NetworkMode": f"container:{a['Id']}"}, created=_t(3), started=_t(3))
+    b_full = _item(a["Id"], created=_t(0), started=_t(0))  # even with a container named as A's full ID
+    b_full["Id"] = "b" * 64
+    with pytest.raises(TargetRefused, match=r"sidecar \(no Compose project\) joins the network namespace of "
+                                            r"stack-app-1 \(service app\)"):
+        dockerctl.recreation_check([a, b_full, c], "stack", ["app"], {})
+    # (Without the swap, B younger than C: the staleness rule refuses as before.)
+    young = _item("vpn", created=_t(5), started=_t(5))
+    with pytest.raises(TargetRefused, match="was created after sidecar started"):
+        dockerctl.recreation_check([a, young, _item("sidecar", host={"NetworkMode": "container:vpn"},
+                                                    created=_t(3), started=_t(3))], "stack", ["app"], {})
 
 
 @pytest.mark.parametrize("bad", ["", "yesterday", "0001-01-01T00:00:00Z", None, 17])

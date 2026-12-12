@@ -135,6 +135,9 @@ The job log says why and whether anything was done before the refusal
   original was renamed or replaced): stop or remove the joined
   containers, run the update, then start them again
   ([Containers that joined a recreated one](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
+  A name swapped between containers (the one joined renamed, an older one
+  renamed to its old name) isn't detected: Docker keeps no rename history.
+  After such renames, stop the joiners yourself before an update.
 - **The console's self-update is refused because the console's and the
   helper's environments differ**: a variable set in the console's
   `environment:` or `.env` overrides one the image sets. The message names it;

@@ -43,6 +43,19 @@ INCOMPLETE = engine.INCOMPLETE
 UP_BUILD = ("up", "-d", "--build")
 UP_NO_DEPS = ("up", "-d", "--no-deps")
 
+# How the line Ops logs once an `up` has ended (_log_scales) starts: the
+# replicas it was told to keep. The qualification scenario reads it back
+# (qualification/qualkit/scenarios.py KEPT_REPLICAS; tests keep them equal).
+KEPT_REPLICAS = "Kept the replicas: "
+
+
+def kept_replicas_line(told: Dict[str, int]) -> str:
+    """The line logged for the replicas an `up` was told to keep (service ->
+    count, passed as `--scale`; empty: none ran, nothing passed)."""
+    if told:
+        return KEPT_REPLICAS + ", ".join(f"{s} {n}" for s, n in sorted(told.items())) + " (passed as --scale)"
+    return KEPT_REPLICAS + "none was running, so no --scale was passed"
+
 
 def _replicas(found) -> List[str]:
     """A running()/active() entry as a list of containers (a test's fake may
@@ -730,11 +743,7 @@ class Ops:
         if told is None:
             return None
         told = dict(told)
-        if told:
-            self.log("Kept the replicas: " + ", ".join(f"{s} {n}" for s, n in sorted(told.items()))
-                     + " (passed as --scale)")
-        else:
-            self.log("Kept the replicas: none was running, so no --scale was passed")
+        self.log(kept_replicas_line(told))
         return told
 
     def short_of_replicas(self, must_run: Sequence[str] = ()) -> List[str]:
@@ -749,8 +758,11 @@ class Ops:
         check read) is meant to exit: Compose starts the dependant once it
         exited 0. Such a service found short is counted again from one
         read of its replicas (Docker.one_shot_replicas): those running
-        plus those that exited 0 since the `up` started (review round 2 of
-        3d). One that exited non-zero, or is missing, is still short."""
+        plus those that exited 0 during the `up` (review round 2 of 3d):
+        created by it, or started or finished since its last check read
+        them, by the daemon's own times (round 4: never controllerd's
+        clock). One that exited non-zero, had already exited before, or
+        is missing, is still short."""
         kept = dict(self.kept_replicas)
         wanted = {s: max(kept.get(s) or 0, 1 if s in must_run else 0) for s in set(kept) | set(must_run)}
         wanted = {s: n for s, n in wanted.items() if n}

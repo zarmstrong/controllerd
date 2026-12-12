@@ -2583,6 +2583,38 @@ def test_running_replicas_lists_running_ids_and_refuses_unreadable_items():
             scenarios.running_replicas([items[0], bad])
 
 
+def test_the_scenario_reads_the_kept_replicas_line_ops_logs(settings):
+    """Review round 4 of 3d: the pull's `up` logs a placeholder where
+    --scale goes, and Ops logs what it passed once compose ended; the
+    scenario's matcher reads that line as Ops writes it (no copy of the
+    format: the real Ops._log_scales output)."""
+    import types
+
+    from controllerd import ops as ops_mod
+    from controllerd.store import Store
+
+    assert scenarios.KEPT_REPLICAS == ops_mod.KEPT_REPLICAS
+    lines = []
+    docker = types.SimpleNamespace(last_scales={"qtfd": 2, "qapp": 1}, cancel=None)
+    ops = ops_mod.Ops(settings, Store(settings.data_dir), lines.append, docker=docker)
+    assert ops._log_scales() == {"qtfd": 2, "qapp": 1}
+    from controllerd.dockerctl import SCALE_PLACEHOLDER
+
+    output = "\n".join([f"$ cd /opt/docker && docker compose up -d --no-deps {SCALE_PLACEHOLDER} -- qtfd", *lines,
+                        "Done."])
+    assert scenarios.kept_replicas(output) == {"qtfd": 2, "qapp": 1}
+    docker.last_scales = {}
+    lines.clear()
+    ops._log_scales()
+    assert scenarios.kept_replicas("\n".join(lines)) == {}
+    # No such line (or one it can't read): None, never "kept".
+    assert scenarios.kept_replicas("$ docker compose up -d --scale qtfd=2 -- qtfd") is None
+    assert scenarios.kept_replicas(ops_mod.KEPT_REPLICAS + "qtfd two (passed as --scale)") is None
+    # The last `up`'s line counts.
+    assert scenarios.kept_replicas(ops_mod.kept_replicas_line({"qtfd": 1}) + "\n"
+                                   + ops_mod.kept_replicas_line({"qtfd": 2})) == {"qtfd": 2}
+
+
 def test_joiner_names_are_per_target_and_run_and_carry_the_prefix():
     assert scenarios.joiner_name("qapp", "123-1-ab") == "qual-joiner-qapp-123-1-ab"
     assert scenarios.joiner_name("qapp", "r1") != scenarios.joiner_name("qtfd", "r1")
