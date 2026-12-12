@@ -8,7 +8,7 @@ import time
 import urllib.request
 from typing import Optional, List, Tuple
 
-from . import engine, images, summary
+from . import engine, images, redact, summary
 from .config import Settings
 from .procs import CancelToken, LogFn
 from .store import Store
@@ -207,7 +207,10 @@ def format_messages(items: List[dict], public_url: str, summaries: Optional[dict
             repos.clear()
 
     for repo in items:
-        line = _line(repo, (summaries or {}).get(repo["path"]), room)
+        # Stage 4a: the row's text without URL credentials or secrets (an
+        # older version saved fetch errors verbatim), cleaned before the
+        # line is measured.
+        line = _line(redact.clean_tree(repo), redact.clean_tree((summaries or {}).get(repo["path"])), room)
         if len(line) > room:
             line = line[: room - 3] + "..."
         if size + len(line) + 1 > room:

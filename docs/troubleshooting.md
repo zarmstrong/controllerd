@@ -78,14 +78,84 @@ found and how that differs from the approved one.
 
 - **It isn't listed at all.** Only *running* services are looked at. Check the
   **Not managed** line under the source repos: it names each skipped service
-  and why (its build context is outside `/opt`, isn't a git checkout, or the
-  checkout is outside `/opt`).
+  and why: its build context is outside `/opt`, doesn't exist, can't be read,
+  isn't a git checkout, the checkout is outside `/opt`, or git refuses the
+  checkout because another user owns it (below).
 - **Error: a fetch failed.** git's message says why. `Host key verification failed`: add the host to `/root/.ssh/known_hosts`
-  ([Getting started](getting-started.md#5-check-git-access)). `Permission denied (publickey)`: root's key can't read that repo. The image fetches
-  `https://github.com/` remotes over SSH too. A slow remote may need a longer
-  `CONTROLLERD_FETCH_TIMEOUT`.
+  ([Getting started](getting-started.md#5-check-git-access)). `Permission denied (publickey)`: root's key can't read that repo.
+  An `https://github.com/` remote is fetched over HTTPS unless
+  `CONTROLLERD_GITHUB_SSH_REWRITE=1` is in the console's environment
+  ([Git trust and transport](configuration.md#git-trust-and-transport)): a
+  private repo then fails with `could not read Username` (no prompts, no
+  credentials). A slow remote may need a longer `CONTROLLERD_FETCH_TIMEOUT`.
 - **`origin has no main or master branch`.** controllerd follows `main` or
   `master` only.
+
+## Git refuses a checkout owned by another user
+
+**`git refuses the checkout /opt/app: it is owned by another user ...`**
+(an action's or a check's error), or a skipped service whose checkout "is
+owned by another user". git won't work in a repository another user owns (its
+"dubious ownership" check), and controllerd no longer tells it to trust
+everything (earlier images set `safe.directory = *` in their git config).
+Either:
+
+- make the checkout (and its `.git`) owned by the user controllerd runs as
+  (root in the console container): `chown -R root:root /opt/app`; or
+- list its exact path in `CONTROLLERD_GIT_SAFE_DIRECTORIES`, e.g.
+  `CONTROLLERD_GIT_SAFE_DIRECTORIES='["/opt/app"]'`, in the console's `.env`
+  (and recreate it). `/opt/tools/*` trusts every checkout under
+  `/opt/tools`, with git 2.46 or later only.
+
+Trusting a checkout lets its owner's repository config run programs as
+controllerd's user: list only checkouts you trust. A `safe.directory` entry in
+your own git config doesn't count for controllerd
+([Git trust and transport](configuration.md#git-trust-and-transport)).
+
+**`CONTROLLERD_GIT_SAFE_DIRECTORIES[N] ends in /* ...`** (it needs git 2.46
+or later): the git controllerd runs (often the host's, for the CLI) is
+older. List the exact checkout paths instead.
+
+**`controllerd needs git 2.37 or later and this git is ...`**: every git
+command refuses with an older git (it would ignore
+`transfer.credentialsInUrl` and connect with a password from a remote URL),
+or one whose `git version` controllerd can't read (it gets 10 seconds).
+Usually the host's git, for the CLI: upgrade it.
+
+**`git's version is still being read ...`**: another git command started
+`git version` and it hasn't answered yet; nothing ran. Try again; if it
+repeats, `git version` itself hangs on this machine.
+
+## Another insteadOf rule takes precedence
+
+**`origin: another insteadOf rule takes precedence over CONTROLLERD_GITHUB_SSH_REWRITE ...`**
+in a fetch error. `CONTROLLERD_GITHUB_SSH_REWRITE=1` is on, the remote is an
+`https://github.com/` URL, and another `url.<base>.insteadOf` rule matches
+it first (a longer prefix, or one of the same length git reads earlier: the
+repo's own config, the global or system config, inherited process config), so
+git wouldn't fetch it over SSH. controllerd doesn't contact that remote. The
+command in the message lists every rule and where it comes from:
+`git -C <checkout> config --show-origin --get-regexp '^url\..*\.insteadof$'`.
+Remove the other rule (or turn the rewrite off).
+
+## A remote URL has credentials in it
+
+**`fatal: URL 'https://***@host/...' uses plaintext credentials`** in a
+fetch error. The repo's remote URL carries a password
+(`https://user:password@host/...`), and git refuses to use it before it
+connects (controllerd sets `transfer.credentialsInUrl=die`). controllerd
+never rewrites a remote by itself. Move the credential out of the URL:
+
+- set the URL without it: `git -C /opt/app remote set-url origin https://host/owner/app.git`;
+- give git the credential through a credential helper of the user
+  controllerd runs as (`git config --global credential.helper store`, then
+  one interactive `git fetch` to save it; or your platform's helper), or
+  switch the remote to SSH with a deploy key.
+
+controllerd removes the user information of every URL from everything it
+saves, logs, shows and sends (`https://***@host/...`), including a token
+used as the user name, which git itself doesn't refuse; replace such a
+token too. Older errors already saved are cleaned when shown.
 
 ## A service always says "Needs rebuild"
 

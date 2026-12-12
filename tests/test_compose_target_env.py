@@ -19,7 +19,7 @@ import pytest
 import fake_docker
 from conftest import FakeDocker, adopt_fixture, adoption_kept, git
 
-from controllerd import cli, composeenv, config, dockerctl, procs
+from controllerd import cli, composeenv, config, dockerctl, gitpolicy, procs
 from controllerd.composeenv import ComposeTarget
 from controllerd.config import ConfigError, Settings
 from controllerd.dockerctl import Docker, TargetRefused
@@ -450,7 +450,10 @@ def test_inherit_is_base_env_with_pwd_the_compose_directory(process_pwd, setting
 
 
 def test_git_keeps_base_env(settings, checkout, monkeypatch):
-    """Only docker/compose get the policy's environment: git keeps base_env()."""
+    """Only docker/compose get the policy's environment: git keeps base_env(),
+    plus (stage 4a of issue #12) controllerd's protected git config overlay
+    (gitpolicy.git_env: base_env() with GIT_CONFIG_COUNT/KEY_n/VALUE_n added);
+    nothing of the Compose policy reaches git."""
     seen = []
     real = procs.subprocess.Popen
 
@@ -467,7 +470,11 @@ def test_git_keeps_base_env(settings, checkout, monkeypatch):
     ops.check(fetch=True)  # fetches and inspects the checkout
     Git(str(checkout)).rev("HEAD")
     gits = [env for argv, env in seen if argv[0] == "git"]
-    assert gits and all(env == procs.base_env() for env in gits)
+    # Stage 4a: was `env == procs.base_env()`; now exactly base_env() plus
+    # the overlay entries, compared as strictly.
+    overlay = {k: v for k, v in gitpolicy.git_env().items() if k.startswith("GIT_CONFIG_")}
+    assert overlay["GIT_CONFIG_KEY_0"] == "transfer.credentialsInUrl"
+    assert gits and all(env == {**procs.base_env(), **overlay} for env in gits)
     assert all(env["TZ"] == "Europe/Paris" for env in gits)
 
 

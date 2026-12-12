@@ -13,7 +13,7 @@ from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
 from .engine import RepoInfo, RepoStatus
-from .gitrepo import MUTATE_TIMEOUT, Git, GitError
+from .gitrepo import MUTATE_TIMEOUT, Git, GitError, GitPolicyError, NotACheckout
 from .helperenv import CONTAINER_ENV as _CONTAINER_ENV
 from .helperenv import HELPER_SCRIPT as _HELPER_SCRIPT
 from .helperenv import HELPER_SET as _HELPER_SET
@@ -1034,12 +1034,16 @@ class Ops:
         def common_of(path: str, what: str) -> str:
             try:
                 return Git(path, cancel=self.cancel).common_dir()
+            except (NotACheckout, GitPolicyError) as exc:
+                raise ActionError(f"{what}: {exc}") from None  # stage 4a: said as it is (an owner, say)
             except GitError as exc:
                 raise ActionError(f"{what}: can't find its git directory for the checkout lock ({exc})") from None
 
         def submodules(path: str, what: str) -> List[str]:
             try:
                 return Git(path, cancel=self.cancel).initialized_submodules()
+            except (NotACheckout, GitPolicyError) as exc:
+                raise ActionError(f"{what}: {exc}") from None
             except GitError as exc:
                 raise ActionError(f"{what}: can't list its submodules for the checkout lock ({exc})") from None
 
@@ -1617,8 +1621,14 @@ class Ops:
             build = entry.get("build")
             if not build:
                 continue  # image-only: compose just starts it
-            top = Git.toplevel(build["context"], cancel=self.cancel) if os.path.isdir(build["context"]) else None
-            if not top or os.path.realpath(top) != os.path.realpath(repo.path):
+            try:
+                top = Git.toplevel(build["context"], cancel=self.cancel)
+            except NotACheckout as exc:
+                # Stage 4a: why git won't read it (missing, unreadable, not
+                # Git, owned by another user), not just where it is.
+                refused.append(f"{dep} ({build['context']} {exc.reason})")
+                continue
+            if os.path.realpath(top) != os.path.realpath(repo.path):
                 refused.append(f"{dep} ({build['context']})")
                 continue
             dep_paths, external, dep_ignores = engine._service_paths(

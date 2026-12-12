@@ -8,6 +8,27 @@ console's top bar links to them, and `CHANGELOG.md` lists them all.
 controllerd is below 1.0, so a minor release (0.5 → 0.6) can carry breaking
 changes. They're listed here with what to do before upgrading.
 
+## 0.10.0: git trust and transport
+
+The image's git config no longer trusts every checkout (`safe.directory = *`)
+or fetches `https://github.com/` remotes over SSH; controllerd sets what git
+may do itself ([Git trust and transport](configuration.md#git-trust-and-transport)).
+Before upgrading:
+
+- If any checkout has an `https://github.com/` remote that the console
+  fetched over SSH (private repos, root's SSH key), add
+  `CONTROLLERD_GITHUB_SSH_REWRITE=1` to `/opt/controllerd/.env` (the
+  console's `env_file`). The host CLI reads it only from its shell
+  environment, so it keeps the host's own transport.
+- If any checkout is owned by another user than the one controllerd runs as
+  (root in the console), list its exact path in
+  `CONTROLLERD_GIT_SAFE_DIRECTORIES` (or change its owner). Otherwise git
+  refuses it and the console reports it as owned by another user.
+- A remote URL with a password in it is refused from now on: move the
+  credential to a credential helper
+  ([Troubleshooting](troubleshooting.md#a-remote-url-has-credentials-in-it)).
+  `git -C <checkout> remote -v` shows each URL.
+
 ## 0.8.0: server-side sessions
 
 Sessions are now recorded on the server (`sessions.json`), so cookies from

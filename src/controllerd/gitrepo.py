@@ -5,12 +5,15 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import stat
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from . import procs
+from . import gitpolicy, procs, redact
+from .config import ConfigError
 from .dockerignore import DockerIgnore
 from .fsutil import open_regular
+from .gitpolicy import GitError, GitPolicyError  # noqa: F401 - gitrepo.GitError/GitPolicyError for callers
 
 
 # Merges and switches are never killed half-way; console shutdown waits this long.
@@ -20,6 +23,87 @@ MUTATE_TIMEOUT = 60
 # Paths are paths: a directory named ":(glob)x" or "a[1]" must not turn into
 # pathspec magic or a wildcard.
 GIT = ("git", "--literal-pathspecs")
+# The one call that wants a glob on purpose (Git.normalizes).
+GIT_GLOB = ("git", "--glob-pathspecs")
+
+
+def run_git(args: Sequence[str], glob: bool = False, **kw):
+    """Every git process controllerd starts goes through here (stage 4a;
+    tests/test_git_policy.py fails on a git spawn anywhere else in src/):
+    `git --literal-pathspecs <args>` (`--glob-pathspecs` with glob) under
+    gitpolicy.git_env(), the environment with controllerd's protected
+    config overlay (no credentials in URLs, the opt-in GitHub SSH rewrite,
+    the trusted directories). kw: procs.run's (timeout, cancel, protect,
+    binary, grace). Raises GitPolicyError, starting nothing, when the
+    overlay can't be built. The overlay's first `git version` read runs
+    under this command's cancel token and grace (Cancelled stops it too)."""
+    env = gitpolicy.git_env(cancel=kw.get("cancel"), grace=kw.get("grace", procs.GRACE))
+    return procs.run([*(GIT_GLOB if glob else GIT), *args], env=env, **kw)
+
+
+# What CONTROLLERD_GITHUB_SSH_REWRITE turns https://github.com/ into.
+SSH_GITHUB = gitpolicy.GITHUB_SSH[0][len("url."):-len(".insteadOf")]
+
+
+class RemoteRefused(GitError):
+    """A remote controllerd won't contact: with CONTROLLERD_GITHUB_SSH_REWRITE
+    on, another insteadOf rule sends its https://github.com/ URL elsewhere
+    (Git.check_transport). The message went through redact.clean."""
+
+
+# Why a path isn't a checkout git will work in (NotACheckout.kind).
+MISSING, INACCESSIBLE, NOT_GIT, OWNERSHIP = "missing", "inaccessible", "not-git", "ownership"
+_DUBIOUS = re.compile(r"detected dubious ownership in repository at '(.*)'")
+
+
+class NotACheckout(GitError):
+    """A path git won't work in, and why (kind): it doesn't exist
+    (MISSING), the user controllerd runs as can't read it (INACCESSIBLE),
+    it isn't inside a git checkout (NOT_GIT), or git refuses the checkout
+    because another user owns it (OWNERSHIP: git's "dubious ownership"
+    check; CONTROLLERD_GIT_SAFE_DIRECTORIES or the owner fixes it). reason
+    is the short form (a skipped service's reason, a refused dependency's)."""
+
+    def __init__(self, path: str, kind: str) -> None:
+        self.path = path
+        self.kind = kind
+        shown = redact.clean(path)
+        self.reason = {
+            MISSING: "doesn't exist",
+            INACCESSIBLE: "can't be read by the user controllerd runs as (permission denied)",
+            NOT_GIT: "is not a git checkout",
+            OWNERSHIP: ("is owned by another user, so git refuses it (\"dubious ownership\"): make it owned by "
+                        "the user controllerd runs as, or list its exact path in CONTROLLERD_GIT_SAFE_DIRECTORIES"),
+        }[kind]
+        if kind == OWNERSHIP:
+            message = (f"git refuses the checkout {shown}: it is owned by another user than the one controllerd "
+                       "runs as (git's \"dubious ownership\" check). Make it owned by that user, or list its exact "
+                       "path in CONTROLLERD_GIT_SAFE_DIRECTORIES (docs/troubleshooting.md)")
+        else:
+            message = f"{shown} {self.reason}"
+        super().__init__(message)
+
+
+def dubious_ownership(text: str) -> Optional[str]:
+    """The checkout git refused for its owner ("detected dubious ownership
+    in repository at '<path>'"), or None."""
+    m = _DUBIOUS.search(text or "")
+    return m.group(1) if m else None
+
+
+def _error(what: str, res, stdout: bool = False) -> GitError:
+    """The GitError for a failed command: `<what>: <git's last line>` (its
+    stdout's when stderr is empty and stdout is text), credentials and
+    secrets removed (redact.clean); git refusing the checkout for its owner
+    is a NotACheckout (OWNERSHIP) instead, whatever the command."""
+    text = res.stderr or ""
+    if not text and stdout and isinstance(res.stdout, str):
+        text = res.stdout
+    owned = dubious_ownership(text)
+    if owned is not None:
+        return NotACheckout(owned, OWNERSHIP)
+    lines = text.strip().splitlines()
+    return GitError(redact.clean(f"{what}: {lines[-1] if lines else 'exit ' + str(res.returncode)}"))
 
 # Diffs as git computes them itself: no external diff programs or textconv
 # (they can print nothing for a real change) and submodule changes shown
@@ -39,11 +123,14 @@ BODY_TOO_LONG = "(this commit's message is too long; it wasn't read)"
 
 
 def clip_body(body: str, room: int = BODY_CHARS) -> str:
-    """A commit message body cut to room characters, saying so."""
+    """A commit message body cut to room characters, saying so. Callers
+    pass text cleaned when it came in (redact.clean: git's output here,
+    GitHub's in images._GitHubCache); the cut piece is cleaned once more,
+    redact's guard against user information the cut left without its @."""
     body = body.strip()
     if len(body) <= room:
         return body
-    return body[:room].rstrip() + "\n(cut short)"
+    return redact.clean(body[:room].rstrip()) + "\n(cut short)"
 
 def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     """Directories between each file and the input path containing it."""
@@ -60,10 +147,6 @@ def _parent_dirs(files: Sequence[str], paths: Sequence[str]) -> set:
     return dirs
 
 
-class GitError(Exception):
-    pass
-
-
 class Git:
     def __init__(self, path: str, timeout: float = 60, cancel: Optional[procs.CancelToken] = None) -> None:
         self.path = path
@@ -72,8 +155,8 @@ class Git:
 
     # -- plumbing -----------------------------------------------------------
     def _run(self, args: Sequence[str], timeout: Optional[float] = None, cancellable: bool = True):
-        return procs.run(
-            [*GIT, "-C", self.path, *args],
+        return run_git(
+            ["-C", self.path, *args],
             timeout=timeout or self.timeout,
             cancel=self.cancel if cancellable else None,
             protect=not cancellable,
@@ -93,17 +176,15 @@ class Git:
     def zlist(self, *args: str) -> List[str]:
         """NUL-separated output (-z) as a list. Read as bytes and decoded with
         os.fsdecode, so any valid file name (CR, non-UTF-8 bytes) survives."""
-        res = procs.run([*GIT, "-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
+        res = run_git(["-C", self.path, *args], timeout=self.timeout, cancel=self.cancel, binary=True)
         if res.returncode != 0:
-            msg = (res.stderr or "").strip().splitlines()
-            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            raise _error(f"git {' '.join(args)}", res)
         return [os.fsdecode(p) for p in res.stdout.split(b"\0") if p]
 
     def out(self, *args: str, timeout: Optional[float] = None, cancellable: bool = True) -> str:
         res = self._run(args, timeout, cancellable)
         if res.returncode != 0:
-            msg = (res.stderr or res.stdout or "").strip().splitlines()
-            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            raise _error(f"git {' '.join(args)}", res, stdout=True)
         return res.stdout.strip()
 
     def ok(self, *args: str) -> bool:
@@ -111,18 +192,73 @@ class Git:
 
     # -- queries ------------------------------------------------------------
     @staticmethod
-    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> Optional[str]:
-        res = procs.run([*GIT, "-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
+    def toplevel(path: str, cancel: Optional[procs.CancelToken] = None) -> str:
+        """The top of the checkout path is in. Stage 4a: never None; a path
+        git won't work in raises NotACheckout saying why (missing,
+        inaccessible, not Git, or owned by another user, which is never
+        reported as "not a checkout"), any other failure GitError."""
+        try:
+            st = os.stat(path)
+        except PermissionError:
+            raise NotACheckout(path, INACCESSIBLE) from None
+        except OSError:
+            raise NotACheckout(path, MISSING) from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise NotACheckout(path, MISSING)
+        res = run_git(["-C", path, "rev-parse", "--show-toplevel"], timeout=30, cancel=cancel)
         # Only drop git's line terminator: whitespace can be part of a path.
         top = res.stdout[:-1] if res.stdout.endswith("\n") else res.stdout
-        return top if res.returncode == 0 and top else None
+        if res.returncode == 0 and top:
+            return top
+        err = res.stderr or ""
+        owned = dubious_ownership(err)
+        if owned is not None:
+            raise NotACheckout(owned, OWNERSHIP)
+        if "not a git repository" in err or "must be run in a work tree" in err or res.returncode == 0:
+            raise NotACheckout(path, NOT_GIT)  # (a bare repository or a .git directory: no work tree either)
+        if "cannot change to" in err:
+            raise NotACheckout(path, INACCESSIBLE if "Permission denied" in err else MISSING)
+        raise _error(f"git couldn't read {path}", res)
+
+    def check_transport(self, remote: str, timeout: Optional[float] = None,
+                        cancel: Optional[procs.CancelToken] = None, grace: float = procs.GRACE) -> None:
+        """With CONTROLLERD_GITHUB_SSH_REWRITE on and the remote's configured
+        URL (its first remote.<remote>.url) starting with https://github.com/,
+        the URL git will really use (`git ls-remote --get-url`: insteadOf
+        applied, nothing contacted) must be git@github.com:..., else
+        RemoteRefused: another insteadOf rule (a longer prefix, or one of the
+        same length read earlier: the repo's own config, an inherited process
+        entry) wins over controllerd's, and git picks its rule; controllerd
+        doesn't predict that choice, it reads it. Run before every command
+        that contacts the remote (fetch, remote_tip, fetch_default)."""
+        try:
+            rewrite = gitpolicy.ssh_rewrite()
+        except ConfigError as exc:
+            raise GitPolicyError(str(exc)) from None
+        if not rewrite:
+            return
+        kw = dict(timeout=timeout or self.timeout, cancel=cancel or self.cancel, grace=grace)
+        res = run_git(["-C", self.path, "config", "--get-all", f"remote.{remote}.url"], **kw)
+        configured = res.stdout.splitlines() if res.returncode == 0 else []
+        if not configured or not configured[0].strip().startswith(gitpolicy.GITHUB_SSH[1]):
+            return  # not a GitHub HTTPS remote: the rewrite isn't for it
+        res = run_git(["-C", self.path, "ls-remote", "--get-url", remote], **kw)
+        if res.returncode != 0:
+            raise _error(f"git ls-remote --get-url {remote}", res)
+        lines = res.stdout.strip().splitlines()
+        used = lines[0].strip() if lines else ""
+        if not used.startswith(SSH_GITHUB):
+            raise RemoteRefused(redact.clean(
+                f"{remote}: another insteadOf rule takes precedence over CONTROLLERD_GITHUB_SSH_REWRITE "
+                f"(git would use {used or 'no URL'}, not {SSH_GITHUB}...): run `git -C {shlex.quote(self.path)} "
+                "config --show-origin --get-regexp '^url\\..*\\.insteadof$'` to find it"))
 
     def fetch(self, remote: str, timeout: Optional[float] = None, cancel: Optional[procs.CancelToken] = None) -> None:
+        self.check_transport(remote, timeout, cancel)
         args = ["fetch", "--quiet", "--prune", remote]
-        res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
+        res = run_git(["-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel)
         if res.returncode != 0:
-            msg = (res.stderr or res.stdout or "").strip().splitlines()
-            raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            raise _error(f"git {' '.join(args)}", res, stdout=True)
 
     def current_branch(self) -> Optional[str]:
         name = self.out("branch", "--show-current")
@@ -152,19 +288,19 @@ class Git:
         grace: seconds between SIGTERM and SIGKILL when the command's group
         is stopped (procs.run's; the ref watch's shutdown uses a short one).
         """
+        self.check_transport(remote, timeout, cancel, grace)
         ref = f"refs/heads/{branch}"
         args = ["ls-remote", remote, ref]
-        res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel,
-                        grace=grace)
+        res = run_git(["-C", self.path, *args], timeout=timeout or self.timeout, cancel=cancel or self.cancel,
+                      grace=grace)
         if res.returncode != 0:
-            msg = (res.stderr or "").strip().splitlines()
-            raise GitError(f"git ls-remote {remote}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            raise _error(f"git ls-remote {remote}", res)
         for line in res.stdout.splitlines():
             sha, sep, name = line.partition("\t")
             if sep and name == ref:
                 sha = sha.strip()
                 if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
-                    raise GitError(f"git ls-remote {remote}: unexpected answer for {ref}")
+                    raise GitError(redact.clean(f"git ls-remote {remote}: unexpected answer for {ref}"))
                 return sha
         return None
 
@@ -181,13 +317,13 @@ class Git:
         """
         timeout = timeout or self.timeout
         cancel = cancel or self.cancel
-        res = procs.run(
-            [*GIT, "-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
+        self.check_transport(remote, timeout, cancel)
+        res = run_git(
+            ["-C", self.path, "ls-remote", "--symref", remote, "HEAD", "refs/heads/main", "refs/heads/master"],
             timeout=timeout, cancel=cancel,
         )
         if res.returncode != 0:
-            msg = (res.stderr or "").strip().splitlines()
-            raise GitError(f"git ls-remote {remote}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+            raise _error(f"git ls-remote {remote}", res)
         head, tips = None, {}
         for line in res.stdout.splitlines():
             if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
@@ -206,10 +342,9 @@ class Git:
         have = self._run(["rev-parse", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"]).stdout.strip()
         if not wildcard or any(s.startswith("^") for s in specs) or have != tips.get(branch):
             args = ["fetch", "--quiet", remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}"]
-            res = procs.run([*GIT, "-C", self.path, *args], timeout=timeout, cancel=cancel)
+            res = run_git(["-C", self.path, *args], timeout=timeout, cancel=cancel)
             if res.returncode != 0:
-                msg = (res.stderr or "").strip().splitlines()
-                raise GitError(f"git {' '.join(args)}: {msg[-1] if msg else 'exit ' + str(res.returncode)}")
+                raise _error(f"git {' '.join(args)}", res)
         return branch
 
     def newest_input_time(self, paths: Sequence[str], ignores: Optional[Dict[str, Sequence[str]]] = None) -> Optional[float]:
@@ -324,10 +459,9 @@ class Git:
             if os.path.isfile(path):
                 return True
         # .gitattributes files take effect tracked, untracked or even ignored.
-        res = procs.run(
-            ["git", "--glob-pathspecs", "-C", self.path, "ls-files", "-z", "--cached", "--others",
-             "--", "**/.gitattributes"],
-            timeout=self.timeout, cancel=self.cancel,
+        res = run_git(
+            ["-C", self.path, "ls-files", "-z", "--cached", "--others", "--", "**/.gitattributes"],
+            glob=True, timeout=self.timeout, cancel=self.cancel,
         )
         return res.returncode == 0 and bool(res.stdout.strip("\0"))
 
@@ -489,12 +623,12 @@ class Git:
         """
         # Raw bytes: decoding would fold CRLF into LF and invalid UTF-8 into
         # U+FFFD, making different edits look the same.
-        diff = procs.run(
-            [*GIT, "-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
+        diff = run_git(
+            ["-C", self.path, "diff", *DIFF_FLAGS, "HEAD", "--binary", "--", *paths],
             timeout=120, cancel=self.cancel, binary=True,
         )
         if diff.returncode != 0:
-            raise GitError((diff.stderr or "").strip() or "git diff failed")
+            raise _error("git diff failed", diff)
         # Files git is told not to look at (assume-unchanged, skip-worktree):
         # their edits are missing from the diff, so their bytes count directly.
         extra = sorted(set(self.context_files(paths, ignores)) | set(self.hidden_changes(paths)))
@@ -607,8 +741,8 @@ class Git:
                 continue
             if st.st_size > RAW_COMPARE_MAX:
                 return True  # too big to compare in memory: can't vouch for it
-            res = procs.run(
-                [*GIT, "-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
+            res = run_git(
+                ["-C", self.path, "cat-file", "--filters", f"--path={rel}", parts[1]],
                 timeout=self.timeout, cancel=self.cancel, binary=True,
             )
             if res.returncode != 0 or len(res.stdout) != st.st_size:
@@ -637,8 +771,8 @@ class Git:
             return set(files)
         out: set = set()
         for i in range(0, len(files), 200):
-            res = procs.run(
-                [*GIT, "-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
+            res = run_git(
+                ["-C", self.path, "check-attr", "-z", "text", "eol", "filter", "ident",
                  "working-tree-encoding", "--", *files[i:i + 200]],
                 timeout=self.timeout, cancel=self.cancel, binary=True,
             )
@@ -700,7 +834,10 @@ class Git:
         """branch -> path for branches checked out in *other* worktrees."""
         out = self.out("worktree", "list", "--porcelain")
         result: Dict[str, str] = {}
-        own = os.path.realpath(self.toplevel(self.path) or self.path)
+        try:
+            own = os.path.realpath(self.toplevel(self.path, self.cancel))
+        except NotACheckout:
+            own = os.path.realpath(self.path)
         path = None
         for line in out.splitlines():
             if line.startswith("worktree "):
@@ -721,7 +858,9 @@ class Git:
         for line in out.splitlines():
             parts = line.split(sep)
             if len(parts) == 4:
-                commits.append({"sha": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
+                # Shown and stored text (stage 4a): no URL credentials or secrets.
+                commits.append({"sha": parts[0], "subject": redact.clean(parts[1]),
+                                "author": redact.clean(parts[2]), "time": int(parts[3])})
         if bodies and commits:
             try:
                 found = self.bodies([c["sha"] for c in commits[:bodies]])
@@ -758,23 +897,37 @@ class Git:
             for record in out.split("\0"):
                 sha, _, body = record.lstrip("\n").partition("\n")
                 if sha in wanted:
-                    found[sha] = clip_body(body)
+                    found[sha] = clip_body(redact.clean(body))
         return found
 
     def subject(self, ref: str) -> str:
-        return self.out("log", "-1", "--format=%s", ref)
+        return redact.clean(self.out("log", "-1", "--format=%s", ref))
 
     def changed(self, old: str, new: str, paths: Sequence[str]) -> bool:
         """True if anything under paths differs between two commits."""
         res = self._run(["diff", *DIFF_FLAGS, "--quiet", old, new, "--", *paths])
         if res.returncode not in (0, 1):
-            raise GitError((res.stderr or "").strip() or "git diff failed")
+            raise _error("git diff failed", res)
         return res.returncode == 1
 
     def last_commit_time(self, paths: Sequence[str], ref: str = "HEAD") -> Optional[int]:
         out = self.out("log", "-1", "--format=%ct", ref, "--", *paths)
         return int(out) if out else None
 
-    def remote_url(self, remote: str) -> str:
+    def remote_url(self, remote: str, raw: bool = False) -> str:
+        """The remote's URL, its user information (credentials) removed
+        (redact.clean): what may be shown or stored. raw: as git has it,
+        credentials included, for parsing in memory only (engine.web_url,
+        whose link never carries user information); never shown or stored.
+
+        `git remote get-url` (insteadOf rewrites applied); when git refuses
+        that (a URL with a password: transfer.credentialsInUrl=die refuses
+        even to show it), the first configured remote.<remote>.url."""
         res = self._run(["remote", "get-url", remote])
-        return res.stdout.strip() if res.returncode == 0 else ""
+        if res.returncode != 0:
+            res = self._run(["config", "--get-all", f"remote.{remote}.url"])
+            if res.returncode != 0:
+                return ""
+        lines = res.stdout.strip().splitlines()
+        url = lines[0].strip() if lines else ""
+        return url if raw else redact.clean(url)

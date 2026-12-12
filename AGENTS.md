@@ -96,6 +96,51 @@ settings are documented in `docs/` (see "Documentation" below).
   kept, told by the daemon's own times against the late read (new
   container, or StartedAt/FinishedAt changed; never controllerd's clock):
   `Docker.one_shot_replicas`)
+- `src/controllerd/gitpolicy.py`: the git config every git process gets
+  (stage 4a; stdlib only): `git_env()` is procs.base_env() plus a protected
+  `GIT_CONFIG_COUNT` overlay (inherited process config kept in front,
+  `GIT_CONFIG_PARAMETERS` folded in; a malformed one, or one with a key git
+  rejects (`valid_key`: git_config_parse_key's rules), dropped with a
+  warning naming the variable): git >= 2.37 (`MIN_GIT`, `check_git`: the
+  version read once per process, `git version` from `/` with no GIT_*
+  variable or config file, within `VERSION_TIMEOUT`, under the cancel
+  token and grace of the git call that needs it (run_git → git_env →
+  check_git → git_version; cancelled: Cancelled, nothing cached); one
+  probe at a time, others wait for it, bounded (`VERSION_WAIT`), checking
+  their own token, and probe themselves if it was cancelled; older or
+  unreadable: `GitTooOld`, no git command runs), `transfer.credentialsInUrl=die` always, the
+  `url.git@github.com:.insteadOf` rewrite only with
+  `CONTROLLERD_GITHUB_SSH_REWRITE` in os.environ (never the .env file;
+  before each fetch/ls-remote `Git.check_transport` reads the URL git
+  will use, `ls-remote --get-url`, and refuses (`RemoteRefused`) a
+  https://github.com/ remote another insteadOf rule wins for), an
+  empty `safe.directory` (reset) then `CONTROLLERD_GIT_SAFE_DIRECTORIES`
+  (config.py parses it; a `/*` entry needs git >= 2.46, checked once per
+  process, else `GitPolicyError`). `gitrepo.run_git` is the only git spawn
+  in src/ (tests/test_git_policy.py greps for others); `gitrepo.NotACheckout`
+  says why git won't work in a path (missing, inaccessible, not Git,
+  ownership), and discovery and actions report it as such
+- `src/controllerd/redact.py`: `clean()`, the one sanitizer for git output
+  and errors (stage 4a; stdlib only): URL user information (any scheme,
+  percent-encoded too, conservatively) and controllerd's own secret values
+  (`remember(name, ...)` per setting, from config.Settings: a name's new
+  values replace its old ones, which stay redacted as retired, bounded; a
+  current value is never dropped; every non-empty value, whatever its
+  length; `Settings.apply_saved` registers before it publishes; a text ending in cut user information,
+  `scheme://a:b` with no @ and no host:port shape, is masked too: a
+  second guard). External text is cleaned where it comes in, before any
+  cut (git output in gitrepo.py, GitHub answers in
+  `images._GitHubCache`, again after `plain_notes`, the model's answer
+  and API errors in summary.py), and each cut piece once more (`clip_body`,
+  `summary._clip`/`_cut`, release bodies, commit subjects). Every sink uses it: GitError text,
+  shown git output (subjects, bodies, remote URLs), snapshot rows
+  (`RepoStatus.to_dict`), job logs and summaries, the console's templates
+  (jinja `finalize`) and job APIs (a resumed log stream starts at a line's
+  start: clean sees whole lines), notices, AI requests (`summary._request_for`
+  cleans every text it sends), the CLI; stored legacy text is cleaned when
+  shown, never rewritten. Links derive from the raw remote URL in memory
+  (`Git.remote_url(raw=True)` → `engine.web_url`, which skips user
+  information), never from the shown form
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

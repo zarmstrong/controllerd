@@ -143,9 +143,38 @@ def install_network_guard(monkeypatch, tmp_root: str) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
 
 
+_GIT_VERSION = []
+
+
+def _real_git_version():
+    """The installed git's version, as gitpolicy.git_version reads it (once
+    per session)."""
+    if not _GIT_VERSION:
+        from controllerd import gitpolicy
+
+        gitpolicy.reset()
+        _GIT_VERSION.append(gitpolicy.git_version())
+    return _GIT_VERSION[0]
+
+
 @pytest.fixture(autouse=True)
 def git_env(tmp_path_factory, monkeypatch, request):
     sanitize_env(monkeypatch)
+    # Stage 4a: process-wide state a test may set (trusted directories, the
+    # cached git version, secret values to redact) starts empty each time.
+    from controllerd import gitpolicy, redact
+
+    # The installed git's version is known from the start (read once per
+    # session, as a process reads it once): a test that fakes procs.run for
+    # its git commands doesn't see the `git version` read. Tests of the
+    # version check itself call gitpolicy.reset() (unknown) or fake it.
+    version = _real_git_version()
+    gitpolicy.reset()
+    if version is not None:
+        gitpolicy._version["value"] = version
+    redact.forget_all()
+    request.addfinalizer(gitpolicy.reset)
+    request.addfinalizer(redact.forget_all)
     home = tmp_path_factory.mktemp("home")
     cfg = home / ".gitconfig"
     cfg.write_text("[user]\n\tname = Test\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n")

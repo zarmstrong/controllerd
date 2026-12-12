@@ -26,7 +26,10 @@ Safety (stdlib only; see AGENTS.md, "Tests and real Docker"):
   PYTHONDONTWRITEBYTECODE=1, every GIT_TRACE* destination off (GIT_TRACE*=0
   also overrides trace2.*Target in the system/global config) and, as its only
   process git config, CHILD_GIT_CONFIG: read-only git commands write no index,
-  commit-graph or gc output, and run no gpg. It takes no lock of its own.
+  commit-graph or gc output, and run no gpg. (A revision with its own git
+  policy, controllerd.gitpolicy from stage 4a on, appends its overlay after
+  these, in its own git commands and in the child's guard queries, so each
+  revision sees the checkouts as its console would.) It takes no lock of its own.
 - No inherited GIT_* variable reaches any git command (the children's, or
   the version probe) but GIT_CONFIG_NOSYSTEM, passed through as is (it only
   removes the system config, for the guard and the commands alike). Inherited

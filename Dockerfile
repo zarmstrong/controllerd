@@ -13,6 +13,8 @@ COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY --from=dockercli /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
 
+# Trusts and rewrites nothing (no safe.directory, no insteadOf): controllerd
+# passes its own git settings to every git command (gitpolicy.py).
 COPY docker/gitconfig /etc/gitconfig
 
 WORKDIR /app

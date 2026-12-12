@@ -10,13 +10,14 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple, Union
 
+from . import redact
 from .config import Settings
 from .dockerctl import Docker
 from .procs import CancelToken
 from .dockerignore import DockerIgnore, ignore_file_for
-from .gitrepo import Git, GitError
+from .gitrepo import NOT_GIT, OWNERSHIP, Git, GitError, GitPolicyError, NotACheckout
 
 # Repo states, in the order the dashboard lists them.
 UPDATE = "update"  # on main/master, origin has new commits: pull + build
@@ -251,6 +252,17 @@ def _within(path: str, root: str) -> bool:
     return real == base or real.startswith(base.rstrip("/") + "/")
 
 
+def skip_reason(exc: GitError) -> str:
+    """A skipped service's reason when git won't work in its build context."""
+    if isinstance(exc, NotACheckout):
+        if exc.kind == NOT_GIT:
+            return "build context is not a git checkout"
+        if exc.kind == OWNERSHIP:
+            return f"git checkout {redact.clean(exc.path)} {exc.reason}"
+        return f"build context {exc.reason}"
+    return f"build context can't be read by git: {exc}"
+
+
 def discover(
     docker: Docker, root: str = "/opt", services: Optional[dict] = None, cancel: Optional[CancelToken] = None
 ) -> Tuple[List[RepoInfo], List[Skipped]]:
@@ -259,7 +271,7 @@ def discover(
     running = docker.running()
     repos: Dict[str, RepoInfo] = {}
     skipped: List[Skipped] = []
-    tops: Dict[str, Optional[str]] = {}
+    tops: Dict[str, Union[str, GitError]] = {}
     for name in sorted(build):
         if name not in running:
             continue
@@ -270,10 +282,17 @@ def discover(
         if ctx not in tops:
             if cancel is not None:
                 cancel.check()
-            tops[ctx] = Git.toplevel(ctx, cancel) if os.path.isdir(ctx) else None
+            try:
+                tops[ctx] = Git.toplevel(ctx, cancel)
+            except GitPolicyError:
+                raise  # controllerd's git policy can't be applied: nothing can be checked
+            except GitError as exc:
+                tops[ctx] = exc
         top = tops[ctx]
-        if not top:
-            skipped.append(Skipped(name, ctx, "build context is not a git checkout"))
+        if isinstance(top, GitError):
+            # Stage 4a: why, kept apart: missing, unreadable, not Git, and a
+            # checkout git refuses for its owner (never "not a checkout").
+            skipped.append(Skipped(name, ctx, skip_reason(top)))
             continue
         if not _within(top, root) or os.path.realpath(top) == os.path.realpath(root):
             skipped.append(Skipped(name, ctx, f"git checkout {top} is outside {root}"))
@@ -342,15 +361,32 @@ class RepoStatus:
 
     def to_dict(self) -> dict:
         data = asdict(self)
+        # What is saved (snapshot.json) and shown: its text without URL
+        # credentials or secrets (stage 4a; git's own text is cleaned where
+        # it is read too, this covers what was built from it).
+        for key in ("error", "blockers", "notes", "head_subject", "incoming"):
+            data[key] = redact.clean_tree(data[key])
         data["on_default"] = self.on_default
         data["auto"] = self.auto
         data["label"] = self.label
         return data
 
 
+# A GitHub remote: https://, ssh:// or git+ssh:// with any user information
+# (skipped: everything up to the authority's last @) and an optional port,
+# or scp-like [user@]github.com:path.
+_GITHUB_REMOTE = re.compile(
+    r"^(?:(?:https|ssh|git\+ssh)://(?:[^/?#]*@)?github\.com(?::[0-9]*)?/|(?:[^@/:]+@)?github\.com:)"
+    r"(.+?)(?:\.git)?/?$")
+
+
 def web_url(remote_url: str) -> str:
-    m = re.match(r"^(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)(.+?)(?:\.git)?/?$", remote_url)
-    return f"https://github.com/{m.group(1)}" if m else ""
+    """The GitHub page of a remote, or "". Stage 4a: remote_url is the raw
+    URL (Git.remote_url(raw=True), in memory only): its user information,
+    whatever it is, is skipped here and never part of the link, so the link
+    doesn't depend on how the URL is shown (redact.clean)."""
+    m = _GITHUB_REMOTE.match(remote_url or "")
+    return redact.clean(f"https://github.com/{m.group(1)}") if m else ""
 
 
 def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[List[str], Dict[str, dict]]:
@@ -442,7 +478,7 @@ def inspect_repo(
     if not fetch and fetch_error:
         st.error = fetch_error  # still unresolved: upstream's state is unknown
     try:
-        st.web_url = web_url(git.remote_url(settings.remote))
+        st.web_url = web_url(git.remote_url(settings.remote, raw=True))  # the link only, never the URL
         if fetch:
             try:
                 with repo.fetch_lock or contextlib.nullcontext():

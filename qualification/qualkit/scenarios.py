@@ -1939,6 +1939,140 @@ def _storage_legacy_modes(ctx: Context) -> str:
             f"inodes, modes and session.key unchanged; {page}")
 
 
+# Stage 4a, run inside the console (`docker exec controllerd python3 -c`):
+# the image's own git and controllerd code. argv[1]: "credential" (a scratch
+# repo whose origin URL carries a password generated here, never on a
+# command line, and a loopback listener inside the container: a console job
+# fetches it), "owned" (a scratch checkout chowned to another uid, made once,
+# then Git.toplevel under Settings.from_env(): CONTROLLERD_GIT_SAFE_DIRECTORIES
+# as `docker exec -e` gives it) or "cleanup". Prints one JSON object; never
+# the password.
+GIT_TRUST_DIR = "/tmp/qual-gittrust"
+GIT_TRUST_PY = r"""
+import json, os, secrets, shutil, socket, subprocess, sys, tempfile, time
+ROOT = sys.argv[2]
+out = {}
+if sys.argv[1] == "cleanup":
+    shutil.rmtree(ROOT, ignore_errors=True)
+    print(json.dumps({"removed": not os.path.exists(ROOT)}))
+    sys.exit(0)
+from controllerd import gitpolicy, gitrepo, jobs
+from controllerd.config import Settings
+from controllerd.store import Store
+settings = Settings.from_env()
+os.makedirs(ROOT, mode=0o700, exist_ok=True)
+if sys.argv[1] == "credential":
+    work = tempfile.mkdtemp(dir=ROOT)
+    password = secrets.token_hex(16)
+    lst = socket.socket()
+    lst.bind(("127.0.0.1", 0))
+    lst.listen(4)
+    lst.setblocking(False)
+    repo = os.path.join(work, "cred")
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    url = "http://qualuser:%s@127.0.0.1:%d/x.git" % (password, lst.getsockname()[1])
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin", url], check=True)
+    data = os.path.join(work, "data")
+    os.mkdir(data, 0o700)
+    manager = jobs.JobManager(Store(data))
+    job = manager.submit("check", "credential URL", "qualification",
+                         lambda ctx: gitrepo.Git(repo, timeout=30, cancel=ctx.cancel).fetch("origin"))
+    deadline = time.time() + 60
+    while manager.get(job.id).status not in jobs.FINISHED and time.time() < deadline:
+        time.sleep(0.1)
+    log = manager.read_log(job.id)[0]
+    stored = log + open(os.path.join(data, "jobs.json")).read()
+    try:
+        lst.accept()
+        connected = True
+    except BlockingIOError:
+        connected = False
+    out = {"status": manager.get(job.id).status, "refused": "plaintext credentials" in log,
+           "masked": "http://***@127.0.0.1" in log, "connected": connected,
+           "leaked": password in stored or "qualuser" in stored}
+else:
+    owned = os.path.join(ROOT, "owned")
+    if not os.path.isdir(owned):
+        subprocess.run(["git", "init", "-q", owned], check=True)
+        for d, dirs, files in os.walk(owned):
+            for n in [d] + [os.path.join(d, x) for x in dirs + files]:
+                os.lchown(n, 4242, 4242)
+    try:
+        out = {"result": "ok", "top": gitrepo.Git.toplevel(owned)}
+    except gitrepo.NotACheckout as exc:
+        out = {"result": exc.kind, "message": str(exc)}
+    out.update(path=owned, setting=list(settings.git_safe_directories),
+               git=".".join(map(str, gitpolicy.git_version() or ())))
+print(json.dumps(out))
+"""
+
+
+def _git_trust(ctx: Context, phase: str, env: Optional[Dict[str, str]] = None) -> dict:
+    res = ctx.must(console_exec(ctx, "python3", "-c", GIT_TRUST_PY, phase, GIT_TRUST_DIR, env=env, timeout=180),
+                   f"git trust probe ({phase})")
+    try:
+        return json.loads(res.out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise ScenarioFailed(f"git trust probe ({phase}) printed no JSON") from None
+
+
+@scenario("git_trust", requires=("health", "status"))
+def git_trust(ctx: Context) -> str:
+    """Stage 4a (checkout ownership and Git trust) against the real image,
+    inside the console: (1) the image's system git config trusts and
+    rewrites nothing (no safe.directory, no url.*.insteadOf), and the
+    fixture's checkouts (root-owned, as the console runs) passed `status`
+    without it; (2) a console job fetching a repo whose origin URL carries a
+    password fails before any connection (a loopback listener in the
+    container sees none) with git's plaintext-credentials refusal, and
+    neither the password nor the user name is in the job log or jobs.json;
+    (3) a checkout chowned to another uid is refused as ownership (not "not
+    a git checkout") while CONTROLLERD_GIT_SAFE_DIRECTORIES (docker exec -e)
+    doesn't list it, accepted once its exact path is listed, and under a
+    trailing /* entry (the image's git is 2.46 or later). The scratch
+    directory is removed afterwards."""
+    for key in ("safe.directory", r"^url\."):
+        args = ("--get-all", key) if key == "safe.directory" else ("--get-regexp", key)
+        res = console_exec(ctx, "git", "config", "--system", *args, timeout=60)
+        if res.code != 1:
+            raise ScenarioFailed(f"the image's system git config sets {key} (exit {res.code})")
+    done = ["the image trusts and rewrites nothing"]
+    failure = None
+    try:
+        cred = _git_trust(ctx, "credential")
+        if cred.get("status") != "failed" or not cred.get("refused") or not cred.get("masked"):
+            raise ScenarioFailed(f"the credential URL fetch was not refused as expected: {cred}")
+        if cred.get("connected"):
+            raise ScenarioFailed("git connected to the credential URL's port")
+        if cred.get("leaked"):
+            raise ScenarioFailed("the password or user name of the credential URL is in the job log or jobs.json")
+        done.append("a credential URL is refused before connecting, nothing leaks into the job log")
+        unlisted = _git_trust(ctx, "owned")
+        owned = str(unlisted.get("path"))
+        message = str(unlisted.get("message", ""))
+        if unlisted.get("result") != "ownership" or "owned by another user" not in message \
+                or "not a git" in message or "CONTROLLERD_GIT_SAFE_DIRECTORIES" not in message:
+            raise ScenarioFailed(f"a checkout owned by another uid was not refused as ownership: {unlisted}")
+        exact = _git_trust(ctx, "owned", env={"CONTROLLERD_GIT_SAFE_DIRECTORIES": json.dumps([owned])})
+        if exact.get("result") != "ok" or exact.get("setting") != [owned]:
+            raise ScenarioFailed(f"listing the exact path didn't make git accept it: {exact}")
+        prefix = _git_trust(ctx, "owned", env={"CONTROLLERD_GIT_SAFE_DIRECTORIES": json.dumps([GIT_TRUST_DIR + "/*"])})
+        if prefix.get("result") != "ok":
+            raise ScenarioFailed(f"a /* entry didn't make git {prefix.get('git')} accept it: {prefix}")
+        done.append(f"another uid's checkout refused as ownership until listed (exact path, /*; git {exact.get('git')})")
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            _git_trust(ctx, "cleanup")
+        except Exception as exc:  # noqa: BLE001 - a note; the console's /tmp goes with its container
+            ctx.runner.log(f"git_trust cleanup: {_describe(exc)}")
+            if failure is None:
+                raise
+    return "; ".join(done)
+
+
 @scenario("storage_readiness", requires=("health", "bootstrap_login"))
 def storage_readiness(ctx: Context) -> str:
     """Stage 3b (storage checks, cold outage, readiness), with console

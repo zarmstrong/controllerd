@@ -22,14 +22,21 @@ defaults need no extra settings.
   `master` branch. Services that run a registry image (`image:` with no
   `build:`) are checked for new images instead.
 - **An SSH key for root that can fetch every managed repo**, at
-  `/root/.ssh` on the host (the container mounts it read-only). The image
-  fetches `https://github.com/...` remotes over SSH too, and it won't accept
-  an unknown host key, so `github.com` (and any other git host) must already
-  be in `/root/.ssh/known_hosts`. See [step 5](#5-check-git-access).
+  `/root/.ssh` on the host (the container mounts it read-only). The console
+  won't accept an unknown host key, so `github.com` (and any other git host)
+  must already be in `/root/.ssh/known_hosts`. `https://github.com/...`
+  remotes are fetched over HTTPS (public repos only, no credentials in the
+  container) unless you set `CONTROLLERD_GITHUB_SSH_REWRITE=1` in `.env`, which
+  fetches them over SSH with that key. See [step 5](#5-check-git-access).
+- **Checkouts owned by root** (the user the console runs as), or listed in
+  `CONTROLLERD_GIT_SAFE_DIRECTORIES`: git refuses a checkout another user owns
+  ([Git trust and transport](configuration.md#git-trust-and-transport)).
 - **A reverse proxy container on the same Docker network** for TLS and access
   control: HAProxy, nginx, Caddy, Traefik. The console publishes no port.
-- **On the host, optionally, `python3` 3.11 or newer and `git`**, for the
-  host CLI (`bin/controllerd`). It needs no packages.
+- **On the host, optionally, `python3` 3.11 or newer and `git` 2.37 or
+  newer**, for the host CLI (`bin/controllerd`). It needs no packages, and
+  refuses to run git commands with an older git
+  ([Git trust and transport](configuration.md#git-trust-and-transport)).
 - Optional: a Discord channel webhook for notices, a GitHub token for image
   changelogs, an AI provider for [summaries](ai-summaries.md).
 
@@ -184,6 +191,11 @@ docker exec controllerd ssh -T git@github.com  # "Hi <user>! You've successfully
 
 A repo whose fetch fails shows as **Error** in the console with git's message
 (`Host key verification failed`, `Permission denied (publickey)`).
+
+If some checkouts use `https://github.com/...` remotes for private repos, add
+`CONTROLLERD_GITHUB_SSH_REWRITE=1` to `.env` so the console fetches them over
+SSH. A remote URL with a password in it is refused
+([Troubleshooting](troubleshooting.md#a-remote-url-has-credentials-in-it)).
 
 ## 6. Create a console user
 
