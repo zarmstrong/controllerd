@@ -45,7 +45,9 @@ HOME = "Home"
 # and the wiki rewrite would otherwise disagree with GitHub's renderer.
 LINK = re.compile(r"(!?\[[^\]]*\]\()([^)\s<>]+)(\))")
 # The one code fence form: exactly three backticks (plus a language).
-FENCE = re.compile(r"^```(?!`)")
+# Bare, or with a plain language name: ```bash. Any other line starting
+# with ``` (```bash```, ```` ``` x ````) is refused, not guessed at.
+FENCE = re.compile(r"^```[\w+.-]*[ \t]*$")
 OTHER_FENCE = re.compile(r"^(````|~~~)")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # An inline code span: a run of backticks, then the same run again, within
@@ -166,6 +168,8 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
     None. html: raw <a>/<img> tags are allowed (the top-level README)."""
     if OTHER_FENCE.match(line.strip()):
         return "a ```` or ~~~ code fence"
+    if line.strip().startswith("```") and not FENCE.match(line.strip()):
+        return "a ``` line that isn't a plain fence (``` or ```lang)"
     heading = heading_problem(line)
     if heading:
         return heading

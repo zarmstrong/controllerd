@@ -266,6 +266,8 @@ REFUSED = {
     # across it.
     "setext heading between backticks": "Example `\n---\n[gone](gone.md)\n`\n",
     "horizontal rule": "Text.\n\n***\n",
+    # Review r14: ```bash``` is inline code on GitHub, not a fence.
+    "backticks in a fence's info string": "```bash```\n[gone](gone.md)\n```\n",
 }
 
 
