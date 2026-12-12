@@ -279,6 +279,7 @@ class FakeDocker:
         self.verified = []  # services of each verify_target call, in order
         self.verified_also = []  # and the services it checked stack-wide (also=)
         self.last_scales = None  # what the last up was told to keep (Docker.last_scales; stage 3d)
+        self.last_one_shots = frozenset()  # (Docker.last_one_shots: stage 3d review round 2)
 
     # Stage 3c (binding.py): what Docker.binding_facts reads from the
     # daemon. Fixed values, so one binding (adopt_fixture) matches every
@@ -423,6 +424,45 @@ class FakeDocker:
             getattr(self, "restarting", {}).pop(svc, None)
             getattr(self, "paused", {}).pop(svc, None)
 
+    # One-shots (stage 3d review round 2): conditions: dependant -> {dep:
+    # its depends_on condition} (default service_started); exits: service
+    # -> the exit code its replicas exit with during an `up` that acts on
+    # it (a migration: 0, or 1 when it fails); one_shot_error: the message
+    # a failed one_shot_replicas read raises.
+    def raw_config(self):
+        """The services as `config --format json` gives their depends_on."""
+        conditions = getattr(self, "conditions", {})
+        return {n: {"depends_on": {d: {"condition": conditions.get(n, {}).get(d, "service_started")}
+                                   for d in s.get("depends_on") or []}}
+                for n, s in self.compose_services().items()}
+
+    def _run_one_shots(self, acted):
+        """As the `up` that acts on them runs: each service of exits stops
+        with its code (Docker.one_shot_replicas reads them afterwards)."""
+        from controllerd import dockerctl
+
+        self.last_one_shots = dockerctl.completion_deps(acted, self.raw_config())
+        for svc, code in getattr(self, "exits", {}).items():
+            if svc in acted and svc in self.running_map:
+                found = self.running_map.pop(svc)
+                names = [found] if isinstance(found, str) else list(found)
+                self.__dict__.setdefault("finished", {})[svc] = [(n, code) for n in names]
+
+    def one_shot_replicas(self, services):
+        """Docker.one_shot_replicas over this fake: running replicas plus
+        those that exited 0 during the last `up`."""
+        from controllerd import dockerctl
+
+        self.__dict__.setdefault("one_shot_reads", []).append(sorted(services))
+        if getattr(self, "one_shot_error", None):
+            raise dockerctl.DockerError(self.one_shot_error)
+        out = {}
+        for svc in services:
+            found = self.running_map.get(svc)
+            running = [found] if isinstance(found, str) else list(found or [])
+            out[svc] = len(running) + sum(1 for _n, code in getattr(self, "finished", {}).get(svc, []) if code == 0)
+        return out
+
     def up_build(self, services, log, cancel=None):
         # As Docker.up_build: its guard's recreation check right before the
         # command (stage 3d: refused, nothing runs), then `--scale` for every
@@ -432,7 +472,9 @@ class FakeDocker:
         self.__dict__.setdefault("scaled", []).append(dict(scales))
         self.builds.append(list(services))
         log("$ docker compose up -d --build " + " ".join(services))
-        self._keep(self._acted(["up"], services), scales)
+        acted = self._acted(["up"], services)
+        self._keep(acted, scales)
+        self._run_one_shots(acted)
         return self.build_code
 
     def build_no_cache(self, services, log, cancel=None):

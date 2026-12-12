@@ -170,8 +170,14 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     or starts an exited or created one as a new container too, and removes
     the ones above the scale whatever their state; review round 1 of 3d):
     a recreated container is a new one, and the joiner stays on the old
-    one's. A ref matches by full ID, ID prefix, or name (with or without
-    its leading "/"). The containers of the services acted (any state)
+    one's. A ref is resolved against every container in items as the
+    daemon resolves it: full ID, current name (with or without its
+    leading "/"), unique ID prefix. An active joiner whose ref resolves to
+    nothing (a target renamed since it joined: Docker never rewrites the
+    ref; review round 2 of 3d), or to an ID prefix several containers
+    share, a target among them, refuses too, as can't verify (only when
+    `up` acts on some container; no rename tracking). The containers of
+    the services acted (any state)
     are exempt (Compose recreates them along and re-resolves their
     service:x); one-offs never are. And by the compose file (shares:
     service -> what it joins, dockerctl._shared_with), as
@@ -195,29 +201,55 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     # What a joiner may not be attached to: every container of a service
     # acted, whatever its state (the counts below stay active-only).
     targets = {cid: (name, svc) for svc in acted for cid, name in members.get(svc) or []}
-    by_name = {name: cid for cid, (name, _svc) in targets.items()}
+    # Every container on the daemon (items: any state), by ID and by name.
+    every_id = [cid for cid, *_rest in parsed]
+    by_name = {name: cid for cid, name, *_rest in parsed}
 
-    def target_of(ref: str) -> Optional[str]:
+    def resolve(ref: str) -> Tuple[str, List[str]]:
+        """What the daemon would resolve ref to now (moby GetContainer:
+        a full ID, a current name, with or without its leading "/", or
+        an ID prefix): ("one", [ID]), ("none", []) or ("ambiguous", the
+        IDs the prefix matches). Docker keeps `container:<ref>` in the
+        joiner's HostConfig as given: `docker rename` changes the renamed
+        container's own name only (moby daemon/rename.go
+        ContainerRename), and the namespace was taken when the joiner
+        started (daemon/oci_linux.go: /proc/<pid>/ns of the container
+        getNetworkedContainer/getIPCContainer/getPIDContainer resolved
+        then), so a running joiner can still be in a target's namespace
+        under a ref that names nothing now."""
         ref = ref.strip()
-        if not ref:
-            return None
-        if ref in targets:
-            return ref
-        bare = ref.lstrip("/")
-        if bare in by_name:
-            return by_name[bare]
-        hits = [cid for cid in targets if cid.startswith(ref)]
-        return hits[0] if hits else None
+        if ref in every_id:
+            return "one", [ref]
+        if ref.lstrip("/") in by_name:
+            return "one", [by_name[ref.lstrip("/")]]
+        hits = [cid for cid in every_id if cid.startswith(ref)] if ref else []
+        if len(hits) == 1:
+            return "one", hits
+        return ("ambiguous", hits) if hits else ("none", [])
 
     joiners: List[str] = []
+    unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
     reported = set()  # names of the containers reported live
     for cid, name, state, labels, host in parsed:
         if state not in ACTIVE_STATES or cid in targets:
             continue  # (a replica of a service acted: exempt; one-offs never are replicas)
         for what, ref in _joined_refs(host):
-            hit = target_of(ref)
+            kind, hits = resolve(ref)
+            hit = hits[0] if kind == "one" and hits[0] in targets else None
             if hit is not None:
                 joiners.append(f"{_who(name, labels)} joins {what} of {targets[hit][0]} (service {targets[hit][1]})")
+                reported.add(name)
+            elif kind == "none" and targets:
+                # (Without a target nothing `up` replaces can be renamed.)
+                unverified.append(f"{_who(name, labels)} joins {what} of \"{ref}\", which no container on the "
+                                  "daemon has as its ID, an ID prefix or its name (the container may have been "
+                                  "renamed), so it may be joined to a container `docker compose up` may recreate")
+                reported.add(name)
+            elif kind == "ambiguous" and any(h in targets for h in hits):
+                found = sorted(targets[h][0] for h in hits if h in targets)
+                unverified.append(f"{_who(name, labels)} joins {what} of \"{ref}\", an ID prefix of several "
+                                  f"containers, {', '.join(found)} among them, so it may be joined to a container "
+                                  "`docker compose up` may recreate")
                 reported.add(name)
     running = {svc: [name for _cid, name in cs] for svc, cs in replicas.items()}
     # The compose file's joins too (images.joined_by), as far as a live one
@@ -228,12 +260,17 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         if not set(running.get(svc) or []) <= reported:
             joiners.append(f"service {svc} of project {project} (its compose network_mode, ipc, pid or volumes_from "
                            "joins one of them)")
+    parts = []
+    if unverified:
+        parts.append(f"{_JOINS_UNVERIFIED}: {'; '.join(unverified)}.")
     if joiners:
-        raise TargetRefused(
+        parts.append(
             f"{'; '.join(joiners)}. `docker compose up` may recreate "
             + (f"service {acted[0]}" if len(acted) == 1 else f"services {', '.join(acted)}")
             + ", which would cut off what joined the containers it replaces (they stay on the old ones). Update "
               "them together by hand")
+    if parts:
+        raise TargetRefused(" ".join(parts))
     floor = floor or {}
     counts = {svc: max(len(replicas.get(svc) or []), int(floor.get(svc) or 0)) for svc in acted}
     return {svc: n for svc, n in counts.items() if n >= 1}
@@ -413,6 +450,31 @@ def up_closure(cmd: Sequence[str], services: Sequence[str], config: dict) -> fro
     return _walk(services, config, "--no-deps" not in opts, False)
 
 
+COMPLETED_SUCCESSFULLY = "service_completed_successfully"
+
+
+def completion_deps(acted, config: dict) -> frozenset:
+    """The services one of acted depends on with `condition:
+    service_completed_successfully`, from the raw config's services
+    (config): one-shots Compose waits on to exit 0 before it starts the
+    dependant (docker/compose v5.8.0 pkg/compose/dependency_wait.go
+    checkDependencyCompleted/isServiceCompleted: an exited container, exit
+    code 0, whatever its restart policy; start.go getDependencyCondition
+    applies that condition to `--wait` too, "or --wait will never finish
+    waiting for one-shot containers"). Their replicas may have exited by
+    the time Ops counts what runs after the `up` (one_shot_replicas)."""
+    out = set()
+    for name in acted:
+        svc = config.get(name)
+        deps = svc.get("depends_on") if isinstance(svc, dict) else None
+        if not isinstance(deps, dict):
+            continue  # (a list: every condition is service_started)
+        for dep, spec in deps.items():
+            if isinstance(spec, dict) and spec.get("condition") == COMPLETED_SUCCESSFULLY:
+                out.add(str(dep))
+    return frozenset(out)
+
+
 def _subcommand(cmd: Sequence[str]) -> Tuple[str, List[str]]:
     """A compose command's subcommand and its options (before "--")."""
     args = list(cmd)  # the subcommand and its options: `docker compose -p .. -f ..` left out
@@ -477,6 +539,13 @@ class Docker:
         # count; stage 3d), set right before its process starts; None when
         # no up got that far.
         self.last_scales: Optional[Dict[str, int]] = None
+        # Of the services the last `up` acted on, those another one waits
+        # on with `condition: service_completed_successfully` (from the
+        # config its last check read; completion_deps), and the time its
+        # process was started: one_shot_replicas (review round 2 of 3d).
+        self.last_one_shots: frozenset = frozenset()
+        self.last_started_at: Optional[float] = None
+        self._up_project = ""
 
     # Ops._compose_action hands its last re-check to before_start (a Docker
     # that doesn't say so, a test's fake, gets it called right before).
@@ -540,8 +609,9 @@ class Docker:
 
         For an `up` (stage 3d), returns the late read _stream makes as its
         very last step before the process starts (after the log line, the
-        environment and before_start; review round 1 of 3d): from this
-        config read and a fresh read of every container, a container that
+        environment and before_start; review round 1 of 3d): from a fresh
+        config read (review round 2: a service this guard didn't verify
+        refuses) and a fresh read of every container, a container that
         joined one `up` may recreate refuses, and the replicas to keep are
         counted (service -> count, at least floor's). None for a pull or
         build. A bare Docker's returns floor as it is, reading nothing."""
@@ -568,19 +638,37 @@ class Docker:
         self._verified = frozenset(checked)
         if not is_up:
             return None
-        return lambda: self._late_recreation(sub, services, floor, data)
+        guarded = frozenset(checked)
+        return lambda: self._late_recreation(sub, services, floor, guarded)
 
     def _late_recreation(self, sub: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]],
-                         data: dict) -> Dict[str, int]:
-        """The replicas an `up` keeps and the joiner refusal, from one
-        fresh `docker ps -a` + `docker inspect` of every container on the
-        daemon and the config _guard read (data): _stream's last step
-        before the process starts. Anything it can't read refuses (can't
-        verify); a refusal leaves nothing counted as verified."""
+                         guarded: frozenset) -> Dict[str, int]:
+        """The replicas an `up` keeps and the joiner refusal: _stream's
+        last step before the process starts. It reads the compose config
+        again (never _guard's copy: the log line, env() and before_start
+        ran since, and a content edit, a `depends_on: [db]` added, passes
+        the binding's re-check; review round 2 of 3d), then every
+        container on the daemon (`docker ps -a` + `docker inspect`). What
+        the command acts on per that config (command_closure, as _guard
+        checks it) must lie within what _guard verified (guarded):
+        otherwise it refuses ("the Compose file changed since the check").
+        Records what Ops checks after the `up` (last_one_shots: the
+        services an acted one waits on to complete, from this config).
+        Anything it can't read refuses (can't verify); a refusal leaves
+        nothing counted as verified."""
         try:
             with _Unverifiable():
-                return self._recreation_from(sub, services, floor, data,
-                                             self._inspect_listed([], _JOINS_UNVERIFIED))
+                data = self._config_data()
+                items = self._inspect_listed([], _JOINS_UNVERIFIED)
+                unchecked = sorted(command_closure(sub, services, data["services"]) - guarded)
+                if unchecked:
+                    raise TargetRefused(
+                        f"the Compose file changed since the check: {', '.join(unchecked)} "
+                        + ("wasn't" if len(unchecked) == 1 else "weren't") + " checked; nothing was started")
+                scales = self._recreation_from(sub, services, floor, data, items)
+                self.last_one_shots = completion_deps(up_closure(sub, services, data["services"]), data["services"])
+                self._up_project = data["name"]
+                return scales
         except BaseException:
             self._verified = None
             raise
@@ -698,6 +786,43 @@ class Docker:
         with _Unverifiable():
             data = self._config_data() if data is None else data
             return self._recreation_from(cmd, services, floor, data, self._inspect_listed([], _JOINS_UNVERIFIED))
+
+    def one_shot_replicas(self, services: Sequence[str]) -> Dict[str, int]:
+        """After the last `up` (_stream) exited 0: for each of services
+        (of last_one_shots), how many of its replicas (_is_replica, in the
+        project that `up`'s last check read) run, plus how many exited
+        with code 0 at or after the time the `up` process was started
+        (last_started_at; State.ExitCode and State.FinishedAt): what
+        Compose waited for. One in restart backoff after such an exit
+        counts too (a restart policy restarts a one-shot that completed).
+        One that exited non-zero, or before the `up`, doesn't. From one
+        `docker ps -a` + `docker inspect` of the project's containers;
+        DockerError (TargetRefused) when that read fails or gives an
+        item it can't read."""
+        wanted = set(services)
+        out = {s: 0 for s in sorted(wanted)}
+        since = self.last_started_at
+        if not wanted or since is None or not self._up_project:
+            return out
+        project = self._up_project
+        items = self._inspect_listed(["--filter", f"label={composeenv.PROJECT_LABEL}={project}"],
+                                     "can't read what runs after `docker compose up`")
+        for item in items:
+            try:
+                _cid, _name, state, labels, _host = _live(item)
+            except ValueError as exc:
+                raise DockerError(f"can't read what runs after `docker compose up`: {exc}") from None
+            service = labels.get(composeenv.SERVICE_LABEL)
+            if service not in wanted or not _is_replica(labels, project):
+                continue
+            if state == "running":
+                out[service] += 1
+            elif state in ("exited", "restarting"):
+                status = item.get("State") or {}
+                finished = parse_docker_time(str(status.get("FinishedAt") or ""))
+                if status.get("ExitCode") == 0 and finished is not None and finished >= since:
+                    out[service] += 1
+        return out
 
     def _recreation_from(self, cmd: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]],
                          data: dict, items: List[dict]) -> Dict[str, int]:
@@ -1068,7 +1193,9 @@ class Docker:
 
         An `up` (stage 3d) gets `--scale` for the replicas counted by the
         guard's late read (floor: at least these), and last_scales says
-        which (the caller checks them after it). That read, and its
+        which (the caller checks them after it; last_one_shots and
+        last_started_at, which of them may have exited 0 since). That
+        read (the compose config, then every container), and its
         joiner refusal, is the very last step before procs.stream's Popen:
         after the log line, env() and before_start (review round 1 of 3d),
         so a replica added or a joiner started while those ran is seen.
@@ -1081,6 +1208,8 @@ class Docker:
         then is still Ops' "outcome unknown"."""
         self.command_started = False
         self.last_scales = None
+        self.last_one_shots = frozenset()
+        self.last_started_at = None
         late = self._guard(services, what, cmd, floor)
         log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
         env = self.env()
@@ -1111,6 +1240,10 @@ class Docker:
             if scales:
                 pending.append("(started with --scale for the replicas running right before it: "
                                + " ".join(cmd) + ")")
+            # (A one-shot's exit counts after the `up` only from here on:
+            # one_shot_replicas. The daemon stamps FinishedAt with the same
+            # host clock when it runs on this host.)
+            self.last_started_at = time.time()
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=env, on_start=started)
 
     def own_image(self) -> Optional[str]:

@@ -1653,7 +1653,13 @@ started. Compose reads the containers again itself a moment after it
 starts; a replica added or a container joined in that moment isn't seen.
 After `up`, each of those services must run
 at least that many replicas again; otherwise the build or pull fails, naming
-them and the `docker compose logs` to read. So a changed `deploy.replicas`
+them and the `docker compose logs` to read. One exception: a one-shot that
+a service the same `up` acts on waits for with `depends_on: {<it>:
+{condition: service_completed_successfully}}` (a migration) is meant to
+exit, so its replicas that exited with code 0 since the `up` started count
+as kept. One that exited non-zero or is missing is still short. Which
+services those are comes from the compose config the last check read. A
+failed read counts everything short. So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
 scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
 
@@ -1669,15 +1675,26 @@ as a new container, and removes the ones above the scale): in another Compose pr
 (a plain `docker run`), or a `docker compose run` container of any project,
 this one's included. It looks at what each container joined when it was
 created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
-`VolumesFrom`, matched by container name, full ID or ID prefix) and at the
+`VolumesFrom`, resolved as the daemon resolves them: full ID, current name
+or unique ID prefix) and at the
 compose file (a running service outside what `up` acts on that joins one of
 them through `service:` or `container:`). The replicas of services the same
 `up` recreates are exempt: Compose recreates them along and re-resolves their
-`service:x`. The check runs early, before a build or pull writes anything
+`service:x`. Docker keeps a `container:<name>` reference as it was given,
+and `docker rename` doesn't update it, so a running container can still
+share the namespace of a container that has since been renamed. A running,
+restarting or paused container whose reference matches no container now
+(or matches an ID prefix that several containers share, one of them a
+container `up` acts on) refuses as "can't verify". The refusal names it and
+the reference: the container it joined may have been renamed, and
+controllerd doesn't track renames. The check runs early, before a build or pull writes anything
 (an update's or switch's fast-forward comes before its build and stays: the
 refusal lists it, as every refusal lists the steps taken), and again as the
 very last step before the Compose process starts (after the other checks),
-from a fresh read of every container; a refusal there starts no
+from a fresh read of the compose config and of every container. If that
+config's `up` would act on a service the earlier label check didn't verify
+(say a `depends_on` added in the meantime), it refuses ("the Compose file
+changed since the check"). A refusal there starts no
 Compose process and puts back the build records a build had marked.
 Compose reads the containers itself a moment later; a container that joins
 one in that moment isn't caught. A read

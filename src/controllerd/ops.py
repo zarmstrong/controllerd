@@ -703,6 +703,8 @@ class Ops:
         short_of_replicas once it exits 0."""
         if hasattr(self.docker, "last_scales"):
             self.docker.last_scales = None  # (set again by this up, if it gets that far)
+        if hasattr(self.docker, "last_one_shots"):
+            self.docker.last_one_shots = frozenset()  # (likewise)
         self.kept_replicas = dict(early)
         code = self._compose_action(UP, names, run, command=command, recheck=recheck)
         told = getattr(self.docker, "last_scales", None)
@@ -714,22 +716,45 @@ class Ops:
         """After an `up` that exited 0 (_up_kept): the services with fewer
         running replicas than it was told to keep (and those of must_run
         with none), read now; logged with the `docker compose logs` to
-        read. A read that fails counts them all as short (can't tell)."""
+        read. A read that fails counts them all as short (can't tell).
+
+        A one-shot (Docker.last_scales' companion last_one_shots: a
+        service an acted one waits on with `condition:
+        service_completed_successfully`, per the config the `up`'s last
+        check read) is meant to exit: Compose starts the dependant once it
+        exited 0. Such a service found short is counted again from one
+        read of its replicas (Docker.one_shot_replicas): those running
+        plus those that exited 0 since the `up` started (review round 2 of
+        3d). One that exited non-zero, or is missing, is still short."""
         kept = dict(self.kept_replicas)
         wanted = {s: max(kept.get(s) or 0, 1 if s in must_run else 0) for s in set(kept) | set(must_run)}
         wanted = {s: n for s, n in wanted.items() if n}
         if not wanted:
             return []
         self.cancel.check()
-        try:
-            running = self.docker.running()
-        except DockerError as exc:
+
+        def unreadable(exc) -> List[str]:
             self.log(f"Couldn't read what runs after the restart ({exc}); can't tell whether "
                      f"{', '.join(sorted(wanted))} run as before")
             return sorted(wanted)
-        down = sorted(s for s, n in wanted.items() if len(_replicas(running.get(s))) < n)
+
+        try:
+            running = self.docker.running()
+        except DockerError as exc:
+            return unreadable(exc)
+        counts = {s: len(_replicas(running.get(s))) for s in wanted}
+        one_shots = getattr(self.docker, "last_one_shots", None) or frozenset()
+        recount = sorted(s for s, n in wanted.items() if counts[s] < n and s in one_shots)
+        if recount:
+            self.cancel.check()
+            try:
+                found = self.docker.one_shot_replicas(recount)
+            except DockerError as exc:
+                return unreadable(exc)
+            counts.update({s: int(found.get(s) or 0) for s in recount})
+        down = sorted(s for s, n in wanted.items() if counts[s] < n)
         if down:
-            what = ", ".join(f"{s} ({len(_replicas(running.get(s)))} of {wanted[s]})" for s in down)
+            what = ", ".join(f"{s} ({counts[s]} of {wanted[s]})" for s in down)
             self.log(f"Not (fully) running after the restart: {what}; check `docker compose logs {' '.join(down)}`")
         return down
 

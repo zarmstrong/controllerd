@@ -38,7 +38,7 @@ import types
 
 import pytest
 from conftest import FakeDocker, git
-from test_compose_target_env import container
+from test_compose_target_env import Daemon, container
 from test_images import ImageDocker, details
 from test_review_fixes_s3a_r1 import console_for, ctx_for, refs, services_of
 from test_review_fixes_s3a_r3 import GitDaemon
@@ -165,6 +165,12 @@ class Live(FakeDocker):
 
     last_scales = property(lambda self: self.real.last_scales,
                            lambda self, value: setattr(self.real, "last_scales", value))
+    last_one_shots = property(lambda self: self.real.last_one_shots,
+                              lambda self, value: setattr(self.real, "last_one_shots", value))
+
+    def one_shot_replicas(self, services):
+        self.__dict__.setdefault("one_shot_reads", []).append(sorted(services))
+        return self.real.one_shot_replicas(services)
 
     @property
     def command_started(self):
@@ -184,17 +190,18 @@ class Live(FakeDocker):
         return self.real.up_build(services, log, cancel)
 
 
-def _live(settings, checkout, monkeypatch, running, extra=()):
+def _live(settings, checkout, monkeypatch, running, extra=(), dep="db", condition="service_started"):
+    """app depends on dep (an image service) with condition."""
     compose = settings.compose_dir
     compose.mkdir(parents=True, exist_ok=True)
     (compose / "docker-compose.yml").write_text("services: {}\n")
     containers = [container(name, svc, working_dir=compose, config_files="x")
                   for svc, names in running.items() for name in ([names] if isinstance(names, str) else names)]
-    cfg = {"app": {"build": {"context": str(checkout / "app")}, "depends_on": {"db": {"condition": "service_started"}}},
-           "web": {"build": {"context": str(checkout / "web")}}, "db": {"image": "postgres:16"}}
+    cfg = {"app": {"build": {"context": str(checkout / "app")}, "depends_on": {dep: {"condition": condition}}},
+           "web": {"build": {"context": str(checkout / "web")}}, dep: {"image": "postgres:16"}}
     daemon = GitDaemon(containers=[*containers, *extra], services=cfg).install(monkeypatch)
     real = Docker(compose, ComposeTarget("inherit"))
-    docker = Live(services_of(checkout), real, daemon, running=running, deps={"app": ["db"]}, image_only=["db"])
+    docker = Live(services_of(checkout), real, daemon, running=running, deps={"app": [dep]}, image_only=[dep])
     return docker, daemon
 
 
@@ -549,20 +556,23 @@ def test_a_replica_added_in_before_start_is_counted_and_the_scale_is_logged_once
     assert argv[argv.index("--scale"):argv.index("--scale") + 2] == ["--scale", "app=2"]
     assert d.last_scales == {"app": 2}
     # The order: the label guard's reads, the log line (no --scale yet), the
-    # environment, before_start, then the one read of every container, then
-    # the process; nothing else between that read and it. The full command
-    # is logged once the process exists.
+    # environment, before_start, then the compose config read again (stage
+    # 3d review round 2: never the guard's copy) and the one read of every
+    # container, then the process; nothing else between those reads and
+    # it. The full command is logged once the process exists.
     seen = [(k, a) for k, a, _c, _e in daemon.calls]
     at = seen.index(("before_start", []))
     head = [k for k, _a in seen[:at]]
     assert head[-2:] == ["log", "env"] and "--scale" not in seen[at - 2][1][0]
     assert seen[at - 2][1][0].startswith(f"$ cd {compose} && docker compose")
-    tail = [(k, a[:5]) for k, a in seen[at + 1:] if k != "env"]
-    assert tail == [("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
+    tail = [(k, Daemon.sub(a) if k == "run" and a[:2] == ["docker", "compose"] else a[:5])
+            for k, a in seen[at + 1:] if k != "env"]
+    assert tail == [("run", ["config", "--format", "json"]),
+                    ("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
                     ("run", ["docker", "inspect", "--type", "container", "--"]),
                     ("stream", argv[:5]),
                     ("log", [f"(started with --scale for the replicas running right before it: {' '.join(argv)})"])]
-    assert seen[-1][0] == "log" and len([1 for k, _a in seen[at + 1:] if k == "run"]) == 2
+    assert seen[-1][0] == "log" and len([1 for k, _a in seen[at + 1:] if k == "run"]) == 3
 
 
 def test_a_joiner_started_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
@@ -613,6 +623,307 @@ def test_through_ops_a_replica_added_after_the_label_guard_is_kept_and_checked(s
     (argv,) = _streams(daemon)
     assert "app=2" in argv and ops.kept_replicas == {"app": 2, "db": 1}
     assert any(line.startswith("(started with --scale") and "--scale app=2" in line for line in lines), lines
+
+
+# -- review round 2 -----------------------------------------------------------------------------------------
+# 1. the last check reads the compose config again (never the guard's copy):
+#    a service it acts on that the guard didn't verify refuses.
+
+def test_a_depends_on_added_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+    d, daemon, compose = _late_docker(tmp_path, monkeypatch)
+    # db runs two replicas and has a joiner: the guard's config never saw it.
+    daemon.containers += [container("stack-db-1", "db", working_dir=compose, config_files="x"),
+                          container("stack-db-2", "db", working_dir=compose, config_files="x"),
+                          _foreign("sidecar", {"NetworkMode": "container:stack-db-1"})]
+
+    def before_start():  # a content edit: passes the binding's re-check
+        daemon.services = {"app": {"image": "x/app:1", "depends_on": {"db": {"condition": "service_started"}}},
+                           "db": {"image": "postgres:16"}}
+
+    d.before_start = before_start
+    d.verify_target(["app"])
+    lines = []
+    with pytest.raises(TargetRefused) as exc:
+        d.up_build(["app"], lines.append)
+    assert str(exc.value) == "the Compose file changed since the check: db wasn't checked; nothing was started"
+    assert _streams(daemon) == [] and d.command_started is False and d.last_scales is None
+    assert d.last_one_shots == frozenset()
+    # Nothing counts as verified after it: the next command refuses.
+    with pytest.raises(TargetRefused, match="were not checked against the Compose selection first"):
+        d.up_build(["app"], lines.append)
+
+
+def test_the_last_check_reads_the_config_once_more_and_passes_when_it_didnt_change(tmp_path, monkeypatch):
+    d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
+    d.before_start = lambda: daemon.calls.append(("before_start", [], None, None))
+    d.verify_target(["app"])
+    daemon.calls.clear()
+    assert d.up_build(["app"], lambda _l: None) == 0
+    configs = [i for i, (k, a, _c, _e) in enumerate(daemon.calls)
+               if k == "run" and a[:2] == ["docker", "compose"] and Daemon.sub(a) == ["config", "--format", "json"]]
+    at = [k for k, *_r in daemon.calls].index("before_start")
+    assert len(configs) == 2 and configs[0] < at < configs[1]  # the guard's, then one more in the last check
+    assert d.last_scales == {"app": 1}
+
+
+def test_through_ops_a_dependency_added_after_the_label_guard_refuses_with_the_markers_put_back(
+        settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+
+    def before_start():
+        daemon.services = {**daemon.services, "cache": {"image": "redis:7"}}
+        daemon.services["app"] = {**daemon.services["app"],
+                                  "depends_on": {"db": {"condition": "service_started"}, "cache": {}}}
+
+    docker.real.before_start = before_start
+    ops, _lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert "the Compose file changed since the check: cache wasn't checked; nothing was started" in msg
+    assert "then put them back (`docker compose up` never started)" in msg
+    assert _streams(daemon) == [] and docker.command_started is False
+    assert (_built(settings) or {}) == (before or {})
+
+
+# 2. a running joiner whose `container:<ref>` names no container now (its
+#    target may have been renamed: Docker keeps the ref as given) can't be
+#    verified: refused; stopped joiners and refs to other containers don't.
+
+def test_recreation_check_resolves_refs_against_every_container():
+    def item(cid, name, service, status="running", host=None):
+        labels = {"com.docker.compose.project": "stack", "com.docker.compose.service": service,
+                  "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": "False"} if service else {}
+        return {"Id": cid, "Name": f"/{name}", "State": {"Status": status}, "HostConfig": host or {},
+                "Config": {"Labels": labels}}
+
+    app = item("ab12" + "0" * 60, "stack-app-1", "app")
+    web = item("ab34" + "0" * 60, "stack-web-1", "web")
+    base = [app, web]
+
+    def check(host, status="running", acted=("app",), extra=()):
+        return dockerctl.recreation_check([*base, *extra, item("f" * 64, "sidecar", "", status, host)],
+                                          "stack", list(acted), {})
+
+    for host in ({"NetworkMode": "container:old-name"}, {"IpcMode": "container:old-name"},
+                 {"PidMode": "container:/old-name"}, {"VolumesFrom": ["old-name:ro"]}):
+        with pytest.raises(TargetRefused) as exc:
+            check(host)
+        ref = "/old-name" if "PidMode" in host else "old-name"
+        assert str(exc.value).startswith(dockerctl._JOINS_UNVERIFIED + ": sidecar (no Compose project) joins ")
+        assert f'of "{ref}", which no container on the daemon has as its ID, an ID prefix or its name (the ' \
+               "container may have been renamed), so it may be joined to a container `docker compose up` may " \
+               "recreate" in str(exc.value)
+        assert check(host, status="exited") == {"app": 1}  # a stopped joiner doesn't refuse
+    # Resolved to a container outside the acted set: not a target.
+    assert check({"NetworkMode": "container:stack-web-1"}) == {"app": 1}
+    assert check({"NetworkMode": "container:" + web["Id"][:12]}) == {"app": 1}
+    # A current name wins over an ID prefix: "ab12" names another container here.
+    assert check({"NetworkMode": "container:ab12"}, extra=[item("c" * 64, "ab12", "")]) == {"app": 1}
+    # An ambiguous ID prefix: refused when a target is among the matches.
+    with pytest.raises(TargetRefused, match=r'"ab", an ID prefix of several containers, stack-app-1 among them'):
+        check({"NetworkMode": "container:ab"})
+    assert check({"NetworkMode": "container:ab"}, acted=("db",)) == {}  # (neither is a target)
+    # Nothing `up` acts on has a container: nothing it replaces can carry the old name.
+    assert check({"NetworkMode": "container:old-name"}, acted=("db",)) == {}
+    # With a real joiner too: both named, one refusal.
+    with pytest.raises(TargetRefused) as exc:
+        check({"NetworkMode": "container:old-name", "PidMode": "container:stack-app-1"})
+    assert '"old-name"' in str(exc.value) and "joins the PID namespace of stack-app-1 (service app)" in str(exc.value)
+
+
+@pytest.mark.parametrize("status", ["running", "restarting", "paused", "exited"])
+def test_build_refuses_a_running_joiner_of_a_name_nothing_has(status, settings, checkout, docker_for):
+    docker = docker_for()
+    docker.foreign = [_foreign("sidecar", {"NetworkMode": "container:app-before-rename"}, status=status)]
+    ops, lines = _ops(settings, docker)
+    head = git(checkout, "rev-parse", "HEAD")
+    if status == "exited":  # a stopped joiner still doesn't refuse
+        assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+        return
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert "can't verify which containers join" in msg and 'sidecar (no Compose project) joins the network ' \
+           'namespace of "app-before-rename"' in msg and "may have been renamed" in msg
+    assert "nothing was changed" in msg
+    assert docker.builds == [] and _built(settings) is None and git(checkout, "rev-parse", "HEAD") == head
+
+
+def test_build_passes_a_running_joiner_of_a_container_outside_the_update(settings, checkout, docker_for):
+    docker = docker_for()
+    docker.foreign = [_foreign("vpn", {}), _foreign("qbit", {"NetworkMode": "container:vpn"}),
+                      _foreign("backup", {"VolumesFrom": ["web_c:ro"]})]
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+
+
+def test_pull_refuses_a_running_joiner_of_a_name_nothing_has(settings):
+    run = {"vpn_c": details("sha256:v", "qmcgaw/gluetun", OLD)}
+    docker = ImageDocker({"vpn": "qmcgaw/gluetun:latest"}, run)
+    docker.foreign = [_foreign("qbit", {"NetworkMode": "container:gluetun"})]  # vpn_c was "gluetun" once
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.pull_images("qmcgaw/gluetun:latest")
+    assert 'qbit (no Compose project) joins the network namespace of "gluetun"' in str(exc.value)
+    assert "nothing was changed" in str(exc.value)
+    assert docker.pulls == [] and docker.ups == []
+    docker.foreign = [_foreign("qbit", {"NetworkMode": "container:gluetun"}, status="exited")]
+    assert _ops(settings, docker)[0].pull_images("qmcgaw/gluetun:latest") is True
+
+
+# 3. a one-shot (a dependency of an acted service with condition
+#    service_completed_successfully) that exited 0 since the `up` started
+#    counts as kept; a non-zero exit or a missing one is still short.
+
+def _one_shot(docker_for, condition="service_completed_successfully", code=0):
+    docker = docker_for(running={"app": "app_c", "web": "web_c", "migrate": "migrate_c"},
+                        deps={"app": ["migrate"]}, image_only=["migrate"])
+    docker.conditions = {"app": {"migrate": condition}}
+    docker.exits = {"migrate": code}  # it runs, then exits during the up
+    return docker
+
+
+def test_a_one_shot_that_exits_0_during_the_up_is_kept(settings, checkout, docker_for):
+    docker = _one_shot(docker_for)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert ops.kept_replicas == {"app": 1, "migrate": 1} and "migrate" not in docker.running_map
+    assert docker.last_one_shots == {"migrate"} and docker.one_shot_reads == [["migrate"]]
+    assert not any("Not (fully) running" in line for line in lines), lines
+
+
+def test_a_one_shot_that_exits_1_is_short_and_named(settings, checkout, docker_for):
+    docker = _one_shot(docker_for, code=1)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Not (fully) running after the restart: migrate (0 of 1)" in line for line in lines), lines
+
+
+def test_a_plain_dependency_that_stopped_is_short_as_before(settings, checkout, docker_for):
+    docker = _one_shot(docker_for, condition="service_started")
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Not (fully) running after the restart: migrate (0 of 1)" in line for line in lines), lines
+    assert docker.last_one_shots == frozenset() and "one_shot_reads" not in docker.__dict__  # no second read
+
+
+def test_a_failed_one_shot_read_counts_everything_short(settings, checkout, docker_for):
+    docker = _one_shot(docker_for)
+    docker.one_shot_error = "docker ps failed: Cannot connect to the Docker daemon"
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Couldn't read what runs after the restart (docker ps failed" in line
+               and "can't tell whether app, migrate run as before" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_one_shot_that_completes_lets_the_hand_off_run(code, pristine_settings, upstream, tmp_path):
+    """The console's repo builds app here (`up --build app`, migrate run
+    along), then hands the console's own rebuild off: only after an `up`
+    whose services all run (or completed) as before."""
+    from test_review_s3c_r3 import _compose_in_repo
+
+    app = {"context": str(tmp_path / "checkout" / "app"), "dockerfile": "Dockerfile"}
+    s, checkout, docker = _compose_in_repo(pristine_settings, upstream, tmp_path,
+                                           services={"controllerd": dict(app), "app": dict(app)}, in_container=True)
+    docker.image_only = ["migrate"]
+    docker.deps = {"app": ["migrate"]}
+    docker.running_map["migrate"] = "migrate_c"
+    docker.conditions = {"app": {"migrate": "service_completed_successfully"}}
+    docker.exits = {"migrate": code}
+    ops, lines = _ops(s, docker)
+    if code == 0:
+        assert ops.build(ops.find(str(checkout))) is True, lines
+        assert docker.builds == [["app"]] and len(docker.detached) == 1  # app built and up, then handed off
+    else:
+        assert ops.build(ops.find(str(checkout))) is False
+        assert docker.builds == [["app"]] and docker.detached == []
+        assert any("migrate (0 of 1)" in line for line in lines), lines
+
+
+def _exits_during_up(monkeypatch, daemon, docker, name, code, finished="now"):
+    """The fake daemon's compose `up`: name's container exits with code
+    (FinishedAt now, or long before the up) once the process started."""
+    stream = daemon.stream
+
+    def run(cmd, log, **kw):
+        result = stream(cmd, log, **kw)
+        if "up" in cmd:
+            when = time.time() if finished == "now" else time.time() - 3600
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(when)) + f".{int(when % 1 * 1e9):09d}Z"
+            for c in daemon.containers:
+                if c["Name"] == f"/{name}":
+                    c["State"] = {"Status": "exited", "Running": False, "ExitCode": code, "FinishedAt": stamp}
+            for svc, names in list(docker.running_map.items()):
+                if name in ([names] if isinstance(names, str) else names):
+                    docker.running_map.pop(svc)
+        return result
+
+    monkeypatch.setattr(dockerctl.procs, "stream", run)
+
+
+@pytest.mark.parametrize("code,finished,ok", [(0, "now", True), (1, "now", False), (0, "before", False)])
+def test_through_the_real_docker_a_one_shot_counts_by_its_exit_code_and_time(code, finished, ok, settings, checkout,
+                                                                            monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "migrate": ["stack-migrate-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running, dep="migrate",
+                           condition="service_completed_successfully")
+    _exits_during_up(monkeypatch, daemon, docker, "stack-migrate-1", code, finished)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is ok, lines
+    assert ops.kept_replicas == {"app": 1, "migrate": 1} and docker.last_one_shots == {"migrate"}
+    assert docker.one_shot_reads == [["migrate"]]
+    # One read of the project's containers (any state) after the up.
+    (argv,) = _streams(daemon)
+    after = [a for k, a, _c, _e in daemon.calls[[c[1] for c in daemon.calls].index(argv) + 1:] if k == "run"]
+    assert after[0] == ["docker", "ps", "-a", "-q", "--no-trunc", "--filter", "label=com.docker.compose.project=stack"]
+    assert after[1][:5] == ["docker", "inspect", "--type", "container", "--"] and len(after) == 2
+    if not ok:
+        assert any("Not (fully) running after the restart: migrate (0 of 1)" in line for line in lines), lines
+
+
+def test_through_the_real_docker_a_failed_read_after_the_up_counts_everything_short(settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "migrate": ["stack-migrate-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running, dep="migrate",
+                           condition="service_completed_successfully")
+    _exits_during_up(monkeypatch, daemon, docker, "stack-migrate-1", 0)
+    real_stream = dockerctl.procs.stream
+
+    def broken(cmd, log, **kw):
+        code = real_stream(cmd, log, **kw)
+        daemon.inspect_error = "Error response from daemon: i/o timeout"
+        return code
+
+    monkeypatch.setattr(dockerctl.procs, "stream", broken)
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Couldn't read what runs after the restart" in line and "docker inspect failed" in line
+               for line in lines), lines
+
+
+def test_a_pulls_no_deps_up_leaves_the_dependant_out_so_no_one_shot(tmp_path, monkeypatch):
+    """The pull path as before: `up --no-deps` of the one-shot alone acts on
+    nothing that waits for it (Compose doesn't wait for it then), so it is
+    no one-shot there and must run again like any other service."""
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    cfg = {"app": {"image": "x/app:1", "depends_on": {"migrate": {"condition": "service_completed_successfully"}}},
+           "migrate": {"image": "x/migrate:1"}}
+    GitDaemon(containers=[container(n, s, working_dir=compose, config_files="x")
+                          for n, s in (("stack-app-1", "app"), ("stack-migrate-1", "migrate"))],
+              services=cfg).install(monkeypatch)
+    d = Docker(compose, ComposeTarget("inherit"))
+    d.verify_target(["migrate"])
+    assert d.up_no_deps(["migrate"], lambda _l: None, scales={"migrate": 1}) == 0
+    assert d.last_one_shots == frozenset() and d.last_started_at is not None
+    d.verify_target(["app", "migrate"])
+    assert d.up_no_deps(["app", "migrate"], lambda _l: None) == 0
+    assert d.last_one_shots == {"migrate"}  # both named: Compose waits for it
+    assert dockerctl.completion_deps({"app"}, {"app": {"depends_on": ["migrate"]}}) == frozenset()
 
 
 # -- 3. Compose's volume prompt: stdin /dev/null, never -y/--yes ------------------------------------------

@@ -603,7 +603,9 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     # files, not from `config --environment` (review round 2, finding 4).
     reads = [["config", "--format", "json"]]
     assert [c[0][4:] for c in verify] == reads
-    assert len(ours) == len(before) + 1 + 1 * 4 == 14
+    # (+1 read per action: the guard's labels; +1 per `up`: its last check
+    # reads the config again right before it starts, stage 3d review round 2.)
+    assert len(ours) == len(before) + 1 + 1 * 4 + 2 == 16
     assert ours[:5] == before[:5]
 
     # Stage 3d, the one deliberate difference: every `up` that verified its
@@ -616,10 +618,15 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
         at = argv.index("--remove-orphans=false")
         return [*argv[:at], "--scale", "app=1", *argv[at:]]
 
+    at = 6
     for i in range(4):
-        assert [c[0][4:] for c in ours[6 + 2 * i:7 + 2 * i]] == reads
         argv, cwd, env = before[5 + i]
-        assert ours[7 + 2 * i] == (scaled(argv), cwd, env)
+        late = reads if argv[4:5] == ["up"] else []  # an up's last check: the config again
+        assert [c[0][4:] for c in ours[at:at + 1 + len(late)]] == reads + late
+        at += 1 + len(late)
+        assert ours[at] == (scaled(argv), cwd, env)
+        at += 1
+    assert at == len(ours)
     # The command's line is logged before the last read (the replicas,
     # counted right before the start: stage 3d review round 1), so without
     # --scale; the full command, --scale included, once it started.
