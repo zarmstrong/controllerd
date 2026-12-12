@@ -77,6 +77,11 @@ def test_unrecognised_boolean_is_an_error_not_false(monkeypatch, name, raw):
     ("CONTROLLERD_SIGNAL_DEBOUNCE", "0", "signal_debounce", 0),
     ("CONTROLLERD_SIGNAL_DEBOUNCE", " 30 ", "signal_debounce", 30),
     ("CONTROLLERD_SIGNAL_DEBOUNCE", "3600", "signal_debounce", 3600),
+    # Stage 1b: the ref watch's interval.
+    ("CONTROLLERD_REF_WATCH_INTERVAL", "", "ref_watch_interval", 900),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", "0", "ref_watch_interval", 0),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", " 300 ", "ref_watch_interval", 300),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", "31536000", "ref_watch_interval", 31536000),
 ])
 def test_integers(monkeypatch, name, raw, attr, value):
     assert getattr(from_env(monkeypatch, **{name: raw}), attr) == value
@@ -95,6 +100,9 @@ def test_integers(monkeypatch, name, raw, attr, value):
     ("CONTROLLERD_SIGNAL_DEBOUNCE", "-1"), ("CONTROLLERD_SIGNAL_DEBOUNCE", "3601"),
     ("CONTROLLERD_SIGNAL_DEBOUNCE", "1.5"), ("CONTROLLERD_SIGNAL_DEBOUNCE", "10s"),
     ("CONTROLLERD_SIGNAL_DEBOUNCE", "1e1"), ("CONTROLLERD_SIGNAL_DEBOUNCE", SECRET),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", "-1"), ("CONTROLLERD_REF_WATCH_INTERVAL", "31536001"),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", "15m"), ("CONTROLLERD_REF_WATCH_INTERVAL", "off"),
+    ("CONTROLLERD_REF_WATCH_INTERVAL", SECRET),
 ])
 def test_bad_integers_are_errors_without_the_value(monkeypatch, name, raw):
     msg = config_error(monkeypatch, **{name: raw})

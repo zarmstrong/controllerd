@@ -153,8 +153,8 @@ moment between that test and the job, the job is recorded as not started
 and its work stays queued.
 
 The same queue takes *change signals*: a repo whose upstream changed, with
-the new commit when it is known. Later releases send them (a cheap ref
-watch and signed webhooks); this one only has the machinery. A signalled
+the new commit when it is known. The [ref watch](#the-ref-watch) sends
+them; signed webhooks will in a later release. A signalled
 repo waits `CONTROLLERD_SIGNAL_DEBOUNCE` seconds (default 10) from its first
 signal, so a burst of pushes becomes one fetch; then one **targeted check**
 (a `check-repos` job, "Check alpha" or "Check 3 repos" in the job list)
@@ -184,6 +184,49 @@ A signal never builds, pulls, merges or switches anything. With
 still handled. Shutting down drops whatever is queued. The CLI's
 `check --notify` sends its notice before it lets go of the run lock, so a
 targeted check can't slip in between and make that notice look stale.
+
+## The ref watch
+
+Between checks, the console asks each repo's remote where its tracked branch
+(`main` or `master`, as the last check found it) is now:
+`git ls-remote origin refs/heads/<branch>` in the checkout, every
+`CONTROLLERD_REF_WATCH_INTERVAL` seconds (default 900, every 15 minutes;
+`0` turns it off). The first round runs one interval after the console
+starts, each later one an interval after the previous round ended. The
+remote is `CONTROLLERD_REMOTE`, and git runs with the same environment, SSH
+key and `CONTROLLERD_FETCH_TIMEOUT` as a check's fetch. A listing transfers
+no objects and writes nothing, in the checkout or in `data/`, so it works on
+any git host (GitHub, GitLab, Gitea/Forgejo, Bitbucket, self-hosted) with no
+token and no inbound port.
+
+- The repos are the last saved check's rows: no Docker or Compose command
+  runs. Before any check has been saved, the watch waits for one.
+- A branch whose tip differs from the commit the last check saw (or that
+  the remote no longer has) becomes a change signal: a
+  [targeted check](#how-checks-are-queued) of that repo, `ref-watch` in the
+  job list's user column, which fetches it and announces a new state on
+  Discord once, as a check does. Unchanged repos get no job.
+- The watch signals a repo when its branch moved since the watch last
+  listed it (and once after the console starts, when the branch differs
+  from the last check). A tip that hasn't moved isn't signalled again, so
+  if the targeted check fails or is refused, it isn't retried every round;
+  the next full check covers the repo.
+- A repo whose remote can't be listed keeps the row the last check left.
+  There is no Discord post for it, only one line in the console's log when
+  the listing starts failing (the repo's name, not git's message, which can
+  contain the remote's URL). The next check's fetch shows the error.
+- It never takes the run lock, so it keeps going while a build or a CLI run
+  holds it; the targeted check it asks for waits for them, as any other.
+- While the last job found the Compose target not adopted or not matching
+  (the dashboard's banner), rounds are skipped; they resume once a check
+  finds it matched. Before any job has run since the console started, the
+  first targeted check's own target check decides.
+- It never builds, pulls, merges or switches anything.
+
+Each round costs one small request per repo. With the default interval that
+is 4 requests per repo an hour, twice the hourly check's 2 (its fetch and
+its default-branch listing), each much smaller than a fetch. Set a longer
+interval, or `0`, once webhooks deliver pushes.
 
 ## Cancelling
 

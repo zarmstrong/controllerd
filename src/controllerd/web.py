@@ -25,7 +25,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import __version__, alerts, audit, auth, binding, engine, hashgate, images, notify, procs, readiness, \
-    sessions, settings_page, signals, summary, totp
+    refwatch, sessions, settings_page, signals, summary, totp
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
@@ -41,6 +41,13 @@ HERE = Path(__file__).resolve().parent
 AUTH_RECHECK = 5.0  # seconds between session checks on an open log stream
 FORM_FIELDS = 10  # fields a login/logout form may carry
 SCHEDULER_JOIN = 2.0  # seconds stop() waits for the scheduler thread to return
+# Seconds stop() waits for the ref watch thread (counted from the start of
+# stop, like SCHEDULER_JOIN): a listing stopped by shutdown may still read a
+# detached pipe holder's output for procs.DRAIN, then spend up to
+# stop_pipe_holders' budget (2 * grace + 2 s: holders that hand the pipe on
+# to new processes while being stopped) and its group's own grace, all with
+# the watch's STOP_GRACE; plus slack (review rounds 2 and 3).
+REF_WATCH_JOIN = procs.DRAIN + (2 * refwatch.STOP_GRACE + 2.0) + refwatch.STOP_GRACE + 2.0
 # Seconds shutdown waits for the sign-in limits' final save (a stalled disk
 # can't hold it longer; inside compose.yaml's stop_grace_period).
 SAVE_WAIT = 3.0
@@ -485,6 +492,15 @@ class Console:
             lock_free=self._run_lock_free, seen=self._signals_seen, log=_log_line, name=engine.repo_name)
         self.jobs.on_finish = self.signals.job_finished
         self.scheduler_thread: Optional[threading.Thread] = None  # (create_app starts it)
+        # Stage 1b: the ref watch (refwatch.py): every
+        # CONTROLLERD_REF_WATCH_INTERVAL seconds, git ls-remote of each saved
+        # row's tracked branch; a branch that moved becomes a change signal.
+        # On its own thread (create_app starts it with the scheduler; none
+        # with an interval of 0). It never takes the run lock.
+        self.ref_watch = refwatch.RefWatch(
+            settings.ref_watch_interval, settings.remote, settings.fetch_timeout, rows=self._ref_watch_rows,
+            signal=self.signal, allowed=self._ref_watch_allowed, log=_log_line, name=engine.repo_name)
+        self.ref_watch_thread: Optional[threading.Thread] = None
 
     # -- shutdown --------------------------------------------------------------
     def install_shutdown_watcher(self) -> None:
@@ -913,6 +929,21 @@ class Console:
         rows = {r.get("path"): r for r in snap.get("repos") or [] if isinstance(r, dict)}
         return {p for p, sha in targets.items() if engine.signal_seen(rows.get(p), sha)}
 
+    def _ref_watch_rows(self):
+        """The ref watch's repos: the last saved check's rows (None: no
+        check saved yet)."""
+        snap = self.store.snapshot()
+        return (snap.get("repos") or []) if snap else None
+
+    def _ref_watch_allowed(self) -> bool:
+        """Whether the ref watch may run a round: not while shutting down,
+        nor while the last job's target verdict isn't matched (stage 3c:
+        its targeted checks would be refused, and a blocked target runs no
+        git command). Before any job ran, as target_refusal: each job's own
+        gate decides (a refused one records the verdict, pausing the watch)."""
+        target = self.target
+        return not self._stop.is_set() and (not target or target.get("state") == binding.MATCHED)
+
     def begin_shutdown(self) -> None:
         """Stop scheduling, end log streams, refuse sign-ins waiting for a
         hash worker and cancel the running job, without waiting."""
@@ -922,6 +953,7 @@ class Console:
         # started after shutdown began (review round 2).
         self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
         self.signals.stop()  # pending signals are discarded; nothing more is submitted
+        self.ref_watch.stop()  # its running listing is stopped; no more rounds
         self.hash_gate.close()
 
     @property
@@ -930,14 +962,16 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
-        # The scheduler thread's join is counted from here: it runs alongside
-        # the job's wind-down below, so it adds nothing to the shutdown
-        # budget unless that took less than SCHEDULER_JOIN.
+        # The scheduler and ref watch threads' joins are counted from here:
+        # they run alongside the job's wind-down below, so they add nothing
+        # to the shutdown budget unless that took less than their bounds.
         join_by = time.monotonic() + SCHEDULER_JOIN
+        watch_by = time.monotonic() + REF_WATCH_JOIN
         # (as begin_shutdown: admission closed before the scheduler stops;
         # jobs.shutdown below waits for the cancelled job)
         self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
         self.signals.stop()
+        self.ref_watch.stop()
         # Waiting sign-ins are answered; a running hash finishes on its own
         # daemon thread (scrypt can't be interrupted) and nothing waits for it.
         self.hash_gate.close()
@@ -950,11 +984,13 @@ class Console:
             self.jobs.shutdown()
         finally:
             self.proxy.close()
-            thread = self.scheduler_thread
-            if thread is not None and thread is not threading.current_thread():
-                # It returns as soon as it sees the stop (it holds no lock
-                # across I/O but a run-lock probe or a submit).
-                thread.join(max(0.0, join_by - time.monotonic()))
+            for thread, by in ((self.scheduler_thread, join_by), (self.ref_watch_thread, watch_by)):
+                if thread is not None and thread is not threading.current_thread():
+                    # It returns as soon as it sees the stop (the scheduler
+                    # holds no lock across I/O but a run-lock probe or a
+                    # submit; the ref watch's listing was stopped above and
+                    # winds down within REF_WATCH_JOIN).
+                    thread.join(max(0.0, by - time.monotonic()))
 
 
 # The GitHub release release-please creates for each version (tag vX.Y.Z).
@@ -1067,6 +1103,10 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             # change signals still start targeted checks (stage 1a).
             console.scheduler_thread = threading.Thread(target=console.scheduler, name="scheduler", daemon=True)
             console.scheduler_thread.start()
+            # Stage 1b: the ref watch, when on (CONTROLLERD_REF_WATCH_INTERVAL).
+            console.ref_watch_thread = refwatch.thread_for(console.ref_watch)
+            if console.ref_watch_thread is not None:
+                console.ref_watch_thread.start()
         yield
         console.stop()
         # The limits' final save and the audit log's and alerts' queues, at

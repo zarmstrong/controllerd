@@ -729,6 +729,10 @@ class Settings:
     # Seconds a repo's first change signal waits before its targeted check
     # (signals.py), so a burst of pushes becomes one fetch; 0 = none.
     signal_debounce: int = 10
+    # Seconds between the ref watch's rounds (refwatch.py: git ls-remote of
+    # each repo's tracked branch, a targeted check for those that moved);
+    # 0 = off.
+    ref_watch_interval: int = 900
     # Optional GitHub token for image changelogs (raises the API's 60/hour limit).
     github_token: str = ""
     # AI summaries of changelogs (summary.py): off unless a model is set,
@@ -946,6 +950,7 @@ class Settings:
             remote=_get("CONTROLLERD_REMOTE", "origin"),
             check_images=_env_bool("CONTROLLERD_CHECK_IMAGES", True),
             signal_debounce=_env_int("CONTROLLERD_SIGNAL_DEBOUNCE", 10, 0, 3600),
+            ref_watch_interval=_env_int("CONTROLLERD_REF_WATCH_INTERVAL", 900, 0, 365 * 24 * 3600),
             github_token=_get("CONTROLLERD_GITHUB_TOKEN", "").strip(),
             ai_provider=_get("CONTROLLERD_AI_PROVIDER", "").strip().lower() or "openai",
             ai_base_url=_get("CONTROLLERD_AI_BASE_URL", "").strip().rstrip("/"),
