@@ -141,7 +141,11 @@ update them by hand: in the compose directory, run
 change its volumes. So a replica of a service the same `up` acts on, whose
 `volumes_from` names service `x`, `up` acting on `x` too, passes when the
 reference Docker holds is the full ID of a container of `x` (what Compose
-writes for it), whatever that container's state. Any other `volumes_from`
+writes for it), whatever that container's state: one such reference per
+entry naming `x`. When the same `volumes_from` also has a fixed
+`container:<name or ID>` entry, nothing of it is exempt (its reference can
+be the very ID Compose writes for `x`, and the two can't be told apart):
+every reference that reaches a container `up` acts on refuses. Any other `volumes_from`
 join (a fixed `container:<name or ID>` in the compose file, a reference
 the compose file doesn't explain, a `docker compose run` container, a
 container of another project or none) refuses like a namespace join, and
@@ -150,9 +154,10 @@ is followed through the chain below.
 Docker keeps a `container:<name>` reference as it was given,
 and `docker rename` doesn't update it, so a running container can still
 share the namespace of a container that has since been renamed. A running,
-restarting or paused container whose reference matches no container now
-(or matches an ID prefix that several containers share, one of them a
-container `up` acts on) refuses as "can't verify". The refusal names it and
+restarting or paused container whose reference matches no container now,
+or matches an ID prefix that several containers share (whichever they
+are: Docker refuses such a reference, so the container it named was
+renamed or removed since), refuses as "can't verify". The refusal names it and
 the reference: the container it joined may have been renamed, and
 controllerd doesn't track renames. Instead, a reference only counts as
 current if the container it names now already existed when the joiner
@@ -174,9 +179,10 @@ tells the two apart. A reference by full container ID can't be swapped
 reference by name or by ID prefix can: a container renamed to that name
 (or to that prefix: a name wins over a prefix) is what it names from then
 on, and when that container is older than the joiner, the check takes it
-for the one joined. If you rename containers that others joined, stop or
-recreate those joiners yourself before an update; joins that must always
-be caught can name the container by its full ID.
+for the one joined. If you rename containers that others joined, recreate
+those joiners yourself after an update (as above: starting them again
+isn't enough); joins that must always be caught can name the container by
+its full ID.
 
 A join is also followed through the container it names, in any state: if C
 joined B's network namespace while B was in A's, C stays in A's even after
@@ -215,8 +221,17 @@ another while the binding's check runs, or in that moment after, isn't
 caught, and neither is a swapped name (the known limit above). A read
 that fails refuses too ("can't verify which containers join ..."). The
 refusal names each such container, whose it is, what it joins, and says to
-update them together by hand: stop or remove the joined containers, run the
-update, then start them again. Named volumes that several services or
+update them together by hand. Starting a joiner again after the update
+isn't enough: one that names the old container by its full ID can't start
+once that container is gone, and a `volumes_from` joiner keeps the volumes
+it copied from the old one. Run the update, then recreate each joiner so
+it joins the new container: for a Compose service, in the compose
+directory,
+`docker compose up -d --force-recreate <donor service> <joiner service>`;
+for a container started with `docker run`, remove it and run it
+again with the same options. (While a joiner runs, controllerd refuses the
+update; a stopped joiner doesn't count, so stop it first if controllerd is
+to run the update.) Named volumes that several services or
 projects mount aren't joins and never refuse: the volume outlives the
 recreation.
 

@@ -2465,3 +2465,129 @@ def test_round8_the_restart_cascade_trigger_refuses_with_nothing_started(setting
     assert _built(settings) is None and git(checkout, "rev-parse", "HEAD") == head
     assert docker.running_map == running
     assert docker.recreation_reads == [["up", "-d", "--build"]]  # the early check refused
+
+
+# -- review round 9 -----------------------------------------------------------------------------------------
+# 1. An ambiguous ID-prefix ref always refuses as can't verify: Docker
+#    refuses it (GetContainer: full ID, exact name, unique prefix), so what
+#    the joiner named has been renamed or removed since.
+# 2. The volumes_from exemption: none when the entry also has a fixed
+#    `container:` volumes_from entry; at most one live ref per entry.
+# 3. The docs' remedy: recreate each joiner after the update, not start it.
+
+_AMBIGUOUS = ("an ID prefix of several containers, which Docker doesn't resolve: the container it named has been "
+              "renamed or removed since, and which one it was can't be told")
+
+
+@pytest.mark.parametrize("key", ["NetworkMode", "IpcMode", "PidMode", "VolumesFrom"])
+@pytest.mark.parametrize("when", [0, 5])  # the two created before or after the join (at 3)
+def test_round9_an_ambiguous_prefix_matching_no_target_refuses(key, when):
+    """The reviewer's trigger: sidecar joined donor `db`, db was renamed
+    since, and two unrelated containers have IDs starting with "db"."""
+    ones = [_item(f"x{i}", created=_t(when), started=_t(when)) for i in (1, 2)]
+    for i, one in enumerate(ones, 1):
+        one["Id"] = f"db{i}" + "0" * 61
+    host, _e = _join(key, "db")
+    side = _item("sidecar", host=host, created=_t(3), started=_t(3))
+    with pytest.raises(TargetRefused) as exc:
+        _check(*ones, side)
+    msg = str(exc.value)
+    assert msg == (f"{dockerctl._JOINS_UNVERIFIED}: sidecar (no Compose project) joins {_WHAT[key]} of \"db\", "
+                   f"{_AMBIGUOUS}, so it may be joined to a container `docker compose up` may recreate."), msg
+    # Further on in a chain too.
+    mid_host, _e = _join(key, "mid")
+    with pytest.raises(TargetRefused) as exc:
+        _check(*ones, _item("mid", status="exited", host=host, created=_t(1), started=_t(1)),
+               _item("sidecar", host=mid_host, created=_t(3), started=_t(3)))
+    assert f'through sidecar -> mid, and mid joins that of "db", {_AMBIGUOUS}' in str(exc.value), str(exc.value)
+    # Unchanged: a stopped joiner doesn't count; nothing `up` acts on has a
+    # container: nothing to refuse.
+    stopped = _item("sidecar", status="exited", host=host, created=_t(3), started=_t(3))
+    assert _check(*ones, stopped) == {"app": 1}
+    assert _check(*ones, side, acted=("db",)) == {}
+
+
+def test_round9_an_ambiguous_prefix_with_a_target_among_the_matches_keeps_its_wording():
+    app = _item("stack-app-1", "app")
+    app["Id"] = "db1" + "0" * 61
+    other = _item("x2")
+    other["Id"] = "db2" + "0" * 61
+    side = _item("sidecar", host={"NetworkMode": "container:db"}, started=_t(3))
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([app, other, side], "stack", ["app"], {})
+    assert '"db", an ID prefix of several containers, stack-app-1 among them, so it may be joined' in str(exc.value)
+    assert "doesn't resolve" not in str(exc.value)
+
+
+def test_round9_build_refuses_an_ambiguous_prefix_joiner_with_nothing_written(settings, checkout, docker_for):
+    docker = docker_for()
+    # (_foreign's IDs are "<name>-999...": both start with "vpn".)
+    docker.foreign = [_foreign("vpn1", {}), _foreign("vpn2", {}), _foreign("qbit", {"NetworkMode": "container:vpn"})]
+    ops, _lines = _ops(settings, docker)
+    head = git(checkout, "rev-parse", "HEAD")
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert f'qbit (no Compose project) joins the network namespace of "vpn", {_AMBIGUOUS}' in msg, msg
+    assert "nothing was changed" in msg
+    assert docker.builds == [] and _built(settings) is None and git(checkout, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("fixed", ["full-id", "name", "slash-name", "prefix", "other"])
+def test_round9_a_volumes_from_with_a_fixed_container_entry_exempts_nothing(fixed):
+    """`volumes_from: [app, "container:<app's full ID>"]`: both live refs
+    are app's full ID, and the exemption took both; after app is recreated
+    the fixed one names a removed container. Any fixed container: entry
+    (whatever form or container it names) costs the exemption."""
+    app = _item("stack-app-1", "app")
+    vpn = _item("vpn")
+    entry = {"full-id": app["Id"], "name": "stack-app-1", "slash-name": "/stack-app-1", "prefix": app["Id"][:20],
+             "other": "vpn"}[fixed]
+    config = {"worker": {"volumes_from": ["app", f"container:{entry}:ro"]}}
+    live = [app["Id"], app["Id"] + ":ro"] if fixed != "other" else [app["Id"], vpn["Id"] + ":ro"]
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([app, vpn, _worker({"VolumesFrom": live})], "stack", ["app", "worker"], config)
+    msg = str(exc.value)
+    assert msg.startswith("stack-worker-1 (project stack, service worker) joins the volumes of stack-app-1 (service "
+                          "app). `docker compose up` may recreate services app, worker"), msg
+    assert msg.count("joins the volumes of stack-app-1") == 1, msg  # (named once)
+    # Without the fixed entry: the plain `volumes_from: [app]` stays exempt.
+    assert dockerctl.recreation_check([app, vpn, _worker({"VolumesFrom": [app["Id"]]})], "stack",
+                                      ["app", "worker"], {"worker": {"volumes_from": ["app"]}}) == {
+        "app": 1, "worker": 1}
+
+
+def test_round9_no_more_live_refs_are_exempt_than_entries_name_the_service():
+    app = _item("stack-app-1", "app")
+    twice = _worker({"VolumesFrom": [app["Id"], app["Id"] + ":ro"]})
+    # One entry naming app, two live refs to it: the second isn't exempt.
+    with pytest.raises(TargetRefused, match=r"^stack-worker-1 \(project stack, service worker\) joins the volumes of "
+                                            r"stack-app-1 \(service app\)\. "):
+        dockerctl.recreation_check([app, twice], "stack", ["app", "worker"], {"worker": {"volumes_from": ["app"]}})
+    # Two entries naming app: both are.
+    assert dockerctl.recreation_check([app, twice], "stack", ["app", "worker"],
+                                      {"worker": {"volumes_from": ["app", "app:ro"]}}) == {"app": 1, "worker": 1}
+    # Per service: an entry naming db doesn't stretch app's.
+    db = _item("stack-db-1", "db")
+    with pytest.raises(TargetRefused, match=r"joins the volumes of stack-app-1"):
+        dockerctl.recreation_check([app, db, twice], "stack", ["app", "db", "worker"],
+                                   {"worker": {"volumes_from": ["app", "db"]}})
+    assert dockerctl.recreation_check([app, db, _worker({"VolumesFrom": [app["Id"], db["Id"]]})], "stack",
+                                      ["app", "db", "worker"], {"worker": {"volumes_from": ["app", "db"]}}) == {
+        "app": 1, "db": 1, "worker": 1}
+
+
+def test_round9_the_docs_give_recreate_not_start_as_the_remedy():
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    how = " ".join((docs / "how-it-works.md").read_text().split())
+    trouble = " ".join((docs / "troubleshooting.md").read_text().split())
+    for flat in (how, trouble):
+        assert "start them again" not in flat and "stop the joiners yourself" not in flat
+        assert "stop or recreate those joiners" not in flat
+        assert "`docker compose up -d --force-recreate <donor service> <joiner service>`" in flat
+        assert "remove it and run it again with the same options" in flat
+    assert "Run the update, then recreate each joiner so it joins the new container" in how
+    assert "run the update, then recreate each joiner so it joins the new container" in trouble
+    assert "recreate those joiners yourself after an update" in how
+    assert "recreate the joiners yourself after an update" in trouble
+    assert "an ID prefix that several containers share (whichever they are" in how

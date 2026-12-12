@@ -79,8 +79,12 @@ settings are documented in `docs/` (see "Documentation" below).
   ended; what `up` acts on is `up_closure`: runtime
   dependencies, never build-only contexts; joiner refs resolve against
   every container, followed through containers in any state (same join
-  kind, `MAX_JOIN_HOPS`); an unresolved or stale one (resolves to a
+  kind, `MAX_JOIN_HOPS`); an unresolved, ambiguous (an ID prefix of
+  several containers, whichever they are) or stale one (resolves to a
   container created after the joiner took it) refuses as can't verify;
+  a replica's `volumes_from` naming a service acted is exempt only by the
+  full ID Compose writes, one live ref per entry, and not at all beside a
+  fixed `container:` volumes_from entry;
   a name swapped to an OLDER container passes (no rename history: the
   documented limit, pinned by a test); one-shots of
   `service_completed_successfully` that exited 0 during the `up` count as

@@ -207,6 +207,23 @@ def _service_joins(svc) -> Dict[str, frozenset]:
     return out
 
 
+def _service_volumes(svc) -> Tuple[Dict[str, int], bool]:
+    """A service's compose-file volumes_from (raw `config --format json`):
+    (service name -> how many entries name it (`x`, `x:ro`), whether any
+    entry is a fixed `container:<ref>` one, in any form: name, full ID or
+    ID prefix)."""
+    counts: Dict[str, int] = {}
+    fixed = False
+    volumes = svc.get("volumes_from") if isinstance(svc, dict) else None
+    for item in volumes if isinstance(volumes, list) else []:
+        item = str(item)
+        if item.startswith("container:"):
+            fixed = True
+        elif item.split(":", 1)[0]:
+            counts[item.split(":", 1)[0]] = counts.get(item.split(":", 1)[0], 0) + 1
+    return counts, fixed
+
+
 def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], config: Dict[str, dict],
                      floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
     """Stage 3d, before a compose `up` that may recreate the services acted
@@ -234,8 +251,10 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     leading "/"), unique ID prefix. An active joiner whose ref resolves to
     nothing (a target renamed since it joined: Docker never rewrites the
     ref; review round 2 of 3d), or to an ID prefix several containers
-    share, a target among them, refuses too, as can't verify (only when
-    `up` acts on some container; no rename tracking). So does a stale ref
+    share, whichever they are (the daemon refuses an ambiguous prefix, so
+    what the joiner took it from was renamed or removed since; review
+    round 9 of 3d), refuses too, as can't verify (only when `up` acts on
+    some container; no rename tracking). So does a stale ref
     (review round 3 of 3d): one that resolves to a container created after
     the joiner took the join (its State.StartedAt for a namespace, joined
     at each start; its Created for volumes, copied at create), which can't
@@ -288,8 +307,10 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     replica of a service acted (_is_replica, any state; one-offs never
     are) whose volumes_from names service x, x acted, and that is the full
     ID of a container of x (_is_replica, any state; what Compose writes,
-    resolveServiceReferences) is exempt, whatever x's state; every other
-    VolumesFrom ref goes through follow(). And by the compose file: an
+    resolveServiceReferences) is exempt, whatever x's state: at most one
+    live ref per entry naming x, and none when the entry also has a fixed
+    `container:` volumes_from entry (review round 9 of 3d; volumes_budget);
+    every other VolumesFrom ref goes through follow(). And by the compose file: an
     active service outside acted whose volumes_from names one of acted
     refuses when a live join above didn't already name its running
     containers (one created before its compose file said so). Named
@@ -389,13 +410,18 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
                                                "ID prefix or its name (the container may have been renamed)")))
                 continue
             if kind == "ambiguous":
+                # (Always: the daemon refuses an ambiguous prefix (GetContainer:
+                # full ID, exact name, unique prefix), so the container holder
+                # joined by it has been renamed or removed since, and which
+                # one it was can't be told; review round 9 of 3d.)
                 found = sorted(targets[h][0] for h in hits if h in targets)
                 if found:
                     out.append(("unverified", None,tail(f"\"{ref}\", an ID prefix of several containers, "
                                                    f"{', '.join(found)} among them")))
-                elif any(k == key for h in hits for k, _w, _r in joined(h)):
-                    out.append(("unverified", None,tail(f"\"{ref}\", an ID prefix of several containers, which join "
-                                                   "further containers in turn")))
+                else:
+                    out.append(("unverified", None,tail(
+                        f"\"{ref}\", an ID prefix of several containers, which Docker doesn't resolve: the "
+                        "container it named has been renamed or removed since, and which one it was can't be told")))
                 continue
             hit = hits[0]
             created = stamps[hit][0]
@@ -435,15 +461,34 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         return out
 
     service_joins = {str(s): _service_joins(entry) for s, entry in (config or {}).items()}
+    service_volumes = {str(s): _service_volumes(entry) for s, entry in (config or {}).items()}
     acted_set = set(acted)
 
-    def volumes_exempt(cid: str, ref: str) -> bool:
-        """Whether the replica cid's VolumesFrom ref is one Compose wrote
-        for a volumes_from entry naming a service acted (see above)."""
+    def volumes_budget(cid: str) -> Dict[str, int]:
+        """How many of the replica cid's VolumesFrom refs may still be
+        exempt, per service acted: one per volumes_from entry of its
+        compose-file entry naming that service. None at all when that entry
+        also has a fixed `container:` one (review round 9 of 3d): its live
+        ref may be the very ID Compose writes for a service entry
+        (`volumes_from: [app, "container:<app's full ID>"]`), and which live
+        ref is which can't be told, so every one of them that reaches a
+        target refuses (conservative: a fixed entry naming some other
+        container costs the exemption too)."""
         if cid not in targets:
-            return False  # (not a replica of a service acted; one-offs never are replicas)
-        return any(svc in acted_set and ref.strip() in {c for c, _n in members.get(svc) or []}
-                   for svc in service_joins.get(targets[cid][1], {}).get(_VOLUMES_KEY, ()))
+            return {}  # (not a replica of a service acted; one-offs never are replicas)
+        counts, fixed = service_volumes.get(targets[cid][1], ({}, False))
+        return {} if fixed else {svc: n for svc, n in counts.items() if svc in acted_set}
+
+    def volumes_exempt(budget: Dict[str, int], ref: str) -> bool:
+        """Whether a VolumesFrom ref of the replica budget belongs to is one
+        Compose wrote for a volumes_from entry naming a service acted (see
+        above): the full ID of a container of that service, while that
+        service's entries aren't all used up (each exempts one live ref)."""
+        for svc in sorted(budget):
+            if budget[svc] > 0 and ref.strip() in {c for c, _n in members.get(svc) or []}:
+                budget[svc] -= 1
+                return True
+        return False
 
     joiners: List[str] = []
     unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
@@ -455,8 +500,9 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
         if state not in ACTIVE_STATES:
             continue
         mine = labels[composeenv.SERVICE_LABEL] if _is_replica(labels, project) else None
+        budget = volumes_budget(cid)
         for key, what, ref in _joined_refs(host):
-            if key == _VOLUMES_KEY and volumes_exempt(cid, ref):
+            if key == _VOLUMES_KEY and volumes_exempt(budget, ref):
                 continue
             for found, hit, text in follow(cid, key, what, ref):
                 if found == "unverified":
@@ -480,6 +526,8 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
             continue
         if not set(running.get(svc) or []) <= reported:
             joiners.append(f"service {svc} of project {project} (its compose volumes_from names one of them)")
+    # (Once each: a joiner may hold the same ref twice, `volumes_from` above.)
+    joiners, unverified = list(dict.fromkeys(joiners)), list(dict.fromkeys(unverified))
     parts = []
     if unverified:
         parts.append(f"{_JOINS_UNVERIFIED}: {'; '.join(unverified)}.")
