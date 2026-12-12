@@ -263,6 +263,29 @@ class Upstream:
         return dest
 
 
+_JOIN_KEYS = ("network_mode", "ipc", "pid", "volumes_from")
+
+
+def _raw_joins(entry: dict) -> dict:
+    """A FakeDocker compose_services() entry as `config --format json`
+    gives its joins (what dockerctl.recreation_check reads): its own
+    network_mode/ipc/pid/volumes_from when it sets any; otherwise from its
+    "shares" list (dockerctl._shared_with's form): the first service named
+    as network_mode `service:<it>`, the others as volumes_from, a
+    `container:<ref>` entry as network_mode `container:<ref>` when the
+    network_mode is free (else volumes_from)."""
+    if any(k in entry for k in _JOIN_KEYS):
+        return dict(entry)
+    raw = dict(entry)
+    for share in entry.get("shares") or []:
+        value = share if share.startswith("container:") else f"service:{share}"
+        if "network_mode" not in raw:
+            raw["network_mode"] = value
+        else:
+            raw.setdefault("volumes_from", []).append(share)
+    return raw
+
+
 class FakeDocker:
     def __init__(self, services, running=None, created=None, deps=None, image_only=(), image_ids=None):
         self.services = services  # name -> {context, dockerfile}
@@ -405,8 +428,8 @@ class FakeDocker:
         fail = getattr(self, "recreation_error", None)
         if fail is not None:
             raise dockerctl.TargetRefused(fail)
-        shares = {n: list(s.get("shares") or []) for n, s in self.compose_services().items()}
-        return dockerctl.recreation_check(self.live_items(), self.PROJECT, self._acted(cmd, services), shares, floor)
+        return dockerctl.recreation_check(self.live_items(), self.PROJECT, self._acted(cmd, services),
+                                          {n: _raw_joins(s) for n, s in self.compose_services().items()}, floor)
 
     def _keep(self, acted, scales):
         """What `up` leaves running of the services it acted on: scales'

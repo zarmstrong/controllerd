@@ -111,11 +111,19 @@ as a new container, and removes the ones above the scale): in another Compose pr
 this one's included. It looks at what each container joined when it was
 created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
 `VolumesFrom`, resolved as the daemon resolves them: full ID, current name
-or unique ID prefix) and at the
-compose file (a running service outside what `up` acts on that joins one of
-them through `service:` or `container:`). The replicas of services the same
-`up` recreates are exempt: Compose recreates them along and re-resolves their
-`service:x`. Docker keeps a `container:<name>` reference as it was given,
+or unique ID prefix, in that order) and at the
+compose file (a running service outside what `up` acts on whose
+`network_mode`, `ipc`, `pid` or `volumes_from` names one of them as a
+service, `service:x`; a `container:` entry is only ever checked as the
+joiner's live reference). What Compose itself re-resolves is exempt, and
+only that: a join of a replica of a service the same `up` acts on, when its
+compose-file entry for that join is `service:x` (or a `volumes_from` naming
+service `x`), `up` acts on `x` too, and the reference Docker holds is the
+full ID of a container of `x` (Compose writes that ID for a `service:`
+entry, and recreates the joiner along with `x`). Every other join of such a
+replica (a fixed `container:<name or ID>` in its compose entry, or a
+reference its `service:` entry doesn't explain) is checked like any other
+container's, followed through the chain below. Docker keeps a `container:<name>` reference as it was given,
 and `docker rename` doesn't update it, so a running container can still
 share the namespace of a container that has since been renamed. A running,
 restarting or paused container whose reference matches no container now
@@ -154,8 +162,9 @@ kind of join at every step) reaches a container `up` acts on; the refusal
 names the chain. Each step is resolved and checked for staleness the same
 way, with the same limit (a swapped name at any step isn't caught). A step that can't be verified (a reference that names nothing, a
 stale one, B started again after C joined it, or a chain longer than 16
-steps) refuses as "can't verify". A loop of joins ends the chain. The
-replicas of the services `up` acts on are still exempt as joiners,
+steps) refuses as "can't verify". A loop of joins ends the chain. Only
+the `service:` joins described above are exempt (a replica of a service
+`up` acts on that joined another container is followed too),
 `docker compose run` containers never are, and a stopped joiner doesn't
 count. None of this refuses anything when `up` acts on no existing
 container.

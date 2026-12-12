@@ -1116,6 +1116,9 @@ def test_joining_a_container_by_name_blocks_the_pull(settings):
         return cfg
 
     docker.compose_services = shared
+    # The join as Docker keeps it (stage 3d review round 5: the pull's
+    # refusal resolves container refs live only, dockerctl.recreation_check).
+    docker.host_config = {"app_c": {"NetworkMode": "container:gluetun"}}
     ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
     with pytest.raises(ActionError):
         ops.pull_images("qmcgaw/gluetun:latest")
@@ -1176,6 +1179,8 @@ def test_joining_a_container_by_id_blocks_the_pull(settings):
         return cfg
 
     docker.compose_services = shared
+    # The join as Docker keeps it (stage 3d review round 5: live only).
+    docker.host_config = {"app_c": {"NetworkMode": "container:" + vpn_id[:6]}}
     ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
     with pytest.raises(ActionError):
         ops.pull_images("qmcgaw/gluetun:latest")
@@ -1831,6 +1836,9 @@ def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(setti
         return cfg
 
     docker.compose_services = shared
+    # The join as Docker keeps it: worker, a replica of a service the pull
+    # recreates, is followed like any joiner (stage 3d review round 5).
+    docker.host_config = {"worker_c": {"NetworkMode": "container:server_c"}}
     ops = Ops(settings, Store(settings.data_dir), print, docker=docker)
     with pytest.raises(ActionError):
         ops.pull_images("me/app:1")
@@ -1839,6 +1847,11 @@ def test_an_explicit_container_join_within_the_image_group_blocks_the_pull(setti
     cfg = original()
     cfg["worker"]["shares"] = ["server"]
     assert images.joined_by(cfg, docker.running(), ["server", "worker"]) == []
+    # The pull too, with the full ID Compose writes for service:server.
+    docker.compose_services = lambda: cfg
+    docker.host_config = {"worker_c": {"NetworkMode": "container:" + docker.container_info(["server_c"])["server_c"]["id"]}}
+    assert ops.pull_images("me/app:1") is True
+    assert docker.pulls and docker.ups
 
 
 def test_a_window_with_a_gap_in_the_version_line_is_incomplete(monkeypatch):

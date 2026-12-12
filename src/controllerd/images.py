@@ -173,13 +173,11 @@ def local_tag(docker: Docker, ref: str) -> Optional[dict]:
 
 
 def joined_by(services: Dict[str, dict], running: Dict[str, List[str]], names: List[str],
-              ids: Sequence[str] = (), targets: Optional[Sequence[str]] = None) -> List[str]:
+              ids: Sequence[str] = ()) -> List[str]:
     """Running services, other than names, that join the namespaces or
     volumes of one of names (network_mode: service:x, container:<name> or
-    container:<ID or ID prefix>, volumes_from). ids: container IDs of names;
-    targets: the container names of names a fixed container:<name> may
-    join (default: their running ones, from running)."""
-    containers = set(targets) if targets is not None else {c for n in names for c in running.get(n) or []}
+    container:<ID or ID prefix>, volumes_from). ids: container IDs of names."""
+    containers = {c for n in names for c in running.get(n) or []}
 
     def joins(share: str) -> bool:
         if share in names:

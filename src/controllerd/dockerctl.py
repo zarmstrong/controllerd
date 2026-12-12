@@ -178,7 +178,36 @@ def _who(name: str, labels: dict) -> str:
     return f"{name} (no Compose project)"
 
 
-def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], shares: Dict[str, Sequence[str]],
+# A compose-file key and the HostConfig key Compose writes it to.
+_CONFIG_KEYS = (("network_mode", "NetworkMode"), ("ipc", "IpcMode"), ("pid", "PidMode"))
+
+
+def _service_joins(svc) -> Dict[str, frozenset]:
+    """What a service's compose-file entry (raw `config --format json`)
+    joins by `service:` reference, per HostConfig key: network_mode, ipc,
+    pid `service:x` -> {"NetworkMode": {x}, ...}, and volumes_from entries
+    naming a service (`x`, `x:ro`; not `container:<ref>`) -> {"VolumesFrom":
+    {x, ...}}. Fixed `container:<ref>` entries aren't in it: Compose passes
+    those to Docker as given, and never re-resolves them (docker/compose
+    v5.8.0 pkg/compose/service_containers.go resolveReferences;
+    reconcile.go parentNamespaceRecreated)."""
+    out: Dict[str, frozenset] = {}
+    if not isinstance(svc, dict):
+        return out
+    for config_key, host_key in _CONFIG_KEYS:
+        value = str(svc.get(config_key) or "")
+        if value.startswith("service:") and value[len("service:"):]:
+            out[host_key] = frozenset({value[len("service:"):]})
+    volumes = svc.get("volumes_from") or []
+    named = {str(v).split(":", 1)[0] for v in (volumes if isinstance(volumes, list) else [])
+             if not str(v).startswith("container:")}
+    named.discard("")
+    if named:
+        out[_VOLUMES_KEY] = frozenset(named)
+    return out
+
+
+def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], config: Dict[str, dict],
                      floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
     """Stage 3d, before a compose `up` that may recreate the services acted
     (what it acts on: Docker.recreation) in project, from a fresh
@@ -231,19 +260,30 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     and keeps it after B exits; VolumesFrom copies B's mounts, those from
     B's own VolumesFrom included), each hop resolved by the same rules, B
     restarted after C joined it, a cycle (stops) and more than
-    MAX_JOIN_HOPS hops (can't verify) included; follow(). The containers
-    of the services acted (any state) are exempt as joiners (Compose
-    recreates them along and re-resolves their service:x); one-offs never
-    are; stopped joiners don't count. And by the compose file (shares:
-    service -> what it joins, dockerctl._shared_with), as
-    images.joined_by reads it: an active service outside acted that joins
-    one of them (service:x or container:<ref>), or one inside that joins
-    one of their containers by a fixed container:<ref>. Named volumes
-    several services mount aren't joins: the volume outlives the
-    recreation. ValueError for an item it can't read (the caller refuses:
-    can't verify)."""
-    from . import images
+    MAX_JOIN_HOPS hops (can't verify) included; follow(). Stopped joiners
+    don't count.
 
+    What Compose re-resolves is exempt, and only that (review round 5 of
+    3d): a join of a replica of a service acted (_is_replica, any state;
+    one-offs never are) whose compose-file entry for that key (config: the
+    raw `config --format json` services, read with the items; _service_joins)
+    is `service:x` (network_mode/ipc/pid) or a volumes_from naming service
+    x, x acted, and whose live ref is the full ID of a container of x
+    (_is_replica, any state): what Compose writes for a `service:` entry
+    (resolveServiceReferences: `container:<ID>` of x's first container;
+    VolumesFrom: the bare ID), and Compose recreates that replica along
+    with x (reconcile.go parentNamespaceRecreated) or when x's first
+    container's ID changed (serviceHashWithResolvedRefs). Every other join
+    of such a replica (a fixed `container:<ref>` in its config; a live ref
+    no `service:` entry of it explains: a name, a prefix, another service's
+    container, nothing) goes through follow() like any other container's.
+    And by the compose file: an active service outside acted whose entry
+    joins one of acted by `service:` (as a refusal, never an exemption);
+    its live join, when it has one, is caught above already (follow): this
+    adds only the service whose running container was created without that
+    join (the compose file edited since). Named volumes several services
+    mount aren't joins: the volume outlives the recreation. ValueError for
+    an item it can't read (the caller refuses: can't verify)."""
     acted = sorted(set(acted))
     parsed = [_live(item) for item in items]
     stamps = {cid: _times(item) for (cid, *_rest), item in zip(parsed, items)}  # ID -> (Created, StartedAt)
@@ -380,14 +420,29 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
                 stack.append((hit, hit_since, nxt, [*chain, hit]))
         return out
 
+    service_joins = {str(s): _service_joins(entry) for s, entry in (config or {}).items()}
+    acted_set = set(acted)
+
+    def recreated_along(cid: str, key: str, ref: str) -> bool:
+        """Whether the replica cid's join (key, ref) is one Compose
+        re-resolves when it recreates what it joins (see above)."""
+        if cid not in targets:
+            return False  # (not a replica of a service acted; one-offs never are replicas)
+        for svc in service_joins.get(targets[cid][1], {}).get(key, ()):
+            if svc in acted_set and ref.strip() in {c for c, _n in members.get(svc) or []}:
+                return True
+        return False
+
     joiners: List[str] = []
     unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
     reported = set()  # names of the containers reported live
     # (Without a target nothing `up` replaces can be joined, renamed or replaced.)
     for cid, name, state, labels, host in parsed if targets else ():
-        if state not in ACTIVE_STATES or cid in targets:
-            continue  # (a replica of a service acted: exempt; one-offs never are replicas)
+        if state not in ACTIVE_STATES:
+            continue
         for key, what, ref in _joined_refs(host):
+            if recreated_along(cid, key, ref):
+                continue
             for found, text in follow(cid, key, what, ref):
                 if found == "joins":
                     joiners.append(f"{_who(name, labels)} joins {text}")
@@ -396,11 +451,12 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
                                       "container `docker compose up` may recreate")
                 reported.add(name)
     running = {svc: [name for _cid, name in cs] for svc, cs in replicas.items()}
-    # The compose file's joins too (images.joined_by), as far as a live one
-    # above didn't already name the service's containers.
-    joined = images.joined_by({s: {"shares": list(v)} for s, v in shares.items()}, running, acted, list(targets),
-                              targets=[name for name, _svc in targets.values()])
-    for svc in joined:
+    # The compose file's `service:` joins of the active services outside
+    # acted too, as far as a live one above didn't already name the
+    # service's containers. (Container refs are resolved live only: follow.)
+    for svc in sorted(running):
+        if svc in acted_set or not any(s in acted_set for v in service_joins.get(svc, {}).values() for s in v):
+            continue
         if not set(running.get(svc) or []) <= reported:
             joiners.append(f"service {svc} of project {project} (its compose network_mode, ipc, pid or volumes_from "
                            "joins one of them)")
@@ -1040,9 +1096,8 @@ class Docker:
         of every container (items) the caller just read. What `up` acts on
         is up_closure (runtime dependencies, never build-only contexts)."""
         acted = up_closure(cmd, services, data["services"])
-        shares = {str(n): _shared_with(s) for n, s in data["services"].items() if isinstance(s, dict)}
         try:
-            return recreation_check(items, data["name"], sorted(acted), shares, floor)
+            return recreation_check(items, data["name"], sorted(acted), data["services"], floor)
         except ValueError as exc:  # an item it can't read
             raise TargetRefused(f"{_JOINS_UNVERIFIED}: {exc}") from None
 
