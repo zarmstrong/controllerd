@@ -371,7 +371,10 @@ class FakeDocker:
                         host = {"VolumesFrom": list(info.get("joins") or [])}
                     items.append({
                         "Id": info.get("id") or c, "Name": "/" + c, "Image": info.get("image", ""),
-                        "State": {"Status": state, "Running": state != "exited"}, "HostConfig": host,
+                        # (one instant for all, started a second later: every join current)
+                        "Created": "2026-01-01T00:00:00.123456789Z",
+                        "State": {"Status": state, "Running": state != "exited",
+                                  "StartedAt": "2026-01-01T00:00:01.123456789Z"}, "HostConfig": host,
                         "Config": {"Labels": {"com.docker.compose.project": self.PROJECT,
                                               "com.docker.compose.service": svc,
                                               "com.docker.compose.config-hash": "0" * 64,

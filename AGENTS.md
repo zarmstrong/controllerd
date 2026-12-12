@@ -72,9 +72,15 @@ settings are documented in `docs/` (see "Documentation" below).
   before every `up` live in `dockerctl.py` (`recreation_check`, run early
   by `Ops._check_recreation` and again as `Docker._stream`'s last step
   before Popen, after the log line, env() and before_start, re-reading the
-  compose config too; what `up` acts on is `up_closure`: runtime
+  compose config too and repeating the label check (`_check_target`) from
+  the same two reads; nothing logged in procs.stream's on_start: the log
+  line has `SCALE_PLACEHOLDER`, Ops logs the values after the process
+  ended; what `up` acts on is `up_closure`: runtime
   dependencies, never build-only contexts; joiner refs resolve against
-  every container, an unresolved one refuses as can't verify; one-shots of
+  every container, followed through containers in any state (same join
+  kind, `MAX_JOIN_HOPS`); an unresolved or stale one (resolves to a
+  container created after the joiner took it) refuses as can't verify;
+  one-shots of
   `service_completed_successfully` that exited 0 since the `up` count as
   kept: `Docker.one_shot_replicas`)
 - `src/controllerd/helperenv.py`: the variables the self-update helper

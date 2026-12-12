@@ -105,24 +105,54 @@ def _live(item) -> tuple:
     return cid, name, state["Status"].lower(), _labels(item), host
 
 
-def _joined_refs(host: dict) -> List[Tuple[str, str]]:
-    """What a container joined when it was created, from its HostConfig:
-    (what, the container's name or ID as given) for each of NetworkMode,
-    IpcMode, PidMode `container:<ref>`, and each VolumesFrom entry
-    (`<ref>[:ro|rw]`)."""
+def _joined_refs(host: dict) -> List[Tuple[str, str, str]]:
+    """What a container joined, from its HostConfig: (key, what, the
+    container's name or ID as given) for each of NetworkMode, IpcMode,
+    PidMode `container:<ref>` (joined at each start: moby v28.0.0
+    daemon/oci_linux.go withNamespaces), and each VolumesFrom entry
+    (`<ref>[:ro|rw]`; copied at create: daemon/volumes.go
+    registerMountPoints)."""
     out = []
     for key, what in _JOIN_KEYS:
         value = str(host.get(key) or "")
         if value.startswith("container:") and value[len("container:"):]:
-            out.append((what, value[len("container:"):]))
+            out.append((key, what, value[len("container:"):]))
     volumes = host.get("VolumesFrom") or []
     if not isinstance(volumes, list):
         raise ValueError("docker inspect gave a VolumesFrom that isn't a list")
     for entry in volumes:
         ref = str(entry).split(":", 1)[0]
         if ref:
-            out.append(("the volumes", ref))
+            out.append((_VOLUMES_KEY, "the volumes", ref))
     return out
+
+
+_VOLUMES_KEY = "VolumesFrom"
+# How many containers a join is followed through (C -> B -> A is two hops)
+# before the check gives up and refuses as can't verify.
+MAX_JOIN_HOPS = 16
+
+
+def _when(value) -> Optional[float]:
+    """A `docker inspect` time (Created, State.StartedAt: RFC 3339 with
+    nanoseconds) as a timestamp; None when it is missing, unparsable or
+    Docker's zero time ("0001-01-01T00:00:00Z": never started)."""
+    found = parse_docker_time(value) if isinstance(value, str) else None
+    return found if found is not None and found > 0 else None
+
+
+def _times(item: dict) -> Tuple[Optional[float], Optional[float]]:
+    """(Created, State.StartedAt) of a `docker inspect` item (_when)."""
+    state = item.get("State") if isinstance(item.get("State"), dict) else {}
+    return _when(item.get("Created")), _when(state.get("StartedAt"))
+
+
+def _compose_managed(item) -> bool:
+    """Whether a `docker inspect` item is one Docker._labelled_containers
+    lists (`docker ps -a --filter label=<service> --filter
+    label=<config-hash>`: both labels present, any value)."""
+    labels = _labels(item) if isinstance(item, dict) else {}
+    return composeenv.SERVICE_LABEL in labels and composeenv.CONFIG_HASH_LABEL in labels
 
 
 def _is_replica(labels: dict, project: str) -> bool:
@@ -176,10 +206,22 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
     nothing (a target renamed since it joined: Docker never rewrites the
     ref; review round 2 of 3d), or to an ID prefix several containers
     share, a target among them, refuses too, as can't verify (only when
-    `up` acts on some container; no rename tracking). The containers of
-    the services acted (any state)
-    are exempt (Compose recreates them along and re-resolves their
-    service:x); one-offs never are. And by the compose file (shares:
+    `up` acts on some container; no rename tracking). So does a stale ref
+    (review round 3 of 3d): one that resolves to a container created after
+    the joiner took the join (its State.StartedAt for a namespace, joined
+    at each start; its Created for volumes, copied at create), which can't
+    be the one it joined (the original was renamed or removed and another
+    took the name); and one whose times can't be read, unless it resolves
+    to a target (refused as a joiner anyway). A join is followed through
+    the container it resolves to, in any state, while that one joins the
+    same way in turn (C -> B -> A: C took B's namespace, which was A's,
+    and keeps it after B exits; VolumesFrom copies B's mounts, those from
+    B's own VolumesFrom included), each hop resolved by the same rules, B
+    restarted after C joined it, a cycle (stops) and more than
+    MAX_JOIN_HOPS hops (can't verify) included; follow(). The containers
+    of the services acted (any state) are exempt as joiners (Compose
+    recreates them along and re-resolves their service:x); one-offs never
+    are; stopped joiners don't count. And by the compose file (shares:
     service -> what it joins, dockerctl._shared_with), as
     images.joined_by reads it: an active service outside acted that joins
     one of them (service:x or container:<ref>), or one inside that joins
@@ -191,6 +233,7 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
 
     acted = sorted(set(acted))
     parsed = [_live(item) for item in items]
+    stamps = {cid: _times(item) for (cid, *_rest), item in zip(parsed, items)}  # ID -> (Created, StartedAt)
     replicas: Dict[str, List[Tuple[str, str]]] = {}  # service -> [(ID, name)] of its active replicas (any service)
     members: Dict[str, List[Tuple[str, str]]] = {}  # service -> [(ID, name)] of its containers in any state
     for cid, name, state, labels, _host in parsed:
@@ -227,29 +270,116 @@ def recreation_check(items: Sequence[dict], project: str, acted: Sequence[str], 
             return "one", hits
         return ("ambiguous", hits) if hits else ("none", [])
 
+    names = {cid: name for cid, name, *_rest in parsed}
+    hosts = {cid: host for cid, _n, _s, _l, host in parsed}
+    refs_of: Dict[str, List[Tuple[str, str, str]]] = {}  # ID -> _joined_refs, read when a chain reaches it
+
+    def joined(cid: str) -> List[Tuple[str, str, str]]:
+        if cid not in refs_of:
+            refs_of[cid] = _joined_refs(hosts[cid])
+        return refs_of[cid]
+
+    def joined_at(cid: str, key: str) -> Optional[float]:
+        """When cid took what key joins: its volumes when it was created,
+        a namespace when it (last) started."""
+        created, started = stamps[cid]
+        return created if key == _VOLUMES_KEY else started
+
+    def follow(cid: str, key: str, what: str, first: str) -> List[Tuple[str, str]]:
+        """What the active container cid joins through its key ref first,
+        followed from container to container (any state) while each one
+        reached joins the same way (key) in turn: a network/IPC/PID
+        namespace a container joined is the one its donor had when it
+        started, and VolumesFrom copies every mount of the donor, those it
+        got by its own VolumesFrom included (moby daemon/volumes.go
+        registerMountPoints). Each hop is resolved as the daemon resolves
+        it now (resolve) and must be current: the container it resolves
+        to was created no later than the hop's holder took it (joined_at;
+        Docker keeps the ref as given and never tracks renames). Returns
+        the findings: ("joins", text) when the chain reaches a target,
+        ("unverified", text) when a hop can't be told apart from one."""
+        out: List[Tuple[str, str]] = []
+        steps = 0
+        # (holder ID, when it took the join, the ref it joined, the chain's IDs so far)
+        stack = [(cid, joined_at(cid, key), first, [cid])]
+        while stack:
+            holder, since, ref, chain = stack.pop()
+            steps += 1
+            path = " -> ".join(names[c] for c in chain)
+
+            def tail(detail: str) -> str:
+                if len(chain) == 1:
+                    return f"of {detail}"
+                return f"through {path}, and {names[holder]} joins that of {detail}"
+
+            if len(chain) > MAX_JOIN_HOPS or steps > MAX_JOIN_HOPS * 16:
+                out.append(("unverified", f"through {path}, more containers joined in turn than controllerd "
+                                          f"follows ({MAX_JOIN_HOPS})"))
+                break
+            kind, hits = resolve(ref)
+            if kind == "none":
+                out.append(("unverified", tail(f"\"{ref}\", which no container on the daemon has as its ID, an "
+                                               "ID prefix or its name (the container may have been renamed)")))
+                continue
+            if kind == "ambiguous":
+                found = sorted(targets[h][0] for h in hits if h in targets)
+                if found:
+                    out.append(("unverified", tail(f"\"{ref}\", an ID prefix of several containers, "
+                                                   f"{', '.join(found)} among them")))
+                elif any(k == key for h in hits for k, _w, _r in joined(h)):
+                    out.append(("unverified", tail(f"\"{ref}\", an ID prefix of several containers, which join "
+                                                   "further containers in turn")))
+                continue
+            hit = hits[0]
+            created = stamps[hit][0]
+            took = "was created" if key == _VOLUMES_KEY else "started"
+            if created is not None and since is not None and created > since:
+                out.append(("unverified", tail(
+                    f"\"{ref}\", but {names[hit]}, the container with that name or ID now, was created after "
+                    f"{names[holder]} {took}: the container it named was replaced or renamed since")))
+                continue
+            if hit in targets:
+                via = "" if len(chain) == 1 else f" through {' -> '.join(names[c] for c in [*chain, hit])}"
+                out.append(("joins", f"{what} of {targets[hit][0]} (service {targets[hit][1]}){via}"))
+                continue
+            if created is None or since is None:
+                out.append(("unverified", tail(
+                    f"\"{ref}\" ({names[hit]}), whose Created time, or the "
+                    f"{'Created' if key == _VOLUMES_KEY else 'StartedAt'} time of {names[holder]}, can't be read: "
+                    f"whether {names[hit]} is the container it joined, or one that replaced it or took its name "
+                    "since, can't be told")))
+                continue
+            onward = [r for k, _w, r in joined(hit) if k == key]
+            if not onward or hit in chain:
+                continue  # (it holds its own namespace or volumes; or a cycle, already followed)
+            hit_since = joined_at(hit, key)
+            if hit_since is None or hit_since > since:
+                # (A namespace: hit restarted after holder joined it, and
+                # took its namespace again then; which one holder got
+                # can't be told.)
+                when = (f"started again after {names[holder]} {took}" if hit_since is not None
+                        else "has a StartedAt time that can't be read")
+                out.append(("unverified", f"through {' -> '.join(names[c] for c in [*chain, hit])}, but "
+                                          f"{names[hit]} {when}, and what it was joined to then can't be told"))
+                continue
+            for nxt in reversed(onward):
+                stack.append((hit, hit_since, nxt, [*chain, hit]))
+        return out
+
     joiners: List[str] = []
     unverified: List[str] = []  # joiners whose ref can't be told apart from a target's
     reported = set()  # names of the containers reported live
-    for cid, name, state, labels, host in parsed:
+    # (Without a target nothing `up` replaces can be joined, renamed or replaced.)
+    for cid, name, state, labels, host in parsed if targets else ():
         if state not in ACTIVE_STATES or cid in targets:
             continue  # (a replica of a service acted: exempt; one-offs never are replicas)
-        for what, ref in _joined_refs(host):
-            kind, hits = resolve(ref)
-            hit = hits[0] if kind == "one" and hits[0] in targets else None
-            if hit is not None:
-                joiners.append(f"{_who(name, labels)} joins {what} of {targets[hit][0]} (service {targets[hit][1]})")
-                reported.add(name)
-            elif kind == "none" and targets:
-                # (Without a target nothing `up` replaces can be renamed.)
-                unverified.append(f"{_who(name, labels)} joins {what} of \"{ref}\", which no container on the "
-                                  "daemon has as its ID, an ID prefix or its name (the container may have been "
-                                  "renamed), so it may be joined to a container `docker compose up` may recreate")
-                reported.add(name)
-            elif kind == "ambiguous" and any(h in targets for h in hits):
-                found = sorted(targets[h][0] for h in hits if h in targets)
-                unverified.append(f"{_who(name, labels)} joins {what} of \"{ref}\", an ID prefix of several "
-                                  f"containers, {', '.join(found)} among them, so it may be joined to a container "
-                                  "`docker compose up` may recreate")
+        for key, what, ref in _joined_refs(host):
+            for found, text in follow(cid, key, what, ref):
+                if found == "joins":
+                    joiners.append(f"{_who(name, labels)} joins {text}")
+                else:
+                    unverified.append(f"{_who(name, labels)} joins {what} {text}, so it may be joined to a "
+                                      "container `docker compose up` may recreate")
                 reported.add(name)
     running = {svc: [name for _cid, name in cs] for svc, cs in replicas.items()}
     # The compose file's joins too (images.joined_by), as far as a live one
@@ -283,8 +413,23 @@ def with_scales(cmd: Sequence[str], scales: Dict[str, int]) -> List[str]:
     """cmd (a compose `up`) with `--scale <service>=<count>` for each of
     scales, sorted, among its options: before --remove-orphans=false (or
     the "--" that ends them)."""
+    return _insert_options(cmd, [a for s, n in sorted(scales.items()) for a in ("--scale", f"{s}={n}")])
+
+
+# Where an `up`'s log line, written before the replicas are counted (the
+# last step before the start, Docker._stream), shows the --scale options
+# with_scales adds; Ops logs the values passed once the process has ended
+# (stage 3d review round 3).
+SCALE_PLACEHOLDER = "[--scale <service>=<replicas counted right before the start>...]"
+
+
+def _with_scale_placeholder(cmd: Sequence[str]) -> List[str]:
+    return _insert_options(cmd, [SCALE_PLACEHOLDER])
+
+
+def _insert_options(cmd: Sequence[str], args: Sequence[str]) -> List[str]:
+    """cmd with args among its options, as with_scales places them."""
     cmd = list(cmd)
-    args = [a for s, n in sorted(scales.items()) for a in ("--scale", f"{s}={n}")]
     at = cmd.index(composeenv.NO_ORPHAN_REMOVAL) if composeenv.NO_ORPHAN_REMOVAL in cmd else (
         cmd.index("--") if "--" in cmd else len(cmd))
     return [*cmd[:at], *args, *cmd[at:]]
@@ -610,8 +755,9 @@ class Docker:
         For an `up` (stage 3d), returns the late read _stream makes as its
         very last step before the process starts (after the log line, the
         environment and before_start; review round 1 of 3d): from a fresh
-        config read (review round 2: a service this guard didn't verify
-        refuses) and a fresh read of every container, a container that
+        config read and a fresh read of every container, this check again
+        (round 3: the project too), a service this guard didn't verify
+        refuses (round 2), a container that
         joined one `up` may recreate refuses, and the replicas to keep are
         counted (service -> count, at least floor's). None for a pull or
         build. A bare Docker's returns floor as it is, reading nothing."""
@@ -648,19 +794,28 @@ class Docker:
         again (never _guard's copy: the log line, env() and before_start
         ran since, and a content edit, a `depends_on: [db]` added, passes
         the binding's re-check; review round 2 of 3d), then every
-        container on the daemon (`docker ps -a` + `docker inspect`). What
-        the command acts on per that config (command_closure, as _guard
-        checks it) must lie within what _guard verified (guarded):
-        otherwise it refuses ("the Compose file changed since the check").
-        Records what Ops checks after the `up` (last_one_shots: the
-        services an acted one waits on to complete, from this config).
-        Anything it can't read refuses (can't verify); a refusal leaves
-        nothing counted as verified."""
+        container on the daemon (`docker ps -a` + `docker inspect`), and
+        from those two reads only, in this order (review round 3 of 3d):
+        _guard's target check again (_check_target: the project per that
+        config, a top-level `name:` changed since included, working dir,
+        config files, the labels of what _guard verified and of everything
+        the command acts on per that config, command_closure; on the
+        Compose-managed containers among those read, as
+        _labelled_containers lists them); what it acts on must lie within
+        what _guard verified (guarded): otherwise it refuses ("the Compose
+        file changed since the check"); then the replicas and the joiners
+        (_recreation_from). Records what Ops checks after the `up`
+        (last_one_shots: the services an acted one waits on to complete,
+        from this config). Anything it can't read refuses (can't verify);
+        a refusal leaves nothing counted as verified."""
         try:
             with _Unverifiable():
                 data = self._config_data()
                 items = self._inspect_listed([], _JOINS_UNVERIFIED)
-                unchecked = sorted(command_closure(sub, services, data["services"]) - guarded)
+                closure = command_closure(sub, services, data["services"])
+                self._check_target(self.target, sorted(guarded | closure), [], data,
+                                   containers=[item for item in items if _compose_managed(item)])
+                unchecked = sorted(closure - guarded)
                 if unchecked:
                     raise TargetRefused(
                         f"the Compose file changed since the check: {', '.join(unchecked)} "
@@ -1200,31 +1355,26 @@ class Docker:
         after the log line, env() and before_start (review round 1 of 3d),
         so a replica added or a joiner started while those ran is seen.
         Nothing that can block (a log write, another docker or compose
-        read) sits between it and the spawn: the log line before it is
-        the command without --scale, and the full command, --scale
-        included, is logged by the on_start hook once the process exists
-        (after on_command_start, ahead of its first output line). No line
-        runs here after procs.stream returns, so an interrupt landing
-        then is still Ops' "outcome unknown"."""
+        read) sits between it and the spawn, nor in the on_start hook,
+        which runs before procs.stream registers the process with the
+        cancel token (review round 3 of 3d): the log line before it shows
+        SCALE_PLACEHOLDER where --scale goes, and the values passed
+        (last_scales) are logged by Ops once the process has ended
+        (Ops._up_kept). No line runs here after procs.stream returns, so
+        an interrupt landing then is still Ops' "outcome unknown"."""
         self.command_started = False
         self.last_scales = None
         self.last_one_shots = frozenset()
         self.last_started_at = None
         late = self._guard(services, what, cmd, floor)
-        log("$ cd " + self.compose_dir + " && " + " ".join(cmd))
+        log("$ cd " + self.compose_dir + " && " + " ".join(cmd if late is None else _with_scale_placeholder(cmd)))
         env = self.env()
         hook = self.on_command_start
-        pending: List[str] = []  # the full command's log line, once its process exists
 
-        def started() -> None:
+        def started() -> None:  # (nothing here may block: see above)
             self.command_started = True
             if hook is not None:
-                hook()  # (the caller's record of the start first: it must not wait for a log write)
-            if pending:
-                try:
-                    log(pending.pop())
-                except Exception:  # a failed log write mustn't stop a command that started
-                    pass
+                hook()
 
         if self.before_start is not None:
             self.before_start()
@@ -1237,9 +1387,6 @@ class Docker:
             scales = late()
             cmd = with_scales(cmd, scales)
             self.last_scales = dict(scales)
-            if scales:
-                pending.append("(started with --scale for the replicas running right before it: "
-                               + " ".join(cmd) + ")")
             # (A one-shot's exit counts after the `up` only from here on:
             # one_shot_replicas. The daemon stamps FinishedAt with the same
             # host clock when it runs on this host.)

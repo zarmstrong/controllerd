@@ -98,7 +98,8 @@ def container(name, service, project="stack", working_dir="", config_files="", o
         labels["com.docker.compose.project.config_files"] = str(config_files)
     labels.update(extra)
     return {"Id": f"{name}-id", "Name": f"/{name}", "Image": "sha256:" + "1" * 64, "HostConfig": {},
-            "Config": {"Labels": labels}, "State": {"Status": "running"}}
+            "Config": {"Labels": labels}, "Created": "2026-01-01T00:00:00.123456789Z",
+            "State": {"Status": "running", "StartedAt": "2026-01-01T00:00:01.123456789Z"}}
 
 
 # `docker run` options (of those controllerd passes) that take a value.
@@ -629,15 +630,13 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
         at += 1
     assert at == len(ours)
     # The command's line is logged before the last read (the replicas,
-    # counted right before the start: stage 3d review round 1), so without
-    # --scale; the full command, --scale included, once it started.
-    expected = []
-    for line in before_lines:
-        expected.append(line)
-        if " up " in line:
-            full = line.split(" && ", 1)[1].replace(" --remove-orphans=false", " --scale app=1 --remove-orphans=false")
-            expected.append(f"(started with --scale for the replicas running right before it: {full})")
-    assert our_lines == expected
+    # counted right before the start: stage 3d review round 1), so with a
+    # placeholder where --scale goes, a bare Docker's too; nothing is logged
+    # once it started (review round 3: Ops logs the values after it ended).
+    assert our_lines == before_lines
+    ups = [line for line in our_lines if " up " in line]
+    assert len(ups) == 2 and all(f" {dockerctl.SCALE_PLACEHOLDER} --remove-orphans=false -- app" in line
+                                 for line in ups), ups
     for argv, cwd, env in ours:
         assert argv[:4] == ["docker", "compose", "--profile", "*"] and cwd == str(compose)
         assert env == {**procs.base_env(), **with_pwd}

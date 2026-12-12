@@ -53,6 +53,13 @@ from controllerd.store import Busy, Store
 
 OLD = "sha256:" + "0" * 64
 REAL_POPEN = subprocess.Popen
+REAL_STREAM = procs.stream
+# What `docker inspect` gives every fake container unless a test says
+# otherwise (stage 3d review round 3: a ref is current only when what it
+# resolves to existed when the joiner took it): all created at once,
+# started a second later.
+CREATED = "2026-01-01T00:00:00.123456789Z"
+STARTED = "2026-01-01T00:00:01.123456789Z"
 
 
 def _ops(settings, docker, lines=None):
@@ -70,8 +77,9 @@ def _foreign(name, host, project="", service="", oneoff=False, status="running")
     if project:
         labels = {"com.docker.compose.project": project, "com.docker.compose.service": service,
                   "com.docker.compose.config-hash": "1" * 64, "com.docker.compose.oneoff": "True" if oneoff else "False"}
-    return {"Id": f"{name}-" + "9" * 40, "Name": f"/{name}", "Image": OLD, "HostConfig": host,
-            "State": {"Status": status, "Running": status == "running"}, "Config": {"Labels": labels}}
+    return {"Id": f"{name}-" + "9" * 40, "Name": f"/{name}", "Image": OLD, "HostConfig": host, "Created": CREATED,
+            "State": {"Status": status, "Running": status == "running", "StartedAt": STARTED},
+            "Config": {"Labels": labels}}
 
 
 def _built(settings):
@@ -537,7 +545,7 @@ def _late_docker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("up", ["build", "no-deps"])
-def test_a_replica_added_in_before_start_is_counted_and_the_scale_is_logged_once_started(up, tmp_path, monkeypatch):
+def test_a_replica_added_in_before_start_is_counted_and_nothing_is_logged_once_started(up, tmp_path, monkeypatch):
     d, daemon, compose = _late_docker(tmp_path, monkeypatch)
 
     def before_start():
@@ -555,24 +563,25 @@ def test_a_replica_added_in_before_start_is_counted_and_the_scale_is_logged_once
     (argv,) = _streams(daemon)
     assert argv[argv.index("--scale"):argv.index("--scale") + 2] == ["--scale", "app=2"]
     assert d.last_scales == {"app": 2}
-    # The order: the label guard's reads, the log line (no --scale yet), the
-    # environment, before_start, then the compose config read again (stage
-    # 3d review round 2: never the guard's copy) and the one read of every
-    # container, then the process; nothing else between those reads and
-    # it. The full command is logged once the process exists.
+    # The order: the label guard's reads, the log line (the placeholder
+    # where --scale goes), the environment, before_start, then the compose
+    # config read again (stage 3d review round 2: never the guard's copy)
+    # and the one read of every container, then the process; nothing else
+    # between those reads and it, and nothing logged once it started
+    # (review round 3: Ops logs the values passed after it ended).
     seen = [(k, a) for k, a, _c, _e in daemon.calls]
     at = seen.index(("before_start", []))
     head = [k for k, _a in seen[:at]]
-    assert head[-2:] == ["log", "env"] and "--scale" not in seen[at - 2][1][0]
-    assert seen[at - 2][1][0].startswith(f"$ cd {compose} && docker compose")
+    assert head[-2:] == ["log", "env"]
+    line = seen[at - 2][1][0]
+    assert line.startswith(f"$ cd {compose} && docker compose") and "app=" not in line
+    assert line.endswith(f" {dockerctl.SCALE_PLACEHOLDER} --remove-orphans=false -- app"), line
     tail = [(k, Daemon.sub(a) if k == "run" and a[:2] == ["docker", "compose"] else a[:5])
             for k, a in seen[at + 1:] if k != "env"]
     assert tail == [("run", ["config", "--format", "json"]),
                     ("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
                     ("run", ["docker", "inspect", "--type", "container", "--"]),
-                    ("stream", argv[:5]),
-                    ("log", [f"(started with --scale for the replicas running right before it: {' '.join(argv)})"])]
-    assert seen[-1][0] == "log" and len([1 for k, _a in seen[at + 1:] if k == "run"]) == 3
+                    ("stream", argv[:5])]
 
 
 def test_a_joiner_started_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
@@ -622,7 +631,10 @@ def test_through_ops_a_replica_added_after_the_label_guard_is_kept_and_checked(s
     assert ops.build(ops.find("checkout"), ["app"]) is True, lines
     (argv,) = _streams(daemon)
     assert "app=2" in argv and ops.kept_replicas == {"app": 2, "db": 1}
-    assert any(line.startswith("(started with --scale") and "--scale app=2" in line for line in lines), lines
+    # The placeholder before the start, the values once the process ended.
+    (cmd,) = [i for i, line in enumerate(lines) if line.startswith("$ cd ") and " up " in line]
+    assert dockerctl.SCALE_PLACEHOLDER in lines[cmd] and "app=2" not in lines[cmd]
+    assert lines.index("Kept the replicas: app 2, db 1 (passed as --scale)") > cmd, lines
 
 
 # -- review round 2 -----------------------------------------------------------------------------------------
@@ -696,8 +708,8 @@ def test_recreation_check_resolves_refs_against_every_container():
     def item(cid, name, service, status="running", host=None):
         labels = {"com.docker.compose.project": "stack", "com.docker.compose.service": service,
                   "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": "False"} if service else {}
-        return {"Id": cid, "Name": f"/{name}", "State": {"Status": status}, "HostConfig": host or {},
-                "Config": {"Labels": labels}}
+        return {"Id": cid, "Name": f"/{name}", "State": {"Status": status, "StartedAt": STARTED},
+                "HostConfig": host or {}, "Config": {"Labels": labels}, "Created": CREATED}
 
     app = item("ab12" + "0" * 60, "stack-app-1", "app")
     web = item("ab34" + "0" * 60, "stack-web-1", "web")
@@ -1326,3 +1338,316 @@ def test_console_update_all_skips_a_busy_repo(settings, checkout, upstream, dock
         result = console.job_update_all(ctx_for(lines))
     assert result.ok is False and git(checkout, "rev-parse", "HEAD") == head and docker.builds == []
     assert any(line.startswith("skipped: the checkout") for line in lines), lines
+
+
+# -- review round 3 -----------------------------------------------------------------------------------------
+# 1. nothing is logged from procs.stream's on_start (it runs before
+#    cancel.attach and inside the deferred-signal window): the `up` line
+#    before the start has a placeholder where --scale goes, and Ops logs
+#    the values passed once the process has ended.
+
+def test_a_log_write_that_stalls_once_up_started_doesnt_hold_off_a_cancel(tmp_path, monkeypatch):
+    d, daemon, compose = _late_docker(tmp_path, monkeypatch)
+    daemon.containers.append(container("stack-app-2", "app", working_dir=compose, config_files="x"))  # app=2
+    monkeypatch.setattr(procs, "stream", REAL_STREAM)  # the real one, with a harmless real child
+    children = []
+
+    def popen(args, *a, **kw):
+        if list(args)[:2] != ["docker", "compose"]:
+            return REAL_POPEN(args, *a, **kw)
+        proc = REAL_POPEN(["sh", "-c", "exec sleep 30"], *a, **kw)
+        children.append(proc)
+        return proc
+
+    monkeypatch.setattr(procs.subprocess, "Popen", popen)
+    release = threading.Event()
+    stalled = []
+
+    def log(line):  # a job log that stalls (a full pipe, a stuck disk) after the command's line
+        if not line.startswith("$ cd "):
+            stalled.append(line)
+            release.wait(30)
+
+    cancel = procs.CancelToken(grace=1)
+    d.verify_target(["app"])
+    out = {}
+
+    def run():
+        try:
+            out["code"] = d.up_build(["app"], log, cancel=cancel)
+        except BaseException as exc:  # noqa: BLE001 (reported below)
+            out["exc"] = exc
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not d.command_started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert d.command_started and len(children) == 1
+        cancel.cancel()
+        worker.join(8)
+        # The cancel reached compose while nothing was released: no log
+        # write sits between the start and cancel.attach.
+        assert not worker.is_alive(), f"the cancel was held off by the log write {stalled}"
+        assert isinstance(out.get("exc"), procs.Cancelled), out
+        assert children[0].poll() is not None and stalled == []
+        assert d.last_scales == {"app": 2}
+    finally:
+        release.set()
+        worker.join(30)
+        cancel.wait_stopped(time.monotonic() + 5)
+
+
+def test_the_scale_values_are_logged_after_a_failed_up_too(settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1", "stack-app-2"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    seen = []
+
+    def failing(cmd, log, cwd=None, cancel=None, env=None, on_start=None):
+        daemon.calls.append(("stream", list(cmd), cwd, env))
+        on_start()
+        seen.append(len(lines))  # nothing about the values logged while it runs
+        return 1
+
+    monkeypatch.setattr(dockerctl.procs, "stream", failing)
+    ops, lines = _ops(settings, docker)
+    with contextlib.suppress(ActionError):
+        assert ops.build(ops.find("checkout"), ["app"]) is not True
+    (argv,) = _streams(daemon)
+    assert "app=2" in argv and "db=1" in argv
+    (cmd,) = [i for i, line in enumerate(lines) if line.startswith("$ cd ") and " up " in line]
+    assert dockerctl.SCALE_PLACEHOLDER in lines[cmd] and seen == [cmd + 1]
+    assert lines[cmd + 1] == "Kept the replicas: app 2, db 1 (passed as --scale)", lines
+
+
+# 2. the last check repeats the guard's target check (project, working
+#    dir, config files, labels) from its own two reads.
+
+def test_a_project_name_changed_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+    d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
+    d.before_start = lambda: setattr(daemon, "project", "other")  # a top-level `name:` edit, no -p
+    d.verify_target(["app"])
+    lines = []
+    with pytest.raises(TargetRefused) as exc:
+        d.up_build(["app"], lines.append)
+    msg = str(exc.value)
+    assert msg.startswith("the Compose selection doesn't match the running stack: container stack-app-1 (service "
+                          "app) belongs to Compose project 'stack'") and "resolves to project 'other'" in msg, msg
+    assert _streams(daemon) == [] and d.command_started is False and d.last_scales is None
+    assert len(lines) == 1 and lines[0].startswith("$ cd ")
+    with pytest.raises(TargetRefused, match="were not checked against the Compose selection first"):
+        d.up_build(["app"], lines.append)  # nothing left verified
+
+
+@pytest.mark.parametrize("label", ["working_dir", "config_files"])
+def test_a_label_mismatch_appearing_in_before_start_refuses_with_nothing_started(label, tmp_path, monkeypatch):
+    if label == "working_dir":
+        d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
+        # Another client starts a replica from another directory.
+        d.before_start = lambda: daemon.containers.append(
+            container("stack-app-2", "app", working_dir=tmp_path / "elsewhere", config_files="x"))
+        expected = "carry different com.docker.compose.project.working_dir labels"
+    else:
+        compose = tmp_path / "docker"
+        compose.mkdir()
+        files = (str(tmp_path / "stack" / "docker-compose.yml"), str(tmp_path / "stack" / "extra.yml"))
+        d = Docker(compose, ComposeTarget("isolated", (), "proj", files))
+        daemon = GitDaemon(project="proj", containers=[container(
+            "proj-app-1", "app", project="proj", working_dir=tmp_path / "stack", config_files=",".join(files))],
+            services={"app": {"image": "x/app:1"}}).install(monkeypatch)
+        # Recreated meanwhile from the first file only.
+        d.before_start = lambda: daemon.containers[0]["Config"]["Labels"].update(
+            {"com.docker.compose.project.config_files": files[0]})
+        expected = f"label com.docker.compose.project.config_files is {files[0]}, expected"
+    d.verify_target(["app"])
+    with pytest.raises(TargetRefused) as exc:
+        d.up_build(["app"], lambda _l: None)
+    assert str(exc.value).startswith("the Compose selection doesn't match the running stack: ") and \
+        expected in str(exc.value), str(exc.value)
+    assert _streams(daemon) == [] and d.command_started is False and d.last_scales is None
+
+
+def test_through_ops_a_project_name_changed_after_the_label_guard_refuses_with_the_markers_put_back(
+        settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    docker, daemon = _live(settings, checkout, monkeypatch, running)
+    docker.real.before_start = lambda: setattr(daemon, "project", "other")
+    ops, _lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert "the Compose selection doesn't match the running stack" in msg and "project 'other'" in msg
+    assert "then put them back (`docker compose up` never started)" in msg
+    assert _streams(daemon) == [] and docker.command_started is False
+    assert (_built(settings) or {}) == (before or {})
+
+
+# 3. and 4. a ref is current only when what it resolves to existed when the
+#    joiner took the join; joins are followed through containers in any
+#    state.
+
+def _t(seconds):
+    return f"2026-01-01T00:00:{seconds:02d}.123456789Z"
+
+
+_DEFAULT = object()
+
+
+def _item(name, service="", status="running", host=None, created=_DEFAULT, started=_DEFAULT, oneoff="False"):
+    labels = {"com.docker.compose.project": "stack", "com.docker.compose.service": service,
+              "com.docker.compose.config-hash": "x", "com.docker.compose.oneoff": oneoff} if service else {}
+    return {"Id": (name.encode().hex() + "0" * 64)[:64], "Name": f"/{name}",
+            "Created": _t(0) if created is _DEFAULT else created,
+            "State": {"Status": status, "StartedAt": _t(1) if started is _DEFAULT else started},
+            "HostConfig": host or {}, "Config": {"Labels": labels}}
+
+
+def _check(*items, acted=("app",)):
+    return dockerctl.recreation_check([_item("stack-app-1", "app"), *items], "stack", list(acted), {})
+
+
+def test_a_ref_to_a_container_created_after_the_joiner_took_it_is_stale():
+    vpn = _item("vpn", created=_t(5), started=_t(5))  # took the name of the container the sidecar joined
+    for ref in ("vpn", "/vpn", vpn["Id"], vpn["Id"][:12]):
+        for key in ("NetworkMode", "IpcMode", "PidMode"):
+            with pytest.raises(TargetRefused) as exc:
+                _check(vpn, _item("sidecar", host={key: f"container:{ref}"}, started=_t(3)))
+            msg = str(exc.value)
+            assert msg.startswith(dockerctl._JOINS_UNVERIFIED + ": sidecar (no Compose project) joins the "), msg
+            assert f'of "{ref}", but vpn, the container with that name or ID now, was created after sidecar ' \
+                   "started: the container it named was replaced or renamed since, so it may be joined to a " \
+                   "container `docker compose up` may recreate" in msg, msg
+            # Started after the current vpn was created: current, and vpn isn't a target.
+            assert _check(vpn, _item("sidecar", host={key: f"container:{ref}"}, started=_t(6))) == {"app": 1}
+            # Stopped: doesn't count; nothing `up` acts on has a container: nothing to refuse.
+            assert _check(vpn, _item("sidecar", "", "exited", {key: f"container:{ref}"}, started=_t(3))) == {"app": 1}
+            assert _check(vpn, _item("sidecar", host={key: f"container:{ref}"}, started=_t(3)), acted=("db",)) == {}
+        # Volumes are copied when the joiner is created: its Created counts, not its start.
+        with pytest.raises(TargetRefused, match=f'of "{ref}", but vpn, .* was created after sidecar was created'):
+            _check(vpn, _item("sidecar", host={"VolumesFrom": [f"{ref}:ro"]}, created=_t(3), started=_t(7)))
+        assert _check(vpn, _item("sidecar", host={"VolumesFrom": [f"{ref}:ro"]}, created=_t(6), started=_t(7))) == {
+            "app": 1}
+    # A stale ref to a target refuses as can't verify too (the joiner isn't on it).
+    with pytest.raises(TargetRefused, match=r'"stack-app-1", but stack-app-1, .* replaced or renamed since'):
+        dockerctl.recreation_check([_item("stack-app-1", "app", created=_t(5)),
+                                    _item("sidecar", host={"NetworkMode": "container:stack-app-1"}, started=_t(3))],
+                                   "stack", ["app"], {})
+
+
+@pytest.mark.parametrize("bad", ["", "yesterday", "0001-01-01T00:00:00Z", None, 17])
+def test_unreadable_times_refuse_only_when_the_ref_would_resolve_to_a_non_target(bad):
+    vpn = _item("vpn", created=bad)
+    with pytest.raises(TargetRefused) as exc:
+        _check(vpn, _item("sidecar", host={"NetworkMode": "container:vpn"}))
+    assert str(exc.value).startswith(dockerctl._JOINS_UNVERIFIED + ": sidecar (no Compose project) joins the "
+                                     'network namespace of "vpn" (vpn), whose Created time, or the StartedAt time '
+                                     "of sidecar, can't be read"), str(exc.value)
+    with pytest.raises(TargetRefused, match=r"the StartedAt time of sidecar, can't be read"):
+        _check(_item("vpn"), _item("sidecar", host={"NetworkMode": "container:vpn"}, started=bad))
+    with pytest.raises(TargetRefused, match=r"the Created time of sidecar, can't be read"):
+        _check(_item("vpn"), _item("sidecar", host={"VolumesFrom": ["vpn"]}, created=bad))
+    # To a target: refused as a joiner, as before (not "can't verify").
+    with pytest.raises(TargetRefused) as exc:
+        dockerctl.recreation_check([_item("stack-app-1", "app", created=bad),
+                                    _item("sidecar", host={"NetworkMode": "container:stack-app-1"}, started=bad)],
+                                   "stack", ["app"], {})
+    assert str(exc.value).startswith("sidecar (no Compose project) joins the network namespace of stack-app-1 "
+                                     "(service app). "), str(exc.value)
+    # Nothing `up` acts on has a container: nothing to refuse.
+    assert _check(vpn, _item("sidecar", host={"NetworkMode": "container:vpn"}), acted=("db",)) == {}
+
+
+@pytest.mark.parametrize("key,what", [("NetworkMode", "the network namespace"), ("IpcMode", "the IPC namespace"),
+                                      ("PidMode", "the PID namespace"), ("VolumesFrom", "the volumes")])
+def test_a_join_through_an_exited_container_reaches_the_target(key, what):
+    def joins(ref):
+        return {key: [ref]} if key == "VolumesFrom" else {key: f"container:{ref}"}
+
+    mid = _item("mid", status="exited", host=joins("stack-app-1"))
+    with pytest.raises(TargetRefused) as exc:
+        _check(mid, _item("sidecar", host=joins("mid")))
+    msg = str(exc.value)
+    assert msg.startswith(f"sidecar (no Compose project) joins {what} of stack-app-1 (service app) through "
+                          "sidecar -> mid -> stack-app-1. `docker compose up` may recreate service app"), msg
+    assert "Update them together by hand" in msg
+    # Three hops; a one-off joiner too.
+    far = _item("far", status="exited", host=joins("mid"))
+    with pytest.raises(TargetRefused, match="through sidecar -> far -> mid -> stack-app-1"):
+        _check(mid, far, _item("sidecar", host=joins("far")))
+    with pytest.raises(TargetRefused, match=r"stack-app-run-1 \(a `docker compose run` container of project stack\) "
+                                            "joins .* through stack-app-run-1 -> mid -> stack-app-1"):
+        _check(mid, _item("stack-app-run-1", "app", host=joins("mid"), oneoff="True"))
+    # Ends at a container outside the update: passes; so do a stopped
+    # joiner, and a replica of the service acted (recreated along).
+    assert _check(_item("vpn"), _item("mid", status="exited", host=joins("vpn")),
+                  _item("sidecar", host=joins("mid"))) == {"app": 1}
+    assert _check(mid, _item("sidecar", status="exited", host=joins("mid"))) == {"app": 1}
+    assert _check(mid, _item("stack-app-2", "app", host=joins("mid"))) == {"app": 2}
+    # Another kind of join on the way: the joiner's own isn't the target's.
+    other = "IpcMode" if key != "IpcMode" else "PidMode"
+    assert _check(_item("mid", status="exited", host={other: "container:stack-app-1"}),
+                  _item("sidecar", host=joins("mid"))) == {"app": 1}
+
+
+def test_a_volumes_from_chain_follows_every_entry():
+    mid = _item("mid", status="exited", host={"VolumesFrom": ["vpn:ro", "stack-app-1"]})
+    with pytest.raises(TargetRefused, match=r"backup \(no Compose project\) joins the volumes of stack-app-1 "
+                                            r"\(service app\) through backup -> mid -> stack-app-1"):
+        _check(_item("vpn"), mid, _item("backup", host={"VolumesFrom": ["mid"]}))
+
+
+def test_a_chain_with_a_ref_it_cant_verify_refuses_as_cant_verify():
+    def refused(*items):
+        with pytest.raises(TargetRefused) as exc:
+            _check(*items)
+        assert str(exc.value).startswith(dockerctl._JOINS_UNVERIFIED + ": sidecar (no Compose project) joins the "
+                                         "network namespace through sidecar -> mid"), str(exc.value)
+        return str(exc.value)
+
+    side = _item("sidecar", host={"NetworkMode": "container:mid"}, started=_t(3))
+    # Unresolved further on.
+    msg = refused(_item("mid", status="exited", host={"NetworkMode": "container:gone"}), side)
+    assert 'and mid joins that of "gone", which no container on the daemon has' in msg
+    # Stale further on: vpn was created after mid started.
+    msg = refused(_item("vpn", created=_t(2)),
+                  _item("mid", status="exited", host={"NetworkMode": "container:vpn"}, started=_t(1)), side)
+    assert 'and mid joins that of "vpn", but vpn, the container with that name or ID now, was created after mid ' \
+           "started" in msg
+    # mid started again after the sidecar joined it: which namespace mid
+    # had then can't be told.
+    msg = refused(_item("vpn"), _item("mid", host={"NetworkMode": "container:vpn"}, started=_t(5)), side)
+    assert "through sidecar -> mid, but mid started again after sidecar started, and what it was joined to then " \
+           "can't be told" in msg
+    # More hops than it follows.
+    n = dockerctl.MAX_JOIN_HOPS + 2
+    hops = [_item(f"mid{i}" if i else "mid", status="exited", host={"NetworkMode": f"container:mid{i + 1}"})
+            for i in range(n)]
+    msg = refused(*hops, _item(f"mid{n}"), side)
+    assert f"more containers joined in turn than controllerd follows ({dockerctl.MAX_JOIN_HOPS})" in msg
+    # Nothing `up` acts on has a container: nothing to refuse.
+    assert _check(_item("mid", status="exited", host={"NetworkMode": "container:gone"}), side, acted=("db",)) == {}
+
+
+def test_a_join_cycle_ends():
+    side = _item("sidecar", host={"NetworkMode": "container:mid"})
+    started = time.monotonic()
+    assert _check(_item("mid", status="exited", host={"NetworkMode": "container:sidecar"}), side) == {"app": 1}
+    assert _check(_item("mid", status="exited", host={"NetworkMode": "container:loop"}),
+                  _item("loop", status="exited", host={"NetworkMode": "container:mid"}), side) == {"app": 1}
+    assert _check(_item("mid", status="exited", host={"VolumesFrom": ["loop", "sidecar"]}),
+                  _item("loop", status="exited", host={"VolumesFrom": ["mid", "loop"]}),
+                  _item("sidecar", host={"VolumesFrom": ["mid"]})) == {"app": 1}
+    assert time.monotonic() - started < 5
+
+
+def test_build_refuses_a_joiner_through_an_exited_container(settings, checkout, docker_for):
+    docker = docker_for()
+    docker.foreign = [_foreign("mid", {"NetworkMode": f"container:{_app_id(docker)}"}, status="exited"),
+                      _foreign("sidecar", {"NetworkMode": "container:mid"})]
+    ops, _lines = _ops(settings, docker)
+    with pytest.raises(TargetRefusal, match=r"sidecar \(no Compose project\) joins the network namespace of app_c "
+                                            r"\(service app\) through sidecar -> mid -> app_c"):
+        ops.build(ops.find("checkout"), ["app"])
+    assert docker.builds == [] and _built(settings) is None

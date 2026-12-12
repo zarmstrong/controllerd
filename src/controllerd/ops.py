@@ -700,17 +700,42 @@ class Ops:
         `--scale` for each (Docker.last_scales); early: _check_recreation's
         count, what is checked afterwards when the Docker doesn't say (a
         test's fake). self.kept_replicas: what `up` was told to keep, for
-        short_of_replicas once it exits 0."""
+        short_of_replicas once it exits 0.
+
+        The values passed are logged here, once the compose process has
+        ended (it exited, whatever its status, or a cancel stopped it):
+        Docker logs the command before the count, with
+        dockerctl.SCALE_PLACEHOLDER where they go, and logs nothing while
+        the process starts (a log write that blocks there would hold off
+        the cancel's hold on the process; stage 3d review round 3)."""
         if hasattr(self.docker, "last_scales"):
             self.docker.last_scales = None  # (set again by this up, if it gets that far)
         if hasattr(self.docker, "last_one_shots"):
             self.docker.last_one_shots = frozenset()  # (likewise)
         self.kept_replicas = dict(early)
-        code = self._compose_action(UP, names, run, command=command, recheck=recheck)
-        told = getattr(self.docker, "last_scales", None)
+        try:
+            code = self._compose_action(UP, names, run, command=command, recheck=recheck)
+        except procs.Cancelled:
+            self._log_scales()  # (stopped part-way: still what it was told)
+            raise
+        told = self._log_scales()
         if told is not None:
             self.kept_replicas = dict(told)
         return code
+
+    def _log_scales(self) -> Optional[Dict[str, int]]:
+        """Log the replicas the last `up` was told to keep (Docker.last_scales,
+        `--scale`), when it got as far as being told; returns them."""
+        told = getattr(self.docker, "last_scales", None)
+        if told is None:
+            return None
+        told = dict(told)
+        if told:
+            self.log("Kept the replicas: " + ", ".join(f"{s} {n}" for s, n in sorted(told.items()))
+                     + " (passed as --scale)")
+        else:
+            self.log("Kept the replicas: none was running, so no --scale was passed")
+        return told
 
     def short_of_replicas(self, must_run: Sequence[str] = ()) -> List[str]:
         """After an `up` that exited 0 (_up_kept): the services with fewer

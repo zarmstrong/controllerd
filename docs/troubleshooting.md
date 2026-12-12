@@ -128,9 +128,12 @@ The job log says why and whether anything was done before the refusal
   that checkout's lock. Wait, or pass `--wait-lock SECONDS`
   ([The checkout lock](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
 - **A container joins one the action would recreate** (it shares its
-  network, IPC or PID namespace, or its volumes), or **can't verify which
-  containers join ...**: stop or remove the joined containers, run the
-  update, then start them again
+  network, IPC or PID namespace, or its volumes, directly or through
+  another container, even a stopped one: the refusal names the chain), or
+  **can't verify which containers join ...** (a reference that names no
+  container, or names one created after the joiner joined, so the
+  original was renamed or replaced): stop or remove the joined
+  containers, run the update, then start them again
   ([Containers that joined a recreated one](how-it-works.md#replicas-joined-containers-and-the-checkout-lock)).
 - **The console's self-update is refused because the console's and the
   helper's environments differ**: a variable set in the console's

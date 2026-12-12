@@ -71,8 +71,13 @@ context is built by `up --build` but not recreated, so it gets no
 the service's running, restarting and paused replicas (`docker compose run`
 containers aren't replicas), read as the very last step before the Compose
 process starts (for a pull, at least what it counted earlier). The log
-shows the command first without `--scale`, then the full command once it
-started. Compose reads the containers again itself a moment after it
+shows the command before that count, with
+`[--scale <service>=<replicas counted right before the start>...]` where
+the values go, and, once the Compose process has ended (whether it
+succeeded, failed or was cancelled), the values it was given: "Kept the
+replicas: app 2, db 1 (passed as --scale)". Nothing is logged while the
+process starts, so a log write that stalls can't hold up a cancel.
+Compose reads the containers again itself a moment after it
 starts; a replica added or a container joined in that moment isn't seen.
 After `up`, each of those services must run
 at least that many replicas again; otherwise the build or pull fails, naming
@@ -110,17 +115,44 @@ restarting or paused container whose reference matches no container now
 (or matches an ID prefix that several containers share, one of them a
 container `up` acts on) refuses as "can't verify". The refusal names it and
 the reference: the container it joined may have been renamed, and
-controllerd doesn't track renames. The check runs early, before a build or pull writes anything
+controllerd doesn't track renames. Instead, a reference only counts as
+current if the container it names now already existed when the joiner
+took the join: when it started, for a namespace (Docker joins it at each
+start), or when it was created, for volumes (Docker copies them then). A
+reference that names a container created later (the original was renamed
+or removed and another one took its name) refuses as "can't verify", and
+so does one whose `Created` or `StartedAt` time can't be read, unless it
+names a container `up` acts on (then it refuses as a joiner anyway).
+
+A join is also followed through the container it names, in any state: if C
+joined B's network namespace while B was in A's, C stays in A's even after
+B has stopped, and `volumes_from` copies B's volumes, including those B
+took from A. So a running C refuses when the chain (C -> B -> A, the same
+kind of join at every step) reaches a container `up` acts on; the refusal
+names the chain. Each step is resolved and checked for staleness the same
+way. A step that can't be verified (a reference that names nothing, a
+stale one, B started again after C joined it, or a chain longer than 16
+steps) refuses as "can't verify". A loop of joins ends the chain. The
+replicas of the services `up` acts on are still exempt as joiners,
+`docker compose run` containers never are, and a stopped joiner doesn't
+count. None of this refuses anything when `up` acts on no existing
+container.
+
+The check runs early, before a build or pull writes anything
 (an update's or switch's fast-forward comes before its build and stays: the
 refusal lists it, as every refusal lists the steps taken), and again as the
 very last step before the Compose process starts (after the other checks),
-from a fresh read of the compose config and of every container. If that
-config's `up` would act on a service the earlier label check didn't verify
-(say a `depends_on` added in the meantime), it refuses ("the Compose file
-changed since the check"). A refusal there starts no
+from one fresh read of the compose config and one of every container. That
+last check repeats the label check first (project, working directory,
+config files and labels: a top-level `name:` changed in the meantime is
+caught here). Then, if that config's `up` would act on a service the earlier
+label check didn't verify (say a `depends_on` added in the meantime), it
+refuses ("the Compose file changed since the check"). Then come the
+replicas and the joins. A refusal there starts no
 Compose process and puts back the build records a build had marked.
-Compose reads the containers itself a moment later; a container that joins
-one in that moment isn't caught. A read
+Compose reads the compose files and the containers itself a moment after
+that last read; a change or a container that joins one in that moment
+isn't caught. A read
 that fails refuses too ("can't verify which containers join ..."). The
 refusal names each such container, whose it is, what it joins, and says to
 update them together by hand: stop or remove the joined containers, run the
