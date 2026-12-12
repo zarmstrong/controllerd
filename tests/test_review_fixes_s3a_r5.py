@@ -26,7 +26,7 @@ import dataclasses
 import types
 
 import pytest
-from conftest import FakeDocker, git
+from conftest import FakeDocker, adopt_fixture, git
 from test_compose_target_env import data_files
 from test_images import ImageDocker, details
 from test_review_fixes_s3a_r1 import MISMATCH, services_of
@@ -69,6 +69,7 @@ class ImageEnvDocker(FakeDocker):
 
 def _self_update_setup(settings, checkout, config):
     docker = ImageEnvDocker({"controllerd": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}}, config)
+    adopt_fixture(settings, docker)  # stage 3c: the mode/files/pass-through these tests set, adopted
     ops = Ops(settings, Store(settings.data_dir), lambda _l: None, docker=docker)
     repo = ops.find(str(checkout))
     logs = settings.data_dir / "logs"

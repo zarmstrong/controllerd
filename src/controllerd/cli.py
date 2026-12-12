@@ -13,11 +13,11 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-from . import __version__, engine, images, procs, notify, storage, summary
+from . import __version__, binding, engine, images, procs, notify, storage, summary
 from .config import ConfigError, Settings
 from .dockerctl import DockerError
 from .gitrepo import GitError
-from .ops import ActionError, Ops, require_actions
+from .ops import ActionError, CheckBlocked, Ops, require_actions, stop_summary
 from .store import Busy, Store
 
 COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -130,9 +130,21 @@ def _ai_summaries(settings: Settings, store: Store, row: dict) -> dict:
 
 
 def cmd_status(settings: Settings, store: Store, args) -> int:
+    """Not matched (stage 3c), the check is blocked (Ops.check raises
+    CheckBlocked: main prints it, exit 1); with --json, a JSON object with
+    the target's state and reason (no repos) on stdout first, still exit 1."""
     ops = Ops(settings, store, log if not args.json else (lambda _l: None))
     with store.run_lock(timeout=args.wait_lock):
-        snap = ops.check(fetch=not args.no_fetch) if not args.json else engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
+        if args.json:
+            # The target first (stage 3c): not matched, nothing else is read.
+            verdict = ops.target_gate(action=False)
+            if not verdict.matched:
+                blocked = CheckBlocked(verdict)
+                print(json.dumps({"target": verdict.to_dict(), "error": blocked.reason}, indent=2))
+                raise blocked
+            snap = engine.check_all(settings, ops.docker, store, fetch=not args.no_fetch)
+        else:
+            snap = ops.check(fetch=not args.no_fetch)
     if args.json:
         print(json.dumps(snap, indent=2))
     else:
@@ -153,7 +165,8 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
         try:
             if not args.dry_run:
                 # The whole stack against the selection, before the check
-                # fetches, records or saves anything (Ops.update_all too).
+                # fetches, records or saves anything (Ops.update_all too);
+                # first, the target against its binding (stage 3c).
                 ops.verify_stack()
             snap = ops.check(fetch=True)
             statuses = [engine.status_from_dict(r) for r in snap["repos"]]
@@ -161,18 +174,32 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
             print()
             if not auto:
                 print("Nothing to build on main/master.")
-            for st in auto:
+            done: list = []  # (name, result) of the repos updated, for a stop's summary
+            for n, st in enumerate(auto):
                 print(c(f"== {st.name}: {st.label.lower()}", "1"))
                 if args.dry_run:
                     what = f"pull {st.behind} commit(s) and rebuild" if st.behind else "rebuild " + ", ".join(st.stale_services)
                     print(f"   would {what}")
                     continue
+                ops.begin_repo()
                 try:
-                    if not ops.update(ops.find(st.path)):
+                    # As update all (Ops.update_one): the console's own
+                    # rebuild is only queued here (QUEUED), never "built".
+                    result = ops.update_one(st.path)
+                    if result == "failed":
                         failures += 1
+                    done.append((st.name, result))
                 except (ActionError, GitError) as exc:
                     print(c(f"   skipped: {exc}", "31"))
                     failures += 1
+                    done.append((st.name, "skipped"))
+                if ops.binding_refused:
+                    # A recheck found the target changed: stop here (as
+                    # Ops.update_all; review round 5).
+                    rest = [s.name for s in auto[n + 1:]]
+                    failures += len(rest)
+                    print(c(stop_summary(st.name, done, rest, ops.repo_steps_of()), "31"))
+                    break
 
             blocked = [s for s in statuses if s.state in (engine.UPDATE, engine.REBUILD) and s.blockers]
             attention = [s for s in statuses if s.state in (engine.DIVERGED, engine.ERROR)]
@@ -203,6 +230,9 @@ def cmd_update(settings: Settings, store: Store, args) -> int:
                         continue
                     if not ask(f"Switch {s.name} from {s.branch or 'detached HEAD'} to {s.default_branch} and build?"):
                         continue
+                    # A refusal describes this repo's steps only, not the
+                    # repos built or switched before it (review round 8).
+                    ops.begin_repo()
                     try:
                         if not ops.switch(ops.find(s.path)):
                             failures += 1
@@ -235,7 +265,16 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
     notify write (notified.json stays as it was). Once a step was attempted:
     after Ctrl-C or SIGTERM only the bounded notify write (_outdate_quickly:
     no new git or compose work once asked to stop, and a busy notify lock
-    must not hold up the exit), else the full refresh."""
+    must not hold up the exit), else the full refresh.
+
+    Nor when the target gate didn't match (stage 3c, Ops.binding_refused):
+    the action was refused before any step, or the run (`update
+    --dry-run`) was a blocked check, which reads, saves and resolves
+    nothing, so no snapshot, notify or other write follows either. And the
+    refresh itself first compares the target fresh (_refresh_gate): not
+    matched now, it reads and writes nothing."""
+    if ops.binding_refused:
+        return
     if raised is not None and not ops.attempted():
         return
     if isinstance(raised, (KeyboardInterrupt, SystemExit)):
@@ -245,11 +284,28 @@ def _end_action(ops: Ops, store: Store, raised: Optional[BaseException], refresh
 
 
 def _refresh_images(ops: Ops, store: Store) -> None:
-    """cmd_pull's after-action refresh: the image rows (no registry requests)."""
+    """cmd_pull's after-action refresh: the image rows (no registry requests),
+    once the target, compared fresh, still matches (_refresh_gate)."""
+    if not _refresh_gate(ops):
+        return
     try:
-        ops.refresh_images()
+        ops.refresh_images()  # (compared already: Ops.refresh_gate)
     except Exception:  # noqa: BLE001 - the pull's own outcome stands
         notify.outdate(store)
+
+
+def _refresh_gate(ops: Ops) -> bool:
+    """Before an after-action refresh reads anything: the target compared
+    with its binding again, fresh (Ops.refresh_gate; review round 6: the
+    action may have failed after the target changed, before its next
+    re-check). Not matched, or not comparable now: nothing is read or
+    written (no snapshot, notify or other write)."""
+    if ops.binding_refused:
+        return False  # nothing ran (_end_action)
+    try:
+        return ops.refresh_gate()
+    except Exception:  # noqa: BLE001 - can't tell whether it matches: read and write nothing
+        return False
 
 
 def _outdate_quickly(store: Store) -> None:
@@ -265,7 +321,10 @@ def _outdate_quickly(store: Store) -> None:
 def _after_action(ops: Ops, store: Store, targets) -> None:
     """Like the console after an action: drop notice records of what the
     action resolved (so a relapse is news), and outdate checks that started
-    earlier. targets: repo arguments, or None for every repo."""
+    earlier. targets: repo arguments, or None for every repo. Only once the
+    target, compared fresh, still matches (_refresh_gate)."""
+    if not _refresh_gate(ops):
+        return
     try:
         repos = ops.repos(refresh=True) if targets is None else [ops.find(t) for t in targets]
         previous = {r["path"]: r for r in (store.snapshot() or {}).get("repos", [])}
@@ -297,6 +356,9 @@ def cmd_build(settings: Settings, store: Store, args) -> int:
             return 1
         require_actions(settings)  # before discovery (the self-update helper's build included)
         try:
+            # Stage 3c: the target against its binding, before anything else
+            # (the self-update helper validates it too, in its own process).
+            ops.target_gate(action=True)
             repo = ops.find_for_action(args.repo)
             services = args.services.split(",") if args.services else None
             try:
@@ -322,6 +384,7 @@ def cmd_switch(settings: Settings, store: Store, args) -> int:
     require_actions(settings)  # before the status's fetch
     with store.run_lock(timeout=args.wait_lock):
         try:
+            ops.target_gate(action=True)  # stage 3c: before anything else
             repo = ops.find_for_action(args.repo)
             ops.verify_repo(repo)  # before the status's fetch (switch checks again)
             st = ops.status(repo)
@@ -355,7 +418,8 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
             # snapshot), whether or not a snapshot exists: a selection naming
             # a project with no containers refuses here, unchanged, instead of
             # finding no service that runs the image. pull_images checks its
-            # services again.
+            # services again. (verify_stack checks the target against its
+            # binding first, stage 3c.)
             ops.verify_stack()
             if not store.snapshot():
                 ops.check(fetch=True)
@@ -379,6 +443,8 @@ def cmd_pull(settings: Settings, store: Store, args) -> int:
 def cmd_check(settings: Settings, store: Store, args) -> int:
     ops = Ops(settings, store, log)
     with store.run_lock(timeout=args.wait_lock):
+        # Not matched (stage 3c): CheckBlocked, exit 1 (main), before any
+        # repo is read; no AI summary or notice follows.
         snap = ops.check(fetch=True)
     try:
         # With CONTROLLERD_AI_AUTO_SUMMARIZE=1 (outside the run lock: no git
@@ -393,6 +459,72 @@ def cmd_check(settings: Settings, store: Store, args) -> int:
     return 0
 
 
+def cmd_adopt(settings: Settings, store: Store, args) -> int:
+    """`controllerd adopt`: show the Compose target (and the digest of what
+    was shown), or confirm exactly that digest, binding the target
+    (target-binding.json; binding.py). --undo: put back the binding before
+    the current one. Under the run lock (Busy: exit 75); --show writes
+    nothing. Exit 1: a refusal (a digest that no longer matches, target
+    checks that fail, a daemon that isn't local, nothing to undo, inputs
+    that can't be computed, a binding too large to read back); 2: a
+    malformed digest."""
+    confirm = args.confirm
+    if confirm is not None and not binding.DIGEST_RE.match(confirm):
+        print("controllerd: --confirm takes the 64-character digest `controllerd adopt "
+              f"{'--undo ' if args.undo else ''}--show` printed", file=sys.stderr)
+        return 2
+    ops = Ops(settings, store, log)
+    with store.run_lock(timeout=args.wait_lock):
+        try:
+            p = binding.plan(settings, store, ops.docker, undo=args.undo)
+        except binding.BindingError as exc:
+            print(f"controllerd: {exc}", file=sys.stderr)
+            return 1
+        refused = ""
+        if p.action == binding.ADOPT and not p.remote:
+            # The target checks an update runs (read-only): adopt binds only
+            # a target whose live containers match the selection.
+            try:
+                ops.verify_stack_target()
+            except ActionError as exc:
+                refused = str(getattr(exc, "reason", "") or exc)
+        if confirm is None:
+            for line in binding.render(p, refused):
+                print(line)
+            return 0
+        if p.digest != confirm:
+            print("controllerd: not adopted: the digest doesn't match what controllerd reads now. The target, its "
+                  "containers or the binding changed since that `--show` (the target now is below). Run "
+                  f"`controllerd adopt {'--undo ' if args.undo else ''}--show` again and review it.", file=sys.stderr)
+            for line in binding.render(p, refused):
+                print(line)
+            return 1
+        if p.action == binding.ADOPT and p.remote:
+            print(f"controllerd: not adopted: Docker isn't reached through this host's unix socket ({p.remote}); "
+                  "controllerd binds local daemons only.", file=sys.stderr)
+            return 1
+        if p.action == binding.ADOPT and refused:
+            print(f"controllerd: not adopted: the target checks fail: {refused}", file=sys.stderr)
+            return 1
+        try:
+            written = binding.apply(store, p)
+        except binding.BindingError as exc:  # too large to read back: nothing written
+            print(f"controllerd: not {'undone' if args.undo else 'adopted'}: {exc}", file=sys.stderr)
+            return 1
+    if written["state"] == binding.BOUND and p.action == binding.ADOPT:
+        print(f"Adopted: generation {written['generation']} binds project {p.inputs['project']} in "
+              f"{p.inputs['compose_dir']} on daemon {p.inputs['daemon']}. Checks and actions use it from now on.")
+    elif written["state"] == binding.BOUND:
+        print(f"Undone: generation {written['generation']} puts back generation "
+              f"{(p.restore or {}).get('generation')}'s binding. `controllerd adopt --show` compares it with the "
+              "target now.")
+    else:
+        print(f"Undone: generation {written['generation']} leaves the data directory unbound. Checks are blocked "
+              "and actions are refused until the next `controllerd adopt` (there is no automatic adoption: "
+              "instance.json stays).")
+    return 0
+
+
 def cmd_set_password(settings: Settings, store: Store, args) -> int:
     from .auth import MIN_PASSWORD, Users
 
@@ -404,23 +536,17 @@ def cmd_set_password(settings: Settings, store: Store, args) -> int:
     if password != getpass.getpass("Repeat it: "):
         print("The passwords don't match.", file=sys.stderr)
         return 2
-    users = Users(store)
     try:
-        users.set_password(username, password)
+        Users(store).set_password(username, password)
     except ValueError as exc:
         print(f"Not saved: {exc}", file=sys.stderr)
         return 2
-    # The new password already signs the old sessions out (their
-    # fingerprint); their records go too, so the file holds only live ones.
-    from .sessions import Sessions
-
-    try:
-        # Sessions of the new password (a browser signed in with it between
-        # the save and here) are kept.
-        Sessions(store).delete_user(username, keep_fp=users.fingerprint(username))
-    except (OSError, storage.StorageError) as exc:
-        print(f"controllerd: the old session records weren't deleted ({type(exc).__name__}); "
-              "they no longer sign in and expire on their own", file=sys.stderr)
+    # The new password signs the old sessions out (each record holds the
+    # fingerprint of the password it signed in with). Their records aren't
+    # deleted here: they no longer sign in, the Settings list hides them,
+    # the caps drop them first, and they lapse by their own times.
+    # (Deleting them raced sign-ins with the new password; owner's call in
+    # PR #43 review.)
     print(f"Saved. Existing sessions for {username} are signed out.")
     return 0
 
@@ -953,6 +1079,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--notify", action="store_true")
     sp.set_defaults(fn=cmd_check)
 
+    sp = add("adopt", "Show the Compose target, or adopt exactly what --show printed (target-binding.json)")
+    which = sp.add_mutually_exclusive_group(required=True)
+    which.add_argument("--show", action="store_true", help="print the target, the current binding and a digest; "
+                                                           "writes nothing")
+    which.add_argument("--confirm", metavar="DIGEST", help="adopt what `--show` printed, if this digest still matches")
+    sp.add_argument("--undo", action="store_true", help="put back the binding before the current one "
+                                                        "(with --show, then --confirm)")
+    sp.set_defaults(fn=cmd_adopt)
+
     sp = add("set-password", "Create a console user or change its password", lock=False)
     sp.add_argument("--username")
     sp.set_defaults(fn=cmd_set_password)
@@ -1069,7 +1204,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Busy as exc:
         print(f"controllerd: {exc}. Try again, or pass --wait-lock SECONDS.", file=sys.stderr)
         return 75
-    except (ActionError, GitError, DockerError) as exc:
+    except (ActionError, GitError, DockerError, binding.BindingError) as exc:
         print(f"controllerd: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

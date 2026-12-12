@@ -17,14 +17,14 @@ from pathlib import Path
 
 import pytest
 import fake_docker
-from conftest import FakeDocker, git
+from conftest import FakeDocker, adopt_fixture, adoption_kept, git
 
 from controllerd import cli, composeenv, config, dockerctl, procs
 from controllerd.composeenv import ComposeTarget
 from controllerd.config import ConfigError, Settings
 from controllerd.dockerctl import Docker, TargetRefused
 from controllerd.gitrepo import Git
-from controllerd.ops import Ops, TargetRefusal
+from controllerd.ops import CheckBlocked, Ops, TargetRefusal
 from controllerd.store import Store
 
 MODE = "CONTROLLERD_COMPOSE_ENV_MODE"
@@ -59,6 +59,19 @@ def restore_signals():
 
 def isolated(settings, **kw):
     return dataclasses.replace(settings, compose_env_mode="isolated", **kw)
+
+
+def adopt(settings, daemon=None):
+    """Stage 3c: bind settings' target in its data directory through the
+    real adopt path (conftest.adopt_fixture) against the Docker production
+    code builds (Docker.from_settings; daemon: the fake behind procs.run,
+    whose calls are then forgotten), so actions act as before."""
+    from conftest import adopt_fixture
+
+    written = adopt_fixture(settings, Docker.from_settings(settings))
+    if daemon is not None:
+        daemon.calls.clear()
+    return written
 
 
 def data_files(path: Path) -> dict:
@@ -126,6 +139,7 @@ class Daemon:
         self.run_code = 0  # of `docker run -d`
         self.probe_code = 0  # of the helper's environment probe (124: it timed out)
         self.interrupt_run = False
+        self.daemon_id = "fake-daemon-id"  # `docker info`'s ID (stage 3c, binding.py)
 
     def install(self, monkeypatch):
         monkeypatch.setattr(dockerctl.procs, "run", self.run)
@@ -151,7 +165,7 @@ class Daemon:
         ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
         if cmd[:2] == ["docker", "compose"]:
             sub = self.sub(cmd)
-            if sub == ["config", "--format", "json"]:
+            if sub in (["config", "--format", "json"], ["config", "--format", "json", "--no-env-resolution"]):
                 if self.config_code:
                     return subprocess.CompletedProcess(cmd, self.config_code, "", "no configuration file provided")
                 return ok(json.dumps({"name": self.project, "services": self.services}))
@@ -159,6 +173,8 @@ class Daemon:
                 return ok(self.environment)
             if sub[:1] == ["ps"]:
                 return ok("")
+        if cmd == ["docker", "info", "--format", "{{json .ID}}"]:
+            return ok(json.dumps(self.daemon_id) + "\n")
         if cmd[:3] == ["docker", "ps", "-a"]:
             filters = _label_filters(cmd)
 
@@ -385,7 +401,7 @@ def test_isolated_environment_is_exactly_the_allowlist_forced_values_and_passthr
     env = composeenv.environment("isolated", ("PASSED_THROUGH", "NOT_SET_ANYWHERE"), compose_dir=str(tmp_path))
     expected = {name: f"value of {name}" for name in ALLOWLIST}
     expected.update(LC_ALL="C", GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -o BatchMode=yes", PASSED_THROUGH="yes",
-                    PWD=os.path.realpath(tmp_path))
+                    PWD=os.path.realpath(tmp_path), **composeenv.NO_REMOTE_LOADERS)  # remote loaders off (s3c r3)
     assert env == expected
     for name in OUTSIDERS:
         assert name not in env or name in ("LC_ALL", "PWD")
@@ -403,7 +419,7 @@ def test_isolated_environment_with_little_set(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("PATH", "/usr/bin")
     env = composeenv.environment("isolated", compose_dir=str(tmp_path))
-    assert set(env) == {"PATH", "PWD", *composeenv.FORCED}
+    assert set(env) == {"PATH", "PWD", *composeenv.FORCED, *composeenv.NO_REMOTE_LOADERS}
 
 
 @pytest.mark.parametrize("process_pwd", [None, "/", "/app"])
@@ -418,7 +434,7 @@ def test_inherit_is_base_env_with_pwd_the_compose_directory(process_pwd, setting
     else:
         monkeypatch.setenv("PWD", process_pwd)
     settings.compose_dir.mkdir(parents=True, exist_ok=True)
-    expected = {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir)}
+    expected = {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir), **composeenv.NO_REMOTE_LOADERS}
     assert composeenv.environment("inherit", compose_dir=str(settings.compose_dir)) == expected
     assert Docker.from_settings(settings).env() == expected
     assert Docker(settings.compose_dir).env() == procs.base_env()  # tests' bare Docker: as before
@@ -444,6 +460,7 @@ def test_git_keeps_base_env(settings, checkout, monkeypatch):
     monkeypatch.setenv("TZ", "Europe/Paris")
     s = isolated(settings, compose_files=["/srv/stack/compose.yaml"], check_images=False)
     docker = FakeDocker({"app": {"context": str(checkout / "app"), "dockerfile": "Dockerfile"}})
+    adopt_fixture(s, docker)  # stage 3c: this selection adopted, so the check fetches and saves as before
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker)
     ops.check(fetch=True)  # fetches and inspects the checkout
     Git(str(checkout)).rev("HEAD")
@@ -506,7 +523,8 @@ def test_launch_env_matches_inherit_mode_for_named_variables(settings, monkeypat
     monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
     args = ["--name", "h", "-e", "CONTROLLERD_X", "-e", "LC_ALL", "-e", "A=literal", "img"]
     inherit = Docker.from_settings(settings).launch_env(args)
-    assert inherit == {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir)}
+    assert inherit == {**procs.base_env(), "PWD": os.path.realpath(settings.compose_dir),
+                       **composeenv.NO_REMOTE_LOADERS}
     env = Docker.from_settings(isolated(settings, compose_files=["/s/c.yml"])).launch_env(args)
     for name in ("CONTROLLERD_X", "LC_ALL"):
         assert env[name] == inherit[name]  # what the helper container gets either way
@@ -574,7 +592,7 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
     daemon.calls.clear()
     bare, before_lines = _compose_calls(Docker(compose), daemon, monkeypatch, verify=False)
     assert all("PWD" not in env for _argv, _cwd, env in bare)
-    with_pwd = {"PWD": os.path.realpath(compose)}
+    with_pwd = {"PWD": os.path.realpath(compose), **composeenv.NO_REMOTE_LOADERS}  # and remote loaders off (s3c r3)
     before = [(argv, cwd, {**env, **with_pwd}) for argv, cwd, env in bare]
     # Reads, then the target check's compose read, then the actions, each
     # right after a fresh check of the labels (the same read). The working
@@ -643,12 +661,22 @@ def test_isolated_without_files_refuses_before_any_git_or_compose_change(
     assert getattr(docker, "verified", []) == []
 
 
-def test_isolated_without_files_still_reads(settings, checkout, docker_for):
+def test_isolated_without_files_check_is_blocked(settings, checkout, docker_for):
+    """Stage 3c: rewritten to the new contract. Isolated without FILES may
+    not act, so `adopt --confirm` refuses it (its target checks refuse) and
+    it is never bound: the selection differs from the binding the fixture
+    adopted (inherit), and checks are blocked (the owner's "narrow blocked
+    checks" decision, issue #12: no repo read, nothing fetched or saved).
+    Before 3c this check fetched and saved its snapshot."""
     s = isolated(settings, check_images=False)
+    before = data_files(s.data_dir)
+    fetched = (checkout / ".git" / "FETCH_HEAD").exists()
     ops = Ops(s, Store(s.data_dir), lambda _l: None, docker=docker_for())
-    snap = ops.check(fetch=True)
-    assert [r["path"] for r in snap["repos"]] == [str(checkout)]
-    assert Store(s.data_dir).snapshot()["repos"]
+    with pytest.raises(CheckBlocked, match="doesn't match its binding"):
+        ops.check(fetch=True)
+    assert ops.binding_verdict.state == "mismatched"
+    assert data_files(s.data_dir) == before and Store(s.data_dir).snapshot() is None
+    assert (checkout / ".git" / "FETCH_HEAD").exists() == fetched
 
 
 def test_docker_refuses_compose_actions_without_files_even_if_called_directly(tmp_path, monkeypatch):
@@ -892,7 +920,8 @@ def test_update_checks_the_labels_before_fetching(settings, checkout, upstream, 
         ops.update(repo)
     assert exc.value.changed is False
     assert (git(checkout, "rev-parse", "HEAD"), git(checkout, "rev-parse", "refs/remotes/origin/main")) == (head, remote)
-    assert docker.builds == [] and data_files(settings.data_dir) == {}
+    # Nothing written (the binding the fixture adopted, stage 3c, unchanged).
+    assert docker.builds == [] and adoption_kept(settings.data_dir, data_files(settings.data_dir)) == {}
 
 
 def test_build_checks_selected_services_and_dependencies_before_any_record(settings, checkout, upstream, docker_for):

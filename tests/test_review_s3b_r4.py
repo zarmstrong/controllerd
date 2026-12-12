@@ -112,10 +112,10 @@ def test_r4_1_session_key_lock_acquired_after_cancel_raises_cancelled(tmp_path, 
     assert _free(lock), "the lock was left held after the cancel"
 
 
-def test_r4_1_create_app_cancelled_while_waiting_for_the_key_lock_writes_nothing(settings, monkeypatch,
+def test_r4_1_create_app_cancelled_while_waiting_for_the_key_lock_writes_nothing(pristine_settings, monkeypatch,
                                                                                   cancel_then_release):
     monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 10.0, raising=False)
-    data = settings.data_dir
+    data = pristine_settings.data_dir
     os.chmod(data, 0o755)  # legacy: prepare() would tighten it
     lock = data / "session.key.lock"
     cancel_then_release.held = _hold(lock)
@@ -123,7 +123,7 @@ def test_r4_1_create_app_cancelled_while_waiting_for_the_key_lock_writes_nothing
     # stage 3b: recovery re-execs (owner decision): the normal start's
     # writes (readiness.open_storage, via create_app) end on the cancel.
     with pytest.raises(procs.Cancelled):
-        create_app(settings, start_scheduler=False, cancel=cancel_then_release.token)
+        create_app(pristine_settings, start_scheduler=False, cancel=cancel_then_release.token)
     assert cancel_then_release.released, "the forced interleaving didn't happen"
     assert listing(data) == before  # mode kept, no logs/, no session.key, no temp file
     assert not (data / "session.key").exists() and not (data / "logs").exists()

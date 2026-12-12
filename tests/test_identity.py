@@ -178,14 +178,14 @@ def test_resolve_with_a_fake_daemon():
     assert result.state == identity.UNVERIFIED and "exit 1" in result.reason
 
 
-def test_resolve_goes_through_the_compose_policy(settings, tmp_path, monkeypatch):
+def test_resolve_goes_through_the_compose_policy(pristine_settings, tmp_path, monkeypatch):
     """The real Docker.from_settings: `docker inspect` in the policy's
     environment and the compose directory (a fake docker CLI on PATH)."""
     import fake_docker
 
     compose_dir = tmp_path / "compose"
     compose_dir.mkdir()
-    s = dataclasses.replace(settings, compose_dir=compose_dir, in_container=True)
+    s = dataclasses.replace(pristine_settings, compose_dir=compose_dir, in_container=True)
     data = tmp_path / "fake"
     data.mkdir()
     (data / "inspect.json").write_text(json.dumps([fc.console()]))

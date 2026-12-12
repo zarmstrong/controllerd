@@ -305,14 +305,10 @@ class Sessions:
 
         return self._update(fn)
 
-    def delete_user(self, user: str, keep_fp: Optional[str] = None) -> int:
-        """Delete every record of user (keep_fp: except those signed in with
-        that password fingerprint, the new password's after set-password, so
-        a browser that signed in with it meanwhile stays signed in); how
-        many there were."""
+    def delete_user(self, user: str) -> int:
+        """Delete every record of user; how many there were."""
         def fn(recs):
-            gone = [k for k, r in recs.items()
-                    if r["u"] == user and (keep_fp is None or not same(str(r["fp"]), keep_fp))]
+            gone = [k for k, r in recs.items() if r["u"] == user]
             for k in gone:
                 del recs[k]
             return len(gone)

@@ -49,12 +49,12 @@ def _symlink(path, tmp_path):
 
 @pytest.mark.parametrize("where", ["logs", "cancelled-helpers"])
 @pytest.mark.parametrize("problem", ["symlink", "group-writable", "world-writable", "directory", "foreign"])
-def test_r1_1_startup_scan_checks_entries_inside_logs_and_cancelled_helpers(settings, tmp_path, where, problem):
-    sub = settings.data_dir / where
+def test_r1_1_startup_scan_checks_entries_inside_logs_and_cancelled_helpers(pristine_settings, tmp_path, where, problem):
+    sub = pristine_settings.data_dir / where
     sub.mkdir(mode=0o700)
     (sub / "legacy.log").write_text("ok\n")
     os.chmod(sub / "legacy.log", 0o644)  # legacy 0644 logs and markers are accepted
-    storage.inspect_dir(settings.data_dir)  # passes as it is
+    storage.inspect_dir(pristine_settings.data_dir)  # passes as it is
     bad = sub / "bad.log"
     if problem == "symlink":
         _symlink(bad, tmp_path)
@@ -70,11 +70,11 @@ def test_r1_1_startup_scan_checks_entries_inside_logs_and_cancelled_helpers(sett
             if os.geteuid() != 0:
                 pytest.skip("chown to another uid needs root")
             os.chown(bad, 4242, -1)
-    before = listing(settings.data_dir)
+    before = listing(pristine_settings.data_dir)
     with pytest.raises(storage.StorageError) as err:
-        storage.inspect_dir(settings.data_dir)
+        storage.inspect_dir(pristine_settings.data_dir)
     assert f"{where}/bad.log" in str(err.value)
-    assert listing(settings.data_dir) == before  # read-only
+    assert listing(pristine_settings.data_dir) == before  # read-only
 
 
 # -- 2: the console creates the helper's log, exclusively, before launching it ----------------------
@@ -145,14 +145,14 @@ def test_r1_2_helper_log_is_created_0600_before_the_launch(settings, tmp_path, f
 # -- 3: a damaged session.key refuses before anything is written ------------------------------------
 
 @pytest.fixture
-def damaged(settings):
-    data = settings.data_dir
+def damaged(pristine_settings):
+    data = pristine_settings.data_dir
     os.chmod(data, 0o755)  # would be tightened by prepare()
     key = data / "session.key"
     key.write_text("0123456789")  # 10 characters
     os.chmod(key, 0o600)
     assert not (data / "logs").exists() and not (data / "session.key.lock").exists()
-    return settings
+    return pristine_settings
 
 
 def test_r1_3_serve_refuses_a_short_key_with_nothing_written(damaged):
@@ -208,8 +208,8 @@ class Controlled:
         return readiness.check_storage(self.settings, cancel)
 
 
-def test_r1_4_shutdown_while_the_check_finishes_builds_nothing(settings):
-    check = Controlled(settings)
+def test_r1_4_shutdown_while_the_check_finishes_builds_nothing(pristine_settings):
+    check = Controlled(pristine_settings)
     checker = readiness.Checker(check, log=lambda _l: None)
     restarts = []
     checker.go_cold(lambda: restarts.append("restart"))  # cold: this check counts
@@ -219,7 +219,7 @@ def test_r1_4_shutdown_while_the_check_finishes_builds_nothing(settings):
     check.release.set()  # ... which then passes
     checker.join(10)
     assert restarts == [] and not checker.passed
-    assert os.listdir(settings.data_dir) == []
+    assert os.listdir(pristine_settings.data_dir) == []
 
 
 def test_r1_4_shutdown_after_the_build_closes_it_once(settings, monkeypatch):

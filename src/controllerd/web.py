@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,12 +24,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
-from . import __version__, auth, engine, hashgate, images, notify, procs, readiness, sessions, settings_page, summary
+from . import __version__, auth, binding, engine, hashgate, images, notify, procs, readiness, sessions, \
+    settings_page, summary
 from .auth import MAX_USERNAME, LoginLimiter, Users
 from .boundary import CSP, BodyGate, BrowserBoundary, ReportLog, SecurityHeaders, security_headers
 from .config import ConfigError, Settings
 from .jobs import FINISHED, JobContext, JobManager, JobResult
-from .ops import Ops
+from .ops import Ops, refusal_message
 from .procs import Cancelled, CancelToken
 from .proxytrust import ProxyTrust
 from .store import Busy, Store
@@ -418,6 +419,11 @@ class Console:
         # Password checks: 2 hash threads, 8 FIFO waiters, 5 s (hashgate.py).
         self.hash_gate = hashgate.HashGate()
         self.ops_factory = ops_factory or (lambda ctx: Ops(settings, self.store, ctx.log, cancel=ctx.cancel))
+        # Stage 3c: what the last job's run found of the Compose target
+        # against its binding (binding.Verdict.to_dict(); None: no job ran
+        # yet), for the banner and the action endpoints. Replaced whole by
+        # the job thread.
+        self.target: Optional[dict] = None
         self._stop = threading.Event()
         self._wake_w: Optional[int] = None
 
@@ -518,10 +524,25 @@ class Console:
         """_refresh after an action, also when it was cancelled or failed: the
         dashboard must not keep showing a state the action invalidated (say,
         "Up to date" for a build cancelled half-way). A cancelled job gets
-        a short refresh of its own, unless the console is shutting down."""
+        a short refresh of its own, unless the console is shutting down.
+
+        Each refresh compares the target with its binding fresh before it
+        reads anything (Ops.refresh_gate; not matched: nothing read or
+        saved), and the verdict it computed is the one the banner shows
+        (_note_target, after each attempt: the last one computed wins, never
+        the job's cached one; review round 6)."""
+        self._refresh_with(ctx, ops, lambda o: self._refresh(o, paths))  # None: every repo
+
+    def _refresh_with(self, ctx: JobContext, ops: Ops, refresh: Callable[[Ops], None]) -> None:
+        """_refresh_after's and _refresh_images_after's way: refresh(ops),
+        or, cancelled or failed, refresh(a new Ops) bounded by 30 s, the
+        verdict of each noted (see _refresh_after)."""
         try:
             if not ctx.cancel.cancelled:
-                self._refresh(ops, paths)  # None: every repo
+                try:
+                    refresh(ops)
+                finally:
+                    self._note_target(ops)
                 return
         except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
             if not ctx.cancel.cancelled:
@@ -537,21 +558,55 @@ class Console:
         timer = threading.Timer(30, fresh.cancel.cancel)  # a bounded refresh
         timer.daemon = True
         timer.start()
+        again = None
         try:
             again = self.ops_factory(fresh)
-            self._refresh(again, paths)
+            refresh(again)
         except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
             ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
         finally:
             timer.cancel()
+            if again is not None:
+                self._note_target(again)
 
     def _refresh(self, ops: Ops, paths) -> None:
-        """Re-inspect repos after an action so the dashboard shows the result."""
+        """Re-inspect repos after an action so the dashboard shows the result
+        (the target compared fresh first: Ops.refresh_snapshot)."""
         ops.refresh_snapshot(paths)
+
+    def _note_target(self, ops) -> None:
+        """What ops' target gate found (stage 3c; a recheck's verdict once it
+        replaced the gate's), for the banner and the action endpoints. A run
+        whose gate didn't run (refused before it) changes nothing."""
+        verdict = getattr(ops, "binding_verdict", None)
+        if verdict is not None:
+            self.target = verdict.to_dict()
+
+    def target_refusal(self) -> str:
+        """While the last job's verdict isn't matched (stage 3c), the
+        refusal an action gives (binding.Verdict.refusal, as the job's
+        TargetRefusal words it), for the action endpoints: answered at once,
+        before a job is queued (the dashboard shows the last saved check,
+        under the banner). '' when matched, or before any job ran (each
+        job's own gate still decides). The next job's verdict replaces it
+        (_note_target), so an adoption made with the CLI shows once a check
+        ran."""
+        target = self.target
+        if not target or target.get("state") == binding.MATCHED:
+            return ""
+        verdict = binding.Verdict(str(target.get("state") or ""), str(target.get("reason") or ""),
+                                  list(target.get("differences") or []))
+        return (refusal_message(verdict.refusal())
+                + ". Adopted since? Run a check, and the console acts again once it finds the target matched.")
 
     def job_check(self, ctx: JobContext) -> str:
         ops = self.ops_factory(ctx)
-        snap = ops.check(fetch=True)
+        try:
+            # Not matched (stage 3c): CheckBlocked before any repo is read;
+            # the job ends refused with its reason (no summary or notice).
+            snap = ops.check(fetch=True)
+        finally:
+            self._note_target(ops)
         self._auto_summarize(ctx, snap)
         notify.notify(self.settings, self.store, snap, ctx.log, cancel=ctx.cancel)
         summary = f"{sum(1 for r in snap['repos'] if r['state'] != engine.OK)} repo(s) need attention"
@@ -602,8 +657,10 @@ class Console:
             refresh = ops.attempted()
             raise
         finally:
+            self._note_target(ops)
             # Also after a failure part-way: earlier repos may be updated.
-            if refresh:
+            # Never after the target gate refused (stage 3c): nothing ran.
+            if refresh and not getattr(ops, "binding_refused", False):
                 self._refresh_after(ctx, ops, None)
         if not results:
             return JobResult(True, "nothing to update")
@@ -617,13 +674,23 @@ class Console:
             # Not counted as built: the helper builds once this job is over.
             started = handoff[0] == "console rebuild started"
             summary += "; console rebuild " + ("started in the background (see its log)" if started else "not started")
+        stopped = getattr(ops, "stopped", "")
+        if stopped:
+            # A recheck refusal stopped the run (review round 5): where, and
+            # what was rebuilt before it.
+            summary += ". " + stopped
         ok = all(r in ("built", "pulled; nothing to rebuild", "console rebuild started") for _, r in results)
         return JobResult(ok, summary)
 
     def job_repo(self, action: str, path: str):
         def fn(ctx: JobContext):
             ops = self.ops_factory(ctx)
-            repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
+            try:
+                # The target gate first (find_for_action), then discovery:
+                # its verdict is noted however the lookup ends (review round 8).
+                repo = ops.find_for_action(path)  # refused or not found: nothing changed, no refresh
+            finally:
+                self._note_target(ops)
             refresh = True
             try:
                 ok = {"build": ops.build, "update": ops.update, "switch": ops.switch}[action](repo)
@@ -631,7 +698,8 @@ class Console:
                 refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
-                if refresh:
+                self._note_target(ops)
+                if refresh and not getattr(ops, "binding_refused", False):  # (as job_update_all)
                     self._refresh_after(ctx, ops, {repo.path})
             return ok if not ok else None
 
@@ -652,38 +720,17 @@ class Console:
                 refresh = ops.attempted()  # as job_update_all
                 raise
             finally:
-                if refresh:
+                self._note_target(ops)
+                if refresh and not getattr(ops, "binding_refused", False):  # (as job_update_all)
                     self._refresh_images_after(ctx, ops)
             return ok if not ok else None
 
         return fn
 
     def _refresh_images_after(self, ctx: JobContext, ops: Ops) -> None:
-        """Like _refresh_after, for the image rows (no registry requests)."""
-        try:
-            if not ctx.cancel.cancelled:
-                ops.refresh_images()
-                return
-        except Exception as exc:  # noqa: BLE001 - try again below, uncancelled
-            if not ctx.cancel.cancelled:
-                ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
-        if self._stop.is_set():
-            return
-
-        class _Fresh:
-            def __init__(self, ctx):
-                self.job, self.log, self.cancel = ctx.job, ctx.log, CancelToken()
-
-        fresh = _Fresh(ctx)
-        timer = threading.Timer(30, fresh.cancel.cancel)
-        timer.daemon = True
-        timer.start()
-        try:
-            self.ops_factory(fresh).refresh_images()
-        except Exception as exc:  # noqa: BLE001 - the action's own outcome stands
-            ctx.log(f"Refreshing the status failed: {type(exc).__name__}")
-        finally:
-            timer.cancel()
+        """Like _refresh_after, for the image rows (no registry requests; the
+        target compared fresh first: Ops.refresh_images)."""
+        self._refresh_with(ctx, ops, lambda o: o.refresh_images())
 
     # -- scheduler -------------------------------------------------------------
     def scheduler(self) -> None:
@@ -1077,6 +1124,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
         return RedirectResponse("/login", status_code=303)
 
     def page_context(request: Request, user: str) -> dict:
+        # Stage 3c: while the target isn't adopted (or doesn't match), the
+        # last saved check (if any) under the banner (target).
+        target = console.target
         snap = console.store.snapshot()
         repos = snap["repos"] if snap else []
         image_rows = (snap or {}).get("images") or []
@@ -1122,6 +1172,7 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             "csrf": request.session.get("csrf", ""),
             "self_service": settings.self_service,
             "check_interval": settings.check_interval,
+            "target": target,
             # As saved now: the file may have changed (repaired, removed) since
             # the console last applied it.
             "ai": summary.view(summary.current(settings), console.store, snap),
@@ -1291,6 +1342,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
             # Sync work (snapshot read, jobs.json write) runs in a thread so
             # a slow disk can't stall the event loop.
             path = str(body.get("repo", ""))
+            refused = console.target_refusal()
+            if refused:  # refused as the action would be, before a job is queued
+                return JSONResponse({"error": refused}, status_code=409)
             snap = console.store.snapshot() or {"repos": []}
             repo = next((r for r in snap["repos"] if r["path"] == path), None)
             if repo is None:
@@ -1308,6 +1362,9 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         def act():
             ref = str(body.get("ref", ""))
+            refused = console.target_refusal()
+            if refused:  # as api_repo
+                return JSONResponse({"error": refused}, status_code=409)
             snap = console.store.snapshot() or {}
             row = next((r for r in snap.get("images") or [] if r.get("ref") == ref), None)
             if row is None:
