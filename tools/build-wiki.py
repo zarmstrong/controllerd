@@ -55,6 +55,7 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # longer run (no backtracking to a shorter one), as in GFM.
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
+BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|\|)")
 # Any raw HTML tag: refused in docs/ (the wiki rewrite doesn't touch HTML,
 # and a tag may span lines). In the top-level README the href/src values are
 # checked, however quoted, across the lines of a paragraph.
@@ -102,6 +103,10 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
             flush()
             result.append((n, line, []))
         else:
+            # A list item, heading, quote or table row starts a new block:
+            # a code span never runs across block boundaries.
+            if BLOCK_START.match(line):
+                flush()
             block.append((n, line))
     flush()
     return result
@@ -199,14 +204,14 @@ def heading_text(heading: str) -> str:
 
 def heading_problem(line: str) -> Optional[str]:
     """Why a heading line uses markup the anchor rule doesn't model, or None:
-    `*`, `_`, `<`, `!` or `\\` outside its code spans (GitHub drops emphasis
+    `*`, `_`, `<`, `!`, `\\` or `&` outside its code spans (GitHub drops emphasis
     and HTML from the anchor, so `## _Setup_` is #setup, not #_setup_)."""
     m = HEADING.match(line)
     if not m:
         return None
     prose = _masked(m.group(2), [s.span() for s in CODE_SPAN.finditer(m.group(2))])
-    if re.search(r"[*_<!\\]", prose):
-        return "a heading with emphasis, HTML or escapes outside `code`"
+    if re.search(r"[*_<!\\&]", prose):
+        return "a heading with emphasis, HTML, escapes or entities outside `code`"
     return None
 
 

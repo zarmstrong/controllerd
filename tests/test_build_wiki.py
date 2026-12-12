@@ -254,6 +254,10 @@ REFUSED = {
     "HTML tag over two lines": '<a\nhref="gone.md">gone</a>\n',
     "placeholder read as a tag": "Showing the check from <time>.\n",
     "emphasis in a heading": "## _Setup_\n\n[s](#setup)\n",
+    # Review r11: a backtick in one list item doesn't pair with one in the
+    # next; an entity in a heading changes GitHub's anchor.
+    "backticks in separate list items": "- First `\n- [gone](gone.md)\n- Last `\n",
+    "entity in a heading": "## A &amp; B\n",
 }
 
 
