@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.0](https://github.com/zarmstrong/controllerd/compare/v0.6.0...v0.7.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* a new data directory, one using CONTROLLERD_COMPOSE_FILES or isolated mode, or any change to the daemon, project, compose directory, environment mode, pass-through names, compose files, includes or env-file set now needs `controllerd adopt --show` and `--confirm <digest>` before pull, build, switch or update run; until then checks are read-only.
+
+### Bug Fixes
+
+* adopt the Compose target before acting ([#40](https://github.com/zarmstrong/controllerd/issues/40)) ([adeccd9](https://github.com/zarmstrong/controllerd/commit/adeccd99138d92e2640ee1cd366e2952e4d64695))
+
 ## [0.6.0](https://github.com/zarmstrong/controllerd/compare/v0.5.0...v0.6.0) (2026-12-11)
 
 
