@@ -35,6 +35,7 @@ import subprocess
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 from conftest import FakeDocker, git
@@ -43,7 +44,7 @@ from test_images import ImageDocker, details
 from test_review_fixes_s3a_r1 import console_for, ctx_for, refs, services_of
 from test_review_fixes_s3a_r3 import GitDaemon
 
-from controllerd import checkoutlock, cli, dockerctl, engine, procs
+from controllerd import binding, checkoutlock, cli, dockerctl, engine, procs
 from controllerd.composeenv import ComposeTarget
 from controllerd.dockerctl import Docker, TargetRefused
 from controllerd.gitrepo import Git
@@ -533,8 +534,31 @@ def test_recreation_check_targets_any_state_and_counts_the_active_ones():
                                    {"web": {"pid": "container:stack-app-3"}})
 
 
-# 3. the replicas and the joiners are read as the last step before the
-#    process starts: after the log line, env() and before_start.
+# 3. the replicas and the joiners are read right before the process starts:
+#    after the log line and env(), before before_start (the binding's last
+#    re-check, which stays the very last step: review round 6 of 3d moved
+#    it back after this read; until then it came before it, and these
+#    tests made their changes in it).
+
+def _after_the_guard(d, change):
+    """Make change() happen after d's real label guard (_guard, its reads
+    and checks unchanged) and its log line and env(), right before the
+    late read it returns for an `up` runs (Docker._stream)."""
+    real = d._guard
+
+    def guard(*a, **k):
+        late = real(*a, **k)
+        if late is None:
+            return None
+
+        def changed_then_late():
+            change()
+            return late()
+
+        return changed_then_late
+
+    d._guard = guard
+
 
 def _late_docker(tmp_path, monkeypatch):
     compose = tmp_path / "docker"
@@ -549,14 +573,11 @@ def _late_docker(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("up", ["build", "no-deps"])
-def test_a_replica_added_in_before_start_is_counted_and_nothing_is_logged_once_started(up, tmp_path, monkeypatch):
+def test_a_replica_added_after_the_guard_is_counted_and_nothing_is_logged_once_started(up, tmp_path, monkeypatch):
     d, daemon, compose = _late_docker(tmp_path, monkeypatch)
-
-    def before_start():
-        daemon.calls.append(("before_start", [], None, None))
-        daemon.containers.append(container("stack-app-2", "app", working_dir=compose, config_files="x"))
-
-    d.before_start = before_start
+    _after_the_guard(d, lambda: daemon.containers.append(
+        container("stack-app-2", "app", working_dir=compose, config_files="x")))
+    d.before_start = lambda: daemon.calls.append(("before_start", [], None, None))
     log = lambda line: daemon.calls.append(("log", [line], None, None))  # noqa: E731
     d.verify_target(["app"])
     daemon.calls.clear()
@@ -568,35 +589,41 @@ def test_a_replica_added_in_before_start_is_counted_and_nothing_is_logged_once_s
     assert argv[argv.index("--scale"):argv.index("--scale") + 2] == ["--scale", "app=2"]
     assert d.last_scales == {"app": 2}
     # The order: the label guard's reads, the log line (the placeholder
-    # where --scale goes), the environment, before_start, then the compose
-    # config read again (stage 3d review round 2: never the guard's copy)
-    # and the one read of every container, then the process; nothing else
-    # between those reads and it, and nothing logged once it started
-    # (review round 3: Ops logs the values passed after it ended).
+    # where --scale goes), the environment, then the compose config read
+    # again (stage 3d review round 2: never the guard's copy) and the one
+    # read of every container, then before_start, then the process: the
+    # binding's re-check is the very last step before it (review round 6
+    # of 3d; rounds 1 to 5 pinned before_start before those reads), and
+    # nothing is logged once it started (review round 3: Ops logs the
+    # values passed after it ended).
     seen = [(k, a) for k, a, _c, _e in daemon.calls]
-    at = seen.index(("before_start", []))
-    head = [k for k, _a in seen[:at]]
-    assert head[-2:] == ["log", "env"]
-    line = seen[at - 2][1][0]
+    at = [k for k, _a in seen].index("log")
+    line = seen[at][1][0]
     assert line.startswith(f"$ cd {compose} && docker compose") and "app=" not in line
     assert line.endswith(f" {dockerctl.SCALE_PLACEHOLDER} --remove-orphans=false -- app"), line
     tail = [(k, Daemon.sub(a) if k == "run" and a[:2] == ["docker", "compose"] else a[:5])
-            for k, a in seen[at + 1:] if k != "env"]
-    assert tail == [("run", ["config", "--format", "json"]),
-                    ("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
-                    ("run", ["docker", "inspect", "--type", "container", "--"]),
-                    ("stream", argv[:5])]
+            for k, a in seen[at + 1:]]
+    assert tail[0] == ("env", [])  # _stream's own env(), before the late read
+    assert [t for t in tail if t[0] != "env"] == [("run", ["config", "--format", "json"]),
+                                                  ("run", ["docker", "ps", "-a", "-q", "--no-trunc"]),
+                                                  ("run", ["docker", "inspect", "--type", "container", "--"]),
+                                                  ("before_start", []),
+                                                  ("stream", argv[:5])]
+    assert tail[-2:] == [("before_start", []), ("stream", argv[:5])]  # nothing between them
 
 
-def test_a_joiner_started_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+def test_a_joiner_started_after_the_guard_refuses_with_nothing_started(tmp_path, monkeypatch):
     d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
-    d.before_start = lambda: daemon.containers.append(_foreign("sidecar", {"NetworkMode": "container:stack-app-1"}))
+    _after_the_guard(d, lambda: daemon.containers.append(_foreign("sidecar", {"NetworkMode": "container:stack-app-1"})))
+    rechecks = []
+    d.before_start = lambda: rechecks.append(1)
     d.verify_target(["app"])
     lines = []
     with pytest.raises(TargetRefused, match=r"sidecar \(no Compose project\) joins the network namespace of "
                                             r"stack-app-1 \(service app\)"):
         d.up_build(["app"], lines.append)
     assert _streams(daemon) == [] and d.command_started is False and d.last_scales is None
+    assert rechecks == []  # refused by the late read, before the binding's re-check
     assert len(lines) == 1 and lines[0].startswith("$ cd ")  # never the "started" line
     # Nothing counts as verified after that refusal: the next command refuses.
     with pytest.raises(TargetRefused, match="were not checked against the Compose selection first"):
@@ -608,8 +635,8 @@ def test_through_ops_a_joiner_started_after_the_label_guard_is_refused_with_the_
     running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
     docker, daemon = _live(settings, checkout, monkeypatch, running)
     joiner = _foreign("sidecar", {"NetworkMode": "container:stack-db-1-id"})
-    # Inside Docker._stream: after the label guard and the log line, before the launch.
-    docker.real.before_start = lambda: daemon.containers.append(joiner)
+    # Inside Docker._stream: after the label guard and the log line, before the late read.
+    _after_the_guard(docker.real, lambda: daemon.containers.append(joiner))
     ops, lines = _ops(settings, docker)
     before = _built(settings)
     with pytest.raises(TargetRefusal) as exc:
@@ -626,11 +653,11 @@ def test_through_ops_a_replica_added_after_the_label_guard_is_kept_and_checked(s
     running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
     docker, daemon = _live(settings, checkout, monkeypatch, running)
 
-    def before_start():
+    def change():
         daemon.containers.append(container("stack-app-2", "app", working_dir=settings.compose_dir, config_files="x"))
         docker.running_map["app"] = ["stack-app-1", "stack-app-2"]
 
-    docker.real.before_start = before_start
+    _after_the_guard(docker.real, change)
     ops, lines = _ops(settings, docker)
     assert ops.build(ops.find("checkout"), ["app"]) is True, lines
     (argv,) = _streams(daemon)
@@ -645,18 +672,18 @@ def test_through_ops_a_replica_added_after_the_label_guard_is_kept_and_checked(s
 # 1. the last check reads the compose config again (never the guard's copy):
 #    a service it acts on that the guard didn't verify refuses.
 
-def test_a_depends_on_added_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+def test_a_depends_on_added_after_the_guard_refuses_with_nothing_started(tmp_path, monkeypatch):
     d, daemon, compose = _late_docker(tmp_path, monkeypatch)
     # db runs two replicas and has a joiner: the guard's config never saw it.
     daemon.containers += [container("stack-db-1", "db", working_dir=compose, config_files="x"),
                           container("stack-db-2", "db", working_dir=compose, config_files="x"),
                           _foreign("sidecar", {"NetworkMode": "container:stack-db-1"})]
 
-    def before_start():  # a content edit: passes the binding's re-check
+    def change():  # a content edit: passes the binding's re-check
         daemon.services = {"app": {"image": "x/app:1", "depends_on": {"db": {"condition": "service_started"}}},
                            "db": {"image": "postgres:16"}}
 
-    d.before_start = before_start
+    _after_the_guard(d, change)
     d.verify_target(["app"])
     lines = []
     with pytest.raises(TargetRefused) as exc:
@@ -678,7 +705,9 @@ def test_the_last_check_reads_the_config_once_more_and_passes_when_it_didnt_chan
     configs = [i for i, (k, a, _c, _e) in enumerate(daemon.calls)
                if k == "run" and a[:2] == ["docker", "compose"] and Daemon.sub(a) == ["config", "--format", "json"]]
     at = [k for k, *_r in daemon.calls].index("before_start")
-    assert len(configs) == 2 and configs[0] < at < configs[1]  # the guard's, then one more in the last check
+    # The guard's, then one more in the last check, then the binding's
+    # re-check (review round 6 of 3d: it came between the two before).
+    assert len(configs) == 2 and configs[0] < configs[1] < at
     assert d.last_scales == {"app": 1}
 
 
@@ -687,12 +716,12 @@ def test_through_ops_a_dependency_added_after_the_label_guard_refuses_with_the_m
     running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
     docker, daemon = _live(settings, checkout, monkeypatch, running)
 
-    def before_start():
+    def change():
         daemon.services = {**daemon.services, "cache": {"image": "redis:7"}}
         daemon.services["app"] = {**daemon.services["app"],
                                   "depends_on": {"db": {"condition": "service_started"}, "cache": {}}}
 
-    docker.real.before_start = before_start
+    _after_the_guard(docker.real, change)
     ops, _lines = _ops(settings, docker)
     before = _built(settings)
     with pytest.raises(TargetRefusal) as exc:
@@ -1019,8 +1048,9 @@ def test_a_one_shot_that_had_exited_0_before_the_up_with_its_times_unchanged_is_
 
 
 def test_without_the_last_checks_record_no_one_shot_counts(tmp_path, monkeypatch):
-    """An `up` that never got as far as its last check (refused, say)
-    records nothing, and nothing counts as completed."""
+    """An `up` refused right before its start (here by the binding's
+    re-check, which since review round 6 of 3d runs after the last check's
+    read) records nothing, and nothing counts as completed."""
     d, daemon, _migrate = _completed_before(tmp_path, monkeypatch, _stamp(time.time()))
     d.before_start = lambda: (_ for _ in ()).throw(TargetRefused("refused late"))
     with pytest.raises(TargetRefused, match="refused late"):
@@ -1516,9 +1546,9 @@ def test_the_scale_values_are_logged_after_a_failed_up_too(settings, checkout, m
 # 2. the last check repeats the guard's target check (project, working
 #    dir, config files, labels) from its own two reads.
 
-def test_a_project_name_changed_in_before_start_refuses_with_nothing_started(tmp_path, monkeypatch):
+def test_a_project_name_changed_after_the_guard_refuses_with_nothing_started(tmp_path, monkeypatch):
     d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
-    d.before_start = lambda: setattr(daemon, "project", "other")  # a top-level `name:` edit, no -p
+    _after_the_guard(d, lambda: setattr(daemon, "project", "other"))  # a top-level `name:` edit, no -p
     d.verify_target(["app"])
     lines = []
     with pytest.raises(TargetRefused) as exc:
@@ -1533,12 +1563,12 @@ def test_a_project_name_changed_in_before_start_refuses_with_nothing_started(tmp
 
 
 @pytest.mark.parametrize("label", ["working_dir", "config_files"])
-def test_a_label_mismatch_appearing_in_before_start_refuses_with_nothing_started(label, tmp_path, monkeypatch):
+def test_a_label_mismatch_appearing_after_the_guard_refuses_with_nothing_started(label, tmp_path, monkeypatch):
     if label == "working_dir":
         d, daemon, _compose = _late_docker(tmp_path, monkeypatch)
         # Another client starts a replica from another directory.
-        d.before_start = lambda: daemon.containers.append(
-            container("stack-app-2", "app", working_dir=tmp_path / "elsewhere", config_files="x"))
+        _after_the_guard(d, lambda: daemon.containers.append(
+            container("stack-app-2", "app", working_dir=tmp_path / "elsewhere", config_files="x")))
         expected = "carry different com.docker.compose.project.working_dir labels"
     else:
         compose = tmp_path / "docker"
@@ -1549,8 +1579,8 @@ def test_a_label_mismatch_appearing_in_before_start_refuses_with_nothing_started
             "proj-app-1", "app", project="proj", working_dir=tmp_path / "stack", config_files=",".join(files))],
             services={"app": {"image": "x/app:1"}}).install(monkeypatch)
         # Recreated meanwhile from the first file only.
-        d.before_start = lambda: daemon.containers[0]["Config"]["Labels"].update(
-            {"com.docker.compose.project.config_files": files[0]})
+        _after_the_guard(d, lambda: daemon.containers[0]["Config"]["Labels"].update(
+            {"com.docker.compose.project.config_files": files[0]}))
         expected = f"label com.docker.compose.project.config_files is {files[0]}, expected"
     d.verify_target(["app"])
     with pytest.raises(TargetRefused) as exc:
@@ -1564,7 +1594,7 @@ def test_through_ops_a_project_name_changed_after_the_label_guard_refuses_with_t
         settings, checkout, monkeypatch):
     running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
     docker, daemon = _live(settings, checkout, monkeypatch, running)
-    docker.real.before_start = lambda: setattr(daemon, "project", "other")
+    _after_the_guard(docker.real, lambda: setattr(daemon, "project", "other"))
     ops, _lines = _ops(settings, docker)
     before = _built(settings)
     with pytest.raises(TargetRefusal) as exc:
@@ -1983,3 +2013,112 @@ def test_round5_build_of_app_and_web_resolves_web_s_joins_live(case, settings, c
     with pytest.raises(TargetRefusal, match=refused):
         ops.build(ops.find("checkout"), ["app", "web"])
     assert docker.builds == [] and _built(settings) is None
+
+
+# -- review round 6 -----------------------------------------------------------------------------------------
+# The binding's re-check (before_start: the include/env-file closure, the
+# file selection, the project; stage 3c) is again the very last step before
+# the compose process starts, after the late read of the replicas and the
+# joiners (round 1 had moved that read after it, so an include or env file
+# changed during the slow daemon-wide read went unseen and Compose ran a
+# selection nobody adopted). All through the real _guard and its late read.
+
+class _Hooked(Live):
+    """Live whose real Docker gets Ops' last re-check as before_start, as
+    production's Docker does (CALLS_BEFORE_START)."""
+
+    CALLS_BEFORE_START = True
+
+    def up_build(self, services, log, cancel=None):
+        self.real.before_start = self.__dict__.get("before_start")
+        try:
+            return super().up_build(services, log, cancel)
+        finally:
+            self.real.before_start = None
+
+
+def _during_the_late_read(d, daemon, monkeypatch, first, change):
+    """change() when the late read runs its first command starting with
+    first (armed only once d's real guard passed: the early check reads
+    every container too). Returns the list that records it ran."""
+    armed, done = [], []
+    _after_the_guard(d, lambda: armed.append(1))
+    real_run = daemon.run
+
+    def run(cmd, *a, **k):
+        if armed and not done and list(cmd)[:len(first)] == first:
+            done.append(1)
+            change()
+        return real_run(cmd, *a, **k)
+
+    monkeypatch.setattr(dockerctl.procs, "run", run)
+    return done
+
+
+@pytest.mark.parametrize("what", ["include", "env-file"])
+def test_round6_a_selection_changed_during_the_late_read_is_refused_by_the_binding_with_nothing_started(
+        what, settings, checkout, monkeypatch):
+    running = {"app": ["stack-app-1"], "web": ["stack-web-1"], "db": ["stack-db-1"]}
+    compose = settings.compose_dir
+    live, daemon = _live(settings, checkout, monkeypatch, running)
+    docker = _Hooked(services_of(checkout), live.real, daemon, running=running, deps={"app": ["db"]},
+                     image_only=["db"])
+    evaluated = []
+    real_eval = binding.evaluate
+
+    def evaluate(*a, **k):
+        evaluated.append(len(daemon.calls))
+        return real_eval(*a, **k)
+
+    monkeypatch.setattr(binding, "evaluate", evaluate)
+
+    def change():
+        if what == "include":
+            (compose / "extra.yml").write_text("services: {}\n")
+            (compose / "docker-compose.yml").write_text("include:\n  - extra.yml\nservices: {}\n")
+        else:
+            (compose / ".env").write_text("X=1\n")
+
+    # During the late read's `docker inspect` of every container.
+    done = _during_the_late_read(docker.real, daemon, monkeypatch, ["docker", "inspect", "--type", "container"],
+                                 change)
+    ops, _lines = _ops(settings, docker)
+    before = _built(settings)
+    with pytest.raises(TargetRefusal) as exc:
+        ops.build(ops.find("checkout"), ["app"])
+    msg = str(exc.value)
+    assert done == [1], msg  # the late read ran, and the change came during it
+    assert "doesn't match its binding" in msg, msg
+    assert (str(compose / "extra.yml") if what == "include" else str(compose / ".env")) in msg, msg
+    assert "then put them back (`docker compose up` never started)" in msg, msg
+    assert _streams(daemon) == [] and docker.command_started is False
+    assert (_built(settings) or {}) == (before or {})  # the incomplete markers put back
+    # The binding's last evaluation came after the late read's inspect.
+    inspects = [i for i, (_k, a, _c, _e) in enumerate(daemon.calls) if a[:4] == ["docker", "inspect", "--type",
+                                                                               "container"]]
+    assert evaluated and evaluated[-1] > inspects[-1]
+    assert docker.real.last_scales is None and docker.real.last_one_shot_times is None
+
+
+def test_round6_a_replica_added_during_the_late_read_is_counted_one_added_during_the_recheck_isnt(
+        tmp_path, monkeypatch):
+    d, daemon, compose = _late_docker(tmp_path, monkeypatch)
+    # During the late read's config read, before its `docker ps -a`: counted, as before.
+    done = _during_the_late_read(d, daemon, monkeypatch, ["docker", "compose"], lambda: daemon.containers.append(
+        container("stack-app-2", "app", working_dir=compose, config_files="x")))
+    # While the binding's re-check reads (after the late read): not counted,
+    # the documented window (docs/how-it-works.md).
+    d.before_start = lambda: daemon.containers.append(
+        container("stack-app-3", "app", working_dir=compose, config_files="x"))
+    d.verify_target(["app"])
+    assert d.up_build(["app"], lambda _l: None) == 0
+    (argv,) = _streams(daemon)
+    assert done == [1] and "app=2" in argv and d.last_scales == {"app": 2}
+
+
+def test_round6_the_docs_name_the_window_after_the_late_read():
+    text = (Path(__file__).resolve().parents[1] / "docs" / "how-it-works.md").read_text()
+    flat = " ".join(text.split())
+    assert "The binding's check reads the compose files once more after that count" in flat
+    assert ("A container added or one that joins another while the binding's check runs, or in that moment "
+            "after, isn't caught") in flat

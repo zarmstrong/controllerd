@@ -261,6 +261,39 @@ def test_r6_a_docker_calls_its_hook_after_the_guard(settings, monkeypatch):
     assert order == ["guard", "recheck", "process"]
 
 
+@pytest.mark.parametrize("cmd", ["pull", "up-build", "up-no-deps"])
+def test_r6_a_the_hook_stays_last_through_the_real_guard_and_an_ups_late_read(cmd, tmp_path, monkeypatch):
+    """The same, without stubbing _guard (stage 3d review round 6): the
+    real guard on a fake daemon, and for an `up` its late read of the
+    config and every container (stage 3d) too; the hook still runs after
+    all of them, right before the process. Old (3d rounds 1 to 5): an up's
+    late read came after the hook."""
+    from test_compose_target_env import Daemon, container
+
+    compose = tmp_path / "docker"
+    compose.mkdir()
+    (compose / "docker-compose.yml").write_text("services: {}\n")
+    daemon = Daemon(containers=[container("stack-app-1", "app", working_dir=compose, config_files="x")]).install(
+        monkeypatch)
+    d = Docker(compose, composeenv.ComposeTarget("inherit"))
+    d.before_start = lambda: daemon.calls.append(("recheck", [], None, None))
+    d.verify_target(["app"])
+    daemon.calls.clear()
+    if cmd == "pull":
+        assert d.pull(["app"], lambda _l: None) == 0
+    elif cmd == "up-build":
+        assert d.up_build(["app"], lambda _l: None) == 0
+    else:
+        assert d.up_no_deps(["app"], lambda _l: None, scales={"app": 1}) == 0
+    kinds = daemon.kinds()
+    assert kinds[-2:] == ["recheck", "stream"], daemon.calls
+    reads = [a for k, a, _c, _e in daemon.calls if k == "run"]
+    assert reads and kinds.index("recheck") > max(i for i, k in enumerate(kinds) if k == "run")
+    if cmd != "pull":  # the late read (every container) came before the hook
+        assert reads[-2][:3] == ["docker", "ps", "-a"] and "--filter" not in reads[-2]
+        assert reads[-1][:4] == ["docker", "inspect", "--type", "container"]
+
+
 def test_r6_a_the_readme_names_the_remaining_window():
     # The section moved to docs/target-binding.md (docs pass, PR #42).
     readme = (Path(__file__).resolve().parents[1] / "docs" / "target-binding.md").read_text()

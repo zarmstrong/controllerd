@@ -612,7 +612,8 @@ def test_unset_selection_keeps_todays_argv_cwd_and_environment(settings, monkeyp
 
     # Stage 3d, the one deliberate difference: every `up` that verified its
     # target also passes `--scale` for the replicas running now (here
-    # stack-app-1: app=1, counted as the last step before it starts); a bare
+    # stack-app-1: app=1, counted right before it starts, before only the
+    # binding's re-check, stage 3d review round 6); a bare
     # Docker checks nothing, so passes none.
     def scaled(argv):
         if argv[4:5] != ["up"]:

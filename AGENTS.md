@@ -70,8 +70,9 @@ settings are documented in `docs/` (see "Documentation" below).
   path refuses; held elsewhere: `CheckoutBusy` (a `store.Busy`: CLI exit
   75). The replicas kept (`--scale`) and the joined-container refusal
   before every `up` live in `dockerctl.py` (`recreation_check`, run early
-  by `Ops._check_recreation` and again as `Docker._stream`'s last step
-  before Popen, after the log line, env() and before_start, re-reading the
+  by `Ops._check_recreation` and again in `Docker._stream` after the log
+  line and env(), right before before_start (the binding's re-check stays
+  the last step before Popen), re-reading the
   compose config too and repeating the label check (`_check_target`) from
   the same two reads; nothing logged in procs.stream's on_start: the log
   line has `SCALE_PLACEHOLDER`, Ops logs the values after the process

@@ -71,16 +71,18 @@ pull, the pulled services. A service used only as a `service:` build
 context is built by `up --build` but not recreated, so it gets no
 `--scale` and isn't checked. The count is
 the service's running, restarting and paused replicas (`docker compose run`
-containers aren't replicas), read as the very last step before the Compose
-process starts (for a pull, at least what it counted earlier). The log
+containers aren't replicas), read right before the target binding's last
+check and the start of the Compose process (for a pull, at least what it
+counted earlier). The log
 shows the command before that count, with
 `[--scale <service>=<replicas counted right before the start>...]` where
 the values go, and, once the Compose process has ended (whether it
 succeeded, failed or was cancelled), the values it was given: "Kept the
 replicas: app 2, db 1 (passed as --scale)". Nothing is logged while the
 process starts, so a log write that stalls can't hold up a cancel.
-Compose reads the containers again itself a moment after it
-starts; a replica added or a container joined in that moment isn't seen.
+The binding's check reads the compose files once more after that count, and
+Compose reads the containers again itself a moment after it starts; a
+replica added or a container joined in that time isn't seen.
 After `up`, each of those services must run
 at least that many replicas again; otherwise the build or pull fails, naming
 them and the `docker compose logs` to read. One exception: a one-shot that
@@ -171,8 +173,10 @@ container.
 
 The check runs early, before a build or pull writes anything
 (an update's or switch's fast-forward comes before its build and stays: the
-refusal lists it, as every refusal lists the steps taken), and again as the
-very last step before the Compose process starts (after the other checks),
+refusal lists it, as every refusal lists the steps taken), and again right
+before the Compose process starts (after the other checks, but before the
+target binding's own last check, which stays the very last step:
+[Target binding](target-binding.md#checked-again-before-compose-acts)),
 from one fresh read of the compose config and one of every container. That
 last check repeats the label check first (project, working directory,
 config files and labels: a top-level `name:` changed in the meantime is
@@ -181,9 +185,12 @@ label check didn't verify (say a `depends_on` added in the meantime), it
 refuses ("the Compose file changed since the check"). Then come the
 replicas and the joins. A refusal there starts no
 Compose process and puts back the build records a build had marked.
-Compose reads the compose files and the containers itself a moment after
-that last read; a change or a container that joins one in that moment
-isn't caught, and neither is a swapped name (the known limit above). A read
+After this read, the binding's check reads the compose files again (an
+`include:` or env file changed meanwhile refuses there, with nothing
+started), and then Compose reads the compose files and the containers
+itself a moment after it starts. A container added or one that joins
+another while the binding's check runs, or in that moment after, isn't
+caught, and neither is a swapped name (the known limit above). A read
 that fails refuses too ("can't verify which containers join ..."). The
 refusal names each such container, whose it is, what it joins, and says to
 update them together by hand: stop or remove the joined containers, run the

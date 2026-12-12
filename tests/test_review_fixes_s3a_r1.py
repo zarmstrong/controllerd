@@ -208,7 +208,8 @@ def test_every_compose_action_rereads_the_labels_right_before_it_runs(tmp_path, 
         assert call() == 0
         # Stage 3d (review round 1): an `up` also reads every container on
         # the daemon (the replicas it keeps, the containers that joined one)
-        # as its last step before the process starts, after the label read.
+        # right before the process starts (only the binding's re-check comes
+        # after it: stage 3d review round 6), after the label read.
         lists = [argv for _k, argv, _c, _e in daemon.calls if argv[:3] == ["docker", "ps", "-a"]]
         assert len(lists) == (2 if what.startswith("up") else 1) and daemon.kinds()[-1] == "stream", what
         assert "--filter" in lists[0] and (lists[-1] == ["docker", "ps", "-a", "-q", "--no-trunc"]) == (

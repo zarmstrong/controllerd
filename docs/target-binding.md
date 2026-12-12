@@ -140,7 +140,8 @@ afterwards: an included file or override outside every service's build
 inputs changes the selection too); and again right before each of an
 action's Compose steps, as its last step, after everything else that step
 does first (the incomplete-build markers, which a refusal there puts back,
-the last git checks, and Docker's own label checks): before the no-cache
+the last git checks, Docker's own label checks and, for an `up`, its last
+read of the replicas and joined containers): before the no-cache
 `build` (for services with build secrets) and again before the `docker compose up --build` that follows it, or before that `up --build` alone, of
 a build, update or switch; before the `docker compose pull` of a pull and
 again before the `docker compose up --no-deps` that follows it; and before

@@ -618,7 +618,9 @@ class Ops:
 
         recheck: the binding's re-check before this command (stage 3c),
         run as late as it can be (review round 6): by Docker right before
-        the process starts, after its own label checks (Docker.before_start);
+        the process starts, after its own label checks and an up's last
+        read of the replicas and joiners (Docker.before_start; kept last in
+        review round 6 of 3d);
         with a Docker that doesn't call it (a test's fake), right before
         run(). Its refusal: the command never started. Compose still reads
         the files itself a moment later; a change in that moment isn't caught.
@@ -689,8 +691,8 @@ class Ops:
                           floor: Optional[Dict[str, int]] = None) -> Dict[str, int]:
         """Before an `up` (cmd: its subcommand and options, UP_BUILD or
         UP_NO_DEPS) of names, early and read-only (before any marker write;
-        Docker checks again as the last step before the process starts,
-        Docker._stream):
+        Docker checks again right before the binding's last re-check and
+        the process start, Docker._stream):
         Docker.recreation, from the compose config and every container on
         the daemon read now. A container that joined one `up` may recreate
         refuses (a TargetRefusal naming it and saying what this run did
@@ -709,7 +711,8 @@ class Ops:
                  recheck: Optional[Callable[[], None]], early: Dict[str, int]) -> int:
         """A compose `up` (run) of names through _compose_action, keeping
         replicas (stage 3d; shared by pull and build): Docker counts them
-        again in its last check right before the command and passes
+        again in its last check, right before the binding's last re-check
+        and the command, and passes
         `--scale` for each (Docker.last_scales); early: _check_recreation's
         count, what is checked afterwards when the Docker doesn't say (a
         test's fake). self.kept_replicas: what `up` was told to keep, for

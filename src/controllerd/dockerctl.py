@@ -486,8 +486,8 @@ def with_scales(cmd: Sequence[str], scales: Dict[str, int]) -> List[str]:
     return _insert_options(cmd, [a for s, n in sorted(scales.items()) for a in ("--scale", f"{s}={n}")])
 
 
-# Where an `up`'s log line, written before the replicas are counted (the
-# last step before the start, Docker._stream), shows the --scale options
+# Where an `up`'s log line, written before the replicas are counted (right
+# before the binding's last re-check and the start, Docker._stream), shows the --scale options
 # with_scales adds; Ops logs the values passed once the process has ended
 # (stage 3d review round 3).
 SCALE_PLACEHOLDER = "[--scale <service>=<replicas counted right before the start>...]"
@@ -770,15 +770,16 @@ class Docker:
         # Ops._compose_action). None: nothing to call.
         self.on_command_start: Optional[Callable[[], None]] = None
         # Called right before a pull/build/up's process starts, after the
-        # guard's reads (_guard) and every other step (Ops: the binding's
-        # last re-check, stage 3c, review round 6), and likewise right
+        # guard's reads (_guard) and every other step, an up's late read
+        # included (Ops: the binding's last re-check, stage 3c, review
+        # round 6; kept last in review round 6 of 3d), and likewise right
         # before run_detached's launch (the self-update hand-off, review
         # round 9). What it raises ends the command before its process
         # exists. None: nothing to call.
         self.before_start: Optional[Callable[[], None]] = None
         # The replicas the last `up` was told to keep (`--scale`, service ->
-        # count; stage 3d), set right before its process starts; None when
-        # no up got that far.
+        # count; stage 3d), set right before its process starts (once
+        # before_start passed); None when no up got that far.
         self.last_scales: Optional[Dict[str, int]] = None
         # Of the services the last `up` acted on, those another one waits
         # on with `condition: service_completed_successfully` (from the
@@ -851,9 +852,10 @@ class Docker:
         verified are refused, and so is anything it can't read (a docker
         command that fails or times out, unparsable output): a TargetRefused, raised before the command starts.
 
-        For an `up` (stage 3d), returns the late read _stream makes as its
-        very last step before the process starts (after the log line, the
-        environment and before_start; review round 1 of 3d): from a fresh
+        For an `up` (stage 3d), returns the late read _stream makes right
+        before before_start, the binding's last re-check (after the log
+        line and the environment, review round 1 of 3d; before
+        before_start, review round 6 of 3d): from a fresh
         config read and a fresh read of every container, this check again
         (round 3: the project too), a service this guard didn't verify
         refuses (round 2), a container that
@@ -889,10 +891,11 @@ class Docker:
     def _late_recreation(self, sub: Sequence[str], services: Sequence[str], floor: Optional[Dict[str, int]],
                          guarded: frozenset) -> Dict[str, int]:
         """The replicas an `up` keeps and the joiner refusal: _stream's
-        last step before the process starts. It reads the compose config
-        again (never _guard's copy: the log line, env() and before_start
-        ran since, and a content edit, a `depends_on: [db]` added, passes
-        the binding's re-check; review round 2 of 3d), then every
+        step right before the binding's last re-check (before_start, then
+        the spawn; review round 6 of 3d). It reads the compose config
+        again (never _guard's copy: the log line and env() ran since, and
+        a content edit, a `depends_on: [db]` added, passes the binding's
+        re-check; review round 2 of 3d), then every
         container on the daemon (`docker ps -a` + `docker inspect`), and
         from those two reads only, in this order (review round 3 of 3d):
         _guard's target check again (_check_target: the project per that
@@ -1422,9 +1425,9 @@ class Docker:
         # a newer one a service's pull_policy (always) would fetch again.
         # Compose resolves the tag when it creates the containers; another
         # client retagging meanwhile is caught by the check afterwards.
-        # (scales: at least these; _stream counts the replicas again as its
-        # last step before the process starts and passes the larger count,
-        # stage 3d.)
+        # (scales: at least these; _stream counts the replicas again right
+        # before the binding's last re-check and the process start, and
+        # passes the larger count, stage 3d.)
         cmd = [*self.compose_argv(), "up", "-d", "--no-deps", "--pull", "never",
                composeenv.NO_ORPHAN_REMOVAL, "--", *services]
         return self._stream(cmd, services, "up", log, cancel, floor=scales)
@@ -1434,7 +1437,8 @@ class Docker:
         them (depends_on; service: build contexts are built, not recreated).
         Every replica that runs (or restarts, or is paused) now of what it
         recreates (up_closure) is kept: `--scale` for each of them, counted
-        as the last step before the process starts (_stream; stage 3d;
+        right before the binding's last re-check and the process start
+        (_stream; stage 3d;
         without it, Compose scales a service back to its compose-file
         count)."""
         # "--" keeps a service name from ever being read as an option.
@@ -1453,25 +1457,35 @@ class Docker:
         signal window), where on_command_start is called too. A refusal, a
         cancel during the guard's reads or after them but before the start,
         or a failed start ran nothing; so does a refusal of before_start,
-        called last, after the command's log line (a log write can block)
-        and the environment are done: only the process spawn follows it.
+        called last, after the command's log line (a log write can block),
+        the environment and an up's late read are done: only the process
+        spawn follows it (stage 3c's order, restored in review round 6 of
+        3d).
 
         An `up` (stage 3d) gets `--scale` for the replicas counted by the
         guard's late read (floor: at least these), and last_scales says
         which (the caller checks them after it; last_one_shots and
-        last_one_shot_times, which of them may have exited 0 during it). That
-        read (the compose config, then every container), and its
-        joiner refusal, is the very last step before procs.stream's Popen:
-        after the log line, env() and before_start (review round 1 of 3d),
-        so a replica added or a joiner started while those ran is seen.
-        Nothing that can block (a log write, another docker or compose
-        read) sits between it and the spawn, nor in the on_start hook,
-        which runs before procs.stream registers the process with the
-        cancel token (review round 3 of 3d): the log line before it shows
-        SCALE_PLACEHOLDER where --scale goes, and the values passed
-        (last_scales) are logged by Ops once the process has ended
-        (Ops._up_kept). No line runs here after procs.stream returns, so
-        an interrupt landing then is still Ops' "outcome unknown"."""
+        last_one_shot_times, which of them may have exited 0 during it). The
+        order: the guard (labels), the log line, env(), that late read (the
+        compose config, then every container: the target check again, the
+        closure, the replicas, the joiner refusal; review round 1 of 3d, so
+        a replica added or a joiner started while the log line and env()
+        ran is seen), with_scales (pure), then before_start (the binding's
+        last re-check: the include/env-file closure, the file selection,
+        the project), then the spawn. before_start's own reads separate
+        the late read from the spawn: a replica added or a container
+        joining one while they run isn't seen, as in the moment before
+        Compose's own read (review round 6 of 3d: the binding's re-check
+        stays last, so an include or env file changed during the late
+        read is refused). Nothing that can block (a log write, another
+        docker or compose read) sits between before_start and the spawn,
+        nor in the on_start hook, which runs before procs.stream registers
+        the process with the cancel token (review round 3 of 3d): the log
+        line before it shows SCALE_PLACEHOLDER where --scale goes, and the
+        values passed (last_scales, set once before_start passed) are
+        logged by Ops once the process has ended (Ops._up_kept). No line
+        runs here after procs.stream returns, so an interrupt landing then
+        is still Ops' "outcome unknown"."""
         self.command_started = False
         self.last_scales = None
         self.last_one_shots = frozenset()
@@ -1486,17 +1500,29 @@ class Docker:
             if hook is not None:
                 hook()
 
-        if self.before_start is not None:
-            self.before_start()
+        scales: Optional[Dict[str, int]] = None
         if late is not None:
-            # The replicas and the joiners, read now: the last step before
-            # the process starts. Compose reads the containers itself a
-            # moment after the spawn; a replica added or a container
-            # joining one in that moment isn't seen (README, "Replicas,
-            # joined containers and the checkout lock").
+            # The replicas and the joiners, read now: right before the
+            # binding's last re-check (before_start), never after it (review
+            # round 6 of 3d: 3c's re-check of the include/env-file closure,
+            # the file selection and the project stays the very last step).
+            # A replica added or a container joining one while before_start
+            # reads, or in the moment between the spawn and Compose's own
+            # read, isn't seen (docs/how-it-works.md, "Replicas, joined
+            # containers and the checkout lock").
             # (It records last_one_shot_times too: one_shot_replicas.)
             scales = late()
             cmd = with_scales(cmd, scales)
+        if self.before_start is not None:
+            try:
+                self.before_start()
+            except BaseException:
+                # Refused (or stopped) after the late read: nothing starts,
+                # so nothing it recorded counts (one_shot_replicas).
+                self.last_one_shots = frozenset()
+                self.last_one_shot_times = None
+                raise
+        if scales is not None:
             self.last_scales = dict(scales)
         return procs.stream(cmd, log, cwd=self.compose_dir, cancel=cancel, env=env, on_start=started)
 
