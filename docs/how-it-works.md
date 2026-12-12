@@ -1,0 +1,270 @@
+# How it works
+
+controllerd looks at every **running** service of the Compose project. A
+service built from a git checkout under `/opt` is a *source repo*; a service
+that runs a registry image is checked against its registry
+([Registry images](registry-images.md)). Nothing is pulled, built or restarted
+until you ask, in the console or with the CLI.
+
+## Source repos
+
+For every **running** Compose service whose `build.context` is a git checkout,
+controllerd fetches `origin` and puts the repo in one of these states:
+
+| State | Meaning | Action |
+|---|---|---|
+| Update available | On main/master, `origin` has new commits | Fast-forward, rebuild the services whose build inputs changed |
+| Needs rebuild | On main/master and current, but the running image is older than the code | Rebuild the stale services |
+| Not on main, updates waiting | Checked out on another branch while main/master moved | Offer to switch to main/master, pull and rebuild |
+| Diverged | Local main/master has commits `origin` doesn't | Nothing automatic; resolve by hand |
+| Not on main | On another branch, nothing new on main/master | None (manual switch available) |
+| Up to date | Nothing to do | None |
+
+Builds are `docker compose up -d --build <services>` run from `/opt/docker`,
+the same command the repos' `build.sh` scripts use.
+
+## Safety rules
+
+- Only fast-forwards (`git merge --ff-only`). Nothing is reset, stashed or force-checked-out.
+- A repo with uncommitted changes to **tracked** files is never built or
+  switched automatically (untracked files are fine).
+- Switching is refused when main/master is checked out in another worktree.
+- The CLI and the console share one lock (`data/run.lock`), so only one run
+  touches git or Compose at a time; every action on a checkout also locks
+  that checkout (`.git/controllerd.lock`), so another controllerd instance
+  can't act on it at the same time.
+- Rebuilds and pulls keep the replicas that run, and refuse while another
+  container shares the namespaces or volumes of one they may recreate
+  ([Replicas, joined containers and the checkout lock](#replicas-joined-containers-and-the-checkout-lock)).
+- The console never rebuilds its own container in place: it starts a
+  short-lived helper container from its own image that does it, so the build
+  survives the restart.
+- Nothing is checked or acted on until the Compose setup (daemon, project,
+  files, includes, env files) is the one you adopted with `controllerd adopt`,
+  and it's compared again before every Compose step
+  ([Target binding](target-binding.md)).
+- Compose only pulls, builds or recreates when the live containers carry the
+  project, directory and files controllerd is configured for, with a
+  defined environment ([Compose target and environment](compose-target.md)).
+- A rebuild is `docker compose up -d --build <services>`, which also builds,
+  starts or recreates what those services depend on (`depends_on`, build
+  `service_contexts`). Before it runs, that dependency tree is checked: the
+  console itself, remote build contexts, other checkouts and services built
+  from files outside the checkout are refused. Services that run a registry
+  image are allowed, so Compose may recreate such a dependency (a database)
+  when its configuration changed, or start it and pull a missing image when
+  it isn't running.
+
+## Replicas, joined containers and the checkout lock
+
+**Replicas stay as they are.** Without `--scale`, `docker compose up`
+scales a service back to its compose-file count (1 by default), so a
+rebuild would remove the extra replicas of a service started with
+`docker compose up --scale`. Every `up` controllerd runs (a build's `up --build`, a
+pull's `up --no-deps`, and the self-update helper's build) passes
+`--scale <service>=<count>` for each service it may act on: for a build, the
+selected services and what `up` starts along with them (their
+`depends_on`, which includes the services they join or link to); for a
+pull, the pulled services. A service used only as a `service:` build
+context is built by `up --build` but not recreated, so it gets no
+`--scale` and isn't checked. The count is
+the service's running, restarting and paused replicas (`docker compose run`
+containers aren't replicas), read as the very last step before the Compose
+process starts (for a pull, at least what it counted earlier). The log
+shows the command first without `--scale`, then the full command once it
+started. Compose reads the containers again itself a moment after it
+starts; a replica added or a container joined in that moment isn't seen.
+After `up`, each of those services must run
+at least that many replicas again; otherwise the build or pull fails, naming
+them and the `docker compose logs` to read. One exception: a one-shot that
+a service the same `up` acts on waits for with
+`depends_on: {<it>: {condition: service_completed_successfully}}` (a migration) is meant to
+exit, so its replicas that exited with code 0 since the `up` started count
+as kept. One that exited non-zero or is missing is still short. Which
+services those are comes from the compose config the last check read. A
+failed read counts everything short. So a changed `deploy.replicas`
+(or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
+scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
+
+**Containers that joined a recreated one.** A container that shares
+another container's network, IPC or PID namespace
+(`network_mode: service:x`, `container:<name or ID>`, `docker run --network container:...`,
+likewise `ipc`/`pid`) or took its volumes (`volumes_from`) stays on the old
+container when Compose recreates that one, and loses it. Every `up`
+controllerd runs refuses when such a container is running, restarting or
+paused anywhere on the daemon and joined any container of a service `up`
+acts on, whatever that container's state (`up` also starts a stopped one
+as a new container, and removes the ones above the scale): in another Compose project, with no project
+(a plain `docker run`), or a `docker compose run` container of any project,
+this one's included. It looks at what each container joined when it was
+created (`docker inspect`: its `NetworkMode`, `IpcMode`, `PidMode` and
+`VolumesFrom`, resolved as the daemon resolves them: full ID, current name
+or unique ID prefix) and at the
+compose file (a running service outside what `up` acts on that joins one of
+them through `service:` or `container:`). The replicas of services the same
+`up` recreates are exempt: Compose recreates them along and re-resolves their
+`service:x`. Docker keeps a `container:<name>` reference as it was given,
+and `docker rename` doesn't update it, so a running container can still
+share the namespace of a container that has since been renamed. A running,
+restarting or paused container whose reference matches no container now
+(or matches an ID prefix that several containers share, one of them a
+container `up` acts on) refuses as "can't verify". The refusal names it and
+the reference: the container it joined may have been renamed, and
+controllerd doesn't track renames. The check runs early, before a build or pull writes anything
+(an update's or switch's fast-forward comes before its build and stays: the
+refusal lists it, as every refusal lists the steps taken), and again as the
+very last step before the Compose process starts (after the other checks),
+from a fresh read of the compose config and of every container. If that
+config's `up` would act on a service the earlier label check didn't verify
+(say a `depends_on` added in the meantime), it refuses ("the Compose file
+changed since the check"). A refusal there starts no
+Compose process and puts back the build records a build had marked.
+Compose reads the containers itself a moment later; a container that joins
+one in that moment isn't caught. A read
+that fails refuses too ("can't verify which containers join ..."). The
+refusal names each such container, whose it is, what it joins, and says to
+update them together by hand: stop or remove the joined containers, run the
+update, then start them again. Named volumes that several services or
+projects mount aren't joins and never refuse: the volume outlives the
+recreation.
+
+**Named volumes are never recreated by controllerd.** Compose deletes and
+recreates a named volume whose definition changed only after a yes at its
+prompt ("Volume ... exists but doesn't match configuration in compose file.
+Recreate (data will be lost)?"). controllerd runs every compose command
+with its input from `/dev/null` and never passes `-y`/`--yes`, so nothing
+answers yes: such a volume is left as it is.
+
+**The checkout lock.** Two controllerd instances with different data
+directories have different run locks, so both could otherwise fetch, merge
+and build the same checkout at once. Every action that changes a checkout
+or builds from it takes `controllerd.lock` in that checkout's git directory
+(`git rev-parse --git-common-dir`: a checkout and its linked worktrees share
+one), on top of the run lock: `update` (from before its fetch through its
+last compose command), `switch`, `build`, update all (per repo), the
+console's self-update hand-off and its helper's build. It is held until the
+action's last compose command for that checkout has ended, and released
+however the action ends. Checks (they only fetch) and image pulls (no
+checkout) don't take it. It is taken without waiting: if another process
+holds it, the action refuses as **Busy** (the CLI exits 75, "the checkout
+\<path> is busy: another controllerd instance (one with a different data
+directory) or another process is acting on it"; a console job ends failed
+with that message; update all skips that repo and goes on with the
+others). The CLI's `--wait-lock SECONDS` bounds the wait for both locks
+together. The self-update helper, which waits up to 10 minutes for the run
+lock while the console's job ends, takes the checkout lock after it, within
+what is left of those 10 minutes; the console lets go of the checkout lock
+before its job ends, so the helper never waits on it. The file is created
+on first use, mode `0600` whatever the umask, and never removed, truncated
+or replaced; git ignores it (it is inside `.git`) and the working tree stays
+clean. controllerd refuses (naming the path) a lock path that is a symbolic
+link or not a regular file, or one it can't create or open (a read-only
+`.git`). A controllerd from before this version doesn't know the lock.
+
+**Known limitation.** Two instances acting on the same Compose project from
+*different* checkouts (each built from its own clone) aren't detected: the
+lock is per checkout.
+
+## How "needs rebuild" is decided
+
+A service's build inputs are its context directory, a Dockerfile or
+`additional_contexts` elsewhere in the same repo, and the inputs of services it
+builds `FROM` via `service:` contexts. Inputs outside the checkout block
+automatic builds.
+
+After every build controllerd records, per service (`data/state.json`): the
+commit, the running image ID, a hash of the compose `build:` settings, and a
+fingerprint of the uncommitted inputs (tracked changes, plus untracked files
+the build would send, by name, mode and content, after `.dockerignore`). A
+service is stale when any of these no longer match, or `git diff` shows changes
+to its inputs between the recorded commit and `HEAD`.
+
+Without a usable record (never built by controllerd, or its image was replaced
+by hand) it compares the last commit touching the inputs with the image's
+creation time, and likewise when local changes were last made (by ctime, which
+copying tools can't set back): anything newer than the image makes the service
+stale; otherwise the current state is recorded as built.
+
+Limitations:
+
+- **Git-ignored files are not tracked.** Build contexts here hold runtime data,
+  dependencies, caches and agent worktrees by the thousand, mostly never
+  `COPY`ed, so counting them would flag images as stale forever. If a service
+  `COPY`s git-ignored build output produced on the host, rebuild it by hand
+  after changing that output.
+- Before controllerd's first build of a service, a `chmod` of a tracked file
+  or a directory isn't detected: checkouts and pulls rewrite files and
+  directories change with their contents, so those times can't tell a real
+  change from routine git activity. After a build, the record catches it.
+- Build secrets: file-backed ones count by file metadata (size, times, inode;
+  never content). A change to an environment-backed secret (`environment:`) is
+  not detected: compose reads it from its own environment, and keeping any
+  hash of the value would leak it. Services using build secrets are always
+  built with `--no-cache`, since BuildKit keeps secrets out of its cache keys.
+- Before controllerd's first build of a service, its image is assumed to match
+  the current compose build settings (args, target, platform): Compose doesn't
+  label images with the settings they were built with, and the shared compose
+  file's timestamps would flag every service at once. After a build, the
+  record catches setting changes. The same goes for the files: an image
+  built by hand from uncommitted edits that were later undone looks like one
+  built from the clean checkout. Rebuild once through controllerd to be sure.
+- A build counts as current only if no input, nor any input directory,
+  changed while docker was reading it. Files that a running service creates
+  or deletes in a build input directory during a build (logs, say) therefore
+  mark that service as needing a rebuild. Keep such files out of build
+  contexts. The compose configuration is read the way compose reads it
+  (`docker compose config`, and `config --environment` for the variables it
+  interpolates with), so includes, `extends`, env files and
+  `COMPOSE_DISABLE_ENV_FILE` follow compose's own rules. If compose resolves
+  different build settings after a build than the ones checked before it,
+  the services of that build are marked as needing a rebuild. A compose
+  edit made and undone entirely while a build runs can't be seen this way.
+- If a git hook (post-merge, post-checkout) changes tracked files during an
+  update or switch, controllerd stops before building and asks you to review.
+- Automatic updates build only committed code: tracked edits are refused
+  right before docker starts. Compose builds from the live checkout, though,
+  so an edit saved while docker is reading the files can still reach the
+  image. controllerd notices afterwards, marks the job failed and the service
+  as needing a rebuild, but the restarted container is already running it.
+- Commands (git, hooks, docker) are stopped with everything they started.
+  A process that detaches into its own session is stopped too if it still
+  holds the command's output; one that detaches and closes its output can't
+  be traced and may outlive the job. Such a process is signalled only
+  through a pidfd opened when it was found (Linux 5.3+), so a signal never
+  reaches a later process given its pid; without pidfd support it isn't
+  signalled at all, only logged, and may outlive the job.
+- No signal goes to a process that merely reuses a command's pid. A
+  command's process group is signalled (by its ID, the command's pid) only
+  while the command itself hasn't been reaped, so that ID can't have been
+  reused. The command is reaped only after its group is stopped: when it
+  exits and something it started is still in its group, that is stopped
+  first (SIGTERM, SIGKILL after the kill grace), and nothing signals the
+  group once the command is reaped. The command itself gets each signal
+  once, through its group. Detached processes (the ones holding the output
+  above) are pinned by pidfds.
+- These guarantees are for Linux, which is what controllerd supports (the
+  container, or a Linux host). Elsewhere, stopping what a command started
+  is best effort: without `os.waitid` (macOS before Python 3.13) a
+  command's exit can't be seen without reaping it, so leftovers in its
+  group get one SIGKILL right after the reap, in a brief window where its
+  pid could in principle be reused; without `/proc` (macOS, FreeBSD) a
+  command's group can't be checked for leftovers, so they get one SIGKILL
+  before the reap, with no SIGTERM and grace first.
+- Untracked files that a context sends but no `COPY` uses (notes, logs) still
+  make the service stale. Add them to the context's `.dockerignore`; that also
+  keeps them out of the image.
+
+## Cancelling
+
+Cancel (or stopping the console or CLI) stops the running job's commands:
+SIGTERM to each command's process group, SIGKILL 10 seconds later. The one
+exception is `git merge` / `git switch`, which always run to completion (or
+their 60-second timeout), even on Ctrl-C or SIGTERM: killing git mid-checkout
+can leave a half-updated tree and a stale `index.lock`. Cancellation takes
+effect right after them. The console's shutdown waits for that, which is why
+`compose.yaml` gives it a 120-second `stop_grace_period`.
+
+Cancelling a build stops `docker compose`, not the Docker daemon: a container
+stop or start the daemon already began still completes after the job ends, so
+an action started right after a cancelled build may find a service mid-restart
+(Compose then fails or waits; nothing is corrupted).

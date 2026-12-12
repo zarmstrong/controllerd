@@ -759,7 +759,7 @@ def stop_pipe_holders(fds, grace: float = 5.0, unwinding: bool = False) -> None:
     """Stop processes outside the command's group that still hold its output
     pipes: a child that detached into its own session (setsid) is beyond
     stop_group, but holding the pipe gives it away (Linux /proc). One that
-    detached and closed the pipes can't be traced; see the README.
+    detached and closed the pipes can't be traced; see docs/how-it-works.md.
 
     Holders aren't our children: one that exits is reaped by its parent and
     its pid can be reused. Each is signalled only through a pidfd opened

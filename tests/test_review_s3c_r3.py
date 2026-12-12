@@ -184,7 +184,8 @@ def test_r3_a_a_pull_refuses_when_the_target_changed_since_the_gate(settings):
 
 
 def test_r3_a_the_readme_states_the_cost():
-    text = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    # The section moved to docs/target-binding.md (docs pass, PR #42).
+    text = (Path(__file__).resolve().parents[1] / "docs" / "target-binding.md").read_text()
     assert "**Checked again before Compose acts.**" in text and "about 5 s" in text
 
 

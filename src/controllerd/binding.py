@@ -19,7 +19,7 @@ first, under the run lock it already holds (Ops.target_gate):
   console job ends refused and is recorded in the job history, as every
   job).
 
-What is bound (the "inputs"; README.md, "Target binding"): the daemon ID
+What is bound (the "inputs"; docs/target-binding.md): the daemon ID
 (`docker info`), the project (`config --format json`'s name), the
 canonical compose directory, the environment mode and pass-through NAMES,
 the file selection (CONTROLLERD_COMPOSE_FILES, or Compose's native

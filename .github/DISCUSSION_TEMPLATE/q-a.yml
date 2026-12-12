@@ -2,7 +2,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check the [README](https://github.com/zarmstrong/controllerd#readme) first: it covers the repo states, how "needs rebuild" is decided, registry images and the settings.
+        Check the [docs](https://github.com/zarmstrong/controllerd/tree/main/docs) first, especially [Troubleshooting](https://github.com/zarmstrong/controllerd/blob/main/docs/troubleshooting.md): they cover setup, the repo states, how "needs rebuild" is decided, registry images and the settings.
         If controllerd is clearly doing something wrong, open a [bug report](https://github.com/zarmstrong/controllerd/issues/new?template=bug_report.yml) instead. Redact webhook URLs, tokens and passwords from anything you paste.
   - type: textarea
     id: question

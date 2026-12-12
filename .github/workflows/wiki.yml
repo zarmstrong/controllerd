@@ -1,0 +1,68 @@
+name: Wiki
+
+# Publishes docs/ to the GitHub wiki (tools/build-wiki.py). docs/ is the
+# source of truth: every publish replaces the wiki's pages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "tools/build-wiki.py"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write # pushing to the wiki's git repository
+
+concurrency:
+  group: wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      # Always the default branch's newest commit, not the one that triggered
+      # the run: a delayed or re-run older run then publishes current docs
+      # instead of restoring stale ones (the concurrency group runs
+      # publishes one at a time, so the last to run has the newest).
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build the pages
+        env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: python tools/build-wiki.py --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" "$RUNNER_TEMP/pages"
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          sha=$(git rev-parse --short HEAD)
+          url="https://github.com/${GITHUB_REPOSITORY}.wiki.git"
+          # GitHub creates the wiki's repository with its first page.
+          if ! out=$(git -c http.extraheader="$auth" ls-remote "$url" 2>&1); then
+            if grep -qi "not found" <<<"$out"; then
+              echo "::warning::The wiki has no pages yet. Open the repository's Wiki tab, save any page once, then re-run this workflow."
+              exit 0
+            fi
+            echo "$out" >&2
+            exit 1
+          fi
+          git -c http.extraheader="$auth" clone --depth 1 "$url" "$RUNNER_TEMP/wiki"
+          cd "$RUNNER_TEMP/wiki"
+          git rm -rq --ignore-unmatch .
+          cp -R "$RUNNER_TEMP/pages/." .
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The wiki is already up to date."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -qm "Publish docs from ${sha}"
+          git -c http.extraheader="$auth" push origin HEAD
