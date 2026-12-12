@@ -20,8 +20,8 @@ Settings (config.py) choose:
   discovery in compose_dir, as before).
 
 Before compose pulls, builds or recreates anything, the live containers must
-match that selection (target_problems): see README.md, "Compose target and
-environment". Environment values are never logged or stored.
+match that selection (target_problems): see docs/compose-target.md.
+Environment values are never logged or stored.
 """
 
 from __future__ import annotations

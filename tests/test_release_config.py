@@ -41,7 +41,7 @@ def test_pyproject_version_stays_dynamic():
 
 
 def test_breaking_changes_stay_below_1_0_0():
-    # README "Releases": below 1.0.0 a breaking change raises the minor
+    # docs/development.md "Releases": below 1.0.0 a breaking change raises the minor
     # version. release-please defaults bump-minor-pre-major to false and would
     # propose 1.0.0 for the first `fix!:` (review round 1).
     major = int(controllerd.__version__.split(".")[0])

@@ -1571,7 +1571,7 @@ class Ops:
         # (HELPER_SCRIPT, which follows a link and is pinned by the
         # helper contract): someone who can already write the data
         # directory (0700, this user's) could swap it in between. That
-        # residual window is documented (README, "Data directory checks").
+        # residual window is documented (docs/data-directory.md).
         try:
             self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
         except FileExistsError:

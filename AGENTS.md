@@ -3,7 +3,8 @@
 ## What this is
 
 controllerd pulls and rebuilds the source-built services of the `zachs_stack`
-Compose project (`/opt/docker`). See README.md for behaviour and settings.
+Compose project (`/opt/docker`). README.md is the overview; the behaviour and
+settings are documented in `docs/` (see "Documentation" below).
 
 ## Live checkout
 
@@ -32,7 +33,7 @@ Compose project (`/opt/docker`). See README.md for behaviour and settings.
   `dockerctl.Docker.from_settings()` is the only production constructor.
   Without `CONTROLLERD_COMPOSE_FILES` it doesn't predict Compose's file
   selection (no port of compose-go's discovery, env-file parsing or remote
-  loaders); the checks are consistency rules instead (README.md, "Compose
+  loaders); the checks are consistency rules instead (docs/compose-target.md, "Compose
   target and environment"): (1) the project's Compose-managed, non-one-off
   containers of the checked services all carry one `working_dir` label;
   (2) another project's such container of a checked service refuses
@@ -177,6 +178,21 @@ Exceptions outside pytest only:
 
 > tools/capture-compose.py runs `config --format json` / `config --environment` on sanitized fixtures, with an invalid DOCKER_HOST and no socket, credentials or production inputs. tools/owner-audit.py is owner-invoked and may read production, under the run lock (read-only adapter) and its execution guard: it skips repos, and recursively their initialized submodules (index gitlinks and .gitmodules), with filter.*, core.fsmonitor or core.hooksPath set or that are partial clones (promisor remotes or packs), and skipped repos block the audit (exit 2; a blocked audit never writes `--out`, its report goes to stdout). Inherited GIT_* variables never reach git (GIT_CONFIG_NOSYSTEM excepted): those that only steer tracing, prompts, pagers, editors, ssh/http or the network are dropped; any other one (repository location, index, replace refs, config files, any process git config, unknown ones...) refuses the audit up front (exit 3). Git tracing is off and lazy fetches are disabled (GIT_NO_LAZY_FETCH). Optional locks alone cannot prevent writes; eligible repos see no persistent writes or mutations, and the tool writes no bytecode into its checkout. Its report redacts compose's environment values and controllerd's secrets, and `--out` is created exclusively, never inside the deployment, the source trees, the audited repos or their git directories (exit 3 otherwise, as are failures to write it; errors never print raw tracebacks). qualification/qualify.py builds its synthetic owner stack with real Docker and refuses unless `CONTROLLERD_QUALIFICATION=disposable` on a GitHub-hosted runner or an explicit throwaway VM (`--disposable-vm`). Any other real Compose use needs a separate, fresh, disposable VM/runner/daemon with no production mounts, credentials, network or owner checkouts (public pulls/builds allowed).
 
+## Documentation
+
+- `README.md` is the overview and quick start; the behaviour and settings are
+  documented in `docs/` (one page per topic, indexed by `docs/README.md`).
+  A change in behaviour, settings or messages updates the page that
+  describes it in the same PR, and `.env.example` for a new setting.
+- `docs/` is also the GitHub wiki: `.github/workflows/wiki.yml` publishes it
+  with `tools/build-wiki.py` on every push to `main`. Never edit the wiki
+  directly. Link pages by file name (`configuration.md#strict-values`) with
+  plain one-line `[text](target)` links; `tests/test_build_wiki.py` fails on a
+  broken link or anchor, and on Markdown forms the tool refuses
+  (`docs/development.md`, "Documentation").
+- Screenshots in `docs/images/` come from a console run on a copy of a data
+  directory, never the live one: `docs/development.md`, "Screenshots".
+
 ## Rules
 
 - Git operations on managed repos are limited to fetch, `merge --ff-only` and
@@ -185,6 +201,6 @@ Exceptions outside pytest only:
 - The console's static assets are served under a strict CSP: no inline scripts
   or styles, and no third-party CDNs.
 - Commit titles follow Conventional Commits (`feat:`, `fix:`, `chore(deps):`).
-  release-please builds the version and CHANGELOG.md from them (README.md,
+  release-please builds the version and CHANGELOG.md from them (docs/development.md,
   "Releases"), so don't edit `__version__`, `.release-please-manifest.json` or
   `CHANGELOG.md` by hand.
