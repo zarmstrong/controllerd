@@ -293,6 +293,113 @@
     }
   }
 
+  // Two-factor sign-in: start or cancel a setup (the page reloads to show
+  // the new key), confirm it, turn it off or make new recovery codes (each
+  // with the password and a code). New recovery codes are shown once, here,
+  // from the answer that made them; they never go in the page's HTML.
+  const totpError = document.getElementById("totp-error");
+  async function totpPost(url, body) {
+    if (totpError) totpError.hidden = true;
+    const res = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+      body: JSON.stringify(body || {}),
+    });
+    if (res.status === 401) { location.href = "/login"; return null; }
+    let data = {};
+    try { data = await res.json(); } catch (_) { /* empty body */ }
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    return data;
+  }
+  function totpFail(err) {
+    if (!totpError) return;
+    totpError.textContent = err.message;
+    totpError.hidden = false;
+  }
+  function showCodes(codes, note) {
+    const box = document.getElementById("totp-codes");
+    const list = document.getElementById("totp-code-list");
+    if (!box || !list) return;
+    list.replaceChildren(...codes.map((c) => { const li = document.createElement("li"); li.textContent = c; return li; }));
+    for (const id of ["totp-confirm", "totp-manage"]) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = true;
+    }
+    box.hidden = false;
+    if (note) toast(note);
+  }
+  function signedOutNote(n) {
+    if (n === null || n === undefined) return "Your other sessions couldn't all be signed out: check the Sessions list.";
+    return n ? `Signed out ${n} other session${n === 1 ? "" : "s"}.` : "";
+  }
+  const totpSetup = document.getElementById("totp-setup");
+  if (totpSetup) {
+    totpSetup.addEventListener("click", async () => {
+      totpSetup.disabled = true;
+      try {
+        if (await totpPost("/api/totp/setup", { action: "start" })) location.reload();
+      } catch (err) { totpFail(err); totpSetup.disabled = false; }
+    });
+  }
+  const totpCancel = document.getElementById("totp-cancel");
+  if (totpCancel) {
+    totpCancel.addEventListener("click", async () => {
+      totpCancel.disabled = true;
+      try {
+        if (await totpPost("/api/totp/setup", { action: "cancel" })) location.reload();
+      } catch (err) { totpFail(err); totpCancel.disabled = false; }
+    });
+  }
+  const totpConfirm = document.getElementById("totp-confirm");
+  if (totpConfirm) {
+    totpConfirm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const button = totpConfirm.querySelector('button[type="submit"]');
+      const password = document.getElementById("totp-confirm-password");
+      const code = document.getElementById("totp-confirm-code");
+      button.disabled = true;
+      try {
+        const data = await totpPost("/api/totp/confirm", { password: password.value, code: code.value });
+        if (!data) return;
+        password.value = "";
+        code.value = "";
+        showCodes(data.recovery || [], "Two-factor sign-in is on. " + signedOutNote(data.signed_out));
+      } catch (err) { totpFail(err); button.disabled = false; }
+    });
+  }
+  const totpManage = document.getElementById("totp-manage");
+  if (totpManage) {
+    totpManage.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const button = ev.submitter || totpManage.querySelector('button[type="submit"]');
+      const action = button.dataset.action;
+      const password = document.getElementById("totp-manage-password");
+      const code = document.getElementById("totp-manage-code");
+      if (action === "disable" && !(await ask({
+        title: "Turn off two-factor sign-in?",
+        message: "Signing in will need only the password again, and your other sessions are signed out.",
+        yes: "Turn off", icon: button.querySelector("svg"),
+      }))) return;
+      button.disabled = true;
+      try {
+        const url = action === "disable" ? "/api/totp/disable" : "/api/totp/recovery-codes";
+        const data = await totpPost(url, { password: password.value, code: code.value });
+        if (!data) return;
+        password.value = "";
+        code.value = "";
+        if (action === "disable") {
+          try { sessionStorage.setItem(FLASH, "Two-factor sign-in is off. " + signedOutNote(data.signed_out)); } catch (_) { /* no message */ }
+          location.reload();
+          return;
+        }
+        showCodes(data.recovery || [], "New recovery codes made; the old ones no longer work.");
+      } catch (err) { totpFail(err); button.disabled = false; }
+    });
+  }
+  const totpDone = document.getElementById("totp-done");
+  if (totpDone) totpDone.addEventListener("click", () => location.reload());
+
   let flash = null;
   try {
     flash = sessionStorage.getItem(FLASH);
