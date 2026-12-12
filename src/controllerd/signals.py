@@ -216,6 +216,12 @@ class Scheduler:
                 # CLI run after the probe. The work is still pending; probe
                 # again after the retry delay rather than at once.
                 self._retry_at = self.clock() + self.lock_retry
+            else:
+                # Any other job ending frees the run lock it held (a console
+                # build makes the probe fail just like a CLI run): probe again
+                # at once rather than after the retry delay.
+                self._retry_at = None
+                self._lock_logged = False
             self._began.discard(job.id)
             self._cond.notify_all()
 
@@ -268,6 +274,11 @@ class Scheduler:
         """A targeted check decided which repos it fetches (on_plan)."""
         with self._cond:
             run.to_fetch = set(paths)
+            # Signals for these repos that came in after begin_repos (and
+            # were queued, as nothing was decided yet) are covered: their
+            # fetches haven't started.
+            for path in run.to_fetch - run.fetch_started:
+                self._pending.pop(path, None)
 
     def fetch_started(self, run: Run, path: str) -> None:
         """A check's fetch of path is about to start (on_fetch): a signal
