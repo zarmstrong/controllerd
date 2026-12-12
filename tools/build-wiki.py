@@ -117,6 +117,8 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
             if BLOCK_START.match(line):
                 flush()
             block.append((n, line))
+            if HEADING.match(line):
+                flush()  # a heading is a block of its own line
     flush()
     return result
 

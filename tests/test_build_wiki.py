@@ -268,6 +268,9 @@ REFUSED = {
     "horizontal rule": "Text.\n\n***\n",
     # Review r14: ```bash``` is inline code on GitHub, not a fence.
     "backticks in a fence's info string": "```bash```\n[gone](gone.md)\n```\n",
+    # Review r15: a heading is a block of its own, so its backtick doesn't
+    # pair with one in the paragraph below.
+    "backtick in a heading pairing below": "## Example `\n[gone](gone.md)\n`\n",
 }
 
 
@@ -326,3 +329,10 @@ def test_the_readme_html_check_reads_tags_over_several_lines(tmp_path):
     readme.write_text('<p>\n<img src=\n  "art/none.png">\n</p>\n')
     errors = docs.errors(extra=(readme,))
     assert len(errors) == 1 and "README.md:2: art/none.png: no such file" in errors[0]
+
+
+def test_the_guide_says_build_sh_needs_the_default_project():
+    """Review r15: build.sh runs a plain `docker compose` in /opt/docker."""
+    assert "docker compose up -d --build controllerd" in (REPO / "build.sh").read_text()
+    text = " ".join((REPO / "docs" / "getting-started.md").read_text().split())
+    assert "If you start the stack with `-p` or `-f` options, run the same command with them instead" in text

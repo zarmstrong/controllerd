@@ -128,6 +128,14 @@ Build and start it:
 /opt/controllerd/build.sh     # cd /opt/docker && docker compose up -d --build controllerd
 ```
 
+`build.sh` runs a plain `docker compose` in `/opt/docker`, so it finds your
+stack only when that's how you start it (Compose's default project name and
+files there). If you start the stack with `-p` or `-f` options, run the same
+command with them instead, for example
+`cd /opt/docker && docker compose -p mystack -f docker-compose.yml -f extra.yml up -d --build controllerd`,
+and do the same wherever this guide says `build.sh`. Started in another
+project, the console joins the wrong network and your proxy can't reach it.
+
 Wait for the health check, then confirm the console is ready:
 
 ```bash
