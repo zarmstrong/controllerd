@@ -521,3 +521,12 @@ a.pill { color: var(--accent); }
 .settings-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px; padding: 12px 14px; border-top: 1px solid var(--border); }
 .settings-foot .alert { margin: 0; flex: 1 1 240px; }
 @media (max-width: 700px) { .settings-shell { padding: 14px 14px 40px; } }
+#sessions { margin-top: 18px; }
+.sessions-wrap { overflow-x: auto; }
+.sessions-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.sessions-table th { text-align: left; font-size: 12px; font-weight: 560; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.sessions-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.sessions-table tr:last-child td { border-bottom: none; }
+.session-ua { overflow-wrap: anywhere; color: var(--muted); max-width: 260px; }
+.session-actions { text-align: right; white-space: nowrap; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

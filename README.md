@@ -332,9 +332,22 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
 /opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
 /opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
+/opt/controllerd/bin/controllerd set-password --username zach  # create a user or change a password
+/opt/controllerd/bin/controllerd sign-out --username zach      # end zach's console sessions (or --all)
+/opt/controllerd/bin/controllerd unlock --username zach        # clear sign-in limits (or --client ADDRESS, --all)
 /opt/controllerd/bin/controllerd adopt --show       # the Compose target, its binding, a digest
 /opt/controllerd/bin/controllerd adopt --confirm <digest>  # adopt exactly what --show printed
 ```
+
+`sign-out` deletes the server-side session records (see "Sessions") of one
+user, or of everyone with `--all`, and prints how many it deleted; those
+browsers have to sign in again at their next request. `unlock` clears the
+sign-in limits (see "Sign-in limits") of one username (any case), one
+client (an IP address; an IPv6 address clears its
+`CONTROLLERD_LOGIN_IPV6_PREFIX` network, the way the limits count it), or
+all of them with `--all`. It records the request in `login_limits.json`: a
+running console applies it within about 5 seconds, a stopped one when it
+next starts. Neither command needs the console to be running.
 
 Every check and action (`status`, `check`, `update`, `build`, `switch`,
 `pull`) first compares the Compose target with the one adopted for the data
@@ -361,13 +374,87 @@ allowed from the LAN/VPN ranges only. The container has no published port.
   in 15 minutes (see "Sign-in limits"); behind a proxy, the client address
   comes from it only when it is listed in `CONTROLLERD_TRUSTED_PROXIES`
   (see "Proxy trust and client addresses"). Changing a password signs out
-  that user's sessions.
+  that user's sessions. Sessions are also recorded on the server, so they
+  can be ended from anywhere (see "Sessions").
 - Create or change a user:
   `docker exec -it controllerd controllerd set-password --username zach`
   (or `bin/controllerd set-password` on the host).
 - A check runs every `CONTROLLERD_CHECK_INTERVAL` seconds (default 3600). It
   posts to Discord only when a repo enters a new state (new commits, a new
   stale image, an error). It never builds anything by itself.
+
+### Sessions
+
+Each sign-in creates a session record in `sessions.json` in the data
+directory, and the session cookie carries a random session id that names
+it. The file holds only the SHA-256 of that id (never the id itself), the
+username, the password's fingerprint, when the session signed in and was
+last active, the client address (the one the sign-in limits count) and the
+browser's user agent (printable characters only, at most 160). A request is
+signed in only while all of these hold:
+
+- the cookie's signature is good and it names a session id;
+- that session's record exists, for the cookie's user and password
+  fingerprint, and the user's password is still the one signed in with;
+- the session signed in less than `CONTROLLERD_SESSION_MAX_AGE` ago
+  (default 7 days). This is an absolute lifetime: using the console doesn't
+  extend it;
+- the session was active less than `CONTROLLERD_SESSION_IDLE_TIMEOUT` ago
+  (default 12 hours; an idle timeout longer than the lifetime is
+  effectively the lifetime). Only page loads (the dashboard and Settings)
+  and actions count as activity. Background refreshes, job logs, the live
+  log stream and static files don't, so a tab left open still times out.
+  Last activity is written at each page load and action (at most once a
+  second per session, and never moved backwards), so the idle timeout counts
+  from exactly what's on record.
+
+Otherwise the request is signed out, and a lapsed record is deleted.
+Deleting a record ends its session everywhere, including in a browser the
+cookie was copied to:
+
+- **Sign out** deletes the session's record, then clears the cookie. If the
+  record can't be deleted (a storage error), the cookie is still cleared and
+  the sign-in page says the server couldn't end the session; it then ends
+  when it expires.
+- **Settings → Sessions** lists your sessions (when each signed in, when it
+  was last active, client address and browser, and which one is this one).
+  You can sign out any other session there, or **Sign out everywhere**,
+  which ends all your sessions, this one included.
+- `controllerd sign-out --username NAME` (or `--all`) does the same from the
+  host. Changing a password (`set-password`) signs that user's sessions out
+  too: each record holds the password it signed in with. Their records stay
+  in the file, hidden from the Settings list and removed first when a cap is
+  reached, until they lapse.
+- An open live log stream rechecks its session every 5 seconds and ends when
+  the session is signed out, revoked or idle. It never outlives the
+  session's absolute lifetime. A browser that stops reading for 10 seconds
+  has its stream ended (it reconnects by itself and is checked again), so a
+  stalled connection can't keep a stream past its session. A line already
+  handed to the connection before a sign-out may still arrive.
+- An action checks the session again after its request body arrives, so a
+  sign-out everywhere that lands meanwhile stops it.
+
+Each user keeps at most 20 sessions and the file at most 2,000 records; a
+new sign-in removes the least recently active ones beyond that, and lapsed
+ones. Records of an old password (they no longer sign in) go first. A
+sign-in whose password changed while it was being checked writes no record
+and asks to sign in again (`409`). If the record can't be written, the sign-in fails (`503`) and the
+browser isn't signed in. That includes waiting more than 5 seconds for the
+file's lock, which only happens when the disk stalls or another process is
+stuck holding it. That bounds the wait for the lock, so it can't hold up
+shutdown. A write already stuck on a stalled disk still can, until Docker's
+stop timeout ends the process. The attempt still counts as a successful
+sign-in for the limits, so it isn't held against the user. A failed write of last
+activity keeps the session signed in and logs one line.
+
+**Upgrading and rolling back.** Cookies from before server-side sessions
+have no session id, so everyone signs in once after the upgrade. The cookie
+keeps the fields the previous version reads, and the previous version
+ignores the session id and the new files. After a rollback it accepts any
+cookie by its password fingerprint again, as it always did: a session you
+signed out or revoked while on this version works again there, until its
+cookie expires or the password changes. To be sure after a rollback, change
+the password (`set-password`).
 
 ### Browser boundaries
 
@@ -480,18 +567,45 @@ make room, new keys get their own entries again, except that a key whose
 fallback bucket still holds live attempts keeps counting there until they
 expire (otherwise moving to a fresh entry would forget them).
 
+**Counts survive a restart.** The console saves each client's and
+username's counted attempts (their times inside the window) to
+`login_limits.json` in the data directory: from one background thread,
+every 5 seconds when they changed, and once more at shutdown (waiting at
+most 3 seconds, so a stalled disk can't hold the shutdown). A starting
+console reads them back before it listens. Times outside the window are
+dropped; a time in the future (the clock was set back) counts as now. At
+most 10,000 keys per kind are read, the most recent first. A missing,
+malformed or unreadable file starts with no counts and logs one line; it
+never stops the console from starting. A read that takes longer than 5
+seconds (a stalled disk) doesn't hold the start either. The console then
+starts with no counts, never uses that read, and saves nothing until its
+next start, so the saved counts are neither overwritten nor mixed with new
+ones. Until then, counts hold in memory only; `unlock` requests are still
+applied within about 5 seconds. Fallback buckets aren't saved: their
+slots come from a random per-process key, so they mean nothing to the next
+process. Refused sign-ins never read or write the file; only the saver does.
+
+**Clearing the limits.** `controllerd unlock --username NAME`,
+`--client ADDRESS` or `--all` records an unlock request in
+`login_limits.json`. A running console applies it at its next save (within
+about 5 seconds), a stopped one when it starts. An unlock of a username or
+client clears that key's counted attempts. If those attempts were counted in
+a fallback bucket (a full table), only `--all` clears them. At most 100
+requests wait in the file. A repeat of a waiting one replaces it, and
+`--all` replaces them all. When 100 different ones are waiting (the console
+isn't running or can't save), `unlock` records nothing, says so, and exits 1.
+
 **Limits of the limits:**
 
-- The counters are in memory: a restart resets them. They hold per console
-  process; run one console (one uvicorn worker) per data directory, never
-  several workers.
+- The counters hold per console process; run one console (one uvicorn
+  worker) per data directory, never several workers. Attempts counted in the
+  last few seconds before a crash (since the last save) are lost.
 - Anyone can lock a username for 15 minutes by failing 10 times with it,
   from anywhere. That is the accepted cost of a per-username limit (it is
   what stops a distributed guess at one account).
 - An attacker with many addresses gets 5 tries per address (per /64 for
   IPv6) and 10 per username; overall request volume belongs to the ingress
   proxy (rate limits, connection limits), which sees every request.
-- Persistent throttling (counters that survive a restart) is a later item.
 
 The owner's deployment (IPv4 clients behind HAProxy) needs no new setting.
 
@@ -593,6 +707,32 @@ Never trust the gateway. Run the proxy as a container on the console's
 network instead. Without a trusted proxy, every client the proxy forwards
 shares the proxy's bucket.
 
+### Running the console on a public address
+
+The console can run real actions on the host (pull, build, recreate
+services), so a password alone is thin protection on an address anyone can
+reach. Prefer to keep it on a LAN or VPN. If it must be public, also put it
+behind a VPN or a single sign-on proxy that checks who the user is before
+any request reaches the console (for example oauth2-proxy, Authelia or
+Cloudflare Access). The console has no two-factor sign-in of its own yet;
+that is tracked in #41.
+
+The settings that matter on a public address:
+
+- `CONTROLLERD_PUBLIC_URL` with `https://`, and `CONTROLLERD_COOKIE_SECURE=1`
+  (the default), so the session cookie is only sent over HTTPS.
+- `CONTROLLERD_HOST_CHECK_MODE=enforce` (the default), with
+  `CONTROLLERD_ALLOWED_HOSTS` and `CONTROLLERD_ALLOWED_ORIGINS` listing only
+  the names you use (see "Browser boundaries").
+- `CONTROLLERD_TRUSTED_PROXIES` naming your proxy, so the sign-in limits
+  count real clients rather than the proxy (see "Proxy trust and client
+  addresses").
+- `CONTROLLERD_SESSION_IDLE_TIMEOUT` and `CONTROLLERD_SESSION_MAX_AGE`,
+  shorter than their defaults if you like (see "Sessions"), and Settings →
+  Sessions or `controllerd sign-out` to end sessions you don't recognize.
+- `CONTROLLERD_HSTS_MAX_AGE` (a year by default with an `https` public URL),
+  so browsers stop trying plain HTTP for that name.
+
 ## Deploy
 
 ```bash
@@ -618,7 +758,8 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_CHECK_INTERVAL` | `3600` | seconds between checks; `0` turns them off |
 | `CONTROLLERD_PUBLIC_URL` | `https://controllerd.revolution.dyn.xenolax.com` | link in notices |
 | `CONTROLLERD_FETCH_TIMEOUT` | `120` | per-repo `git fetch` timeout |
-| `CONTROLLERD_SESSION_MAX_AGE` | `604800` | session lifetime in seconds |
+| `CONTROLLERD_SESSION_MAX_AGE` | `604800` | a session's absolute lifetime in seconds, counted from its sign-in (60 to 400 days); use doesn't extend it. See "Sessions" |
+| `CONTROLLERD_SESSION_IDLE_TIMEOUT` | `43200` | seconds without a page load or action after which a session is signed out (300 to 400 days); longer than `CONTROLLERD_SESSION_MAX_AGE` is effectively that. See "Sessions" |
 | `CONTROLLERD_CHECK_IMAGES` | `1` | also check services that run registry images |
 | `CONTROLLERD_GITHUB_TOKEN` | empty | GitHub token for image changelogs (raises the 60/hour API limit) |
 | `CONTROLLERD_AI_PROVIDER` | `openai` | `openai` (any OpenAI-compatible API) or `anthropic`; see "AI summaries" |
@@ -636,6 +777,7 @@ overrides `.env` (see "AI summaries").
 | `CONTROLLERD_HOST_CHECK_MODE` | `enforce` | `enforce` refuses unlisted hosts and origins; `report` lets them through and logs them (for a rollout) |
 | `CONTROLLERD_TRUSTED_PROXIES` | `[]` | JSON array of the proxies whose `X-Real-IP` names the client for the sign-in limits: IP addresses, CIDRs and `compose:<project>/<service>@<network>` selectors, e.g. `'["compose:zachs_stack/haproxy_server@zachs_stack_default"]'`; `[]` trusts nobody. See "Proxy trust and client addresses" |
 | `CONTROLLERD_LOGIN_IPV6_PREFIX` | `64` | the network (`/32` to `/128`) an IPv6 client's sign-in attempts count against; `128` = each address on its own. See "Sign-in limits" |
+| `CONTROLLERD_HSTS_MAX_AGE` | `31536000` for an `https` public URL, else `0` | when above `0`, every response (refusals, `/healthz` and the cold outage's answers too) carries `Strict-Transport-Security: max-age=N`, without `includeSubDomains` or `preload`; `0` sends none (0 to 63072000) |
 | `CONTROLLERD_COOKIE_SECURE` | `1` | mark the session cookie `Secure`. A plain `http://` public URL needs `0` (browsers drop a `Secure` cookie over HTTP, so sign-in would fail); `serve` refuses `http://` with it on |
 | `CONTROLLERD_IN_CONTAINER` | `0` | set by the image: never rebuild the console in place from inside its own container |
 | `CONTROLLERD_COMPOSE_ENV_MODE` | `isolated` | the environment every `docker`/`docker compose` command gets: `isolated` (an allowlist) or `inherit` (controllerd's whole process environment, as before). See "Compose target and environment" |

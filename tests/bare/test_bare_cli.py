@@ -430,7 +430,8 @@ class StorageChecks(SandboxTest):
         (self.box.data / "state.json").write_text("{}")
         os.chmod(self.box.data, 0o770)
         before = self.listing()
-        for args in (["status", "--no-fetch"], ["set-password", "--username", "x"], ["build", "stack"]):
+        for args in (["status", "--no-fetch"], ["set-password", "--username", "x"], ["build", "stack"],
+                     ["sign-out", "--all"], ["unlock", "--all"]):
             with self.subTest(cmd=args[0]):
                 res = self.box.run(*args, input="")
                 self.assertOk(res, 2)
@@ -446,6 +447,97 @@ class StorageChecks(SandboxTest):
         self.assertIn("install -d -m 700", res.stderr)
         self.assertFalse((self.box.tmp / "missing").exists())
         self.assertEqual(self.box.docker_calls(), [])
+
+
+class SessionsAndLimits(SandboxTest):
+    """sign-out and unlock (and set-password leaving session records alone)
+    on a bare interpreter: stdlib only, through the data directory's checks."""
+
+    KEY_A, KEY_B, KEY_C = "a" * 64, "b" * 64, "c" * 64
+
+    def write(self, name, doc) -> None:
+        path = self.box.data / name
+        path.write_text(json.dumps(doc))
+        path.chmod(0o600)
+
+    def write_sessions(self) -> None:
+        rec = {"fp": "f", "created": 1, "seen": 1, "ip": "192.0.2.1", "ua": "x"}
+        self.write("sessions.json", {"sessions": {
+            self.KEY_A: dict(rec, u="owner"), self.KEY_B: dict(rec, u="owner"), self.KEY_C: dict(rec, u="other"),
+            "not-a-key": dict(rec, u="owner"), "d" * 64: "malformed"}})
+
+    def sessions(self) -> dict:
+        return json.loads((self.box.data / "sessions.json").read_text())["sessions"]
+
+    def limits(self) -> dict:
+        return json.loads((self.box.data / "login_limits.json").read_text())
+
+    def mode(self, name) -> int:
+        return (self.box.data / name).stat().st_mode & 0o777
+
+    def test_sign_out_one_user_then_everyone(self):
+        self.write_sessions()
+        res = self.box.run("sign-out", "--username", "owner")
+        self.assertOk(res)
+        self.assertIn("Signed out 2 sessions of owner.", res.stdout)
+        self.assertEqual(sorted(self.sessions()), [self.KEY_C])  # malformed records dropped too
+        self.assertEqual(self.mode("sessions.json"), 0o600)
+        res = self.box.run("sign-out", "--all")
+        self.assertOk(res)
+        self.assertIn("Signed out 1 session of every user.", res.stdout)
+        self.assertEqual(self.sessions(), {})
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_sign_out_without_a_file_and_bad_options(self):
+        res = self.box.run("sign-out", "--username", "nobody")
+        self.assertOk(res)
+        self.assertIn("Signed out 0 sessions of nobody.", res.stdout)
+        for args in ([], ["--all", "--username", "owner"]):
+            with self.subTest(args=args):
+                self.assertOk(self.box.run("sign-out", *args), 2)
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_set_password_leaves_the_records_to_lapse(self):
+        # PR #43 (owner's call): set-password no longer deletes session
+        # records; the new password's fingerprint already signs them out.
+        self.write_sessions()
+        before = (self.box.data / "sessions.json").read_bytes()
+        res = self.box.run("set-password", "--username", "owner", input="a long enough password\n" * 2)
+        self.assertOk(res)
+        self.assertEqual((self.box.data / "sessions.json").read_bytes(), before)
+
+    def test_unlock_records_normalized_requests(self):
+        res = self.box.run("unlock", "--username", "Owner")
+        self.assertOk(res)
+        self.assertIn("within about 5 seconds", res.stdout)
+        self.assertOk(self.box.run("unlock", "--client", "2001:db8::1"))
+        self.assertOk(self.box.run("unlock", "--client", "2001:db8:1:2::1", CONTROLLERD_LOGIN_IPV6_PREFIX="48"))
+        self.assertOk(self.box.run("unlock", "--client", "::ffff:192.0.2.7"))
+        cleared = [(e["kind"], e["key"]) for e in self.limits()["cleared"]]
+        self.assertEqual(cleared, [("user", "user:owner"), ("client", "ip:2001:db8::/64"),
+                                   ("client", "ip:2001:db8:1::/48"), ("client", "ip:192.0.2.7")])
+        self.assertEqual(self.mode("login_limits.json"), 0o600)
+        self.assertOk(self.box.run("unlock", "--all"))
+        self.assertEqual(self.limits()["cleared"][-1]["kind"], "all")
+        self.assertEqual(self.box.docker_calls(), [])
+
+    def test_unlock_drops_the_named_keys_saved_attempts(self):
+        self.write("login_limits.json", {"version": 1, "clients": {"ip:192.0.2.7": [1.0], "ip:192.0.2.8": [1.0]},
+                                         "users": {"user:owner": [1.0], "user:other": [1.0]}})
+        self.assertOk(self.box.run("unlock", "--username", "OWNER"))
+        self.assertOk(self.box.run("unlock", "--client", "192.0.2.7"))
+        saved = self.limits()
+        self.assertEqual((sorted(saved["users"]), sorted(saved["clients"])), (["user:other"], ["ip:192.0.2.8"]))
+        self.assertOk(self.box.run("unlock", "--all"))
+        saved = self.limits()
+        self.assertEqual((saved["users"], saved["clients"]), ({}, {}))
+
+    def test_unlock_refuses_bad_input(self):
+        for args in ([], ["--all", "--client", "192.0.2.1"], ["--client", "not an address"],
+                     ["--username", "x" * 200], ["--username", ""]):
+            with self.subTest(args=args):
+                self.assertOk(self.box.run("unlock", *args), 2)
+        self.assertFalse((self.box.data / "login_limits.json").exists())
 
 
 if __name__ == "__main__":

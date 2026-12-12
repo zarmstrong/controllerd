@@ -214,6 +214,85 @@
     });
   }
 
+  // Asks before a destructive action, in the page's own modal (as on the
+  // dashboard, app.js): browsers let a user turn off native dialogs, which
+  // then return false and the button silently does nothing. Resolves true
+  // only for the confirm button.
+  let asking = false;
+  function ask(opts) {
+    const dlg = document.getElementById("confirm-dialog");
+    if (!dlg || typeof dlg.showModal !== "function") return Promise.resolve(window.confirm(opts.message));
+    if (asking || dlg.open) return Promise.resolve(false);
+    asking = true;
+    const yes = document.getElementById("confirm-yes");
+    const no = document.getElementById("confirm-no");
+    const label = (text) => { const s = document.createElement("span"); s.textContent = text; return s; };
+    document.getElementById("confirm-title").textContent = opts.title || "Are you sure?";
+    document.getElementById("confirm-message").textContent = opts.message || "";
+    const yesIcon = opts.icon || yes.querySelector("svg");
+    yes.replaceChildren(...[yesIcon && yesIcon.cloneNode(true), label(opts.yes || "Continue")].filter(Boolean));
+    yes.className = "btn btn-danger";
+    const noIcon = no.querySelector("svg");
+    no.replaceChildren(...[noIcon, label(no.dataset.default || "Cancel")].filter(Boolean));
+    const back = document.activeElement;
+    return new Promise((resolve) => {
+      let downOnBackdrop = false;
+      dlg.returnValue = "";
+      yes.onclick = () => dlg.close("yes");
+      no.onclick = () => dlg.close("no");
+      dlg.onpointerdown = (ev) => { downOnBackdrop = ev.target === dlg; };
+      dlg.onclick = (ev) => { if (ev.target === dlg && downOnBackdrop) dlg.close("no"); };
+      dlg.onclose = () => {
+        asking = false;
+        yes.onclick = no.onclick = dlg.onpointerdown = dlg.onclick = dlg.onclose = null;
+        if (back && back.isConnected && typeof back.focus === "function") back.focus();
+        resolve(dlg.returnValue === "yes");
+      };
+      dlg.showModal();
+      no.focus();  // signing sessions out is the risky side: start on "Cancel"
+    });
+  }
+
+  // Sessions: sign out one other session, or every one (this one included,
+  // which then goes to the sign-in page).
+  const sessionsBox = document.getElementById("sessions");
+  const sessionsError = document.getElementById("sessions-error");
+  async function endSessions(btn, url, body) {
+    const text = (btn.querySelector(":scope > span") || btn).textContent.trim();
+    if (!(await ask({ title: text + "?", message: btn.dataset.confirm, yes: text, icon: btn.querySelector("svg") }))) return;
+    btn.disabled = true;
+    sessionsError.hidden = true;
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+        body: JSON.stringify(body || {}),
+      });
+      if (res.status === 401) { location.href = "/login"; return; }
+      let data = {};
+      try { data = await res.json(); } catch (_) { /* empty body */ }
+      if (!res.ok) throw new Error(data.error || res.statusText);
+      if (data.redirect === "/login") { location.href = "/login"; return; }
+      const row = btn.closest("tr");
+      if (row) row.remove();
+      toast("Signed out that session.");
+    } catch (err) {
+      sessionsError.textContent = err.message;
+      sessionsError.hidden = false;
+      btn.disabled = false;
+    }
+  }
+  if (sessionsBox && sessionsError) {
+    sessionsBox.querySelectorAll(".session-revoke").forEach((btn) => {
+      btn.addEventListener("click", () => endSessions(btn, "/api/sessions/revoke", { key: btn.dataset.key }));
+    });
+    const revokeAll = document.getElementById("revoke-all");
+    if (revokeAll) {
+      revokeAll.addEventListener("click", () => endSessions(revokeAll, "/api/sessions/revoke-all"));
+    }
+  }
+
   let flash = null;
   try {
     flash = sessionStorage.getItem(FLASH);
