@@ -150,10 +150,13 @@ def _changelog_text(cl: dict, settings: Optional[Settings] = None) -> str:
     name, release notes and commit messages. Nothing else of the row."""
     if not cl or not (cl.get("releases") or cl.get("commits")):
         return ""
+    source = cl.get("source") or ""
+    repo = github_repo(source) if source else ""  # owner/name only
+    # Cleaned before anything is cut (stage 4a): a cut through a URL's user
+    # information would leave a part _request_for's own clean can't tell.
+    cl = redact.clean_tree(cl)
     max_input, max_release = _limits(settings)
     head = []
-    source = cl.get("source") or ""
-    repo = github_repo(source) if source else ""
     if repo:
         head.append(f"Project: {repo}")
     head.append(f"Update: {cl.get('from') or '?'} -> {cl.get('to') or '?'}")
@@ -315,10 +318,16 @@ def anthropic_tokens(max_items: int) -> int:
 
 def _request_for(settings: Settings, text: str, reasoning: bool = False) -> Tuple[str, dict, bytes]:
     """reasoning: the OpenAI-style request for reasoning models, which take
-    max_completion_tokens (counting their reasoning too) and no temperature."""
+    max_completion_tokens (counting their reasoning too) and no temperature.
+
+    Stage 4a: the one place a model request is put together, so every text
+    it carries goes through redact.clean here, whatever built it (image
+    changelogs, commits, a snapshot an older version saved): no URL
+    credentials or secret values reach the model. (The sources clean
+    before they cut too: see _changelog_text and _incoming_text.)"""
     base = base_url(settings)
-    user = "Summarize this changelog.\n\n<changelog>\n" + text + "\n</changelog>"
-    system = system_prompt(settings.ai_max_items)
+    user = redact.clean("Summarize this changelog.\n\n<changelog>\n" + text + "\n</changelog>")
+    system = redact.clean(system_prompt(settings.ai_max_items))
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if settings.ai_provider == "anthropic":
         if settings.ai_api_key:

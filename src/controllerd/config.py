@@ -833,8 +833,13 @@ class Settings:
         # old values or the new ones (summary.py copies them per request).
         self.__dict__.update(values)
         # Stage 4a: these values are redacted from everything shown or
-        # stored (git output, errors, job logs, notices: redact.clean).
-        redact.remember(self.discord_webhook_url, self.github_token, self.ai_api_key, env.get("ai_api_key"))
+        # stored (git output, errors, job logs, notices: redact.clean), each
+        # under its setting's name: a new value replaces the old one there
+        # (which stays redacted as retired), so the current values always are.
+        redact.remember("CONTROLLERD_DISCORD_WEBHOOK_URL", self.discord_webhook_url)
+        redact.remember("CONTROLLERD_GITHUB_TOKEN", self.github_token)
+        # The key in use (the Settings page's or the .env's) and the .env's own.
+        redact.remember("CONTROLLERD_AI_API_KEY", self.ai_api_key, env.get("ai_api_key"))
 
     # Host headers the console answers (host[:port] entries, normalized).
     # None: derived from public_url; () (explicitly empty): serve refuses.

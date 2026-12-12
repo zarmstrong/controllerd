@@ -39,9 +39,11 @@ controllerd's entries, all in GIT_CONFIG_COUNT form; GIT_CONFIG_PARAMETERS is
 removed (git applies it after GIT_CONFIG_COUNT, so it would win). Later
 entries win for single-valued keys, so an inherited entry can't override
 controllerd's. An inherited overlay that is malformed (a count that isn't a
-number, a missing key or value, a GIT_CONFIG_PARAMETERS git couldn't parse)
-is dropped as a whole, with a warning naming the variable (never a value):
-git would refuse to run at all with it.
+number, a missing key or value, a key git rejects: no section or variable
+name, a character git doesn't allow there (valid_key, git's own rules), a
+GIT_CONFIG_PARAMETERS git couldn't parse) is dropped as a whole, with a
+warning naming the variable (never a value): git would refuse to run at all
+with it.
 """
 
 from __future__ import annotations
@@ -193,10 +195,40 @@ def _warn(name: str) -> None:
         pass  # a closed stderr must not stop the git command
 
 
+def _keychar(c: str) -> bool:
+    # git's iskeychar(): an ASCII letter or digit (git's ctype is ASCII
+    # only), or '-'.
+    return c == "-" or (c.isascii() and c.isalnum())
+
+
+def valid_key(key: str) -> bool:
+    """Whether git accepts key as a config key, as git_config_parse_key()
+    (config.c) decides: a section of letters, digits and '-' up to the first
+    '.'; an optional subsection, anything but a newline (NUL can't be in an
+    environment), up to the last '.'; then a variable name, a letter, then
+    letters, digits and '-' (the section and name are matched without
+    regard to case). No '.', a '.' first or last: refused. git refuses to
+    run at all with a process config entry it rejects ("unable to parse
+    command-line config")."""
+    last = key.rfind(".")
+    if last <= 0 or last == len(key) - 1:
+        return False  # no section, or no variable name
+    dot = False
+    for i, c in enumerate(key):
+        if c == ".":
+            dot = True
+        if not dot or i > last:
+            if not _keychar(c) or (i == last + 1 and not c.isalpha()):
+                return False
+        elif c == "\n":
+            return False
+    return True
+
+
 def _count_entries(env: Dict[str, str]) -> Optional[List[Tuple[str, str]]]:
     """GIT_CONFIG_COUNT's entries as git reads them; None when git would
-    refuse them (a count that isn't a number, a missing or empty key, a
-    missing value)."""
+    refuse them (a count that isn't a number, a missing or empty key, a key
+    git rejects: valid_key, a missing value)."""
     raw = env.get(COUNT, "")
     if raw == "":
         return []  # git reads an empty count as 0
@@ -205,7 +237,7 @@ def _count_entries(env: Dict[str, str]) -> Optional[List[Tuple[str, str]]]:
     out = []
     for i in range(int(raw)):
         key, value = env.get(f"{_KEY}{i}"), env.get(f"{_VALUE}{i}")
-        if not key or value is None:
+        if not key or value is None or not valid_key(key):
             return None
         out.append((key, value))
     return out
@@ -249,7 +281,9 @@ def parse_parameters(text: str) -> Optional[List[Tuple[str, str]]]:
             return None
         if i >= len(text) or text[i].isspace():
             name, sep, value = key.partition("=")  # old style: 'key=value' (or 'key')
-            out.append((name, value if sep else "true"))
+            # git trims the key of this form (strbuf_trim: its isspace is
+            # space, tab, CR and LF), not of the 'key'='value' one.
+            out.append((name.strip(" \t\r\n"), value if sep else "true"))
         elif text[i] == "=":
             i += 1
             if i < len(text) and text[i] == "'":
@@ -265,8 +299,8 @@ def parse_parameters(text: str) -> Optional[List[Tuple[str, str]]]:
             return None
         while i < len(text) and text[i].isspace():
             i += 1
-    if any(not k for k, _ in out):
-        return None
+    if any(not k or not valid_key(k) for k, _ in out):
+        return None  # an empty key, or one git rejects (valid_key)
     return out
 
 

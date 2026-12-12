@@ -59,7 +59,12 @@ controllerd passes its own git settings to every git command it runs (the
 console, `docker exec controllerd controllerd ...`, the host CLI and the
 self-update helper alike), as process config added after any the
 environment already carries, so an inherited `GIT_CONFIG_PARAMETERS` or
-`git -c` can't undo them. The image's git config trusts and rewrites nothing.
+`git -c` can't undo them. An inherited `GIT_CONFIG_COUNT` or
+`GIT_CONFIG_PARAMETERS` that git couldn't use (malformed, or a key git
+refuses: no section, no variable name, a character git doesn't allow there)
+would stop every git command, so it is dropped as a whole with a warning
+naming the variable, never its values. The image's git config trusts and
+rewrites nothing.
 
 | Variable | Default | |
 |---|---|---|
@@ -72,8 +77,12 @@ credential helper instead ([Troubleshooting](troubleshooting.md#a-remote-url-has
 Whatever git prints, controllerd strips the user information of every URL
 (`https://***@host/...`) and the values of its own secrets (the Discord
 webhook URL, the GitHub token, the AI API key) before anything is saved,
-logged, shown or sent; text an older version saved is cleaned when it is
-shown. A checkout another user owns is reported as such
+logged, shown or sent (an AI summary request included, whatever it
+summarizes); text an older version saved is cleaned when it is shown. A
+secret's current value is always removed, however often it changed; its
+recent earlier values are too. The repository link on the dashboard comes
+from the remote itself, so a masked user name doesn't hide it, and it never
+carries user information. A checkout another user owns is reported as such
 ([Troubleshooting](troubleshooting.md#git-refuses-a-checkout-owned-by-another-user)).
 
 ## Strict values

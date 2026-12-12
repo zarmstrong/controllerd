@@ -99,7 +99,8 @@ settings are documented in `docs/` (see "Documentation" below).
 - `src/controllerd/gitpolicy.py`: the git config every git process gets
   (stage 4a; stdlib only): `git_env()` is procs.base_env() plus a protected
   `GIT_CONFIG_COUNT` overlay (inherited process config kept in front,
-  `GIT_CONFIG_PARAMETERS` folded in; a malformed one dropped with a
+  `GIT_CONFIG_PARAMETERS` folded in; a malformed one, or one with a key git
+  rejects (`valid_key`: git_config_parse_key's rules), dropped with a
   warning naming the variable): `transfer.credentialsInUrl=die` always, the
   `url.git@github.com:.insteadOf` rewrite only with
   `CONTROLLERD_GITHUB_SSH_REWRITE` in os.environ (never the .env file), an
@@ -112,11 +113,17 @@ settings are documented in `docs/` (see "Documentation" below).
 - `src/controllerd/redact.py`: `clean()`, the one sanitizer for git output
   and errors (stage 4a; stdlib only): URL user information (any scheme,
   percent-encoded too, conservatively) and controllerd's own secret values
-  (`remember()`, from config.Settings). Every sink uses it: GitError text,
+  (`remember(name, ...)` per setting, from config.Settings: a name's new
+  values replace its old ones, which stay redacted as retired, bounded; a
+  current value is never dropped). Every sink uses it: GitError text,
   shown git output (subjects, bodies, remote URLs), snapshot rows
   (`RepoStatus.to_dict`), job logs and summaries, the console's templates
-  (jinja `finalize`) and job APIs, notices, AI requests, the CLI; stored
-  legacy text is cleaned when shown, never rewritten
+  (jinja `finalize`) and job APIs (a resumed log stream starts at a line's
+  start: clean sees whole lines), notices, AI requests (`summary._request_for`
+  cleans every text it sends), the CLI; stored legacy text is cleaned when
+  shown, never rewritten. Links derive from the raw remote URL in memory
+  (`Git.remote_url(raw=True)` → `engine.web_url`, which skips user
+  information), never from the shown form
 - `src/controllerd/helperenv.py`: the variables the self-update helper
   doesn't take from the console, its `sh -c` script (and the names it
   assigns), the environment probe that reads the helper's real environment

@@ -18,7 +18,12 @@ It removes:
   one is removed, so a password with a raw `@` in it is gone too.
 - the values of controllerd's own secrets (the Discord webhook URL, the
   GitHub token, the AI API key) as written and percent-encoded, registered
-  through remember() when the settings are read (config.Settings).
+  through remember() when the settings are read (config.Settings), under
+  the name of their setting. Registering a name replaces its values: the
+  current ones are always redacted, however often a setting changed (no
+  limit drops or refuses them); the values a name had before stay redacted
+  too (an old key may still be in a log), the MAX_RETIRED most recently
+  replaced ones, the oldest forgotten first.
   Values shorter than MIN_SECRET aren't: they would mangle ordinary text.
 """
 
@@ -27,12 +32,14 @@ from __future__ import annotations
 import re
 import threading
 import urllib.parse
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 MASK = "***"  # what replaces a URL's user information
 SECRET_MASK = "<redacted>"  # what replaces a known secret value
 MIN_SECRET = 8
-MAX_SECRETS = 64
+# Forms (a value as written and percent-encoded) of replaced values kept
+# redacted; the current values of every name don't count against it.
+MAX_RETIRED = 64
 
 # A scheme and its separator, plain (`://`) or percent-encoded (`%3A%2F%2F`,
 # also with only the colon encoded).
@@ -47,35 +54,54 @@ _ENCODED_END = re.compile(r"[/?#\s\\]|%2[Ff]|%3[Ff]|%23")
 _AT = re.compile(r"@|%40")
 
 _lock = threading.Lock()
-_secrets: List[str] = []
+_current: Dict[str, Tuple[str, ...]] = {}  # name -> the forms of its current values
+_retired: List[str] = []  # forms of replaced values, oldest first (at most MAX_RETIRED)
 
 
-def remember(*values: Optional[str]) -> None:
-    """Values to redact from now on, in this process (the settings' secrets;
-    a value seen once stays redacted: an old key may still be in a log)."""
+def _forms(values: Sequence[Optional[str]]) -> Tuple[str, ...]:
+    out: List[str] = []
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        if len(value) < MIN_SECRET:
+            continue
+        for form in (value, urllib.parse.quote(value, safe=""), urllib.parse.quote(value)):
+            if form not in out:
+                out.append(form)
+    return tuple(out)
+
+
+def remember(name: str, *values: Optional[str]) -> None:
+    """name's values (a setting's: config.Settings) are redacted from now
+    on, in this process, in place of the ones it had: those are kept
+    redacted as retired (an old key may still be in a log), the newest
+    MAX_RETIRED forms of them. A current value is never dropped."""
+    forms = _forms(values)
     with _lock:
-        for value in values:
-            if not isinstance(value, str):
+        old = _current.get(name, ())
+        _current[name] = forms
+        for form in old:
+            if form in forms:
                 continue
-            value = value.strip()
-            if len(value) < MIN_SECRET:
-                continue
-            for form in (value, urllib.parse.quote(value, safe=""), urllib.parse.quote(value)):
-                if form not in _secrets and len(_secrets) < MAX_SECRETS:
-                    _secrets.append(form)
+            if form in _retired:
+                _retired.remove(form)  # moves to the newest end
+            _retired.append(form)
+        del _retired[:max(0, len(_retired) - MAX_RETIRED)]
 
 
 def forget_all() -> None:
     """Drop every remembered value (tests)."""
     with _lock:
-        _secrets.clear()
+        _current.clear()
+        _retired.clear()
 
 
 def _secret_spans(text: str) -> List[Tuple[int, int]]:
     """Every occurrence of every known value, found in the original text,
     merged: values that overlap or share a part can't shield each other."""
     with _lock:
-        known = list(_secrets)
+        known = set(_retired).union(*_current.values())
     spans = []
     for value in known:
         at = text.find(value)

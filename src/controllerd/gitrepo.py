@@ -861,7 +861,20 @@ class Git:
         out = self.out("log", "-1", "--format=%ct", ref, "--", *paths)
         return int(out) if out else None
 
-    def remote_url(self, remote: str) -> str:
-        """The remote's URL, its user information (credentials) removed."""
+    def remote_url(self, remote: str, raw: bool = False) -> str:
+        """The remote's URL, its user information (credentials) removed
+        (redact.clean): what may be shown or stored. raw: as git has it,
+        credentials included, for parsing in memory only (engine.web_url,
+        whose link never carries user information); never shown or stored.
+
+        `git remote get-url` (insteadOf rewrites applied); when git refuses
+        that (a URL with a password: transfer.credentialsInUrl=die refuses
+        even to show it), the first configured remote.<remote>.url."""
         res = self._run(["remote", "get-url", remote])
-        return redact.clean(res.stdout.strip()) if res.returncode == 0 else ""
+        if res.returncode != 0:
+            res = self._run(["config", "--get-all", f"remote.{remote}.url"])
+            if res.returncode != 0:
+                return ""
+        lines = res.stdout.strip().splitlines()
+        url = lines[0].strip() if lines else ""
+        return url if raw else redact.clean(url)

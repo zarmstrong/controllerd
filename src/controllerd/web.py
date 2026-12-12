@@ -2265,6 +2265,13 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
 
         async def events():
             offset = start_offset
+            if offset:
+                # Stage 4a: a resumed stream starts at a line's start (the id
+                # it was given may point inside a line: one it never sent, a
+                # forged one). The client may get that line again; a line's
+                # tail alone, cleaned, could still show part of a credential
+                # whose scheme came before the offset.
+                offset = await asyncio.to_thread(console.jobs.line_start, job_id, offset)
             beat = time.monotonic()
             vetted = time.monotonic()
             yield "retry: 3000\n\n"
@@ -2300,7 +2307,8 @@ def create_app(settings: Optional[Settings] = None, ops_factory=None, start_sche
                             return
                     offset += len(line.encode("utf-8"))
                     # The offset counts the line as stored; what is sent is
-                    # cleaned (stage 4a: a log an older version wrote verbatim).
+                    # cleaned (stage 4a: a log an older version wrote verbatim),
+                    # always a whole line (read_log starts at a line's start).
                     yield f"id: {offset}\ndata: {json.dumps(redact.clean(line.rstrip(chr(10))))}\n\n"
                 if finished:
                     # Sending the last lines may have been slow: the closing

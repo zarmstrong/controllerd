@@ -27,6 +27,23 @@ QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED, INTERRUPTED = (
 )
 FINISHED = {SUCCEEDED, FAILED, CANCELLED, INTERRUPTED}
 MAX_HISTORY = 200
+LINE_SCAN = 64 * 1024  # bytes read per step looking back for a line's start
+
+
+def _line_start(fh, offset: int) -> int:
+    """The start of the line of fh (binary, seekable) that byte offset is
+    in: offset when the byte before it is a newline (or it is 0). An offset
+    past the end counts from the end."""
+    pos = max(0, min(offset, os.fstat(fh.fileno()).st_size))
+    while pos > 0:
+        step = min(LINE_SCAN, pos)
+        fh.seek(pos - step)
+        chunk = fh.read(step)
+        nl = chunk.rfind(b"\n")
+        if nl >= 0:
+            return pos - step + nl + 1
+        pos -= step
+    return 0
 # Long enough for a merge/switch that is never killed half-way, plus the
 # SIGTERM-to-SIGKILL grace of whatever runs after it. compose.yaml's
 # stop_grace_period must stay above this.
@@ -252,13 +269,30 @@ class JobManager:
             time.sleep(0.1)
 
     def read_log(self, job_id: str, offset: int = 0) -> tuple:
+        """(the complete lines from offset on, the offset after them). An
+        offset inside a line (a stream resumed at an id it didn't send, or
+        past the end) is moved back to that line's start first (line_start),
+        so that line comes whole: redact.clean works on whole lines, and a
+        line's tail alone can hide what makes it a credential (stage 4a)."""
         try:
             fd = self.store.open_log(self.log_path(job_id).name, os.O_RDONLY)
         except FileNotFoundError:
             return "", offset
         with os.fdopen(fd, "rb") as fh:
-            fh.seek(offset)
+            start = _line_start(fh, offset)
+            fh.seek(start)
             data = fh.read()
         # Only hand out complete lines, so a stream never splits one.
         cut = data.rfind(b"\n") + 1
-        return data[:cut].decode("utf-8", "replace"), offset + cut
+        return data[:cut].decode("utf-8", "replace"), start + cut
+
+    def line_start(self, job_id: str, offset: int) -> int:
+        """Where the line holding byte offset of the job's log starts (offset
+        itself when a line starts there; the end of the log's last complete
+        line for an offset past it): where a resumed stream reads from."""
+        try:
+            fd = self.store.open_log(self.log_path(job_id).name, os.O_RDONLY)
+        except FileNotFoundError:
+            return 0
+        with os.fdopen(fd, "rb") as fh:
+            return _line_start(fh, offset)

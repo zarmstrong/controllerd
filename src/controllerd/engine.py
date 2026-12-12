@@ -372,9 +372,21 @@ class RepoStatus:
         return data
 
 
+# A GitHub remote: https://, ssh:// or git+ssh:// with any user information
+# (skipped: everything up to the authority's last @) and an optional port,
+# or scp-like [user@]github.com:path.
+_GITHUB_REMOTE = re.compile(
+    r"^(?:(?:https|ssh|git\+ssh)://(?:[^/?#]*@)?github\.com(?::[0-9]*)?/|(?:[^@/:]+@)?github\.com:)"
+    r"(.+?)(?:\.git)?/?$")
+
+
 def web_url(remote_url: str) -> str:
-    m = re.match(r"^(?:git@github\.com:|https://github\.com/|ssh://git@github\.com/)(.+?)(?:\.git)?/?$", remote_url)
-    return f"https://github.com/{m.group(1)}" if m else ""
+    """The GitHub page of a remote, or "". Stage 4a: remote_url is the raw
+    URL (Git.remote_url(raw=True), in memory only): its user information,
+    whatever it is, is skipped here and never part of the link, so the link
+    doesn't depend on how the URL is shown (redact.clean)."""
+    m = _GITHUB_REMOTE.match(remote_url or "")
+    return redact.clean(f"https://github.com/{m.group(1)}") if m else ""
 
 
 def stale_services(git: Git, repo: RepoInfo, head: str, built: dict) -> Tuple[List[str], Dict[str, dict]]:
@@ -466,7 +478,7 @@ def inspect_repo(
     if not fetch and fetch_error:
         st.error = fetch_error  # still unresolved: upstream's state is unknown
     try:
-        st.web_url = web_url(git.remote_url(settings.remote))
+        st.web_url = web_url(git.remote_url(settings.remote, raw=True))  # the link only, never the URL
         if fetch:
             try:
                 with repo.fetch_lock or contextlib.nullcontext():

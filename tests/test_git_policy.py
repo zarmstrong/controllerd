@@ -620,10 +620,10 @@ def test_redact_strips_url_user_information(text, want):
 
 
 def test_redact_known_secrets_one_pass():
-    redact.remember("abcdefgh-secret", "abcdefgh-secret-longer", "short", None)
+    redact.remember("A", "abcdefgh-secret", "abcdefgh-secret-longer", "short", None)
     assert redact.clean("x abcdefgh-secret-longer y abcdefgh-secret z") == "x <redacted> y <redacted> z"
     assert redact.clean("short stays") == "short stays"
-    redact.remember("p@ss/w rd:1234")
+    redact.remember("B", "p@ss/w rd:1234")
     assert redact.clean("v=p%40ss%2Fw%20rd%3A1234") == "v=<redacted>"
 
 
