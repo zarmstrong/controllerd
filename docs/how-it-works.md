@@ -102,7 +102,14 @@ is still short. Which services those are comes from the compose config
 the last check read. A failed read counts everything short. What that read
 counted is then checked by container ID, never by name (a pull's image
 check, a build's records): a container removed or replaced since can't be
-checked, and the build or pull fails. So a changed `deploy.replicas`
+checked, and the build or pull fails. Each container counted is kept with
+the service it was counted for, as the read that counted it gave it; when
+two services' counted containers share a name or an ID (the one-shot
+recount saw another container under a name already counted), controllerd
+can't verify what runs and the build or pull fails. A build checks every
+counted container of each service it records, and records a service
+only when they all run the same image ("the containers of \<service> run
+different images" otherwise; not recorded, the build fails). So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
 scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
 
@@ -268,7 +275,12 @@ one waited, say a switch that brings a submodule back): when more are
 needed now, all are released and taken again, in the same order and
 within the same wait. After 5 tries the action refuses: "its submodules
 (or the repos inside it) kept changing while controllerd took the checkout
-locks". Checks (they only fetch) and image pulls (no
+locks". Within one action a lock is taken once: one it holds already is
+recognized by the file (its device and inode), not only by its path, so a
+git directory that moved while its lock was held (git absorbing an
+old-form submodule's `.git` into the superproject's `.git/modules/`
+during a recursive checkout) is still held, never locked a second time.
+Checks (they only fetch) and image pulls (no
 checkout) don't take it. It is taken without waiting: if another process
 holds it, the action refuses as **Busy** (the CLI exits 75, "the checkout
 \<path> is busy: another controllerd instance (one with a different data

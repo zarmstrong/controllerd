@@ -65,7 +65,9 @@ settings are documented in `docs/` (see "Documentation" below).
   (worktrees share it), taken without waiting (or within the CLI's
   `--wait-lock`) on top of the run lock by update, switch, build, the
   self-update hand-off and its helper's build (`Ops.checkout_lock`,
-  re-entrant per Ops; with the locks of the repo's initialized submodules,
+  re-entrant per Ops: a lock path is held when the file there has the
+  (st_dev, st_ino) of one held, `checkoutlock.Held`, so a git directory
+  moved while held stays held; with the locks of the repo's initialized submodules,
   recursively, and of managed repos inside its tree, sorted by lock path:
   `Ops.checkout_lock_set`, read again once all are held: more needed,
   all released and taken again in order, `CHECKOUT_LOCK_TRIES`); created O_NOFOLLOW, 0600 whatever the umask, never

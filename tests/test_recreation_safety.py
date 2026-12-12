@@ -3059,8 +3059,9 @@ def test_round11_the_build_never_passes_a_service_the_read_found_nothing_of(sett
 
     docker = FakeDocker(services_of(checkout), running={"app": "app_c", "web": "web_c"})
     ops, lines = _ops(settings, docker)
+    # (Round 12: the counted containers' identities per service, AfterUp.entries.)
     monkeypatch.setattr(ops, "after_up", lambda must_run=(): AfterUp([], {"web": ["web_c"]}, {}, "",
-                                                                     {"web_c": _app_id(docker, "web_c")}))
+                                                                     {"web": [("web_c", _app_id(docker, "web_c"), "")]}))
     assert ops.build(ops.find("checkout"), ["app", "web"]) is False
     assert "Not running after the restart: app; check `docker compose logs app`" in lines, lines
     assert "Built and restarted: web" in lines, lines
@@ -3215,3 +3216,205 @@ def test_round11_the_docs_say_restarted_services_must_run_and_the_lock_set_is_re
     assert "Which locks those are is read again once they are all held" in how
     assert ("its submodules (or the repos inside it) kept changing while controllerd took the checkout locks"
             in how)
+
+
+# -- review round 12 ---------------------------------------------------------------------------------
+# 1. A build verifies every counted container of each service it records
+#    (not only the first), by ID; they must all run one image.
+# 2. AfterUp keeps each counted container's identity per service: a recount
+#    replaces only that service's entries; two services counting the same
+#    name or ID: can't verify.
+# 3. Ops.checkout_lock recognizes a held lock by its file (st_dev, st_ino),
+#    so a git directory moved while held isn't flocked a second time.
+
+class _ReplicaGone(_SwapAfterRead, FakeDocker):
+    """app runs two replicas; right after the read that counted them, the
+    second is replaced under its name (another container: another ID)."""
+
+    def up_build(self, services, log, cancel=None):
+        code = super().up_build(services, log, cancel)
+        self._armed = True
+        return code
+
+    def swap(self):
+        self.image_ids["app_c2"] = "sha256:replacement"
+
+
+def test_round12_a_second_replica_gone_before_verification_fails_the_build(settings, checkout):
+    """Finding 1: the old path verified app_c only, recorded app and passed
+    with app_c2 gone. Now every counted container is read by its ID."""
+    docker = _ReplicaGone(services_of(checkout), running={"app": ["app_c", "app_c2"], "web": "web_c"})
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert ("After the restart, can't check which image app ran: the container counted is gone (removed or "
+            "replaced since); not verified, left marked incomplete") in lines, lines
+    assert _built(settings)["app"]["tree"] == engine.INCOMPLETE  # unrecorded: the marker stands
+    assert not any("Built and restarted: app" in line for line in lines), lines
+    # Both counted containers were read by the IDs the read gave.
+    (ids,) = docker.by_id_reads
+    assert len(ids) == 2
+
+
+def test_round12_replicas_on_different_images_fail_the_build(settings, checkout, docker_for):
+    """Finding 1: the record holds one image per service; replicas on
+    different images can't say which one the build made."""
+    docker = docker_for(running={"app": ["app_c", "app_c2"], "web": "web_c"},
+                        image_ids={"app_c": "sha256:new", "app_c2": "sha256:other"})
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert ("After the restart, the containers of app run different images; can't tell which one the build "
+            "made: not recorded, left marked incomplete") in lines, lines
+    assert _built(settings)["app"]["tree"] == engine.INCOMPLETE
+    assert not any("Built and restarted: app" in line for line in lines), lines
+
+
+def test_round12_a_normal_two_replica_build_records(settings, checkout, docker_for):
+    docker = docker_for(running={"app": ["app_c", "app_c2"], "web": "web_c"})
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is True, lines
+    assert "Built and restarted: app" in lines, lines
+    assert _built(settings)["app"]["image"] == "sha256:app_c"  # (the fake: one image per service)
+    assert docker.by_id_reads == [sorted(_app_id(docker, c) for c in ["app_c", "app_c2"])]
+
+
+class _NameTakenBeforeRecount(_SwapAfterRead, _PullOneShot):
+    """The reviewer's sequence: the read after the pull's `up` counts app's
+    container A, "app_c" (on the pulled image); then A is removed, and
+    migrate's container that completed during the `up` (exit 0, on the
+    pulled image) has the name "app_c" when the one-shot recount reads it.
+    generation: container -> how many times it was replaced (its ID changes)."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.generation = {}
+
+    def container_info(self, containers):
+        out = super().container_info(containers)
+        for c, info in out.items():
+            info["id"] = f"{info['id']}-{self.generation.get(c, 0)}"
+        return out
+
+    def up_no_deps(self, services, log, cancel=None, scales=None):
+        code = super().up_no_deps(services, log, cancel, scales)
+        self._armed = True
+        return code
+
+    def swap(self):
+        self.running_map.pop("app", None)  # A is removed ...
+        self.generation["app_c"] = 1  # ... and another container has its name:
+        self.finished = {"migrate": [("app_c", 0)]}  # migrate's, completed on the pulled image
+
+
+def test_round12_a_counted_name_taken_by_another_service_before_the_recount_fails_the_pull(settings):
+    """Finding 2: the old path merged the recount's identities into the
+    first read's by name, so app's counted "app_c" took migrate's container
+    ID and image (the pulled one) and the pull passed with app not
+    running. Now each service's entries are its own, and two services
+    counting one name can't be verified: the pull fails."""
+    run = {"app_c": details("sha256:m", "me/app", OLD), "migrate_c": details("sha256:m", "me/app", OLD)}
+    docker = _NameTakenBeforeRecount({"app": "me/app:1", "migrate": "me/app:1"}, run)
+    docker.pulled = details("sha256:n", "me/app", NEW7)
+    docker.conditions = {"app": {"migrate": "service_completed_successfully"}}
+    ops, lines = _ops(settings, docker)
+    assert ops.pull_images("me/app:1") is False
+    assert docker.one_shot_reads == [["migrate"]]  # the recount ran
+    assert any(line.startswith("Can't verify what runs after the restart (container name app_c was counted for "
+                               "both app and migrate)") for line in lines), lines
+    assert not any(line.startswith("Pulled and restarted") or "ran to completion" in line for line in lines), lines
+
+
+def test_round12_a_recount_replaces_only_its_own_services_entries(settings):
+    """Finding 2, the entries themselves: after a recount of migrate, app's
+    entry is the first read's (its ID), migrate's the recount's (ID and
+    image); counted_images reads app's image by app's own ID."""
+    ops, lines, docker = _pull_one_shot(settings)
+    assert ops.pull_images("me/app:1") is True, lines
+    docker.running_map["app"] = ["app_c"]
+    ops.kept_replicas = {"app": 1, "migrate": 1}
+    docker.last_one_shots = frozenset({"migrate"})
+    docker.finished = {"migrate": [("migrate_c", 0)]}
+    after = ops.after_up(must_run=["app", "migrate"])
+    assert after.short == [] and after.running == {"app": ["app_c"], "migrate": []}
+    assert after.entries["app"] == [("app_c", _app_id(docker, "app_c"), "")]
+    assert after.entries["migrate"] == [("migrate_c", _app_id(docker, "migrate_c"), docker.run_map["migrate_c"]["id"])]
+    docker.by_id_reads = []
+    on, lost = ops.counted_images(after, ["app", "migrate"])
+    assert lost == [] and on == {"app": {"app_c": docker.pulled["id"]}, "migrate": {"migrate_c": docker.pulled["id"]}}
+    assert docker.by_id_reads == [[_app_id(docker, "app_c")]]
+
+
+def _moving_lock_set(ops, monkeypatch, where):
+    """ops.checkout_lock_set: the one lock in where["dir"] (a git directory
+    that moves while held)."""
+    monkeypatch.setattr(ops, "checkout_lock_set", lambda repo: {
+        checkoutlock.lock_path(str(where["dir"])): (str(where["dir"]), f"{where['dir']} (a submodule)")})
+
+
+def test_round12_a_lock_whose_git_directory_moved_while_held_is_still_held(settings, tmp_path, docker_for,
+                                                                         monkeypatch):
+    """Finding 3: git absorbs an old-form submodule's .git into the
+    superproject's .git/modules/ during a recursive checkout: the held
+    lock file is the same inode under a new path. Old: the nested take
+    flocked it again through a new descriptor and conflicted with itself
+    (Busy at once, or after the whole wait). Now it is recognized as held."""
+    old = tmp_path / "work" / "sub" / ".git"
+    new = tmp_path / "work" / ".git" / "modules" / "sub"
+    old.mkdir(parents=True)
+    new.parent.mkdir(parents=True)
+    ops, _lines = _ops(settings, docker_for())
+    where = {"dir": old}
+    _moving_lock_set(ops, monkeypatch, where)
+    repo = types.SimpleNamespace(name="sub", path=str(tmp_path / "work" / "sub"))
+    moved_lock = checkoutlock.lock_path(str(new))
+    with ops.checkout_lock(repo):
+        os.rename(old, new)  # (the git directory moves while its lock is held)
+        where["dir"] = new
+        assert not _free_at(moved_lock)
+        ops.checkout_wait_until = time.monotonic() + 5  # (the old path waited all of it, then Busy)
+        began = time.monotonic()
+        with ops.checkout_lock(repo):  # nested: neither raises nor blocks
+            assert not _free_at(moved_lock)
+        assert time.monotonic() - began < 2
+        assert not _free_at(moved_lock)  # (still the outer one's)
+    assert _free_at(moved_lock) and not ops._checkout_locks
+
+
+def test_round12_another_file_at_a_held_lock_path_is_taken(settings, tmp_path, docker_for, monkeypatch):
+    """The held lock's directory moved away and a new git directory (a new
+    lock file: another inode) is at the old path: it isn't held, so it is
+    taken (the old path skipped it by its path), and released with the
+    nested take; the moved one stays the outer take's."""
+    old = tmp_path / "work" / "sub" / ".git"
+    away = tmp_path / "work" / "away"
+    old.mkdir(parents=True)
+    ops, _lines = _ops(settings, docker_for())
+    where = {"dir": old}
+    _moving_lock_set(ops, monkeypatch, where)
+    repo = types.SimpleNamespace(name="sub", path=str(tmp_path / "work" / "sub"))
+    lock = checkoutlock.lock_path(str(old))
+    with ops.checkout_lock(repo):
+        os.rename(old, away)
+        old.mkdir()  # a new git directory at the held path: its lock file is another inode
+        with ops.checkout_lock(repo):
+            assert not _free_at(lock)  # taken
+            assert os.stat(lock).st_ino != os.stat(checkoutlock.lock_path(str(away))).st_ino
+        assert _free_at(lock)  # released with the nested take
+        assert not _free_at(checkoutlock.lock_path(str(away)))
+    assert _free_at(checkoutlock.lock_path(str(away))) and not ops._checkout_locks
+
+
+def test_round12_hold_yields_the_held_files_identity(tmp_path):
+    with checkoutlock.hold(str(tmp_path), "x") as held:
+        st = os.stat(held)
+        assert held == checkoutlock.lock_path(str(tmp_path)) and held.identity == (st.st_dev, st.st_ino)
+        assert checkoutlock.identity_at(held) == held.identity
+
+
+def test_round12_the_docs_say_replicas_share_an_image_and_locks_are_known_by_file():
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    how = " ".join((docs / "how-it-works.md").read_text().split())
+    images = " ".join((docs / "registry-images.md").read_text().split())
+    assert "A build checks every counted container of each service it records" in how
+    assert "controllerd can't verify what runs and the build or pull fails" in how
+    assert "one it holds already is recognized by the file (its device and inode), not only by its path" in how
+    assert "as does a container counted for two services at once (can't verify)" in images

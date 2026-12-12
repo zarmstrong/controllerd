@@ -76,11 +76,13 @@ class AfterUp(NamedTuple):
     running: Optional[Dict[str, List[str]]]  # service -> its running containers (None: the read failed)
     completed: Dict[str, List[str]]  # one-shot service -> its containers that exited 0 during the `up`
     note: str  # what to log ("" when nothing is short)
-    # (Review round 10 of 3d.) From the same read: container name -> its ID,
-    # and -> the image ID, where that read gave one (the one-shot read's
-    # `docker inspect`). Never mutated: the defaults are shared.
-    ids: Dict[str, str] = {}
-    images: Dict[str, str] = {}
+    # (Review rounds 10 and 12 of 3d.) Each service's counted containers
+    # (running and completed) as the read that counted them gave them:
+    # service -> [(name, ID, image ID or "" where that read gave none (the
+    # one-shot read's `docker inspect` does))]. Per service, so a recount
+    # replaces only that service's entries; what is checked afterwards is
+    # checked by these IDs. Never mutated: the default is shared.
+    entries: Dict[str, List[Tuple[str, str, str]]] = {}
 
 
 # _CONTAINER_ENV (the console container's own variables, not the environment
@@ -389,10 +391,11 @@ class Ops:
         # Set when update_all stopped on a recheck refusal: what it says
         # (which repo, what was rebuilt before it, what wasn't attempted).
         self.stopped: str = ""
-        # Stage 3d: the checkout locks this Ops holds (their paths), and until
-        # when (time.monotonic()) taking one may wait (0: one try; the CLI
-        # sets it from --wait-lock, the self-update helper's included).
-        self._checkout_locks: set = set()
+        # Stage 3d: the checkout locks this Ops holds (the held file's
+        # (st_dev, st_ino) -> the path it was taken at; review round 12),
+        # and until when (time.monotonic()) taking one may wait (0: one try;
+        # the CLI sets it from --wait-lock, the self-update helper's included).
+        self._checkout_locks: Dict[Tuple[int, int], str] = {}
         self.checkout_wait_until: float = 0.0
         # What the last `up` was told to keep (_up_kept): service -> replicas.
         self.kept_replicas: Dict[str, int] = {}
@@ -790,11 +793,12 @@ class Ops:
         exited meanwhile: AfterUp.running (service -> its running
         containers; None when the read failed) and AfterUp.completed
         (service -> its one-shot containers counted because they exited 0
-        during the `up`). Each counted container's ID from that read
-        (AfterUp.ids), and its image where the read gave one
-        (AfterUp.images): what is checked afterwards is checked by those,
-        never by name, which another container may have taken since
-        (review round 10 of 3d; counted_images).
+        during the `up`). Each counted container's name, ID and image
+        (where the read gave one), per service, from the read that counted
+        it (AfterUp.entries): what is checked afterwards is checked by
+        those IDs, never by name, which another container may have taken
+        since (review round 10 of 3d; counted_images), and never by an
+        identity another service's read gave under that name (round 12).
 
         A one-shot (Docker.last_scales' companion last_one_shots: a
         service an acted one waits on with `condition:
@@ -807,14 +811,20 @@ class Ops:
         them, by the daemon's own times (round 4: never controllerd's
         clock). One that exited non-zero, had already exited before, or
         is missing, is still short. For such a service, what it counted
-        (running and completed) replaces the first read's entry."""
+        (running and completed) replaces the first read's entry, its
+        entries included, and only that service's (review round 12: a
+        container of another service that took a counted name in between
+        never changes that one's identity). Two services whose counted
+        entries share a name or an ID (the reads disagree): can't verify,
+        every service wanted short, as when the read fails; never one of
+        them picked."""
         kept = dict(self.kept_replicas)
         wanted = {s: max(kept.get(s) or 0, 1 if s in must_run else 0) for s in set(kept) | set(must_run)}
         wanted = {s: n for s, n in wanted.items() if n}
         self.cancel.check()
 
-        def unreadable(exc) -> AfterUp:
-            note = (f"Couldn't read what runs after the restart ({exc}); can't tell whether "
+        def unreadable(exc, lead: str = "Couldn't read what runs after the restart") -> AfterUp:
+            note = (f"{lead} ({exc}); can't tell whether "
                     f"{', '.join(sorted(wanted))} run as before") if wanted else ""
             return AfterUp(sorted(wanted), None, {}, note)
 
@@ -823,8 +833,7 @@ class Ops:
             running = {s: _replicas(found) for s, found in found_running.items()}
         except DockerError as exc:
             return unreadable(exc)
-        ids = dict(read_ids)
-        images: Dict[str, str] = {}
+        entries = {s: [(c, read_ids.get(c) or "", "") for c in cs] for s, cs in running.items()}
         completed: Dict[str, List[str]] = {}
         counts = {s: len(running.get(s) or []) for s in wanted}
         one_shots = getattr(self.docker, "last_one_shots", None) or frozenset()
@@ -841,32 +850,51 @@ class Ops:
                 if got.get("completed"):
                     completed[s] = list(got["completed"])
                 counts[s] = len(running[s]) + len(completed.get(s) or [])
-                ids.update(got.get("ids") or {})
-                images.update(got.get("images") or {})
+                ids, images = got.get("ids") or {}, got.get("images") or {}
+                entries[s] = [(c, ids.get(c) or "", images.get(c) or "")
+                              for c in [*running[s], *(completed.get(s) or [])]]
+        # Each name and ID counted under one service only (round 12).
+        owner: Dict[Tuple[str, str], str] = {}
+        for s in sorted(entries):
+            for name, cid, _image in entries[s]:
+                for key in [("name", name), *([("ID", cid)] if cid else [])]:
+                    if owner.setdefault(key, s) != s:
+                        shown = key[1] if key[0] == "name" else key[1][:12]
+                        return unreadable(f"container {key[0]} {shown} was counted for both {owner[key]} and {s}",
+                                          lead="Can't verify what runs after the restart")
         down = sorted(s for s, n in wanted.items() if counts[s] < n)
         note = ""
         if down:
             what = ", ".join(f"{s} ({counts[s]} of {wanted[s]})" for s in down)
             note = f"Not (fully) running after the restart: {what}; check `docker compose logs {' '.join(down)}`"
-        return AfterUp(down, running, completed, note, ids, images)
+        return AfterUp(down, running, completed, note, entries)
 
-    def counted_images(self, after: AfterUp, containers: Sequence[str]) -> Tuple[Dict[str, str], List[str]]:
-        """The image ID each of containers (counted by after, the `up`'s one
-        read) runs: the one that read gave, else read by the ID it gave
-        (Docker.container_images_by_id), never by name (review round 10
-        of 3d: the name may be another container's by now, its exit and
-        image not the counted one's). Returns (container -> image ID,
-        the containers it couldn't verify: the read gave no ID, or no
-        container has it any more). DockerError when the read fails."""
-        got = {c: after.images[c] for c in containers if after.images.get(c)}
-        by_id = {c: after.ids.get(c) or "" for c in containers if c not in got}
-        found = self.docker.container_images_by_id(sorted({i for i in by_id.values() if i})) if by_id else {}
+    def counted_images(self, after: AfterUp, services: Sequence[str]
+                       ) -> Tuple[Dict[str, Dict[str, str]], List[str]]:
+        """The image ID each counted container of services (after.entries:
+        the read that counted it) runs: the one that read gave, else read
+        by the ID it gave (Docker.container_images_by_id), never by name
+        (review round 10 of 3d: the name may be another container's by
+        now, its exit and image not the counted one's). Returns (service
+        -> {container -> image ID}, the containers it couldn't verify: the
+        read gave no ID, or no container has it any more). DockerError
+        when the read fails."""
+        got: Dict[str, Dict[str, str]] = {s: {} for s in services}
+        by_id: List[Tuple[str, str, str]] = []
+        for s in services:
+            for name, cid, image in after.entries.get(s) or ():
+                if image:
+                    got[s][name] = image
+                else:
+                    by_id.append((s, name, cid))
+        wanted_ids = sorted({cid for _s, _n, cid in by_id if cid})
+        found = self.docker.container_images_by_id(wanted_ids) if wanted_ids else {}
         lost = []
-        for c, cid in by_id.items():
+        for s, name, cid in by_id:
             if cid and found.get(cid):
-                got[c] = found[cid]
+                got[s][name] = found[cid]
             else:
-                lost.append(c)
+                lost.append(name)
         return got, sorted(set(lost))
 
     # -- the checkout lock (stage 3d) ----------------------------------------------
@@ -902,11 +930,22 @@ class Ops:
         one out of order), within the same wait and cancellable; at most
         CHECKOUT_LOCK_TRIES times, then ActionError (the submodules kept
         changing). A set that only shrank is fine: the extra locks are
-        held until the end."""
+        held until the end.
+
+        A lock this Ops holds is recognized by the file, not only by the
+        path it was taken at (review round 12 of 3d): what is at a lock
+        path now (lstat: its st_dev, st_ino) is held when it is a file
+        this Ops holds (checkoutlock.Held's identity, from the open
+        descriptor). A git directory moved while its lock is held (git
+        absorbing an old-form submodule's .git into the superproject's
+        .git/modules/ during a recursive checkout) keeps the inode: the
+        nested take skips it instead of flocking it again through a new
+        descriptor (which would conflict with itself). Another file at a
+        held path (another inode) is taken."""
         wanted = self.checkout_lock_set(repo)
         for attempt in range(CHECKOUT_LOCK_TRIES):
             todo = [(path, common, label) for path, (common, label) in sorted(wanted.items())
-                    if path not in self._checkout_locks]
+                    if not self._holds_lock_at(path)]
             if not todo:
                 yield  # (held by this Ops already: released by the outer one)
                 return
@@ -918,19 +957,28 @@ class Ops:
                 for path, common, label in todo:
                     wait = max(0.0, self.checkout_wait_until - time.monotonic()) if self.checkout_wait_until else 0.0
                     try:
-                        held.enter_context(checkoutlock.hold(common, label, timeout=wait, cancel=self.cancel))
+                        got = held.enter_context(checkoutlock.hold(common, label, timeout=wait, cancel=self.cancel))
                     except checkoutlock.LockRefused as exc:
                         raise ActionError(f"{repo.name}: {exc}") from None
-                    self._checkout_locks.add(path)
-                    held.callback(self._checkout_locks.discard, path)
+                    key = got.identity  # (checkoutlock.Held: the file held, from its descriptor)
+                    self._checkout_locks[key] = path
+                    held.callback(self._checkout_locks.pop, key, None)
                 # Again, now that no other instance can change what it reads.
                 wanted = self.checkout_lock_set(repo)
-                if all(path in self._checkout_locks for path in wanted):
+                if all(self._holds_lock_at(path) for path in wanted):
                     yield
                     return
             # (Released: taken again from the new set, in order.)
         raise ActionError(f"{repo.name}: its submodules (or the repos inside it) kept changing while controllerd "
                           "took the checkout locks; try again once they settle")
+
+    def _holds_lock_at(self, path: str) -> bool:
+        """Whether the file at path now is a checkout lock this Ops holds
+        (by (st_dev, st_ino), wherever it was taken; checkout_lock)."""
+        if not self._checkout_locks:
+            return False
+        key = checkoutlock.identity_at(path)
+        return key is not None and key in self._checkout_locks
 
     def checkout_lock_set(self, repo: RepoInfo) -> Dict[str, Tuple[str, str]]:
         """The checkout locks checkout_lock takes for repo: lock path ->
@@ -1389,19 +1437,21 @@ class Ops:
             # The images of exactly the containers counted: from that read,
             # or by the IDs it gave (review round 10 of 3d): a container
             # removed since, its name maybe another's, isn't verified.
-            on, lost = self.counted_images(after, [c for n in names for c in counted[n]])
+            # Per service, from its own entries (round 12).
+            on, lost = self.counted_images(after, names)
             if lost:
                 self.log(f"After the restart, can't check which image {', '.join(lost)} ran: "
                          "the container counted is gone (removed or replaced since); not verified")
                 return False
             if pulled is not None:
-                behind = sorted({n for n in names for c in counted[n] if on.get(c) != pulled["id"]})
+                behind = sorted({n for n in names for i in on[n].values() if i != pulled["id"]})
             else:
                 # Pinned by digest: what runs must carry that digest (the
                 # compose file may have changed again just before up).
-                details = {d["id"]: d for d in self.docker.image_details(sorted({i for i in on.values() if i}))}
-                behind = sorted({n for n in names for c in counted[n]
-                                 if pinned not in images.digests_for(details.get(on.get(c) or ""), ref)})
+                details = {d["id"]: d for d in self.docker.image_details(
+                    sorted({i for n in names for i in on[n].values() if i}))}
+                behind = sorted({n for n in names for i in on[n].values()
+                                 if pinned not in images.digests_for(details.get(i or ""), ref)})
                 pulled = {"id": pinned}
             if behind:
                 # Compose starts what the tag names when it creates the
@@ -1417,7 +1467,7 @@ class Ops:
         # up recreates only what changed: a service already on the pulled
         # image (or all of them, when the pull got what ran) stays as it is.
         # (The IDs the one read gave.)
-        ids = {n: {after.ids.get(c) for c in counted[n]} - {None, ""} for n in names}
+        ids = {n: {cid for _c, cid, _i in after.entries.get(n) or ()} - {""} for n in names}
         restarted = [n for n in names if n not in done and (not before_ids[n] or ids[n] - before_ids[n])]
         kept = [n for n in names if n not in restarted and n not in done]
         if not restarted and not done:
@@ -1549,16 +1599,17 @@ class Ops:
 
     def _record_started(
         self, repo: RepoInfo, names: Sequence[str], head: str, moved: Sequence[str], config_moved: bool,
-        started: float = 0.0, *, after: AfterUp, lost: List[str],
+        started: float = 0.0, *, after: AfterUp, lost: List[str], mixed: List[str],
     ) -> None:
         """Build records for dependencies that were stopped and that compose
         built and started along: like any other, changed-during-build if
         their inputs moved. One still not running (a one-shot that exited)
         gets its record from before back: nothing runs that it vouches for.
         after: the build's one read of what runs (after_up; review round 7
-        of 3d); a container's image is read by the ID that read gave
-        (counted_images; review round 10): one gone since is added to lost
-        (its marker stands, the build fails)."""
+        of 3d); each of its running containers' image is read by the ID
+        that read gave (counted_images; review rounds 10 and 12): one gone
+        since adds it to lost, running containers on different images to
+        mixed (its marker stands, the build fails)."""
         if not names:
             return
         git = Git(repo.path, cancel=self.cancel)
@@ -1567,18 +1618,23 @@ class Ops:
             return  # can't see what runs: the incomplete markers stand (rebuild to clear)
         build = self.docker.build_services(self._services)
         for name in names:
-            found = now.get(name) or ""
-            container = found if isinstance(found, str) else (found[0] if found else "")
+            containers = _replicas(now.get(name))
+            container = containers[0] if containers else ""
             image = ""
-            if container:
+            if containers:
+                # Every one of its running containers, by ID (review round 12).
                 try:
-                    got, gone = self.counted_images(after, [container])
+                    got, gone = self.counted_images(after, [name])
                 except DockerError:
                     continue  # its incomplete marker stands
-                if gone:
+                on = got.get(name) or {}
+                if any(c in gone or c not in on for c in containers):
                     lost.append(name)
                     continue  # (so does it here)
-                image = got.get(container, "")
+                if len({on[c] for c in containers}) > 1:
+                    mixed.append(name)
+                    continue  # (and here)
+                image = on[container]
             if name not in build:
                 self.store.set_builds({name: self._prior_records.get(name)})
                 continue
@@ -1640,38 +1696,48 @@ class Ops:
     def _record(
         self, repo: RepoInfo, names: Sequence[str], head: str, before: dict, started: float = 0.0,
         along: Sequence[str] = (), config_moved: bool = False, *, after: AfterUp, lost: List[str],
+        mixed: List[str],
     ) -> List[str]:
         """Save what was built. before holds each service's fingerprint from
         before the build: if the tree changed while docker read it, the image
         matches neither state, so the record is made never to match.
         after: the build's one read of what runs (after_up; review round 7
-        of 3d): a service's running container, else the one-shot container
-        it counted as completed, gives the image recorded (none read: the
-        discovered container, as before). A counted container's image is
-        the one that read gave, else read by the ID it gave, never by name
-        (counted_images; review round 10): one gone since is added to lost,
+        of 3d): a service's counted containers (running, and the one-shot
+        ones it counted as completed) give the image recorded (none read:
+        the discovered container, as before). Each counted container's
+        image is the one that read gave, else read by the ID it gave, never
+        by name (counted_images; review round 10), and every one of them
+        is verified (round 12): one gone since adds the service to lost,
+        counted containers on different images to mixed; either way
         unrecorded (its marker stands; the build fails)."""
         git = Git(repo.path, cancel=self.cancel)
         svcs = [s for s in repo.services if s.name in names]
         # A pulled compose change can rename containers: what runs now.
         running = after.running or {}
         now = {s: [*running.get(s, []), *after.completed.get(s, [])] for s in {*running, *after.completed}}
-        current = {}
         moved: List[str] = []  # services whose inputs changed during the build
-        for s in svcs:
-            names_now = now.get(s.name) or [s.container]
-            current[s.name] = names_now if isinstance(names_now, str) else names_now[0]
         counted = {s.name for s in svcs if now.get(s.name)}
-        images = {c: found[0] for c, found in
-                  self.docker.images([current[s.name] for s in svcs if s.name not in counted]).items()}
-        gone: List[str] = []
+        # Not counted (no read): the discovered container, by name, as before.
+        uncounted = {s.name: s.container for s in svcs if s.name not in counted}
+        by_name = self.docker.images(list(uncounted.values()))
+        image_of = {n: by_name[c][0] for n, c in uncounted.items() if c in by_name}
+        unverified, differing = set(), set()
         try:
-            read, gone = self.counted_images(after, [current[n] for n in sorted(counted)])
-            images.update(read)
+            read, gone = self.counted_images(after, sorted(counted))
         except DockerError:
-            pass  # can't inspect: no image, as when docker.images() reads none
+            read, gone = None, []  # can't inspect: no image, as when docker.images() reads none
+        for n in sorted(counted):
+            if read is None:
+                continue
+            on = read.get(n) or {}
+            if any(c in gone or c not in on for c in now[n]):
+                unverified.add(n)
+            elif len({on[c] for c in now[n]}) > 1:
+                differing.add(n)
+            else:
+                image_of[n] = on[now[n][0]]
         for s in svcs:
-            image = images.get(current[s.name], "")
+            image = image_of.get(s.name, "")
             tree, modes = git.tree_fingerprint(s.paths, s.ignores), git.mode_fingerprint(s.paths)
             touched = started and (git.newest_input_time(s.paths, s.ignores) or 0) > started
             for secret in s.secret_files:  # outside the checkout, but inputs too
@@ -1686,9 +1752,12 @@ class Ops:
                 self.log(f"{s.name}: files changed during the build; it will show as needing a rebuild")
                 tree = engine.CHANGED_DURING_BUILD
                 moved.append(s.name)
-            if s.name in counted and current[s.name] in gone:
+            if s.name in unverified:
                 lost.append(s.name)
                 continue  # its incomplete marker stands
+            if s.name in differing:
+                mixed.append(s.name)
+                continue  # (so does this one's)
             if s.name in along and (not image or image == s.image_id):
                 # A dependency compose built (say, for a service: context) but
                 # didn't recreate: its container still runs the old image, so
@@ -1896,11 +1965,14 @@ class Ops:
                                             "after the build")
                 config_moved = self._config_changed(config_before)
                 # Services whose counted container is gone when its image is
-                # read by ID (review round 10 of 3d): not recorded, the build fails.
+                # read by ID (review round 10 of 3d), and those whose counted
+                # containers run different images (round 12): not recorded,
+                # the build fails.
                 lost: List[str] = []
+                mixed: List[str] = []
                 moved = self._record(
                     repo, [*others, *rebuilt_along], head, before, started, along=rebuilt_along,
-                    config_moved=config_moved, after=after, lost=lost,
+                    config_moved=config_moved, after=after, lost=lost, mixed=mixed,
                 )
                 for dep, (p, ign) in self._dep_inputs.items():
                     if dep in deps_before and (
@@ -1910,23 +1982,28 @@ class Ops:
                     ):
                         moved.append(dep)  # rebuilt along as a dependency
                 self._record_started(repo, started_along, head, moved, config_moved, started, after=after,
-                                     lost=lost)
+                                     lost=lost, mixed=mixed)
                 self._note_outcome(marking, f"marked {records} as incomplete, then updated them after the build")
                 # A one-shot that only completed (nothing of it runs) wasn't
                 # "restarted": it ran to completion.
                 done = [n for n in others if after.completed.get(n) and not (after.running or {}).get(n)
-                        and n not in lost]
+                        and n not in lost and n not in mixed]
                 # One the read found nothing of (running or completed) wasn't
                 # restarted: short below, the build fails (review round 11).
                 missing = [n for n in others if after.running is not None and not (after.running.get(n)
                                                                                     or after.completed.get(n))]
-                restarted = [n for n in others if n not in done and n not in lost and n not in missing]
+                restarted = [n for n in others
+                             if n not in done and n not in lost and n not in mixed and n not in missing]
                 self.log("; ".join([*([f"Built and restarted: {', '.join(restarted)}"] if restarted else ["Built"]),
                                     *([f"{', '.join(done)} ran to completion after the build"] if done else [])]))
                 if lost:
                     self.log(f"After the restart, can't check which image {', '.join(sorted(set(lost)))} ran: "
                              "the container counted is gone (removed or replaced since); not verified, "
                              "left marked incomplete")
+                    ok = False
+                if mixed:
+                    self.log(f"After the restart, the containers of {', '.join(sorted(set(mixed)))} run different "
+                             "images; can't tell which one the build made: not recorded, left marked incomplete")
                     ok = False
                 # Every replica that ran (or restarted, or was paused) before
                 # `up` runs again (stage 3d, as after a pull): otherwise the

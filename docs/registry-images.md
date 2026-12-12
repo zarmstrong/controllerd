@@ -83,7 +83,8 @@ Afterwards, from one read of what runs, every container counted as kept
 (running, or a one-shot that ran to completion during the `up`) must be
 on the pulled image, or the pull fails. Each is checked by the container ID
 that read gave, never by name: one removed or replaced since (another
-container may have its name) can't be checked, and fails the pull too. The
+container may have its name) can't be checked, and fails the pull too, as
+does a container counted for two services at once (can't verify). The
 log names the services
 restarted, those that ran to completion on the pulled image and those
 already on it, left running.

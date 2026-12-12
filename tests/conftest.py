@@ -388,8 +388,25 @@ class FakeDocker:
             return dict(self.running_map)  # as running() gives it
         return out
 
+    def _image_of(self, c):
+        """The image ID container c runs: image_ids', else one per service
+        (stage 3d review round 12: Compose creates a service's replicas
+        from one image), sha256:<its first container> (running, then
+        restarting, paused, exited); a container of no service, its own."""
+        if c in self.image_ids:
+            return self.image_ids[c]
+        groups = {}
+        for mapping in (self.running_map, getattr(self, "restarting", {}), getattr(self, "paused", {}),
+                        getattr(self, "exited", {})):
+            for svc, cs in mapping.items():
+                groups.setdefault(svc, []).extend([cs] if isinstance(cs, str) else list(cs or []))
+        for cs in groups.values():
+            if c in cs:
+                return f"sha256:{cs[0]}"
+        return f"sha256:{c}"
+
     def images(self, containers):
-        return {c: (self.image_ids.get(c, f"sha256:{c}"), self.created.get(c, time.time() + 3600)) for c in containers}
+        return {c: (self._image_of(c), self.created.get(c, time.time() + 3600)) for c in containers}
 
     # -- stage 3d: what an `up` may recreate, as Docker.recreation reads it ----------------
     # foreign: `docker inspect` items of other containers on the daemon
@@ -405,7 +422,7 @@ class FakeDocker:
 
         out = {}
         for c in containers:
-            image = self.image_ids.get(c, f"sha256:{c}")
+            image = self._image_of(c)
             out[c] = {"id": hashlib.sha256(f"{c}\0{image}".encode()).hexdigest(), "image": image,
                       "joins": list(getattr(self, "joins", {}).get(c, [])), "platform": {}}
         return out

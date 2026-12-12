@@ -123,11 +123,38 @@ def _refused(path: str, exc: OSError) -> LockRefused:
                        "needs to write to the checkout's git directory")
 
 
+class Held(str):
+    """What hold yields: the lock file's path (a str, as before), with the
+    held file's identity, (st_dev, st_ino) of the open descriptor
+    (os.fstat): the same file under another path (its git directory moved
+    while held: git absorbing a submodule's .git into the superproject's
+    .git/modules/) is the same lock (review round 12 of 3d)."""
+
+    identity: tuple
+
+    def __new__(cls, path: str, identity: tuple) -> "Held":
+        out = super().__new__(cls, path)
+        out.identity = tuple(identity)
+        return out
+
+
+def identity_at(path: str):
+    """(st_dev, st_ino) of what is at path now, never through a final link
+    (os.lstat: a link there is refused when opened anyway); None when
+    nothing can be read there."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 @contextlib.contextmanager
-def hold(common_dir: str, checkout: str, timeout: float = 0, cancel=None) -> Iterator[str]:
+def hold(common_dir: str, checkout: str, timeout: float = 0, cancel=None) -> Iterator[Held]:
     """Hold the checkout lock of the repository whose common git directory
     is common_dir (checkout: the checkout acted on, for the message) for
-    the body; yields the lock file's path. Taken without blocking: one try,
+    the body; yields the lock file's path (Held: with the held file's
+    (st_dev, st_ino), from the descriptor). Taken without blocking: one try,
     then, while timeout (seconds) lasts, one every 0.25 s (cancel ends that
     wait: procs.Cancelled). Held by another process past it: CheckoutBusy.
     The file can't be used: LockRefused. Released when the body ends,
@@ -157,6 +184,7 @@ def hold(common_dir: str, checkout: str, timeout: float = 0, cancel=None) -> Ite
             # Got after a cancel: the caller must not go on (as store._flock_at).
             fcntl.flock(fd, fcntl.LOCK_UN)
             cancel.check()
-        yield path
+        st = os.fstat(fd)
+        yield Held(path, (st.st_dev, st.st_ino))
     finally:
         os.close(fd)
