@@ -55,6 +55,9 @@ HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # longer run (no backtracking to a shorter one), as in GFM.
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
 REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:")
+# A setext underline or thematic break (`---`, `===`, `***`): refused, and a
+# block boundary either way.
+RULE_LINE = re.compile(r"^ {0,3}(?:=+|-+|\*+|_+)[ \t]*$")
 BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#{1,6}\s|>|\|)")
 # Any raw HTML tag: refused in docs/ (the wiki rewrite doesn't touch HTML,
 # and a tag may span lines). In the top-level README the href/src values are
@@ -105,6 +108,10 @@ def prose_lines(text: str) -> List[Tuple[int, str, Spans]]:
         else:
             # A list item, heading, quote or table row starts a new block:
             # a code span never runs across block boundaries.
+            if RULE_LINE.match(line):
+                flush()
+                result.append((n, line, []))
+                continue
             if BLOCK_START.match(line):
                 flush()
             block.append((n, line))
@@ -164,6 +171,8 @@ def unsupported(line: str, spans: Spans = (), html: bool = False) -> Optional[st
         return heading
     if REF_DEF.match(line):
         return "a reference-style link definition"
+    if RULE_LINE.match(line):
+        return "a setext heading underline or a horizontal rule (use ## headings)"
     if "\\`" in line:  # an escape GitHub honours outside code; spans can't tell
         return "an escaped backtick"
     prose = _masked(line, spans)

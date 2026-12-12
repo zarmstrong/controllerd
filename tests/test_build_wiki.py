@@ -262,6 +262,10 @@ REFUSED = {
     # indented four spaces is an indented code block's text.
     "escaped backticks": "\\`[gone](gone.md)\\`\n",
     "indented fence lines": "    ```\n\n[gone](gone.md)\n\n    ```\n",
+    # Review r13: a setext underline ends a block, so backticks don't pair
+    # across it.
+    "setext heading between backticks": "Example `\n---\n[gone](gone.md)\n`\n",
+    "horizontal rule": "Text.\n\n***\n",
 }
 
 
