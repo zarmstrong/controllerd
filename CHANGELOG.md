@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.9.0](https://github.com/zarmstrong/controllerd/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* keep replicas and joined containers safe when recreating ([#48](https://github.com/zarmstrong/controllerd/issues/48))
+
+### Features
+
+* **console:** queue scheduled checks and add targeted check-repos jobs ([#49](https://github.com/zarmstrong/controllerd/issues/49)) ([4585c40](https://github.com/zarmstrong/controllerd/commit/4585c4039b5a0d44fc82069a948c580b6e9e93f9))
+* **console:** ref watch: queue a targeted check when a repo's tracked branch moves upstream ([#52](https://github.com/zarmstrong/controllerd/issues/52)) ([ca0d887](https://github.com/zarmstrong/controllerd/commit/ca0d887f2d9b4cdc36a5939b516060761633f3f6))
+
+
+### Bug Fixes
+
+* **console:** even spacing between Settings panels and no empty Two-factor footer ([#51](https://github.com/zarmstrong/controllerd/issues/51)) ([5028b3a](https://github.com/zarmstrong/controllerd/commit/5028b3a476189aec7701d5c639e06c8be4667b16))
+* keep replicas and joined containers safe when recreating ([#48](https://github.com/zarmstrong/controllerd/issues/48)) ([b6855e9](https://github.com/zarmstrong/controllerd/commit/b6855e9acc15aa083f8e0b4f0a9564d24c1c09c1))
+
 ## [0.8.0](https://github.com/zarmstrong/controllerd/compare/v0.7.0...v0.8.0) (2026-12-12)
 
 
