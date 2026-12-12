@@ -181,9 +181,13 @@ class Scheduler:
                 return  # (as above, a targeted check's)
         old = self._pending.get(path)
         if old is not None:
-            # The first signal's due time stands (bounded latency). A signal
-            # without a SHA means "fetch it" for good; else the newest SHA.
-            old.sha = None if old.sha is None or sha is None else sha
+            # The first signal's due time stands (bounded latency). The
+            # same SHA again changes nothing; a signal without one, or a
+            # different one, means "fetch it" for good: the skip rule must
+            # not drop a newer head because an older SHA came in after it
+            # (review round 2).
+            if old.sha != sha:
+                old.sha = None
             return
         if len(self._pending) >= MAX_PENDING:
             due = min([t.due for t in self._pending.values()] + [now + self.debounce])

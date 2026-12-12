@@ -504,9 +504,12 @@ class Console:
         """Stop scheduling, end log streams, refuse sign-ins waiting for a
         hash worker and cancel the running job, without waiting."""
         self._stop.set()
+        # Job admission closes first (cancelling what runs): a scheduler
+        # submit already past its own stop check is then refused, never
+        # started after shutdown began (review round 2).
+        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
         self.signals.stop()  # pending signals are discarded; nothing more is submitted
         self.hash_gate.close()
-        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
 
     @property
     def stopping(self) -> bool:
@@ -514,6 +517,9 @@ class Console:
 
     def stop(self) -> None:
         self._stop.set()
+        # (as begin_shutdown: admission closed before the scheduler stops;
+        # jobs.shutdown below waits for the cancelled job)
+        self.jobs.cancel_current("Console is shutting down: cancelling.", close=True)
         self.signals.stop()
         # Waiting sign-ins are answered; a running hash finishes on its own
         # daemon thread (scrypt can't be interrupted) and nothing waits for it.

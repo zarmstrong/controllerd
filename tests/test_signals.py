@@ -79,7 +79,10 @@ def test_a_burst_within_the_debounce_becomes_one_job():
     [job] = f.submitted
     assert (job.kind, job.title, job.user, job.repo) == ("check-repos", "Check 2 repos", "signal, webhook", "")
     run = f.sched.begin_repos(job.id)
-    assert run.targets == {"/opt/a": "b" * 40, "/opt/b": None}  # every repo pending at that moment, newest SHA
+    # Every repo pending at that moment. a had two different SHAs: a
+    # must-fetch (review round 2; it used to keep the newest SHA, which let
+    # a late older SHA make the skip rule drop the newer head).
+    assert run.targets == {"/opt/a": None, "/opt/b": None}
     assert f.sched.step() == "busy"  # it runs: nothing more until it ends
 
 
