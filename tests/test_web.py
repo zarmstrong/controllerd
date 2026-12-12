@@ -219,6 +219,23 @@ def test_phone_top_bar_makes_room_for_the_version_chip():
     assert re.search(r"^\.topbar-right \{[^}]*min-width: 0", css, re.M)
 
 
+def test_settings_panels_are_evenly_spaced_and_hide_an_empty_footer():
+    # Only #sessions had a top margin, so the settings form and Two-factor
+    # touched, Sessions sat 18px below Two-factor, and Recent activity touched
+    # Sessions. Two-factor's footer holds only its hidden error line and drew an
+    # empty bar. Measured in headless Chromium at 968px: gaps 18/18/18 and the
+    # Two-factor footer at display:none until settings.js unhides the error.
+    from controllerd import web
+
+    css = (Path(web.__file__).parent / "static" / "app.css").read_text()
+    assert ".settings-panel + .settings-panel { margin-top: 18px; }" in css
+    assert "#sessions {" not in css
+    assert ".settings-foot:has(> .alert[hidden]:only-child) { display: none; }" in css
+    page = (Path(web.__file__).parent / "templates" / "settings.html").read_text()
+    panels = re.findall(r'^  <(?:form|section) [^>]*class="panel settings-panel"', page, re.M)
+    assert len(panels) == 4  # every top-level panel takes part in the spacing rule
+
+
 def test_a_cut_short_user_name_is_readable_on_hover(client):
     login(client)
     assert '<span class="whoami" title="Signed in as zach">zach</span>' in client.get("/").text
