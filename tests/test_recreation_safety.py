@@ -3418,3 +3418,141 @@ def test_round12_the_docs_say_replicas_share_an_image_and_locks_are_known_by_fil
     assert "controllerd can't verify what runs and the build or pull fails" in how
     assert "one it holds already is recognized by the file (its device and inode), not only by its path" in how
     assert "as does a container counted for two services at once (can't verify)" in images
+
+
+# -- review round 13 ---------------------------------------------------------------------------------
+# 1. A dependency a build starts along is verified by the selected services'
+#    rule (Ops.verified_images): every counted container (running and
+#    completed) by its ID, all on one image; otherwise unrecorded, the build fails.
+# 2. A read after `up` that can't be trusted (it failed, or two services
+#    counted one container): the build records no service; every marker stands.
+
+class _StartsWebAlong(FakeDocker):
+    """web is stopped at discovery; `up --build app` starts it along: web_c
+    runs, and web_c2 (a one-shot replica of it) completed during the `up`."""
+
+    def up_build(self, services, log, cancel=None):
+        code = super().up_build(services, log, cancel)
+        self.running_map["web"] = ["web_c"]
+        self.__dict__.setdefault("finished", {})["web"] = [("web_c2", 0)]
+        return code
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_round13_a_dependency_started_along_has_every_counted_container_verified(same, settings, checkout,
+                                                                                monkeypatch):
+    """Finding 1: the old path checked web's running container only, so
+    web_c2 (completed, on another image) never failed the build. Now its
+    completed replica is verified too: different images, web unrecorded
+    (its marker stands) and the build fails; the same image, recorded."""
+    from controllerd.ops import AfterUp
+
+    docker = _StartsWebAlong(services_of(checkout), running={"app": "app_c"}, deps={"app": ["web"]},
+                             image_ids={"web_c2": "sha256:web_c" if same else "sha256:other"})
+    ops, lines = _ops(settings, docker)
+
+    def after_up(must_run=()):
+        info = docker.container_info(["app_c", "web_c", "web_c2"])
+        # As after_up gives it: the running read's IDs; the recount's ID and image.
+        return AfterUp([], {"app": ["app_c"], "web": ["web_c"]}, {"web": ["web_c2"]}, "",
+                       {"app": [("app_c", info["app_c"]["id"], "")],
+                        "web": [("web_c", info["web_c"]["id"], ""),
+                                ("web_c2", info["web_c2"]["id"], info["web_c2"]["image"])]})
+
+    monkeypatch.setattr(ops, "after_up", after_up)
+    ok = ops.build(ops.find("checkout"), ["app"])
+    assert docker.builds == [["app"]]
+    assert _built(settings)["app"]["image"] == "sha256:app_c"
+    if same:
+        assert ok is True, lines
+        web = _built(settings)["web"]
+        assert web["image"] == "sha256:web_c" and web["tree"] not in (engine.INCOMPLETE, engine.CHANGED_DURING_BUILD)
+    else:
+        assert ok is False
+        assert ("After the restart, the containers of web run different images; can't tell which one the build "
+                "made: not recorded, left marked incomplete") in lines, lines
+        assert _built(settings)["web"]["tree"] == engine.INCOMPLETE  # unrecorded: the marker stands
+
+
+def test_round13_a_dependency_started_along_whose_completed_replica_is_gone_fails_the_build(settings, checkout,
+                                                                                           monkeypatch):
+    """Finding 1, a counted completed container gone (no container has its
+    ID) before it is verified: lost, as for a selected service."""
+    from controllerd.ops import AfterUp
+
+    docker = _StartsWebAlong(services_of(checkout), running={"app": "app_c"}, deps={"app": ["web"]})
+    ops, lines = _ops(settings, docker)
+
+    def after_up(must_run=()):
+        info = docker.container_info(["app_c", "web_c"])
+        return AfterUp([], {"app": ["app_c"], "web": ["web_c"]}, {"web": ["web_c2"]}, "",
+                       {"app": [("app_c", info["app_c"]["id"], "")],
+                        "web": [("web_c", info["web_c"]["id"], ""), ("web_c2", "f" * 64, "")]})
+
+    monkeypatch.setattr(ops, "after_up", after_up)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert ("After the restart, can't check which image web ran: the container counted is gone (removed or "
+            "replaced since); not verified, left marked incomplete") in lines, lines
+    assert _built(settings)["web"]["tree"] == engine.INCOMPLETE
+
+
+class _MigrationTakesAppsName(_SwapAfterRead, FakeDocker):
+    """The reviewer's build sequence: web is a one-shot (a migration) app
+    waits on with service_completed_successfully; it completes during the
+    `up`. Right after the read that counted app's "app_c", app's container
+    is removed and the migration's completed container has the name
+    "app_c" (on its own image) when the one-shot recount reads it."""
+
+    def up_build(self, services, log, cancel=None):
+        code = super().up_build(services, log, cancel)
+        self._armed = True
+        return code
+
+    def swap(self):
+        self.running_map.pop("app", None)
+        self.image_ids["app_c"] = "sha256:migration"
+        self.finished = {"web": [("app_c", 0)]}
+
+
+def test_round13_a_build_whose_read_after_up_cant_be_verified_records_nothing(settings, checkout):
+    """Finding 2: the read after `up` can't be verified (app_c counted for
+    both app and web). The old path fell back to the discovered container
+    names and recorded app with the migration's image ("sha256:migration",
+    read by name), replacing app's marker, while failing the build. Now no
+    service of the build is recorded: both markers stand."""
+    docker = _MigrationTakesAppsName(services_of(checkout), running={"app": "app_c", "web": "web_c"},
+                                     deps={"app": ["web"]})
+    docker.conditions = {"app": {"web": "service_completed_successfully"}}
+    docker.exits = {"web": 0}
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app", "web"]) is False
+    assert docker.one_shot_reads == [["web"]]  # the recount ran
+    assert any(line.startswith("Can't verify what runs after the restart (container name app_c was counted for "
+                               "both app and web)") for line in lines), lines
+    built = _built(settings)
+    assert built["app"]["tree"] == engine.INCOMPLETE and built["app"]["image"] == ""  # the marker stands
+    assert built["web"]["tree"] == engine.INCOMPLETE and built["web"]["image"] == ""
+    assert not any("ran to completion" in line for line in lines), lines
+    assert not any("Built and restarted" in line for line in lines), lines  # (a read that can't be trusted)
+
+
+def test_round13_a_build_whose_read_after_up_failed_records_nothing(settings, checkout, docker_for):
+    """Finding 2, the read failing (here the one-shot recount): the old
+    path recorded each service from its discovered container's name. Now
+    every marker stands and the build fails with the plain message."""
+    docker = _one_shot(docker_for)
+    docker.one_shot_error = "docker ps failed: Cannot connect to the Docker daemon"
+    ops, lines = _ops(settings, docker)
+    assert ops.build(ops.find("checkout"), ["app"]) is False
+    assert any("Couldn't read what runs after the restart (docker ps failed" in line for line in lines), lines
+    assert not any("Built and restarted" in line for line in lines), lines
+    built = {n: r for n, r in (_built(settings) or {}).items() if r}
+    assert "app" in built and all(r["tree"] == engine.INCOMPLETE for r in built.values()), built
+
+
+def test_round13_the_docs_say_an_unverified_read_records_nothing():
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    how = " ".join((docs / "how-it-works.md").read_text().split())
+    assert ("When the read after `up` failed, or can't be verified, the build records no service at all: every "
+            "build record it marked incomplete stays so") in how
+    assert "The same goes for a stopped dependency the build started along" in how

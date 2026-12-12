@@ -109,7 +109,13 @@ recount saw another container under a name already counted), controllerd
 can't verify what runs and the build or pull fails. A build checks every
 counted container of each service it records, and records a service
 only when they all run the same image ("the containers of \<service> run
-different images" otherwise; not recorded, the build fails). So a changed `deploy.replicas`
+different images" otherwise; not recorded, the build fails). The same
+goes for a stopped dependency the build started along: its running
+containers and its one-shot containers that completed during the `up`
+are all checked. When the read after `up` failed, or can't be verified,
+the build records no service at all: every build record it marked
+incomplete stays so (the next update rebuilds them), and the build
+fails. So a changed `deploy.replicas`
 (or `scale:`) in the compose file is **not** applied by a rebuild or a pull:
 scaling stays a manual step (`docker compose up -d --scale <service>=<n>`).
 
