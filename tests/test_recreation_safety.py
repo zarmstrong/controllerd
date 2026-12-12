@@ -3496,6 +3496,58 @@ def test_round13_a_dependency_started_along_whose_completed_replica_is_gone_fail
     assert _built(settings)["web"]["tree"] == engine.INCOMPLETE
 
 
+# -- focused review of round 13: one service's failed inspection hides nothing -----------------------
+
+def test_round13f_a_failed_read_of_one_service_doesnt_hide_anothers_mixed_images(settings, checkout, monkeypatch):
+    """The combined read discarded every result when one service's
+    inspection failed, so a dependency on mixed images passed. Each service
+    is now read on its own: the failed one is unverified, the other mixed."""
+    from controllerd.dockerctl import DockerError
+    from controllerd.ops import AfterUp
+
+    ops, lines = _ops(settings, FakeDocker(services_of(checkout)))
+    after = AfterUp([], {"a": ["a_1"], "b": ["b_1", "b_2"]}, {}, "",
+                    {"a": [("a_1", "1" * 64, "")], "b": [("b_1", "2" * 64, ""), ("b_2", "3" * 64, "")]})
+
+    def counted_images(_after, services):
+        if services == ["a"]:
+            raise DockerError("permission denied")
+        return {"b": {"b_1": "sha256:one", "b_2": "sha256:two"}}, []
+
+    monkeypatch.setattr(ops, "counted_images", counted_images)
+    image_of, lost, mixed, unreadable = ops.verified_images(after, ["a", "b"])
+    assert (image_of, lost, mixed, unreadable) == ({}, [], ["b"], ["a"])
+    assert any(line.startswith("Can't inspect what a runs after the restart: permission denied") for line in lines)
+
+
+def test_round13f_a_dependency_whose_inspection_fails_fails_the_build(settings, checkout, monkeypatch):
+    """A started dependency whose counted containers can't be inspected
+    isn't recorded (its marker stands), as before; it no longer hides
+    another dependency's mixed images (the test above)."""
+    from controllerd.dockerctl import DockerError
+    from controllerd.ops import AfterUp
+
+    docker = _StartsWebAlong(services_of(checkout), running={"app": "app_c"}, deps={"app": ["web"]})
+    ops, lines = _ops(settings, docker)
+    real = ops.counted_images
+
+    def counted_images(after, services):
+        if list(services) == ["web"]:
+            raise DockerError("permission denied")
+        return real(after, services)
+
+    def after_up(must_run=()):
+        info = docker.container_info(["app_c", "web_c"])
+        return AfterUp([], {"app": ["app_c"], "web": ["web_c"]}, {}, "",
+                       {"app": [("app_c", info["app_c"]["id"], "")], "web": [("web_c", info["web_c"]["id"], "")]})
+
+    monkeypatch.setattr(ops, "counted_images", counted_images)
+    monkeypatch.setattr(ops, "after_up", after_up)
+    ops.build(ops.find("checkout"), ["app"])
+    assert _built(settings)["app"]["image"] == "sha256:app_c"
+    assert _built(settings)["web"]["tree"] == engine.INCOMPLETE
+
+
 class _MigrationTakesAppsName(_SwapAfterRead, FakeDocker):
     """The reviewer's build sequence: web is a one-shot (a migration) app
     waits on with service_completed_successfully; it completes during the

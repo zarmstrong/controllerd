@@ -898,7 +898,7 @@ class Ops:
         return got, sorted(set(lost))
 
     def verified_images(self, after: AfterUp, services: Sequence[str]
-                        ) -> Tuple[Dict[str, str], List[str], List[str]]:
+                        ) -> Tuple[Dict[str, str], List[str], List[str], List[str]]:
         """The one rule a build records a service's image by (review round
         12 of 3d, and round 13 for the dependencies it starts along): every
         container after counted for it (running and completed) is verified
@@ -906,17 +906,29 @@ class Ops:
         image. Returns (service -> that image, the services with a counted
         container it couldn't verify, those whose counted containers run
         different images). A service after counted nothing of is in none of
-        them. DockerError when the read fails."""
+        them. Each service is read on its own (focused review of round 13):
+        one whose read fails is returned in a fourth list (logged; the
+        callers treat it as a failed inspection was treated before: no
+        image), and the others are still checked."""
         running = after.running or {}
         counted = {s: [*_replicas(running.get(s)), *(after.completed.get(s) or [])] for s in services}
         counted = {s: cs for s, cs in counted.items() if cs}
         image_of: Dict[str, str] = {}
         lost: List[str] = []
         mixed: List[str] = []
+        unreadable: List[str] = []
         if not counted:
-            return image_of, lost, mixed
-        read, gone = self.counted_images(after, sorted(counted))
+            return image_of, lost, mixed, unreadable
         for s, cs in sorted(counted.items()):
+            # One service at a time: a read that fails for one (e.g. its
+            # inspection denied) leaves it unverified without hiding what
+            # the others' reads show (focused review of round 13 of 3d).
+            try:
+                read, gone = self.counted_images(after, [s])
+            except DockerError as exc:
+                self.log(f"Can't inspect what {s} runs after the restart: {exc}")
+                unreadable.append(s)
+                continue
             on = read.get(s) or {}
             if any(c in gone or c not in on for c in cs):
                 lost.append(s)
@@ -924,7 +936,7 @@ class Ops:
                 mixed.append(s)
             else:
                 image_of[s] = on[cs[0]]
-        return image_of, lost, mixed
+        return image_of, lost, mixed, unreadable
 
     # -- the checkout lock (stage 3d) ----------------------------------------------
     @contextlib.contextmanager
@@ -1649,15 +1661,15 @@ class Ops:
         running = after.running
         counted = [n for n in names if _replicas(running.get(n)) or after.completed.get(n)]
         try:
-            image_of, unverified, differing = self.verified_images(after, counted)
+            image_of, unverified, differing, unreadable = self.verified_images(after, counted)
         except DockerError:
-            image_of, unverified, differing = None, [], []  # can't inspect: their markers stand
+            image_of, unverified, differing, unreadable = None, [], [], []  # can't inspect: their markers stand
         build = self.docker.build_services(self._services)
         for name in names:
             container = name in counted
             image = ""
             if container:
-                if image_of is None:
+                if image_of is None or name in unreadable:
                     continue  # its incomplete marker stands
                 if name in unverified:
                     lost.append(name)
@@ -1758,8 +1770,8 @@ class Ops:
         unverified: Sequence[str] = ()
         differing: Sequence[str] = ()
         try:
-            read, unverified, differing = self.verified_images(after, sorted(counted))
-            image_of.update(read)
+            read, unverified, differing, _unreadable = self.verified_images(after, sorted(counted))
+            image_of.update(read)  # (an unreadable one: no image, as when the whole read failed)
         except DockerError:
             pass  # can't inspect: no image, as when docker.images() reads none
         for s in svcs:
