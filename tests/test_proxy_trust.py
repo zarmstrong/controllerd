@@ -417,7 +417,7 @@ def test_nine_concurrent_decisions_share_one_batch_of_eight(served, counters):
     assert counters["hash"] == 0
 
 
-def test_a_batch_past_its_deadline_is_killed_and_answers_503(settings, tmp_path, monkeypatch, counters):
+def test_a_batch_past_its_deadline_is_killed_and_answers_503(pristine_settings, tmp_path, monkeypatch, counters):
     """A real process (the fake docker CLI, stalled): the decision gets its
     503 at the deadline, and the process group is stopped."""
     import fake_docker
@@ -433,7 +433,7 @@ def test_a_batch_past_its_deadline_is_killed_and_answers_503(settings, tmp_path,
     monkeypatch.setenv("FAKE_DOCKER_DIR", str(data))
     monkeypatch.setenv("FAKE_DOCKER_SLEEP", "ps:60")
     monkeypatch.setenv("FAKE_DOCKER_PIDS", str(tmp_path / "pids"))
-    s = dataclasses.replace(settings, compose_dir=compose_dir)
+    s = dataclasses.replace(pristine_settings, compose_dir=compose_dir)
     app, trust, _, _ = make(s, [SELECTOR], query=None, local=fc.local)
     trust._query = None  # the real Docker.from_settings(...).query
     started = time.monotonic()
@@ -453,7 +453,7 @@ def test_a_batch_past_its_deadline_is_killed_and_answers_503(settings, tmp_path,
             os.kill(pid, 0)
 
 
-def test_the_batch_runs_through_the_compose_policy(settings, tmp_path, monkeypatch):
+def test_the_batch_runs_through_the_compose_policy(pristine_settings, tmp_path, monkeypatch):
     """The real Docker.from_settings: `docker ps` and `docker inspect` in the
     compose directory with the policy's environment (a fake docker CLI)."""
     import fake_docker
@@ -467,7 +467,7 @@ def test_the_batch_runs_through_the_compose_policy(settings, tmp_path, monkeypat
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_DOCKER_DIR", str(data))
     monkeypatch.setenv("FAKE_DOCKER_LOG", str(tmp_path / "calls.log"))
-    s = dataclasses.replace(settings, compose_dir=compose_dir)
+    s = dataclasses.replace(pristine_settings, compose_dir=compose_dir)
     app, trust, _, _ = make(s, [SELECTOR], local=fc.local)
     trust._query = None
     with client(app, PROXY_IP) as c:

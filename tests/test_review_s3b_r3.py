@@ -130,9 +130,9 @@ def test_r3_3_sigterm_during_the_first_storage_check_exits_cleanly(tmp_path):
 
 # -- 4: a missing key: session.key.lock is taken before prepare() writes anything --------------------
 
-def test_r3_4_a_held_key_lock_refuses_before_prepare_writes(settings, monkeypatch):
+def test_r3_4_a_held_key_lock_refuses_before_prepare_writes(pristine_settings, monkeypatch):
     monkeypatch.setattr(readiness, "KEY_LOCK_WAIT", 0.5, raising=False)
-    data = settings.data_dir
+    data = pristine_settings.data_dir
     os.chmod(data, 0o755)  # legacy: prepare() would tighten it
     assert not (data / "logs").exists() and not (data / "session.key").exists()
     held = _hold(data / "session.key.lock")
@@ -142,7 +142,7 @@ def test_r3_4_a_held_key_lock_refuses_before_prepare_writes(settings, monkeypatc
 
         def make():
             try:
-                create_app(settings, start_scheduler=False)
+                create_app(pristine_settings, start_scheduler=False)
             except storage.StorageError as exc:
                 made["error"] = exc
 
@@ -157,7 +157,7 @@ def test_r3_4_a_held_key_lock_refuses_before_prepare_writes(settings, monkeypatc
     # stage 3b: recovery re-execs (owner decision): no retry in this
     # process; released, the next start (a restarted serve's) tightens the
     # directory, makes logs/ and the key.
-    app = create_app(settings, start_scheduler=False)
+    app = create_app(pristine_settings, start_scheduler=False)
     assert os.stat(data).st_mode & 0o777 == 0o700
     assert (data / "logs").is_dir()
     assert len((data / "session.key").read_text().strip()) == 64

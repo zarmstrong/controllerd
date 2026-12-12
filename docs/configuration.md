@@ -90,6 +90,7 @@ be the same on the host and in the container.
 | `jobs.json`, `logs/` | recent jobs and their logs (`logs/self-update-*.log` for the console's own rebuilds) |
 | `notified.json` | what Discord has already been told |
 | `settings.json` | values saved on the Settings page (mode 600) |
+| `target-binding.json`, `instance.json` | the adopted Compose target and this data directory's ID ([Target binding](target-binding.md)) |
 | `summaries*.json` | cached AI summaries |
 | `*.lock` | locks; `run.lock` lets one run at a time touch git or Compose |
 

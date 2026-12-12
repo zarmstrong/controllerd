@@ -30,7 +30,9 @@ has a web console that runs in the stack and a CLI that runs on the host.
 It's careful with what it touches: only fast-forwards (no reset, stash or
 force), never builds uncommitted changes on its own, one run at a time across
 the console and the CLI, and every Compose action checks first that the live
-containers belong to the stack it's configured for.
+containers belong to the stack it's configured for, and the stack's setup
+(project, compose files, includes) is the one you approved with
+`controllerd adopt`.
 
 ## Quick start
 
@@ -41,6 +43,8 @@ install -d -m 700 data
 cp .env.example .env && chmod 600 .env   # set the public URL, Compose project and files, proxy
 # add `include: [/opt/controllerd/compose.yaml]` to /opt/docker/docker-compose.yml, then:
 ./build.sh
+docker exec -it controllerd controllerd adopt --show               # review the Compose target, then:
+docker exec -it controllerd controllerd adopt --confirm <digest>   # approve exactly what was shown
 docker exec -it controllerd controllerd set-password --username alice
 ```
 
@@ -59,6 +63,7 @@ with proxy examples, is in **[Getting started](docs/getting-started.md)**.
 - [How it works](docs/how-it-works.md), [Registry images](docs/registry-images.md),
   [Console security](docs/security.md),
   [Compose target and environment](docs/compose-target.md),
+  [Target binding](docs/target-binding.md),
   [Data directory checks](docs/data-directory.md)
 - [Development](docs/development.md)
 

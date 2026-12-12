@@ -1,3 +1,12 @@
+{% if target and target.state != "matched" %}
+<div class="alert target-banner" role="alert" data-target-state="{{ target.state }}">
+  <strong>Checks are blocked: the Compose target {% if target.state == "unbound" %}isn't adopted{% elif target.state == "mismatched" %}doesn't match its binding{% elif target.state == "damaged" %}can't be compared with its binding{% else %}can't be verified{% endif %}.</strong>
+  {% if target.reason %}<span class="target-reason">{{ target.reason }}</span>{% endif %}
+  Until it is adopted, checks read no repo and save no check results: each one ends refused, still recorded in the job history with its log, as every job is. Updates, builds, switches and pulls are refused.
+  {% if snap %}<span class="target-saved">Showing the last saved check from <time>{{ snap.checked_at|clocktime }}</time>.</span>{% else %}<span class="target-saved">No check has been saved yet.</span>{% endif %}
+  On the host, run <code>controllerd adopt --show</code> (in the container: <code>docker exec -it controllerd controllerd adopt --show</code>), review it, then <code>controllerd adopt --confirm &lt;digest&gt;</code>.
+</div>
+{% endif %}
 <div class="stats">
   <div class="stat stat-update">
     <span class="stat-num">{{ counts.updates + counts.images }}</span>

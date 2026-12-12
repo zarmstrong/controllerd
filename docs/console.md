@@ -16,6 +16,15 @@ summaries. Every action it offers is also a [CLI](cli.md) command.
   (`CONTROLLERD_SESSION_MAX_AGE`); changing a user's password ends all of
   theirs.
 
+## The target banner
+
+When the Compose setup isn't adopted yet, or no longer matches the adopted
+one, a banner above the list says so, with the reason and
+`controllerd adopt --show`. The page then shows the last saved check (or none),
+checks end refused, and every button answers with the refusal instead of
+starting a job. There's no adopt button: adopting is a CLI step
+([Target binding](target-binding.md)).
+
 ## Tabs, counts and filters
 
 The tabs split the list into **All**, **Built from source** (git checkouts)

@@ -11,6 +11,10 @@ Read-only commands it answers:
   docker compose [-p P] [-f F]... [--profile *] ...   (the same answers; -p sets config's "name")
   docker compose [--profile *] config --format json   <dir>/config.json
   docker compose [--profile *] config --environment   <dir>/environment.txt
+  docker compose [--profile *] config --format json --no-env-resolution
+                                              <dir>/config-no-env.json, else config.json
+                                              (FAKE_DOCKER_NO_ENV_RESOLUTION=unknown: an unknown flag)
+  docker info --format INFO_ID_FORMAT         <dir>/daemon-id, else DAEMON_ID
   docker compose [--profile *] ps [--all] --format json   <dir>/ps.json
   docker ps -a -q --no-trunc --filter label=KEY[=VALUE] [--filter label=...]...
                                               Ids of the <dir>/inspect.json items carrying all those labels
@@ -42,6 +46,8 @@ import time
 
 REFUSED = 97
 VERSION = "0.0.0-fake"
+DAEMON_ID = "FAKE:DAEMON:0000"
+INFO_ID_FORMAT = "{{json .ID}}"  # dockerctl.Docker.daemon_id's template
 
 
 def _dir() -> str:
@@ -101,6 +107,16 @@ def _compose(args, argv) -> int:
     if sub == "config" and rest == ["--format", "json"]:
         text = _read("config.json", "{}")
         if project:  # -p names the project, as compose reports it
+            text = json.dumps({**json.loads(text), "name": project})
+        sys.stdout.write(text)
+        return 0
+    if sub == "config" and rest == ["--format", "json", "--no-env-resolution"]:
+        # Stage 3c (binding.py): the services' env_file paths, unresolved.
+        if os.environ.get("FAKE_DOCKER_NO_ENV_RESOLUTION") == "unknown":
+            sys.stderr.write("unknown flag: --no-env-resolution\n")
+            return 1
+        text = _read("config-no-env.json", "") or _read("config.json", "{}")
+        if project:
             text = json.dumps({**json.loads(text), "name": project})
         sys.stdout.write(text)
         return 0
@@ -294,6 +310,10 @@ def main(argv) -> int:
         time.sleep(float(secs or 60))
     if argv in (["--version"], ["-v"]):
         print(f"Docker version {VERSION}, build fake")
+        return 0
+    if argv == ["info", "--format", INFO_ID_FORMAT]:
+        # Stage 3c (binding.py): the daemon's ID, <dir>/daemon-id or a fixed one.
+        print(json.dumps(_read("daemon-id", DAEMON_ID).strip()))
         return 0
     if argv[:1] == ["compose"]:
         return _compose(argv[1:], argv)

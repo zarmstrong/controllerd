@@ -9,7 +9,7 @@ before it reaches a page.
 
 The container publishes no port: a reverse proxy on the stack's network
 routes the console's host name to `controllerd:8080` and allows LAN/VPN
-clients only ([Getting started](getting-started.md#6-route-the-proxy-to-the-console)
+clients only ([Getting started](getting-started.md#7-route-the-proxy-to-the-console)
 has HAProxy, nginx and Caddy examples).
 
 - Sign-in uses a scrypt password hash, a signed `Secure`/`SameSite=Strict`

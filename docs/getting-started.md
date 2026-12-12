@@ -25,7 +25,7 @@ defaults need no extra settings.
   `/root/.ssh` on the host (the container mounts it read-only). The image
   fetches `https://github.com/...` remotes over SSH too, and it won't accept
   an unknown host key, so `github.com` (and any other git host) must already
-  be in `/root/.ssh/known_hosts`. See [step 4](#4-check-git-access).
+  be in `/root/.ssh/known_hosts`. See [step 5](#5-check-git-access).
 - **A reverse proxy container on the same Docker network** for TLS and access
   control: HAProxy, nginx, Caddy, Traefik. The console publishes no port.
 - **On the host, optionally, `python3` 3.11 or newer and `git`**, for the
@@ -73,7 +73,7 @@ CONTROLLERD_PUBLIC_URL=https://controllerd.example.lan
 CONTROLLERD_COMPOSE_PROJECT=mystack
 CONTROLLERD_COMPOSE_FILES='["/opt/docker/docker-compose.yml"]'
 
-# The proxy whose X-Real-IP header names the client (step 6).
+# The proxy whose X-Real-IP header names the client (step 7).
 CONTROLLERD_TRUSTED_PROXIES='["compose:mystack/proxy@mystack_default"]'
 
 # Optional: Discord notices, and a GitHub token (no scopes) for changelogs.
@@ -139,7 +139,29 @@ docker logs controllerd 2>&1 | tail -5
 its data directory and answers 503 until it can. The log says why
 ([Troubleshooting](troubleshooting.md#the-console-answers-503-and-docker-shows-it-unhealthy)).
 
-## 4. Check git access
+## 4. Adopt the Compose target
+
+controllerd only acts on a Compose setup you've approved: which Docker daemon,
+project, compose files, includes and env files. Until you do, checks are
+blocked and every action refuses. Review what it found, then approve exactly
+that:
+
+```bash
+docker exec -it controllerd controllerd adopt --show
+docker exec -it controllerd controllerd adopt --confirm <digest>   # the line --show printed
+```
+
+Check the project, compose directory and files in the `--show` output. If
+they're wrong, fix `CONTROLLERD_COMPOSE_PROJECT` / `CONTROLLERD_COMPOSE_FILES`
+in `.env`, rebuild, and show again. Adopt again whenever you change *which*
+files the stack uses (a new override or include, another project); editing
+what's inside them needs nothing. [Target binding](target-binding.md) has the
+details.
+
+An install upgraded from 0.6 or older with `CONTROLLERD_COMPOSE_ENV_MODE=inherit`
+and no `CONTROLLERD_COMPOSE_FILES` is adopted by its first check, on its own.
+
+## 5. Check git access
 
 The container fetches as root with root's SSH key, in batch mode with strict
 host key checking. Add each git host's key once, on the host, and check it
@@ -155,7 +177,7 @@ docker exec controllerd ssh -T git@github.com  # "Hi <user>! You've successfully
 A repo whose fetch fails shows as **Error** in the console with git's message
 (`Host key verification failed`, `Permission denied (publickey)`).
 
-## 5. Create a console user
+## 6. Create a console user
 
 ```bash
 docker exec -it controllerd controllerd set-password --username alice
@@ -165,7 +187,7 @@ It asks for the password twice. Run it again to change a password, which
 also signs that user out everywhere. There are no roles: every user can run
 every action.
 
-## 6. Route the proxy to the console
+## 7. Route the proxy to the console
 
 Point a host name at `controllerd:8080` on the stack's network. Whatever the
 proxy, it must:
@@ -260,7 +282,7 @@ has the details.
 After editing `.env`, recreate the console so it reads the new values:
 `/opt/controllerd/build.sh`.
 
-## 7. Sign in and run the first check
+## 8. Sign in and run the first check
 
 Open the public URL and sign in.
 
@@ -281,7 +303,7 @@ From then on a check runs every hour (`CONTROLLERD_CHECK_INTERVAL`). It never
 builds anything by itself: it posts to Discord when something new needs
 attention, and you decide in the console.
 
-## 8. Optional: the host CLI
+## 9. Optional: the host CLI
 
 Every console action is also a command. On the host it runs on the system
 `python3` with no packages, reading the same `/opt/controllerd/.env`:

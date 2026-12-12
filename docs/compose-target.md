@@ -60,6 +60,16 @@ process environment). Values are never logged or stored.
   reads its own `.env` (and `COMPOSE_ENV_FILES`); controllerd's `.env` is
   never exported to it (it only configures controllerd), and pass-through
   values come from the process environment only.
+- Both modes: `COMPOSE_EXPERIMENTAL_GIT_REMOTE=false` and
+  `COMPOSE_EXPERIMENTAL_OCI_REMOTE=false`, over any value in the process
+  environment or a pass-through name. Compose's git and OCI remote loaders
+  are then off: a remote `include:` or `COMPOSE_FILE` entry (`git@...`,
+  `https://...git`, `oci://...`) fails to load before anything is fetched
+  (Compose checks both variables before it fetches; a `.env` file doesn't
+  set them). controllerd can't bind a remote reference ([Target binding](target-binding.md)),
+  so it reports the failure as "can't verify: the compose files use a
+  remote reference, which controllerd can't bind" (`adopt --show`, checks
+  and actions). Include a local copy instead.
 
 The self-update helper gets the console's variables by name (`docker run -e
 NAME`, no value on the command line), these settings included, and applies
@@ -122,8 +132,13 @@ up -d --remove-orphans` (or `docker compose down`) yourself.
 
 ## Refusals
 
-**Refusals.** Reads (status, check, the dashboard's refresh, `update
---dry-run`) always run. An action (update, update all, build, switch, pull,
+**Refusals.** The rules below refuse actions only; reads (status, check,
+the dashboard's refresh, `update --dry-run`) aren't refused by them, but
+they run only while the target is adopted and matches its binding
+([Target binding](target-binding.md): otherwise they are blocked). Isolated mode without
+`CONTROLLERD_COMPOSE_FILES` can't be adopted, so there checks are blocked
+too until the files are set (or the mode is `inherit`) and the target
+adopted. An action (update, update all, build, switch, pull,
 the self-update) refuses, with nothing changed (no fetch, merge or switch,
 no container, record, snapshot or state write), and says so ("nothing was
 changed"):
@@ -133,7 +148,10 @@ changed"):
   CONTROLLERD_COMPOSE_FILES is not set ...: set CONTROLLERD_COMPOSE_FILES to
   the stack's top-level compose file(s), in order ..., or set
   CONTROLLERD_COMPOSE_ENV_MODE=inherit to keep Compose's native file
-  discovery". Docker refuses again right before any compose pull/build/up.
+  discovery ... This configuration can't be adopted: until
+  CONTROLLERD_COMPOSE_FILES is set (or the mode is inherit) and the target
+  adopted ..., actions refuse and checks are blocked". Docker refuses again
+  right before any compose pull/build/up.
 - when the live containers don't match the selection. Checked:
   - for the whole stack before `controllerd update` (not `--dry-run`) and
     the console's "update all" fetch anything, and before `controllerd

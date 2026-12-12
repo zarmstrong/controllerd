@@ -52,6 +52,28 @@ rule.
 | Everyone is locked out after a few typos | The proxy isn't trusted, so every client counts as the proxy's address | Set `CONTROLLERD_TRUSTED_PROXIES` ([Proxy trust](security.md#proxy-trust-and-client-addresses)) |
 | Job logs never appear, or only when the job ends | The proxy buffers the live log stream | nginx `proxy_buffering off`, Caddy `flush_interval -1` |
 
+## Checks are blocked and every action refuses
+
+`controllerd: check blocked: the Compose target isn't adopted ...`, a banner
+on the dashboard, and buttons that answer "run controllerd adopt --show":
+the Compose setup controllerd would act on isn't the one you approved, or
+none was approved yet. Run `controllerd adopt --show`: it lists what it
+found and how that differs from the approved one.
+
+- **"no binding yet"**: a new install. Review the output and run the
+  `adopt --confirm <digest>` line it prints.
+- **Differences listed**: something changed which files the stack uses (an
+  override file or `include:` added, another project or compose directory, a
+  `.env` created next to a compose file). If the change is yours, adopt
+  again; if not, find out why first.
+- **"can't verify"**: Docker didn't answer, `docker compose config` failed,
+  or the compose files use something the include reader refuses (it names the
+  file, line and construct) or a remote include. Fix that, then show again.
+- **`--confirm` refuses "changed since --show"**: something changed between
+  the two commands (a container stopped or started). Run `--show` again.
+
+[Target binding](target-binding.md) has the rules.
+
 ## A repo is missing or shows Error
 
 - **It isn't listed at all.** Only *running* services are looked at. Check the
@@ -60,7 +82,7 @@ rule.
   checkout is outside `/opt`).
 - **Error: a fetch failed.** git's message says why. `Host key verification
   failed`: add the host to `/root/.ssh/known_hosts`
-  ([Getting started](getting-started.md#4-check-git-access)). `Permission
+  ([Getting started](getting-started.md#5-check-git-access)). `Permission
   denied (publickey)`: root's key can't read that repo. The image fetches
   `https://github.com/` remotes over SSH too. A slow remote may need a longer
   `CONTROLLERD_FETCH_TIMEOUT`.

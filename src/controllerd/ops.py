@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import time
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence
 
-from . import engine, helperenv, procs
+from . import binding, engine, helperenv, procs
 from .config import CONTROLLERD_NAMES, Settings
 from .composeenv import ComposeTarget
 from .dockerctl import Docker, DockerError, TargetRefused
@@ -117,6 +118,150 @@ def refusal_message(reason: str, done: Sequence[tuple] = ()) -> str:
     return f"{reason}. Steps taken before this refusal: {'; '.join(text for _, text in done)}; {rest}"
 
 
+def _services(names: Sequence[str]) -> str:
+    return ("service " if len(names) == 1 else "services ") + ", ".join(names)
+
+
+def _compose_phrase(fact: dict) -> str:
+    """What one compose command (Ops._compose_action's record) did."""
+    kind, names, command, outcome = fact["kind"], list(fact["names"]), fact["command"], fact["outcome"]
+    if kind == PULL:
+        return "the images pulled stay"
+    if kind == BUILD:
+        if outcome == "succeeded":
+            return "the images built without the cache stay"
+        # Final review: a multi-service build can export some images before
+        # another service fails; which ones isn't recorded.
+        how = {"stopped": "was stopped part-way", None: "its outcome is unknown"}.get(
+            outcome, f"failed with exit {outcome}")
+        return (f"`{command}` for {', '.join(names)} was started and {how}, so images of some of "
+                f"{', '.join(names)} may have been built")
+    rebuilt = "--build" in command.split()
+    if outcome == "succeeded":
+        return f"{_services(names)} {'was' if len(names) == 1 else 'were'} " + (
+            "rebuilt and started" if rebuilt else "recreated on the pulled images")
+    how = {"stopped": "was stopped part-way", None: "its outcome is unknown"}.get(
+        outcome, f"failed with exit {outcome}")
+    return (f"`{command}` for {', '.join(names)} was started and {how}, so containers of {', '.join(names)} may "
+            f"have been {'rebuilt and ' if rebuilt else ''}recreated")
+
+
+def describe_steps(steps: Sequence[tuple], facts: Sequence[Optional[dict]], whose: str = "its",
+                   helper: Optional[str] = None, tail: bool = True) -> str:
+    """What a repo's (or an action's) recorded steps did, as one clause, for
+    every message that summarizes them (review round 7: a recheck counted
+    only pulls and builds, and said "nothing was built or started" after
+    `up --build` had rebuilt and started services): steps, its (kind, text)
+    entries of Ops._done, and facts beside them (the compose commands';
+    None for the others); whose: "its" or "this action's". helper: that
+    controllerd's own rebuild was due and not started, and why (None: it
+    wasn't due; '' no reason given):
+    "its git change was already applied and stays; service a was rebuilt
+    and started, but controllerd's own rebuild was not started". tail:
+    False leaves out what wasn't done ("but nothing further ...") when
+    something was and helper is None (stop_summary's list of what was)."""
+    kinds = {kind for kind, _ in steps}
+    git_steps = [text for kind, text in steps if kind == GIT]
+    if git_steps and all(t.startswith(("fast-forwarded", "switched")) for t in git_steps):
+        kept = [f"{whose} git change was already applied and stays"]
+    elif git_steps:
+        kept = [f"{whose} git step was attempted (files may have changed) and its result stays"]
+    else:
+        kept = []
+    kept += [_compose_phrase(f) for f in facts if f is not None]
+    if kept and not tail and helper is None:
+        return "; ".join(kept)
+    for_it = " for it" if whose == "its" else ""
+    if UP in kinds:
+        rest = f"nothing further was built or started{for_it}"
+    elif kinds & {PULL, BUILD}:
+        rest = f"no container was recreated{for_it}"
+    else:
+        rest = f"nothing was built or started{for_it}"
+    if helper is not None:
+        own = f"controllerd's own rebuild was not started{helper}"
+        rest = own if UP in kinds else f"{rest}, and {own}"
+    return (f"{'; '.join(kept)}, but " if kept else "") + rest
+
+
+# A multi-repo run's result for a repo whose rebuild was the console's own,
+# queued to be handed off once the other repos are done (Ops.update_one).
+QUEUED = "console rebuild queued"
+
+
+def stop_summary(at: str, results: Sequence[tuple], rest: Sequence[str],
+                 steps: Optional[Mapping[str, tuple]] = None) -> str:
+    """A multi-repo run that stopped at repo at on a recheck refusal (the
+    Compose target changed with its git step or before its Compose step):
+    which repos were rebuilt (or pulled with nothing to rebuild) before
+    it, from results ((name, result) so far), and which weren't attempted
+    (rest). Review round 5: the refusal's own message is about at only.
+    A console rebuild that was only queued (QUEUED) isn't rebuilt: the
+    stopped run never hands it off (review round 6). Its repo's other
+    services may have been rebuilt and started before it was queued: from
+    steps (name -> (entries, facts), Ops.repo_steps_of), they are named
+    as describe_steps says (review round 7).
+
+    Review round 9: every earlier repo whose recorded steps include a
+    completed build or a started service (`up`, whatever its outcome) is
+    named with what they did, whatever its result: a repo whose
+    `up --build` restarted some services and then failed (or that was
+    skipped part-way) was a partial deployment, not "nothing was
+    rebuilt". Shared by update all and the CLI's update."""
+    done = [(n, r) for n, r in results if n != at]
+    steps = steps or {}
+    rebuilt: List[str] = []
+    partial: List[str] = []
+    for n, r in done:
+        entries, facts = steps.get(n) or ((), ())
+        # Final review: any build or up whose process started counts, whatever
+        # its outcome (a failed one may still have built images or recreated
+        # containers); the wording for those below says "may", not "did".
+        if not any(f is not None and f["kind"] in (UP, BUILD) for f in facts):
+            if r == "built":  # (no steps recorded for it: named, as before)
+                rebuilt.append(n)
+            continue
+        what = describe_steps(entries, facts, helper=" because the run stopped" if r == QUEUED else None,
+                              tail=False)
+        if r in ("built", QUEUED):
+            rebuilt.append(f"{n} ({what})")
+        else:
+            ended = "failed" if r.startswith("failed") else "stopped with an error"
+            partial.append(f"{n} (its update {ended}; {what})")
+    pulled = [n for n, r in done if r == "pulled; nothing to rebuild"]
+    queued = [n for n, r in done if r == QUEUED]
+    text = (f"Update all stopped at {at}" + (f", after {done[-1][0]}" if done else "")
+            + ": the Compose target no longer matches its binding (see the refusal above), so no later repo was "
+              "fetched, merged, built or started. ")
+    said = []
+    if rebuilt:
+        said.append(f"Rebuilt before that: {', '.join(rebuilt)}")
+    if partial:
+        said.append(("earlier" if rebuilt else "Earlier") + " updates that ran Compose and didn't finish (they may "
+                    f"have changed images or containers): {', '.join(partial)}")
+    text += "; ".join(said) if said else "Nothing was rebuilt before that"
+    if pulled:
+        text += f"; pulled with nothing to rebuild: {', '.join(pulled)}"
+    if queued:
+        text += (f"; queued: the console's rebuild ({', '.join(queued)}); its rebuild was not started because the "
+                 "run stopped")
+    if rest:
+        text += f". Not attempted: {', '.join(rest)}"
+    return text + "."
+
+
+class CheckBlocked(ActionError):
+    """A check while the Compose target isn't adopted or doesn't match its
+    binding (Ops.check, stage 3c: the owner's "narrow blocked checks"
+    decision on issue #12): nothing was read or written beyond the target's
+    own inputs (binding.evaluate). verdict: what the gate found."""
+
+    def __init__(self, verdict: "binding.Verdict") -> None:
+        self.verdict = verdict
+        self.reason = verdict.blocked_check()
+        super().__init__(self.reason)
+
+
 class TargetRefusal(ActionError):
     """The Compose selection may not act, or doesn't match the live stack.
     changed: whether this run had already attempted a step that may have
@@ -179,6 +324,142 @@ class Ops:
         # written as its step starts and rewritten with its outcome.
         self._done: List[tuple] = []
         self._done_lock = threading.Lock()  # a check's fetches note theirs from its worker threads
+        # Stage 3c: what target_gate found (None: not run yet), once per Ops
+        # (one CLI command, one console job).
+        self.binding_verdict: Optional[binding.Verdict] = None
+        self._steps_from = 0  # _done's first entry of the current repo (begin_repo)
+        # The current repo's entries before _steps_from (a deferred hand-off:
+        # its repo's steps, taken before the later repos'; run_deferred_self_update).
+        self._steps_before: List[int] = []
+        self._pending_steps: List[int] = []  # the queued hand-off's repo's entries
+        # What each compose command's entry in _done was (index -> kind, names,
+        # command, outcome), for describe_steps.
+        self._facts: dict = {}
+        # update_one's repos: name -> their entries in _done (stop_summary).
+        self.repo_steps: dict = {}
+        self._refresh_compared = False  # refresh_gate found the target matched (fresh)
+        # Set when update_all stopped on a recheck refusal: what it says
+        # (which repo, what was rebuilt before it, what wasn't attempted).
+        self.stopped: str = ""
+
+    # -- the target binding (stage 3c) ----------------------------------------------
+    def target_gate(self, action: bool) -> binding.Verdict:
+        """Compare the Compose target now with its binding (binding.evaluate;
+        the caller holds the run lock), first thing in every check and
+        action, once per Ops. Legacy data may be adopted here
+        (binding.auto_eligible, then the target checks an update runs).
+        action: refuse (a TargetRefusal, before any git or compose change)
+        unless the target matches. A check that doesn't match is blocked
+        instead (check: CheckBlocked, before it reads any repo)."""
+        if self.binding_verdict is None:
+            self.cancel.check()
+            self.binding_verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=True,
+                                                    verify=self.verify_project_target)
+        verdict = self.binding_verdict
+        if action and not verdict.matched:
+            raise self._refusal(verdict.refusal())
+        return verdict
+
+    @property
+    def binding_refused(self) -> bool:
+        """Whether target_gate ran and didn't match, or a recheck_binding
+        found the target changed since: this Ops' checks are blocked and
+        its actions are refused, and it writes nothing more (no after-action
+        refresh or notify write; after a recheck refusal, the steps taken
+        before it stand, as the refusal names them). False when the gate
+        hasn't run."""
+        return self.binding_verdict is not None and not self.binding_verdict.matched
+
+    def recheck_binding(self, step: str, then: str = "build", repo: str = "", when: str = "right before it",
+                        helper: bool = False) -> None:
+        """Right before an action's compose pull/build/up (or the self-update
+        hand-off), and right after every git step that moves a checkout
+        (recheck_after_git): compare the Compose target with its binding
+        again, fresh (binding.evaluate with the inputs read now, never
+        target_gate's cached verdict, no legacy adoption). An update's or
+        switch's merge can change the selection (an include, an override
+        file, COMPOSE_FILE in a tracked file) after the gate passed. Not
+        matched: a TargetRefusal naming the differences, before compose or
+        the helper runs (step: what is refused, as "building"; then: what to
+        run once adopted; when: when it was checked). One more target read
+        (a few seconds) per call.
+
+        What the message says was kept or not done is this repo's (repo: its
+        name) or this action's: the steps since begin_repo() (review round
+        5: update all's earlier repos were built and recreated, and "nothing
+        was built or started" read as the whole run's).
+
+        The fresh verdict then replaces target_gate's for the rest of this
+        Ops (review round 4): every later gate refuses (update all's next
+        repos: no fetch or merge), checks are blocked, binding_refused
+        holds (no after-action refresh or notify write), and the console's
+        banner follows it (web.Console._note_target after the job)."""
+        self.cancel.check()
+        verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=False)
+        if verdict.matched:
+            return
+        self.binding_verdict = verdict
+        entries, facts = self._steps_of(self._current_steps())
+        raise self._refusal(
+            f"not {step}: checked again {when}, {verdict.describe()}; " + (f"{repo}: " if repo else "")
+            + describe_steps(entries, facts, "its" if repo else "this action's", helper="" if helper else None)
+            + f". Run `controllerd adopt --show` to review the selection, adopt it (`controllerd adopt "
+              f"--confirm <digest>`), then {then}")
+
+    def _current_steps(self) -> List[int]:
+        """The current repo's entries in _done (begin_repo; a deferred
+        hand-off's: its repo's, then its own), or this action's."""
+        return [*self._steps_before, *range(self._steps_from, len(self._done))]
+
+    def _steps_of(self, indices: Sequence[int]) -> tuple:
+        """(entries, facts) of those _done entries, for describe_steps."""
+        with self._done_lock:
+            return [self._done[i] for i in indices], [self._facts.get(i) for i in indices]
+
+    def repo_steps_of(self) -> dict:
+        """update_one's repos: name -> (entries, facts) (stop_summary)."""
+        return {name: self._steps_of(indices) for name, indices in self.repo_steps.items()}
+
+    def refresh_gate(self) -> bool:
+        """First thing in every after-action refresh (the CLI's and the
+        console's, its retry's fresh Ops included): whether the refresh may
+        read and save anything. Not after a refusal (binding_refused: the
+        cached verdict stands); otherwise the target is compared with its
+        binding again, fresh (binding.evaluate, no legacy adoption, never
+        target_gate's cached verdict: an action can fail after the target
+        changed and before its next re-check, say a pull that fails once an
+        override appeared, review round 6), and that verdict becomes this
+        Ops' (the console's banner follows it: web.Console._note_target).
+        Not matched: False, and the refresh reads and writes nothing.
+        Once per refresh: a matched comparison stands for the rest of this
+        Ops (refresh_snapshot's image rows, the CLI's refresh after its own
+        gate), which is the end of its action."""
+        if self.binding_refused:
+            return False
+        if self._refresh_compared:
+            return True
+        self.cancel.check()
+        self.binding_verdict = binding.evaluate(self.settings, self.store, self.docker, log=self.log, auto=False)
+        self._refresh_compared = self.binding_verdict.matched
+        return self.binding_verdict.matched
+
+    def recheck_after_git(self, repo: str) -> None:
+        """recheck_binding right after a git step that moved (or may have
+        moved) repo's checkout: a merge or fast-forward, a switch (review
+        round 5: a merge needing no rebuild, an added include or override
+        outside every build input, went on with the gate's cached
+        "matched", so update all fetched and merged the next repos and the
+        after-action refresh saved a snapshot of an unadopted selection).
+        Whether or not a build follows; the recheck before each Compose
+        step stays."""
+        self.recheck_binding(f"going on with {repo}", then=f"build {repo} if it needs it", repo=repo,
+                             when="right after its git step")
+
+    def begin_repo(self) -> None:
+        """A multi-repo run (update all, the CLI's update) starts on its next
+        repo: recheck_binding's message names that repo's steps only."""
+        self._steps_from = len(self._done)
+        self._steps_before = []
 
     # -- the Compose target ------------------------------------------------------
     def require_actions(self) -> None:
@@ -246,9 +527,17 @@ class Ops:
     def verify_repo(self, repo: RepoInfo) -> None:
         """The repo's services, and what compose starts or builds along, must
         match the selection: before an action on it fetches or changes anything."""
+        self.require_actions()  # the settings' own refusal first, as in every action
+        self.target_gate(action=True)
         self._verify_target(self._closure([s.name for s in repo.services]))
 
     def verify_stack(self) -> None:
+        """require_actions, target_gate (an action), then verify_stack_target."""
+        self.require_actions()  # the settings' own refusal first, as in every action
+        self.target_gate(action=True)
+        self.verify_stack_target()
+
+    def verify_stack_target(self) -> None:
         """Before update / update-all fetch: every service compose reports must
         match the selection (the project, working directory and label rules;
         with CONTROLLERD_COMPOSE_FILES, config_files too for every service an
@@ -266,10 +555,38 @@ class Ops:
         acted = self._closure([s.name for r in repos for s in r.services], services)
         self._verify_target(acted, also=sorted(services))
 
-    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "") -> int:
+    def verify_project_target(self) -> None:
+        """Legacy auto-adoption's target checks (binding.evaluate's verify,
+        from target_gate): every service `docker compose config` reports,
+        each with every rule (Docker.verify_target, as for a whole-project
+        update), without repo discovery: no git command runs, so a check
+        this refuses is blocked having read no repo, as its message says
+        (review round 5; verify_stack_target discovered the repos first).
+        Auto-adoption needs CONTROLLERD_COMPOSE_FILES unset
+        (binding.auto_eligible), where checking every service fully is
+        verify_stack_target's check: the config_files rule, the only one
+        that tells acted-on services from the rest, applies with FILES
+        only. Read-only."""
+        self.require_actions()
+        self.cancel.check()
+        try:
+            services = self.docker.compose_services()
+        except DockerError as exc:
+            raise self._refusal(f"can't verify the Compose target: {exc}") from None
+        self._verify_target(sorted(services))
+
+    def _compose_action(self, kind: str, names: Sequence[str], run: Callable[[], int], command: str = "",
+                        recheck: Optional[Callable[[], None]] = None) -> int:
         """A compose pull/build/up; Docker's last-line refusal (a mismatch, or
         anything its check couldn't read) as a TargetRefusal: the command
         never started. command: what runs (default COMPOSE_COMMANDS[kind]).
+
+        recheck: the binding's re-check before this command (stage 3c),
+        run as late as it can be (review round 6): by Docker right before
+        the process starts, after its own label checks (Docker.before_start);
+        with a Docker that doesn't call it (a test's fake), right before
+        run(). Its refusal: the command never started. Compose still reads
+        the files itself a moment later; a change in that moment isn't caught.
 
         The step is recorded (_done, one entry) the moment the compose
         process exists, as started (its outcome unknown): Docker.on_command_start
@@ -286,14 +603,32 @@ class Ops:
         def started() -> None:
             if not at:
                 at.append(self._note_change(kind, f"started {cmd} (its outcome is unknown)"))
+                # (outcome: "succeeded", the exit status, "stopped" part-way, None unknown)
+                self._facts[at[0]] = {"kind": kind, "names": list(names),
+                                      "command": command or COMPOSE_COMMANDS[kind], "outcome": None}
 
+        def outcome(value) -> None:
+            if at:
+                self._facts[at[0]]["outcome"] = value
+
+        hooked = recheck is not None and getattr(type(self.docker), "CALLS_BEFORE_START", False)
+        if recheck is not None and not hooked:
+            recheck()
         self.docker.on_command_start = started
+        if hooked:
+            self.docker.before_start = recheck
         try:
             code = run()
         except TargetRefused as exc:
             if at:  # (Docker refuses before its process starts)
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
             raise self._refusal(str(exc)) from None
+        except TargetRefusal:
+            if at:  # (the re-check refuses before the process starts)
+                self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
+            raise
         except BaseException:
             # Cancelled or interrupted. A Docker that doesn't report its start
             # (on_command_start never called) may have started it: counted,
@@ -303,11 +638,15 @@ class Ops:
                 started()
             if at:
                 self._note_outcome(at[0], f"started {cmd} (stopped part-way)")
+                outcome("stopped")
             raise
         finally:
             self.docker.on_command_start = None
+            if hooked:
+                self.docker.before_start = None
         started()  # (already done by Docker, which reports its start)
         self._note_outcome(at[0], f"ran {cmd} (succeeded)" if code == 0 else f"ran {cmd} (it failed with exit {code})")
+        outcome("succeeded" if code == 0 else code)
         return code
 
     # -- discovery ------------------------------------------------------------
@@ -333,7 +672,14 @@ class Ops:
         """find() for an action (build, switch, a console repo job). A repo
         it can't find may be the selection's doing (a project with no
         containers beside the stack's): the stack check then refuses with
-        that reason instead."""
+        that reason instead.
+
+        The settings' refusal and the target gate first, before discovery
+        (review round 8: a `compose config` or Docker failure in discovery
+        ended a console job before its gate, so the banner kept an older
+        verdict; the gate's Docker failure is its "unverified" verdict)."""
+        self.require_actions()
+        self.target_gate(action=True)
         try:
             return self.find(ref)
         except ActionError:
@@ -411,6 +757,19 @@ class Ops:
         return self._fetch_errors.get(path, "")
 
     def check(self, fetch: bool = True) -> dict:
+        """Check every repo (and image); saved as the dashboard's snapshot.
+
+        The target against its binding first (target_gate; legacy data may
+        be adopted there, then the check runs as usual). While it isn't
+        adopted or doesn't match (stage 3c, the owner's "narrow blocked
+        checks" decision on issue #12), the check is blocked: CheckBlocked
+        naming the verdict and the adopt hint, before any git command,
+        registry or GitHub request or write (no snapshot, build record,
+        cache or notice). A console job is still recorded in its job
+        history, with its log, as every job is."""
+        verdict = self.target_gate(action=False)
+        if not verdict.matched:
+            raise CheckBlocked(verdict)
         self.log("Checking repos" + (" (fetching from GitHub)" if fetch else "") + " ...")
         self.cancel.check()
         built_before = self.store.built()
@@ -512,6 +871,7 @@ class Ops:
         from . import images
 
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         services = self.docker.compose_services()
         self._services = services
@@ -536,7 +896,10 @@ class Ops:
         self.log(f"{ref}: pulling for {', '.join(names)}")
         # --policy always: a service's pull_policy missing/if_not_present
         # would otherwise skip a tag that is present locally, however old.
-        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel))
+        # The binding, fresh, right before compose (stage 3c; last, review
+        # round 6: _compose_action).
+        code = self._compose_action(PULL, names, lambda: self.docker.pull(names, self.log, cancel=self.cancel),
+                                    recheck=lambda: self.recheck_binding("pulling", then="pull again"))
         if code != 0:
             self.log(f"docker compose pull exited with {code}")
             return False
@@ -567,9 +930,12 @@ class Ops:
                   for n in names}
         # Again right before up: containers may have been recreated meanwhile.
         self._verify_target(names)
+        # And the binding, fresh, right before up: the selection may have
+        # changed during the pull (stage 3c, review rounds 4 and 6).
         code = self._compose_action(UP, names, lambda: self.docker.up_no_deps(
             names, self.log, cancel=self.cancel, scales={n: c for n, c in scales.items() if c}),
-            command="docker compose up --no-deps")
+            command="docker compose up --no-deps",
+            recheck=lambda: self.recheck_binding("recreating the pulled services", then="pull again"))
         if code != 0:
             self.log(f"docker compose exited with {code}")
             return False
@@ -673,9 +1039,12 @@ class Ops:
 
     def refresh_images(self) -> None:
         """Re-read what the image services run (no registry requests) and
-        save it to the snapshot, as after a pull."""
+        save it to the snapshot, as after a pull. The target compared fresh
+        first (refresh_gate)."""
         from . import notify
 
+        if not self.refresh_gate():
+            return  # not matched (now, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -884,6 +1253,7 @@ class Ops:
         deploys committed code; a manual rebuild may include local edits.
         """
         self.require_actions()
+        self.target_gate(action=True)
         names = list(services) if services is not None else [s.name for s in repo.services]
         unknown = set(names) - {s.name for s in repo.services}
         if unknown:
@@ -965,6 +1335,14 @@ class Ops:
             # recreate (these, and dependencies it starts along) must be the
             # selection's. Before the markers below, so a refusal writes nothing.
             self._verify_target([*others, *deps])
+            # The binding again, fresh, is checked right before each compose
+            # command below (stage 3c; there, after the markers, the last git
+            # checks and Docker's own label checks: review round 6), so a
+            # selection change made meanwhile is caught as late as it can be.
+
+            def recheck() -> None:
+                self.recheck_binding("building")
+
             # Until _record replaces them, the services compose may recreate
             # count as needing a rebuild: a build that fails or is cancelled
             # part-way may already have restarted containers with images
@@ -1002,16 +1380,20 @@ class Ops:
                     )
                 if with_secrets:
                     code = self._compose_action(BUILD, with_secrets, lambda: self.docker.build_no_cache(
-                        with_secrets, self.log, cancel=self.cancel))
+                        with_secrets, self.log, cancel=self.cancel), recheck=recheck)
                 if code == 0:
+                    # Again after the no-cache build (it can take minutes),
+                    # right before `up` (review rounds 4 and 6).
                     code = self._compose_action(
                         UP, others, lambda: self.docker.up_build(others, self.log, cancel=self.cancel),
-                        command="docker compose up --build")
+                        command="docker compose up --build", recheck=recheck)
             except BaseException as exc:
                 # `up` never started: a refusal of the last git checks above,
                 # a cancel or interrupt there (git.rev, git.changes), Docker's
                 # last-line refusal (a mismatch, or a read its check couldn't
-                # make), or a cancel before or during the check, after it but
+                # make), the binding's re-check before a compose command (the
+                # markers were written by then: put back here), or a cancel
+                # before or during the check, after it but
                 # before compose's process started, or during the no-cache
                 # build. No container was
                 # recreated (`build` alone recreates none): the records stand
@@ -1060,6 +1442,7 @@ class Ops:
             self.cancel.check()
             if self.defer_self_update:
                 self._pending_self_update = (repo, require_clean, head)
+                self._pending_steps = self._current_steps()  # what its hand-off's refusal describes
                 self.log("The console's own rebuild is handed off once the other repos are done.")
             else:
                 ok = self._self_update(repo, require_clean, head)
@@ -1069,9 +1452,12 @@ class Ops:
         """Re-inspect repos after an action (console or CLI) and save their
         rows to the dashboard snapshot, so it shows the result. paths None:
         every repo, those shown before included (one that left management
-        meanwhile loses its row)."""
+        meanwhile loses its row). The target compared fresh first
+        (refresh_gate)."""
         from . import notify
 
+        if not self.refresh_gate():
+            return  # not matched (now, or a recheck since): blocked, no repo or image read, nothing saved
         snap = self.store.snapshot()
         if not snap:
             self.check(fetch=False)
@@ -1113,13 +1499,14 @@ class Ops:
         # `up --build` can recreate image-only services it depends on: their
         # rows are re-read too (no registry requests).
         if snap.get("images") is not None:
-            self.refresh_images()
+            self.refresh_images()  # (refresh_gate: compared above already)
 
     def _self_update(self, repo: RepoInfo, require_clean: bool = False, approved: str = "") -> bool:
         """Rebuild this console from a helper container that outlives it.
         require_clean carries an automatic action's rule over to the helper,
         which builds later: it refuses edits made in the meantime."""
         self.require_actions()
+        self.target_gate(action=True)
         image = self.docker.own_image()
         self.cancel.check()
         if not image:
@@ -1129,6 +1516,12 @@ class Ops:
         # below) and checks again before its compose up; refused here,
         # nothing is launched or written.
         self._verify_target(self._closure([self.settings.self_service]))
+        # The binding again, fresh (a merge or switch this action made may
+        # have changed the selection since its gate): before the probe,
+        # the log or the launch.
+        # (What the message says was done: this repo's steps, its other
+        # services' `up --build` included; review round 7.)
+        self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
         # Unique: a retry within the same second must not inherit the
         # called-off marker (or the log) of the launch before it.
@@ -1138,46 +1531,56 @@ class Ops:
         # Compose must get what the console's does, or a self-update builds otherwise.
         env_args = self._helper_env_args()
         self._verify_helper_env(image, env_args, name)
+        # (Once more after the probe, a container run of up to PROBE_TIMEOUT:
+        # right before the launch, below; review rounds 4 and 6.)
         logs = self.store.logs  # the data directory as checked (resolved once)
-        # Pruning and creating the log go through one descriptor of logs/
-        # (opened without following a link, checked as every entry): a logs/
-        # replaced by a link since the startup check refuses here, before
-        # anything is removed or created anywhere.
+        # Creating the log and pruning the old ones go through one descriptor
+        # of logs/ (opened without following a link, checked as every entry):
+        # a logs/ replaced by a link since the startup check refuses here,
+        # before anything is removed or created anywhere.
         try:
             logs_fd = self.store.open_logs()
         except OSError as exc:  # StorageError included: a link, not ours, ...
             self.log(f"Cannot use the data directory's logs/ ({exc}); not launching the self-update")
             return False
         try:
-            # The last SELF_UPDATE_LOGS - 1 old logs stay (the new one makes SELF_UPDATE_LOGS).
-            Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1)
-            logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
-            # The commit the automatic action validated (passed in: by now, say
-            # after update-all built the other repos, HEAD may have moved).
-            expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
-            if require_clean:
-                now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
-                if not expected or now != expected:
-                    self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
-                    return False
-            # The console creates the helper's log first, empty, 0600 and
-            # exclusively (never through a link), in the logs/ it pruned.
-            # The helper's shell then reopens it by path with `>`
-            # (HELPER_SCRIPT, which follows a link and is pinned by the
-            # helper contract): someone who can already write the data
-            # directory (0700, this user's) could swap it in between. That
-            # residual window is documented (docs/data-directory.md).
-            try:
-                self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
-            except FileExistsError:
-                self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
-                         "Remove it and try again")
-                return False
-            except OSError as exc:
-                self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
-                return False
+            return self._hand_off(repo, require_clean, approved, image, name, env_args, stamp, suffix,
+                                  logs, logs_fd)
         finally:
             os.close(logs_fd)
+
+    def _hand_off(self, repo: RepoInfo, require_clean: bool, approved: str, image: str, name: str,
+                  env_args: List[str], stamp: str, suffix: str, logs: str, logs_fd: int) -> bool:
+        """_self_update's last steps, with logs/ open (logs_fd, closed by the
+        caller): the helper's log, the last re-check, the launch, then the
+        pruning of the old logs. Nothing is removed before the launch is
+        attempted (review round 8): a refused or cancelled hand-off leaves
+        every old log as it was (its own new log goes again)."""
+        logfile = f"{logs}/self-update-{stamp}-{suffix}.log"
+        # The commit the automatic action validated (passed in: by now, say
+        # after update-all built the other repos, HEAD may have moved).
+        expected = (approved or Git(repo.path, cancel=self.cancel).rev("HEAD") or "") if require_clean else ""
+        if require_clean:
+            now = Git(repo.path, cancel=self.cancel).rev("HEAD") or ""
+            if not expected or now != expected:
+                self.log(f"{repo.name}: the checkout moved since {expected[:10]} was checked; not handing off the rebuild")
+                return False
+        # The console creates the helper's log first, empty, 0600 and
+        # exclusively (never through a link), in the logs/ it opened.
+        # The helper's shell then reopens it by path with `>`
+        # (HELPER_SCRIPT, which follows a link and is pinned by the
+        # helper contract): someone who can already write the data
+        # directory (0700, this user's) could swap it in between. That
+        # residual window is documented (docs/data-directory.md).
+        try:
+            self.store.create_log(os.path.basename(logfile), dir_fd=logs_fd)
+        except FileExistsError:
+            self.log(f"{logfile} already exists (a file or a link left there); not launching the self-update. "
+                     "Remove it and try again")
+            return False
+        except OSError as exc:
+            self.log(f"Cannot create the helper's log {logfile} ({exc}); not launching the self-update")
+            return False
         args = [
             *helper_container_args(name, image, env_args, logfile, volumes=HELPER_VOLUMES),
             "controllerd", "build", f"--services={self.settings.self_service}", f"--helper={name}",
@@ -1187,14 +1590,57 @@ class Ops:
             *(["--require-clean", f"--expect-head={expected}"] if require_clean else []), "--", repo.path,
         ]
         # Last point to back out: once started, the helper outlives this job.
-        self.cancel.check()
+        # The binding again, fresh, as the last step before the launch
+        # (review round 6: after the probe, the log and the git reads): by
+        # Docker right before it spawns `docker run`, after the command's log
+        # line, a write that can block (Docker.before_start, review round 9);
+        # with a Docker that doesn't call it (a test's fake), right before
+        # run_detached. checked: it passed, so the launch is attempted.
+        checked: List[bool] = []
+
+        def recheck() -> None:
+            self.recheck_binding("handing off the console's rebuild", repo=repo.name, helper=True)
+            checked.append(True)
+
+        hooked = getattr(type(self.docker), "DETACHED_CALLS_BEFORE_START", False)
+        try:
+            self.cancel.check()
+            if not hooked:
+                recheck()
+        except BaseException:
+            # Not launched: the log just created (empty) goes again.
+            with contextlib.suppress(OSError):
+                self.store.remove_log(logfile)
+            raise
+        if hooked:
+            self.docker.before_start = recheck
         try:
             code = self.docker.run_detached(args, self.log)
         except BaseException:
+            if not checked:
+                # Refused (or stopped) before the launch: nothing was
+                # started, so no helper to call off, and the log just
+                # created (empty) goes again; no old log is pruned below.
+                with contextlib.suppress(OSError):
+                    self.store.remove_log(logfile)
+                raise
             # Interrupted: run_detached tries to remove the helper, but that
             # can fail; the marker makes one that starts anyway stand down.
             self.store.cancel_helper(name)
             raise
+        finally:
+            if hooked:
+                self.docker.before_start = None
+            # Once the launch was attempted (whatever its outcome, as before
+            # this moved here): the last SELF_UPDATE_LOGS - 1 old logs stay,
+            # this one aside, so it and they make SELF_UPDATE_LOGS. Not
+            # before (or on a refusal of) the last re-check (review rounds 8
+            # and 9): a refusal there says nothing was changed, and no old
+            # log is gone.
+            if checked:
+                with contextlib.suppress(OSError):
+                    Store.prune_logs(logs_fd, "self-update-*.log", SELF_UPDATE_LOGS - 1,
+                                     spare=os.path.basename(logfile))
         if code != 0:
             # Reported as not started: one the daemon starts later must not
             # deploy behind that report.
@@ -1311,10 +1757,13 @@ class Ops:
         except GitError:
             self._note_outcome(at, f"tried to fast-forward the checkout of {st.name} to {short} "
                                    "(it failed; files may have changed)")
+            self.recheck_after_git(st.name)  # (files may have changed: the refusal wins)
             raise
         self._note_outcome(at, f"fast-forwarded the checkout of {st.name} to {short}")
         if out:
             self.log(out)
+        # Right after the merge, whatever follows (review round 5).
+        self.recheck_after_git(st.name)
 
     def _refuse_hook_changes(self, git: Git, repo: RepoInfo) -> None:
         """The checkout was clean before the merge/switch (a blocker otherwise):
@@ -1329,6 +1778,7 @@ class Ops:
     def update(self, repo: RepoInfo, force_build: bool = False) -> bool:
         """On main/master: fast-forward to origin and rebuild what changed."""
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         # Before the fetch and merge: a selection that doesn't match the live
         # containers refuses with the checkout untouched (build checks again).
@@ -1377,6 +1827,7 @@ class Ops:
     def switch(self, repo: RepoInfo) -> bool:
         """Check out main/master, fast-forward it and rebuild every running service."""
         self.require_actions()
+        self.target_gate(action=True)
         self.cancel.check()
         self.verify_repo(repo)  # as in update()
         st = self.status(repo)
@@ -1445,7 +1896,13 @@ class Ops:
                     git.out("config", f"branch.{branch}.remote", self.settings.remote, cancellable=False, timeout=left())
                     git.out("config", f"branch.{branch}.merge", f"refs/heads/{branch}", cancellable=False, timeout=left())
         except GitError as exc:
+            # The switch (or its upstream setup) failed: files may have
+            # changed, so the binding first (a refusal wins).
+            self.recheck_after_git(repo.name)
             raise ActionError(str(exc)) from None
+        # Right after the switch, before anything else reads the checkout
+        # (review round 5).
+        self.recheck_after_git(repo.name)
         self._refuse_hook_changes(git, repo)  # the precise reason, if a hook made changes
         st = self.status(repo, fetch=False)
         if st.blockers:
@@ -1459,14 +1916,43 @@ class Ops:
         self.cancel.check()
         return self.build(self._refind(repo), require_clean=True, expect_head=approved)
 
+    def update_one(self, path: str) -> str:
+        """One repo of a multi-repo run (update all, the CLI's update; the
+        caller called begin_repo): update() it, and say what came of it:
+        "built", "pulled; nothing to rebuild", "failed", or QUEUED when its
+        rebuild was the console's own, only queued (defer_self_update) for
+        run_deferred_self_update to start, or not (review round 6: the CLI
+        reported it as built). ActionError/GitError propagate."""
+        queued = self._pending_self_update
+        self.nothing_built = False
+        repo = self.find(path)
+        try:
+            ok = self.update(repo)
+        finally:
+            # Its steps, for stop_summary (review round 7).
+            self.repo_steps[repo.name] = self._current_steps()
+        if ok and self._pending_self_update is not queued:
+            return QUEUED
+        return ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
+
     def run_deferred_self_update(self) -> Optional[bool]:
         """Start the console's rebuild queued during this run (None if none)."""
         pending, self._pending_self_update = self._pending_self_update, None
         if pending is None:
             return None
         repo, require_clean, head = pending
+        if self.binding_refused:
+            # Queued before a recheck found the target changed (a later
+            # repo's git step): not handed off (review round 5).
+            self.log(f"{repo.name}: the console's rebuild is not handed off: the Compose target no longer matches "
+                     "its binding (see the refusal above)")
+            return False
         self.cancel.check()
         self.log("")
+        # Its refusal describes its repo's steps (taken before the later
+        # repos'), then its own (review round 7).
+        self._steps_before, self._pending_steps = self._pending_steps, []
+        self._steps_from = len(self._done)
         return self._self_update(repo, require_clean, head)
 
     def update_all(self, on_result: Optional[Callable[[str, str], None]] = None) -> List[tuple]:
@@ -1491,29 +1977,38 @@ class Ops:
         if not todo:
             self.log("Nothing to update on main/master.")
         self.defer_self_update = True
-        for st in todo:
+        first = len(results)  # the repos this loop updates
+        for n, st in enumerate(todo):
             self.cancel.check()
             self.log("")
             self.log(f"== {st.name} ({st.label.lower()})")
+            self.begin_repo()
             try:
-                queued = self._pending_self_update
-                self.nothing_built = False
-                ok = self.update(self.find(st.path))
-                result = ("pulled; nothing to rebuild" if self.nothing_built else "built") if ok else "failed"
-                if ok and self._pending_self_update is not queued:
-                    # Its console rebuild is only queued; settled below.
-                    result = "console rebuild queued"
-                    console_repo = st.name
+                result = self.update_one(st.path)
+                if result == QUEUED:
+                    console_repo = st.name  # settled below
             except (ActionError, GitError) as exc:
                 self.log(f"skipped: {exc}")
                 result = f"skipped: {exc}"
             results.append((st.name, result))
             if on_result:
                 on_result(st.name, result)
+            if self.binding_refused:
+                # A recheck found the target changed (this repo's git step,
+                # or a Compose step for it): the run stops here, nothing
+                # more is fetched, merged, built or handed off (review
+                # round 5).
+                self.stopped = stop_summary(st.name, results[first:], [s.name for s in todo[n + 1:]],
+                                            self.repo_steps_of())
+                self.log("")
+                self.log(self.stopped)
+                for later in todo[n + 1:]:
+                    results.append((later.name, "not attempted: the run stopped (the Compose target changed)"))
+                break
         handed_off = self.run_deferred_self_update()
         if handed_off is not None:
             result = "console rebuild started" if handed_off else "failed: console rebuild not started"
-            results = [(n, result if r == "console rebuild queued" else r) for n, r in results]
+            results = [(n, result if r == QUEUED else r) for n, r in results]
             if on_result:
                 on_result(console_repo, result)
         return results

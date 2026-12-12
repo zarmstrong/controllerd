@@ -8,6 +8,24 @@ console's top bar links to them, and `CHANGELOG.md` lists them all.
 controllerd is below 1.0, so a minor release (0.5 → 0.6) can carry breaking
 changes. They're listed here with what to do before upgrading.
 
+## 0.7.0: adopt the Compose target
+
+Checks and actions now compare the Compose setup they'd act on (daemon,
+project, compose directory, environment mode, files, includes and env files)
+with the one adopted for the data directory. An install with build records or
+a snapshot, `CONTROLLERD_COMPOSE_ENV_MODE=inherit` and no
+`CONTROLLERD_COMPOSE_FILES` is adopted automatically by its first check.
+Any other (isolated mode, explicit files, a fresh data directory) needs it
+once, after the upgrade:
+
+```bash
+docker exec -it controllerd controllerd adopt --show
+docker exec -it controllerd controllerd adopt --confirm <digest>
+```
+
+Until then checks are blocked and actions refuse.
+[Target binding](target-binding.md).
+
 ## 0.6.0: data directory checks
 
 controllerd no longer creates a missing data directory. Create it once:
@@ -65,7 +83,7 @@ name you reach it by, add the names the log reports, then switch back to
 Check out the previous release's tag and rebuild:
 
 ```bash
-cd /opt/controllerd && git switch --detach v0.5.0 && ./build.sh
+cd /opt/controllerd && git switch --detach v0.6.0 && ./build.sh
 ```
 
 The previous release reads what a newer one writes (the test suite pins the

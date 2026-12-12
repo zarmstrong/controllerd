@@ -34,6 +34,10 @@ the same command the repos' `build.sh` scripts use.
 - The console never rebuilds its own container in place: it starts a
   short-lived helper container from its own image that does it, so the build
   survives the restart.
+- Nothing is checked or acted on until the Compose setup (daemon, project,
+  files, includes, env files) is the one you adopted with `controllerd adopt`,
+  and it's compared again before every Compose step
+  ([Target binding](target-binding.md)).
 - Compose only pulls, builds or recreates when the live containers carry the
   project, directory and files controllerd is configured for, with a
   defined environment ([Compose target and environment](compose-target.md)).

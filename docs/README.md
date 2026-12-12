@@ -35,6 +35,8 @@ that runs on the host.
   trusted proxies.
 - [Compose target and environment](compose-target.md): which project, files
   and environment every Compose command gets, and the checks before acting.
+- [Target binding](target-binding.md): approving the Compose setup with
+  `controllerd adopt`, and the checks against it before every action.
 - [Data directory checks](data-directory.md): what's verified before
   anything is written, and the console's readiness.
 

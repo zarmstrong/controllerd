@@ -156,6 +156,9 @@ h2 { font-size: 14px; }
   gap: 6px;
 }
 .notice code { background: var(--bg-2); padding: 6px 8px; border-radius: 6px; display: block; overflow-x: auto; }
+.target-banner { display: grid; gap: 4px; }
+.target-banner code { background: var(--bg-2); padding: 1px 6px; border-radius: 6px; }
+.target-reason { overflow-wrap: anywhere; }
 .login-foot { text-align: center; color: var(--muted); font-size: 12px; margin: 18px 0 0; }
 
 /* ---------- app shell ---------- */

@@ -1,7 +1,8 @@
 # Data directory checks
 
 `data/` (git-ignored) holds users, the session key, build records, the last
-snapshot, AI summaries, Settings-page values and job logs. It must be the same path on the host and in the
+snapshot, AI summaries, Settings-page values, job logs and the adopted
+target (`target-binding.json`, `instance.json`). It must be the same path on the host and in the
 container (`/opt/controllerd/data`).
 
 ## The checks
@@ -20,7 +21,7 @@ and `serve`. `--help` and `--version` need nothing.
   path may be a symlink to the directory; it is resolved once.
 - **Its known entries must be safe.** `state.json`, `snapshot.json`,
   `users.json`, `session.key`, `settings.json`, `jobs.json`, `notified.json`,
-  `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
+  `target-binding.json`, `instance.json`, `summaries*.json`, every `*.lock`, `logs/`, `cancelled-helpers/` and the
   files in those two: of the right kind (file or directory), not symbolic
   links, owned by the same user and not group- or world-writable. Each is
   checked again whenever it is opened, so one swapped after the startup
@@ -56,10 +57,11 @@ and `serve`. `--help` and `--version` need nothing.
   (a [cold outage](#cold-outage), below; its first retry waits 30 s, since the read-only
   check passes at once).
 - **The self-update helper's log.** Before launching the helper, the console
-  prunes old `logs/self-update-*.log` files and creates the new log through
-  one descriptor of `logs/`, opened without following a link (a `logs/`
-  replaced by a link refuses the self-update; only regular files are
-  removed). The console creates the log file `0600` and exclusively, but the
+  creates the new log, and once the launch was attempted it prunes old
+  `logs/self-update-*.log` files (never before the last binding re-check: a
+  refused hand-off removes no old log), both through one descriptor of
+  `logs/`, opened without following a link (a `logs/` replaced by a link
+  refuses the self-update; only regular files are removed). The console creates the log file `0600` and exclusively, but the
   helper's shell then reopens it by path (`>"$log"` in its `sh -c` script,
   which is part of the rollback contract and follows a link), so someone who
   can already write the data directory could swap it for a link in between.

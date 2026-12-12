@@ -18,7 +18,16 @@ Runs on the host's `python3` with only the standard library:
 /opt/controllerd/bin/controllerd check --notify     # refresh the console's snapshot, post to Discord
 /opt/controllerd/bin/controllerd pull radarr --changelog  # an image's changelog from the last check
 /opt/controllerd/bin/controllerd pull mariadb:10.11  # pull an image, restart the services running it
+/opt/controllerd/bin/controllerd adopt --show       # the Compose target, its binding, a digest
+/opt/controllerd/bin/controllerd adopt --confirm <digest>  # adopt exactly what --show printed
 ```
+
+Every check and action (`status`, `check`, `update`, `build`, `switch`,
+`pull`) first compares the Compose target with the one adopted for the data
+directory, under the run lock: unadopted or different, checks are blocked
+(they read no repo and save nothing; `status` and `check` exit 1 with the
+reason and `controllerd adopt --show`) and actions refuse
+([Target binding](target-binding.md)).
 
 `status` lists registry images below the repos; `pull` takes an image
 reference as written in the compose file, or a service name.
@@ -37,6 +46,7 @@ Inside the container the same commands are available as
 | `switch <repo> [--yes]` | Check out main/master, fast-forward it and build. Asks first in a terminal, unless `--yes`. |
 | `pull <image or service> [--yes] [--changelog]` | Pull a registry image and recreate the services that run it, after showing its changelog and asking (in a terminal, unless `--yes`). `--changelog` only prints the changelog from the last check. The console's own image is never pulled this way. |
 | `check [--notify]` | Fetch, check and save a snapshot for the console; `--notify` posts to Discord as the scheduled check does. |
+| `adopt --show` / `adopt --confirm DIGEST` | Review the Compose target controllerd would act on, then approve exactly that ([Target binding](target-binding.md)). `--undo` with either puts back the previous binding. `--show` writes nothing. |
 | `set-password [--username NAME]` | Create a console user or change its password (asked twice, never on the command line). |
 | `serve [--host H] [--port P]` | Run the console (the image runs `serve --host 0.0.0.0 --port 8080`). |
 | `--version` | Print the version. |
@@ -55,7 +65,7 @@ another CLI) holds the lock; with it, it waits that long first.
 | Code | Meaning |
 |---|---|
 | `0` | Done |
-| `1` | The action failed or was refused (the message says why) |
+| `1` | The action failed or was refused, or a check was blocked because the Compose target isn't adopted or doesn't match (the message says why) |
 | `2` | A configuration error (`controllerd: configuration error: ...`), a bad argument, or the data directory failed its checks |
 | `75` | Try again later: another run holds the lock (pass `--wait-lock`), or, in a container, Docker didn't answer while the data directory's mount was being verified (nothing was written) |
 | `130` | Interrupted (Ctrl-C) |

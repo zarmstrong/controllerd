@@ -62,6 +62,9 @@ PathLike = Union[str, "os.PathLike[str]"]
 
 KNOWN_FILES = frozenset({
     "state.json", "snapshot.json", "users.json", "session.key", "settings.json", "jobs.json", "notified.json",
+    # Stage 3c (binding.py): the adopted Compose target, and this data
+    # directory's instance marker. Older images ignore both.
+    "target-binding.json", "instance.json",
 })
 KNOWN_FILE_PATTERNS = ("summaries*.json", "*.lock")
 KNOWN_DIRS = frozenset({"logs", "cancelled-helpers"})
@@ -670,6 +673,51 @@ def create_session_key(directory: PathLike) -> str:
     return key
 
 
+def create_new_file(directory: PathLike, name: str, text: str) -> bool:
+    """A new file directory/name holding text, mode FILE_MODE, written in
+    full and fsynced in a temp file first, then linked into place (rename
+    where the filesystem has no hard links, once the name is seen to be
+    absent): never half-written, never replacing anything. False when
+    something already holds the name (left as it is). The caller holds the
+    lock every writer of that name takes (instance.json: the run lock).
+    The temp file is removed on every path."""
+    directory = os.fspath(directory)
+    data = text.encode("utf-8")
+    tmp = f".{name}.{secrets.token_hex(6)}"
+    dfd = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, FILE_MODE, dir_fd=dfd)
+        try:
+            try:
+                _make_private(fd, f"a new {name}")
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+            except FileExistsError:
+                return False
+            except OSError as exc:
+                if exc.errno not in _NO_LINKS:
+                    raise
+                try:
+                    os.lstat(name, dir_fd=dfd)
+                except FileNotFoundError:
+                    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                else:
+                    return False
+            _sync_dir(dfd)
+            return True
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=dfd)  # gone already after a rename
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(dfd)
+
+
 def _rename_into_place(directory: str, dfd: int, tmp: str, key: str) -> str:
     """create_session_key without a link: the complete, fsynced temp file
     renamed to session.key (atomic: a reader sees no key or the whole key).
@@ -690,6 +738,7 @@ def _rename_into_place(directory: str, dfd: int, tmp: str, key: str) -> str:
 
 
 __all__ = ["Checked", "DIR_MODE", "FILE_MODE", "KNOWN_DIRS", "KNOWN_FILES", "MountEntry", "SESSION_KEY_MIN",
-           "StorageError", "Unverified", "check", "check_stat", "create_file", "create_session_key", "ensure_dir", "inspect_dir",
+           "StorageError", "Unverified", "check", "check_stat", "create_file", "create_new_file", "create_session_key",
+           "ensure_dir", "inspect_dir",
            "known_kind", "mount_problem", "open_dir", "open_file", "parse_mounts", "preflight", "prepare",
            "read_session_key", "replaceable", "under"]
